@@ -357,7 +357,7 @@ struct CatDetailView: View {
             set: { if $0 == nil { playURL = nil } })) { p in
             NavigationStack {
                 DirectPlayerPage(title: p.title, urlString: p.url,
-                                 episodeTitles: episodes.map { "\(item.vod_name) · \($0.0)" },
+                                 episodeTitles: (groups.indices.contains(groupIndex) ? groups[groupIndex].1 : episodes).map { "\(item.vod_name) · \($0.0)" },
                                  startEpisode: episodes.firstIndex { "\(item.vod_name) · \($0.0)" == p.title } ?? 0,
                                  variantLabels: playVariants.map { $0.0 }, variantURLs: playVariants.map { $0.1 },
                                  headers: playHeaders, danmakuURL: playDanmaku,

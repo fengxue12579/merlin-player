@@ -809,8 +809,8 @@ struct DetailView: View {
                     }
                 }
             }
-            if d.sources.isEmpty {
-                Text("无播放资源").foregroundStyle(.secondary)
+            if d.sources.isEmpty || epCount == 0 {
+                Text("无播放资源（站方未返回集数）").foregroundStyle(.secondary)
             }
         }
     }
