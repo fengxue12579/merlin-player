@@ -957,7 +957,7 @@ struct MerlinPlayerView: View {
             Task {
                 for _ in 0..<10 {
                     try? await Task.sleep(nanoseconds: 500_000_000)
-                    if coordinator.state != KSPlayerState.playing {
+                    if coordinator.state == .paused || coordinator.state == .readyToPlay {
                         coordinator.playerLayer?.play()
                     } else { break }
                 }
