@@ -59,6 +59,7 @@ struct TMDBItem: Codable, Identifiable, Hashable {
     var backdrop_path: String?
     var overview: String?
     var vote_average: Double?
+    var popularity: Double?
     var release_date: String?
     var first_air_date: String?
     var displayTitle: String { title ?? name ?? "" }

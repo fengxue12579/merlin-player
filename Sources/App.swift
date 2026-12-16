@@ -712,6 +712,7 @@ struct DetailView: View {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 18) {
                             ForEach(Array(names.enumerated()), id: \.offset) { idx, name in
+                                NavigationLink { PersonView(name: name) } label: {
                                 VStack(spacing: 8) {
                                     ZStack {
                                         Circle().fill(Color.gray.opacity(0.15))
@@ -728,6 +729,8 @@ struct DetailView: View {
                                     Text(name).font(.caption).foregroundStyle(.secondary)
                                         .lineLimit(1).frame(width: 84)
                                 }
+                                }
+                                .buttonStyle(.plain)
                             }
                         }
                     }
