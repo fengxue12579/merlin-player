@@ -1431,20 +1431,21 @@ enum PlayerOptions {
         options.isSecondOpen = false
         let buffer = UserDefaults.standard.object(forKey: SettingsKey.bufferSeconds) as? Double ?? 30
         options.maxBufferDuration = buffer
-        options.preferredForwardBufferDuration = 2
+        options.preferredForwardBufferDuration = 5
         options.isAccurateSeek = true
         options.isSeekedAutoPlay = true
         options.hardwareDecode = true
-        options.asynchronousDecompression = false
+        options.asynchronousDecompression = true
         // nobuffer/codecLowDelay 只适合直播，点播开着伤缓冲与 seek
         let lower = urlString?.lowercased() ?? ""
         let isLive = lower.contains(".flv") || lower.contains("/live/") || lower.contains("live=1")
         options.nobuffer = isLive
         options.codecLowDelay = isLive
-        options.probesize = 1_000_000
-        options.maxAnalyzeDuration = 2_000_000
-        options.formatContextOptions["probesize"] = "1000000"
-        options.formatContextOptions["analyzeduration"] = "2000000"
+        // 探测太小会读错音视频起始时间戳（音画不同步嫌疑）：点播放大，直播保持小
+        options.probesize = isLive ? 1_000_000 : 5_000_000
+        options.maxAnalyzeDuration = isLive ? 2_000_000 : 5_000_000
+        options.formatContextOptions["probesize"] = isLive ? "1000000" : "5000000"
+        options.formatContextOptions["analyzeduration"] = isLive ? "2000000" : "5000000"
         options.decoderOptions["threads"] = "auto"
         options.canStartPictureInPictureAutomaticallyFromInline =
             UserDefaults.standard.object(forKey: SettingsKey.autoPiP) as? Bool ?? true
