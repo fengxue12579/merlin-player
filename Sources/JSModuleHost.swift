@@ -24,7 +24,7 @@ final class JSModuleHost {
         catch { throw JSError.message("返回格式不对: \(error.localizedDescription)\n\(String(json.prefix(300)))") }
     }
 
-    func meta() async throws -> (id: String, name: String, version: String, icon: String?, configSchemaJSON: String?) {
+    func meta() async throws -> (id: String, name: String, version: String, icon: String?, configSchemaJSON: String?, capabilities: [String]?, envPaths: [String]?, readme: String?) {
         let json = try await run(entry: "__meta", params: [:])
         let obj = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any] ?? [:]
         guard let id = obj["id"] as? String, !id.isEmpty,
@@ -36,7 +36,35 @@ final class JSModuleHost {
            let data = try? JSONSerialization.data(withJSONObject: schema) {
             schemaJSON = String(data: data, encoding: .utf8)
         }
-        return (id, name, (obj["version"] as? String) ?? "1.0.0", obj["icon"] as? String, schemaJSON)
+        // capabilities 校验：声明了就必须在白名单内且函数真实存在；personCredits 须同声明 detail
+        var caps: [String]?
+        if let raw = obj["capabilities"], !(raw is NSNull) {
+            guard let list = raw as? [String] else { throw JSError.message("capabilities 必须是字符串数组") }
+            let allowed: Set<String> = ["home", "category", "search", "detail", "resolve", "lyrics", "lazyImage", "person", "personCredits"]
+            let present = Set((obj["present"] as? [String]) ?? [])
+            for c in list {
+                if !allowed.contains(c) { throw JSError.message("capabilities 含不支持的入口: \(c)") }
+                if !present.contains(c) { throw JSError.message("capabilities 声明了 \(c) 但模块没有该函数") }
+            }
+            if list.contains("personCredits") && !list.contains("detail") {
+                throw JSError.message("声明 personCredits 必须同时声明 detail")
+            }
+            caps = list
+        }
+        // env 声明校验：路径形如 cookies.xxx / custom.xxx，≤128 条不重复
+        var envPaths: [String]?
+        if let raw = obj["env"], !(raw is NSNull) {
+            guard let list = raw as? [String] else { throw JSError.message("env 必须是字符串数组") }
+            if list.count > 128 { throw JSError.message("env 声明超过 128 条") }
+            if Set(list).count != list.count { throw JSError.message("env 声明有重复") }
+            let re = try? NSRegularExpression(pattern: "^(cookies|custom)\\.[A-Za-z0-9_-]+$")
+            for p in list {
+                let ok = re?.firstMatch(in: p, range: NSRange(p.startIndex..., in: p)) != nil
+                if !ok { throw JSError.message("env 路径不合法: \(p)（须 cookies.xxx 或 custom.xxx）") }
+            }
+            envPaths = list
+        }
+        return (id, name, (obj["version"] as? String) ?? "1.0.0", obj["icon"] as? String, schemaJSON, caps, envPaths, obj["readme"] as? String)
     }
 
     // MARK: - 核心执行
@@ -64,7 +92,26 @@ final class JSModuleHost {
                 let quark = UserDefaults.standard.string(forKey: "cookie.quark") ?? ""
                 let baidu = UserDefaults.standard.string(forKey: "cookie.baidu") ?? ""
                 let pan115 = UserDefaults.standard.string(forKey: "cookie.pan115") ?? ""
-                let envObj: [String: Any] = ["cookies": ["quark": quark, "baidu": baidu, "pan115": pan115]]
+                var envObj: [String: Any]
+                if let paths = module.envPaths {
+                    // 按声明注入：未声明不注入，无值给 null
+                    var cookies: [String: Any] = [:]
+                    var custom: [String: Any] = [:]
+                    for p in paths {
+                        let parts = p.split(separator: ".", maxSplits: 1).map(String.init)
+                        guard parts.count == 2 else { continue }
+                        if parts[0] == "cookies" {
+                            let v: String? = ["quark": quark, "baidu": baidu, "pan115": pan115][parts[1]]
+                            cookies[parts[1]] = (v?.isEmpty == false) ? v! : NSNull()
+                        } else {
+                            let v = UserDefaults.standard.string(forKey: "env.custom.\(parts[1])")
+                            custom[parts[1]] = (v?.isEmpty == false) ? v! : NSNull()
+                        }
+                    }
+                    envObj = ["cookies": cookies, "custom": custom]
+                } else {
+                    envObj = ["cookies": ["quark": quark, "baidu": baidu, "pan115": pan115]]
+                }
                 let envJSON = String(data: (try? JSONSerialization.data(withJSONObject: envObj)) ?? Data(), encoding: .utf8) ?? "{}"
                 var cfgObj = UserDefaults.standard.dictionary(forKey: "moduleConfig.\(module.id)") ?? [:]
                 // configSchema default 未打开配置页也注入（已保存值优先）
@@ -79,7 +126,7 @@ final class JSModuleHost {
                 }
                 let cfgJSON = String(data: (try? JSONSerialization.data(withJSONObject: cfgObj)) ?? Data(), encoding: .utf8) ?? "{}"
                 ctx.evaluateScript("var __config = \(cfgJSON);")
-                ctx.evaluateScript("$env.module.id = '\\(module.id)'; $env.app.version = '1.1.5'; $env.app.build = '18'; Object.assign($env, \(envJSON));")
+                ctx.evaluateScript("$env.module.id = '\\(module.id)'; $env.app.version = '1.1.6'; $env.app.build = '19'; Object.assign($env, \(envJSON));")
                 ctx.evaluateScript(module.code)
                 if let exc = ctx.exception {
                     finish(.failure(JSError.message(exc.toString() ?? "模块加载失败")))
@@ -93,7 +140,9 @@ final class JSModuleHost {
                     (function(){
                       var h = globalThis.hawk;
                       if (!h || h.apiVersion !== 3 || h.type !== 'source') throw new Error('不是 apiVersion 3 source 模块');
-                      return JSON.stringify({id:h.meta.id, name:h.meta.name, version:h.meta.version, icon:h.meta.icon||null, configSchema:h.configSchema||null});
+                      var names=['home','category','search','detail','resolve','lyrics','lazyImage','person','personCredits'];
+                      var present=names.filter(function(n){return typeof h[n]==='function';});
+                      return JSON.stringify({id:h.meta.id, name:h.meta.name, version:h.meta.version, icon:h.meta.icon||null, configSchema:h.configSchema||null, capabilities:h.capabilities||null, env:h.env||null, readme:(h.meta&&h.meta.readme)||h.readme||null, present:present});
                     })()
                     """
                     if let v = ctx.evaluateScript(script), !v.isUndefined {
@@ -133,6 +182,7 @@ final class JSModuleHost {
     // MARK: - 原生桥
     private func installBridges(ctx: JSContext, queue: DispatchQueue) {
         let moduleId = module.id
+        let moduleVersion = module.version
         // __native(name, payloadJSON, callback) callback(errString, resultJSON)
         let native: @convention(block) (String, String, JSValue) -> Void = { name, payload, cb in
             let obj = (try? JSONSerialization.jsonObject(with: Data(payload.utf8))) as? [String: Any] ?? [:]
@@ -191,6 +241,63 @@ final class JSModuleHost {
                 if let u = URL(string: obj["url"] as? String ?? "") {
                     DispatchQueue.main.async { UIApplication.shared.open(u) }
                 }
+                done(nil, ["ok": true], sync: true)
+            case "httpDownload":
+                // $http.download(url, {key, ext, headers}) → {url: file://...}
+                let key = obj["key"] as? String ?? (obj["url"] as? String ?? "")
+                let ext = obj["ext"] as? String ?? "mp4"
+                if let hit = HamoFile.cachedURL(moduleId: moduleId, version: moduleVersion, key: key, ext: ext) {
+                    done(nil, ["url": hit, "cached": true]); break
+                }
+                var dl = obj
+                dl["responseType"] = "base64"
+                dl["maxBytes"] = HamoFile.maxBytes
+                Self.http(dl) { err, res in
+                    if let err { done(err, nil); return }
+                    let r = res as? [String: Any] ?? [:]
+                    guard let b64 = r["dataBase64"] as? String,
+                          let data = Data(base64Encoded: b64) else {
+                        done("下载为空", nil); return
+                    }
+                    if data.count > HamoFile.maxBytes {
+                        done("文件超过 4MiB 上限", nil); return
+                    }
+                    if let saved = HamoFile.save(moduleId: moduleId, version: moduleVersion,
+                                                 key: key, ext: ext, data: data) {
+                        done(nil, ["url": saved, "cached": false])
+                    } else {
+                        done("保存失败（扩展名不在白名单？）", nil)
+                    }
+                }
+            case "fileCachedURL":
+                let hit = HamoFile.cachedURL(moduleId: moduleId, version: moduleVersion,
+                                             key: obj["key"] as? String ?? "",
+                                             ext: obj["ext"] as? String ?? "mp4")
+                done(nil, ["url": hit ?? NSNull()], sync: true)
+            case "fileRead":
+                if let data = HamoFile.read(moduleId: moduleId, version: moduleVersion,
+                                            key: obj["key"] as? String ?? "",
+                                            ext: obj["ext"] as? String ?? "mp4") {
+                    done(nil, ["dataBase64": data.base64EncodedString()], sync: true)
+                } else {
+                    done(nil, ["dataBase64": NSNull()], sync: true)
+                }
+            case "fileWrite", "fileSave", "fileCreate":
+                guard let b64 = obj["dataBase64"] as? String,
+                      let data = Data(base64Encoded: b64) else {
+                    done("dataBase64 无效", nil); break
+                }
+                if let saved = HamoFile.save(moduleId: moduleId, version: moduleVersion,
+                                             key: obj["key"] as? String ?? "",
+                                             ext: obj["ext"] as? String ?? "mp4", data: data) {
+                    done(nil, ["url": saved], sync: true)
+                } else {
+                    done("保存失败（超 4MiB 或扩展名不在白名单）", nil)
+                }
+            case "fileRemove":
+                HamoFile.remove(moduleId: moduleId, version: moduleVersion,
+                                key: obj["key"] as? String ?? "",
+                                ext: obj["ext"] as? String ?? "mp4")
                 done(nil, ["ok": true], sync: true)
             case "log":
                 print("[JS \(moduleId)] \(obj["msg"] ?? "")")
@@ -271,6 +378,9 @@ final class JSModuleHost {
             var headers: [String: String] = [:]
             http?.allHeaderFields.forEach { headers["\($0.key)"] = "\($0.value)" }
             let body = data ?? Data()
+            if let maxB = (o["maxBytes"] as? NSNumber)?.intValue, body.count > maxB {
+                completion("文件超过 \(maxB / 1024 / 1024)MiB 上限", nil); return
+            }
             let type = o["responseType"] as? String ?? "auto"
             var result: [String: Any] = ["status": status, "headers": headers,
                                          "url": resp?.url?.absoluteString ?? urlStr]
@@ -454,7 +564,32 @@ final class JSModuleHost {
         delete: function(url, o){ o = o || {}; o.url = url; o.method = 'DELETE'; return httpReq(o); },
         post: function(url, data, o){ o = o || {}; o.url = url; o.method = 'POST'; if (data !== undefined) o.data = data; return httpReq(o); },
         put: function(url, data, o){ o = o || {}; o.url = url; o.method = 'PUT'; if (data !== undefined) o.data = data; return httpReq(o); },
-        patch: function(url, data, o){ o = o || {}; o.url = url; o.method = 'PATCH'; if (data !== undefined) o.data = data; return httpReq(o); }
+        patch: function(url, data, o){ o = o || {}; o.url = url; o.method = 'PATCH'; if (data !== undefined) o.data = data; return httpReq(o); },
+        download: function(url, o){ o = o || {}; o.url = url; return call('httpDownload', o); }
+      };
+      function toB64(data){
+        if (typeof data === 'string') return btoa(unescape(encodeURIComponent(data)));
+        var bytes = (data instanceof Uint8Array) ? data : new Uint8Array(data);
+        var bin = '';
+        for (var i = 0; i < bytes.length; i += 8192) {
+          bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
+        }
+        return btoa(bin);
+      }
+      globalThis.$file = {
+        cachedURL: function(key, ext){ return call('fileCachedURL', {key: String(key), ext: ext || 'mp4'}).then(function(r){ return r ? r.url : null; }); },
+        read: function(key, ext){
+          return call('fileRead', {key: String(key), ext: ext || 'mp4'}).then(function(r){
+            if (!r || !r.dataBase64) return null;
+            var bin = atob(r.dataBase64), bytes = new Uint8Array(bin.length);
+            for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+            return bytes;
+          });
+        },
+        write: function(key, data, ext){ return call('fileWrite', {key: String(key), ext: ext || 'mp4', dataBase64: toB64(data)}); },
+        save: function(key, data, ext){ return call('fileSave', {key: String(key), ext: ext || 'mp4', dataBase64: toB64(data)}); },
+        create: function(key, data, ext){ return call('fileCreate', {key: String(key), ext: ext || 'mp4', dataBase64: toB64(data || '')}); },
+        remove: function(key, ext){ return call('fileRemove', {key: String(key), ext: ext || 'mp4'}); }
       };
       globalThis.$sleep = function(ms){
         if (typeof ms !== 'number' || !isFinite(ms) || ms < 0 || ms > 60000) {

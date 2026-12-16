@@ -1,6 +1,7 @@
 import SwiftUI
 import KSPlayer
 import WebKit
+import MediaPlayer
 
 // 详情页右滑返回兜底：系统边缘手势会被 ScrollView 吃掉时，左边缘右滑手动 dismiss
 struct EdgeSwipeBack: ViewModifier {
@@ -81,6 +82,8 @@ struct TMDBItem: Codable, Identifiable, Hashable {
     var popularity: Double?
     var release_date: String?
     var first_air_date: String?
+    var media_type: String?
+    var isTV: Bool { media_type == "tv" || (media_type == nil && name != nil && title == nil) }
     var displayTitle: String { title ?? name ?? "" }
     var year: String { String((release_date ?? first_air_date ?? "").prefix(4)) }
     var posterURL: String? { poster_path.map { "https://image.tmdb.org/t/p/w500" + $0 } }
@@ -88,8 +91,18 @@ struct TMDBItem: Codable, Identifiable, Hashable {
 struct TMDBResponse: Codable { var results: [TMDBItem] }
 
 struct TMDBHomeView: View {
+    @ObservedObject private var historyStore = HistoryStore.shared
     @AppStorage(SettingsKey.tmdbKey) private var tmdbKey = ""
     @State private var sections: [(String, [TMDBItem])] = []
+    private var orderedSections: [(String, [TMDBItem])] {
+        let order = UserDefaults.standard.stringArray(forKey: "home.sectionOrder") ?? []
+        let hidden = Set(UserDefaults.standard.stringArray(forKey: "home.hiddenSections") ?? [])
+        let visible = sections.filter { !hidden.contains($0.0) }
+        guard !order.isEmpty else { return visible }
+        return visible.sorted {
+            (order.firstIndex(of: $0.0) ?? 999) < (order.firstIndex(of: $1.0) ?? 999)
+        }
+    }
     @State private var loading = false
     @State private var error: String?
 
@@ -117,7 +130,36 @@ struct TMDBHomeView: View {
                 } else {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 22) {
-                            ForEach(sections, id: \.0) { section in
+                            if !historyStore.entries.isEmpty {
+                                VStack(alignment: .leading, spacing: 10) {
+                                    HStack {
+                                        Text("继续观看").font(.title3.bold())
+                                        Spacer()
+                                        NavigationLink { HistoryView() } label: {
+                                            Text("历史").font(.subheadline)
+                                        }
+                                    }.padding(.horizontal, 16)
+                                    ScrollView(.horizontal, showsIndicators: false) {
+                                        LazyHStack(alignment: .top, spacing: 12) {
+                                            ForEach(historyStore.entries.prefix(12)) { e in
+                                                VStack(alignment: .leading, spacing: 6) {
+                                                    Color.clear.aspectRatio(0.72, contentMode: .fit)
+                                                        .frame(width: 118)
+                                                        .overlay { PosterImage(urlString: e.poster) }
+                                                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                                                    Text(e.title).font(.footnote.weight(.medium))
+                                                        .lineLimit(2).frame(width: 118, alignment: .leading)
+                                                    if let s = historyStore.progressSeconds(e), s > 0 {
+                                                        Text("看到 \(s / 60):\(String(format: "%02d", s % 60))")
+                                                            .font(.caption2).foregroundStyle(Theme.accent)
+                                                    }
+                                                }
+                                            }
+                                        }.padding(.horizontal, 16)
+                                    }
+                                }
+                            }
+                            ForEach(orderedSections, id: \.0) { section in
                                 VStack(alignment: .leading, spacing: 10) {
                                     NavigationLink {
                                         TMDBGridView(title: section.0, initial: section.1, path: sectionPath(section.0))
@@ -339,6 +381,24 @@ struct TMDBGridView: View {
     }
 }
 
+struct TMDBSeasonInfo: Codable, Identifiable, Hashable {
+    var id: Int
+    var season_number: Int
+    var name: String?
+    var episode_count: Int?
+}
+struct TMDBTVDetail: Codable { var seasons: [TMDBSeasonInfo]? }
+struct TMDBEpisodeInfo: Codable, Identifiable, Hashable {
+    var id: Int
+    var episode_number: Int
+    var name: String?
+    var overview: String?
+    var air_date: String?
+    var runtime: Int?
+    var still_path: String?
+}
+struct TMDBSeasonDetail: Codable { var episodes: [TMDBEpisodeInfo]? }
+
 struct TMDBDetailView: View {
     let item: TMDBItem
     @EnvironmentObject var store: ModuleStore
@@ -348,6 +408,14 @@ struct TMDBDetailView: View {
     @State private var embyMatches: [(EmbyServer, EmbyItem)] = []
     @State private var matching = false
     @State private var searchedModules = 0
+    @State private var seasons: [TMDBSeasonInfo] = []
+    @State private var selectedSeason = 1
+    @State private var episodes: [TMDBEpisodeInfo] = []
+    @State private var selectedEpisode: TMDBEpisodeInfo?
+    @State private var embyDiag = ""
+    @State private var matchGen = 0
+    @State private var seasonGen = 0
+    @AppStorage(SettingsKey.tmdbKey) private var tmdbKey = ""
 
     var body: some View {
         ScrollView {
@@ -372,7 +440,10 @@ struct TMDBDetailView: View {
                     HStack(spacing: 12) {
                         if let first = matches.first,
                            let source = first.1.sources.first,
-                           let ep = source.episodes.first {
+                           let ep = selectedEpisode.flatMap({ sel in
+                               source.episodes.indices.contains(sel.episode_number - 1)
+                                   ? source.episodes[sel.episode_number - 1] : nil
+                           }) ?? source.episodes.first {
                             NavigationLink {
                                 PlayerPage(module: first.0, detail: first.1, source: source, episode: ep)
                             } label: {
@@ -401,12 +472,65 @@ struct TMDBDetailView: View {
                     if let overview = item.overview, !overview.isEmpty {
                         Text(overview).font(.subheadline)
                     }
+                    if item.isTV {
+                        HStack {
+                            Text("选集").font(.title3.bold())
+                            Spacer()
+                            if seasons.count > 1 {
+                                Menu("第\(selectedSeason)季") {
+                                    ForEach(seasons) { s in
+                                        Button(s.name ?? "第\(s.season_number)季") {
+                                            selectedSeason = s.season_number
+                                            selectedEpisode = nil; matchGen += 1
+                                            matches = []; embyMatches = []; embyDiag = ""; episodes = []; searchedModules = 0; matching = false
+                                            Task { await loadEpisodes() }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if episodes.isEmpty {
+                            Text("集数加载中…").font(.subheadline).foregroundStyle(.secondary)
+                        }
+                        ForEach(episodes) { ep in
+                            Button {
+                                selectedEpisode = ep
+                                matchGen += 1
+                                matches = []; embyMatches = []; searchedModules = 0; embyDiag = ""
+                                Task { await matchModules(); await matchEmby() }
+                            } label: {
+                                HStack(spacing: 12) {
+                                    PosterImage(urlString: ep.still_path.map { "https://image.tmdb.org/t/p/w300" + $0 })
+                                        .frame(width: 96, height: 54)
+                                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text("\(ep.episode_number). \(ep.name ?? "")")
+                                            .font(.subheadline.bold()).lineLimit(1)
+                                        Text([ep.air_date, ep.runtime.map { "\($0) 分钟" }]
+                                            .compactMap { $0 }.joined(separator: " · "))
+                                            .font(.caption).foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    if selectedEpisode?.id == ep.id {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .foregroundStyle(Theme.accent)
+                                    }
+                                }
+                                .padding(10)
+                                .background(Theme.card, in: RoundedRectangle(cornerRadius: 14))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
                     HStack {
                         Text("资源").font(.title3.bold())
                         if matching { ProgressView().controlSize(.small) }
                         Spacer()
-                        Text("已搜 \(searchedModules)/\(store.modules.count) 个模块")
+                        Text("已搜 \(searchedModules)/\(store.modules.filter { UserDefaults.standard.object(forKey: "match.module.\($0.id)") as? Bool ?? true }.count) 个模块")
                             .font(.caption).foregroundStyle(.secondary)
+                    }
+                    if !embyDiag.isEmpty {
+                        Text(embyDiag).font(.caption).foregroundStyle(.secondary)
                     }
                     if store.modules.isEmpty {
                         Text("媒体库还没有模块，先去添加").font(.subheadline).foregroundStyle(.secondary)
@@ -416,7 +540,7 @@ struct TMDBDetailView: View {
                     }
                     ForEach(embyMatches, id: \.1.Id) { em in
                         NavigationLink {
-                            EmbyDetailView(server: em.0, item: em.1)
+                            EmbyDetailView(server: em.0, item: em.1, focusSeason: selectedSeason, focusEpisode: selectedEpisode?.episode_number)
                         } label: {
                             HStack(spacing: 8) {
                                 Image(systemName: "server.rack").foregroundStyle(Theme.accent)
@@ -447,7 +571,12 @@ struct TMDBDetailView: View {
                                     }
                                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 96), spacing: 10)],
                                               spacing: 10) {
-                                        ForEach(source.episodes) { ep in
+                                        ForEach(Array(source.episodes.enumerated()).filter { pair in
+                                            guard let sel = selectedEpisode else { return true }
+                                            // 按序号定位该集；集数不够时全显不藏
+                                            return source.episodes.count < sel.episode_number
+                                                || pair.offset == sel.episode_number - 1
+                                        }.map { $0.element }) { ep in
                                             NavigationLink {
                                                 PlayerPage(module: match.0, detail: match.1,
                                                            source: source, episode: ep)
@@ -476,21 +605,62 @@ struct TMDBDetailView: View {
         .ignoresSafeArea(edges: .top)
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.hidden, for: .tabBar)
         .edgeSwipeBack()
-        .task { await matchModules(); await matchEmby() }
+        .task {
+            if item.isTV { await loadSeasons() }
+            else { await matchModules(); await matchEmby() }
+        }
+    }
+
+    private func tmdbGet<T: Decodable>(_ path: String) async -> T? {
+        var comps = URLComponents(string: "https://api.themoviedb.org/3/" + path)!
+        comps.queryItems = [URLQueryItem(name: "api_key", value: tmdbKey),
+                            URLQueryItem(name: "language", value: "zh-CN")]
+        guard let url = comps.url,
+              let (data, _) = try? await URLSession.shared.data(from: url) else { return nil }
+        return try? JSONDecoder().decode(T.self, from: data)
+    }
+    private func loadSeasons() async {
+        let d: TMDBTVDetail? = await tmdbGet("tv/\(item.id)")
+        seasons = (d?.seasons ?? []).filter { $0.season_number > 0 }
+        selectedSeason = seasons.first?.season_number ?? 1
+        await loadEpisodes()
+    }
+    private func loadEpisodes() async {
+        seasonGen += 1
+        let gen = seasonGen
+        let d: TMDBSeasonDetail? = await tmdbGet("tv/\(item.id)/season/\(selectedSeason)")
+        guard gen == seasonGen else { return }
+        episodes = d?.episodes ?? []
     }
 
     private func matchEmby() async {
-        guard embyMatches.isEmpty else { return }
+        let gen = matchGen
+        guard UserDefaults.standard.object(forKey: "match.emby") as? Bool ?? true else { return }
+        var found = 0, total = 0
         for server in embyStore.servers {
-            if let items = try? await EmbyClient(server: server).search(item.displayTitle) {
-                // 只留标题对得上的，避免无关条目也列为资源
-                for it in items where normalize(it.Name) == normalize(item.displayTitle)
-                    || normalize(it.Name).hasPrefix(normalize(item.displayTitle)) {
-                    embyMatches.append((server, it))
+            let client = EmbyClient(server: server)
+            // TMDB ID 精确匹配优先（Emby 刮削带 ProviderIds.Tmdb）
+            var items = ((try? await client.byTmdbId(item.id)) ?? []).filter { ($0.type == "Series") == item.isTV }
+            total += items.count
+            if items.isEmpty {
+                let searched = (try? await client.search(item.displayTitle)) ?? []
+                total += searched.count
+                items = searched.filter {
+                    normalize($0.Name) == normalize(item.displayTitle)
+                        || normalize($0.Name).hasPrefix(normalize(item.displayTitle))
+                }
+                if !item.year.isEmpty {
+                    items = items.filter { $0.ProductionYear == nil || abs(($0.ProductionYear ?? 0) - (Int(item.year) ?? 0)) <= 1 }
                 }
             }
+            guard gen == matchGen else { return }
+            for it in items where !embyMatches.contains(where: { $0.0.id == server.id && $0.1.Id == it.Id }) {
+                embyMatches.append((server, it)); found += 1
+            }
         }
+        if gen == matchGen { embyDiag = "Emby 搜到 \(total) 条，对上 \(found) 条" }
     }
 
     private var metaLine: String {
@@ -508,12 +678,16 @@ struct TMDBDetailView: View {
     }
 
     private func matchModules() async {
-        guard !store.modules.isEmpty, matches.isEmpty else { return }
+        let enabled = store.modules.filter {
+            UserDefaults.standard.object(forKey: "match.module.\($0.id)") as? Bool ?? true
+        }
+        guard !enabled.isEmpty, matches.isEmpty else { return }
+        let gen = matchGen
         matching = true
         let title = item.displayTitle
         let year = item.year
         await withTaskGroup(of: (JSModule, DetailResult)?.self) { group in
-            for module in store.modules {
+            for module in enabled {
                 group.addTask {
                     let host = JSModuleHost(module: module)
                     guard let r: ListResult = try? await host.call(
@@ -544,11 +718,14 @@ struct TMDBDetailView: View {
                 }
             }
             for await result in group {
+                guard gen == matchGen else { continue }
                 searchedModules += 1
-                if let result { matches.append(result) }
+                if let result, !matches.contains(where: { $0.0.id == result.0.id }) {
+                    matches.append(result)
+                }
             }
         }
-        matching = false
+        if gen == matchGen { matching = false }
     }
 }
 
@@ -690,7 +867,39 @@ struct WatchlistView: View {
 }
 
 // MARK: - 设置
+struct EnvValueRow: View {
+    let envKey: String
+    @State private var value = ""
+    var body: some View {
+        HStack {
+            Text(envKey).font(.subheadline)
+            TextField("值", text: $value)
+                .multilineTextAlignment(.trailing)
+                .onAppear { value = UserDefaults.standard.string(forKey: "env.custom.\(envKey)") ?? "" }
+                .onChange(of: value) { UserDefaults.standard.set($0, forKey: "env.custom.\(envKey)") }
+        }
+    }
+}
+
+struct MatchToggleRow: View {
+    let title: String
+    let key: String
+    @State private var on = true
+    var body: some View {
+        Toggle(title, isOn: $on)
+            .onAppear { on = UserDefaults.standard.object(forKey: key) as? Bool ?? true }
+            .onChange(of: on) { UserDefaults.standard.set($0, forKey: key) }
+    }
+}
+
 struct SettingsView: View {
+    @EnvironmentObject var store: ModuleStore
+    private var matchModulesList: [JSModule] { store.modules }
+    private var customEnvKeys: [String] {
+        Array(Set(store.modules.flatMap { $0.envPaths ?? [] }
+            .filter { $0.hasPrefix("custom.") }
+            .map { String($0.dropFirst(7)) })).sorted()
+    }
     private func creditRow(_ name: String, _ desc: String, _ link: String?) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack {
@@ -769,6 +978,23 @@ struct SettingsView: View {
                         Label("清理图片与预加载缓存", systemImage: "trash")
                     }
                 }
+                Section("首页编排") {
+                    NavigationLink("分区排序与显隐") { HomeLayoutView() }
+                }
+                Section("环境变量") {
+                    ForEach(customEnvKeys, id: \.self) { k in
+                        EnvValueRow(envKey: k)
+                    }
+                    if customEnvKeys.isEmpty {
+                        Text("没有模块声明 custom.* 环境变量").font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
+                Section("自动匹配") {
+                    MatchToggleRow(title: "Emby", key: "match.emby")
+                    ForEach(matchModulesList) { m in
+                        MatchToggleRow(title: m.name, key: "match.module.\(m.id)")
+                    }
+                }
                 Section("TMDB") {
                     TextField("TMDB API Key", text: $tmdbKey)
                         .textInputAutocapitalization(.never)
@@ -778,7 +1004,7 @@ struct SettingsView: View {
                     NavigationLink("网盘账号（夸克/百度/115）") { NetdiskView() }
                 }
                 Section("关于") {
-                    HStack { Text("版本"); Spacer(); Text("1.1.5").foregroundStyle(.secondary) }
+                    HStack { Text("版本"); Spacer(); Text("1.1.6").foregroundStyle(.secondary) }
                     HStack { Text("内核"); Spacer(); Text("KSPlayer GPLv3（2026-11-25）").foregroundStyle(.secondary) }
                 }
                 Section("鸣谢") {
@@ -1024,6 +1250,8 @@ struct EmbyGridView: View {
 struct EmbyDetailView: View {
     let server: EmbyServer
     let item: EmbyItem
+    var focusSeason: Int? = nil
+    var focusEpisode: Int? = nil
     @State private var episodes: [EmbyItem] = []
     @State private var loading = false
     private var client: EmbyClient { EmbyClient(server: server) }
@@ -1055,6 +1283,13 @@ struct EmbyDetailView: View {
                                 Text(episodeLabel(ep)).font(.subheadline).lineLimit(1)
                                     .frame(maxWidth: .infinity).padding(.vertical, 10)
                                     .background(Theme.card, in: RoundedRectangle(cornerRadius: 10))
+                                    .overlay {
+                                        if ep.ParentIndexNumber == focusSeason,
+                                           ep.IndexNumber == focusEpisode {
+                                            RoundedRectangle(cornerRadius: 10)
+                                                .stroke(Theme.accent, lineWidth: 2)
+                                        }
+                                    }
                             }
                             .buttonStyle(.plain)
                         }
@@ -1108,9 +1343,11 @@ struct DirectPlayerPage: View {
     var episodeTitles: [String] = []
     var episodeURLs: [String] = []
     var startEpisode: Int = 0
-    var resolveEpisodeURL: ((Int) async -> String?)? = nil
     var variantLabels: [String] = []
     var variantURLs: [String] = []
+    var headers: [String: String] = [:]
+    var danmakuURL: String? = nil
+    var resolveEpisodeURL: ((Int) async -> String?)? = nil
     @State private var epIndex: Int? = nil
     @State private var variantIndex = 0
     @State private var currentURL: String? = nil
@@ -1123,8 +1360,8 @@ struct DirectPlayerPage: View {
             Color.black.ignoresSafeArea()
             if let url = URL(string: activeURL) {
                 MerlinPlayerView(url: url,
-                                 options: PlayerOptions.make(kernel: kernel, headers: [:], urlString: activeURL),
-                                 title: activeTitle, kernel: $kernel,
+                                 options: PlayerOptions.make(kernel: kernel, headers: headers, urlString: activeURL),
+                                 title: activeTitle, danmakuURL: danmakuURL, kernel: $kernel,
                                  episodeNames: episodeTitles,
                                  currentEpisode: curEp,
                                  onSelectEpisode: episodeTitles.isEmpty ? nil : { idx in selectEpisode(idx) },
@@ -1215,13 +1452,20 @@ final class WebSniffer: NSObject, WKNavigationDelegate {
                 let script = WKUserScript(source: """
                 (function(){
                   window.__found = [];
-                  function push(u){ try{ if(u && /\\.(m3u8|mp4|flv|mpd)(\\?|$)/i.test(u)) window.__found.push(String(u)); }catch(e){} }
+                  function push(u){ try{
+                    if(!u) return;
+                    u = new URL(String(u), location.href).href;
+                    if(!/\\.(m3u8|mp4|flv|mpd)(\\?|$)/i.test(u)) return;
+                    if(window.__found.some(function(f){return f.u===u;})) return;
+                    window.__found.push({u:u, t:Date.now()});
+                  }catch(e){} }
                   var of = window.fetch;
                   window.fetch = function(){ try{ push(arguments[0] && arguments[0].url || arguments[0]); }catch(e){} return of.apply(this, arguments); };
                   var oo = XMLHttpRequest.prototype.open;
                   XMLHttpRequest.prototype.open = function(m, u){ push(u); return oo.apply(this, arguments); };
                   setInterval(function(){
                     document.querySelectorAll('video,source').forEach(function(v){ push(v.src || v.currentSrc); });
+                    try{ performance.getEntriesByType('resource').forEach(function(r){ push(r.name); }); }catch(e){}
                   }, 500);
                 })();
                 """, injectionTime: .atDocumentStart, forMainFrameOnly: false)
@@ -1236,7 +1480,18 @@ final class WebSniffer: NSObject, WKNavigationDelegate {
                 self.timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] t in
                     guard let self else { t.invalidate(); return }
                     ticks += 1
-                    self.webView?.evaluateJavaScript("window.__found && window.__found[0] || ''") { value, _ in
+                    // m3u8 优先：先有非 m3u8 时多等约 1 秒看有没有 m3u8
+                    let js = """
+                    (function(){
+                      var f = window.__found || [];
+                      if (!f.length) return '';
+                      var m = f.filter(function(x){ return /\\.m3u8(\\?|$)/i.test(x.u); });
+                      if (m.length) return m[0].u;
+                      if (Date.now() - f[0].t > 1000) return f[0].u;
+                      return '';
+                    })()
+                    """
+                    self.webView?.evaluateJavaScript(js) { value, _ in
                         if let s = value as? String, !s.isEmpty {
                             self.finish(s)
                         } else if ticks >= 25 {
@@ -1342,6 +1597,13 @@ struct MerlinPlayerView: View {
 
     var body: some View {
         playerContent
+            // 不要灵动岛波纹：清掉 Now Playing 信息，只留画中画小窗
+            .task {
+                while !Task.isCancelled {
+                    MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                }
+            }
     }
 
     private var playerContent: some View {
@@ -1707,37 +1969,69 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
     }
 }
 
-// MARK: - 添加猫源
+// MARK: - 添加猫源（内嵌 Node）
 struct AddCatView: View {
     @Environment(\.dismiss) var dismiss
     @AppStorage("catBase") private var catBase = ""
-    @State private var urlText = ""
+    @ObservedObject var node = CatNode.shared
+    @State private var urlText = CatNode.md5URL
+    @State private var showConfig = false
     var body: some View {
         NavigationStack {
             Form {
-                Section("猫源服务地址") {
-                    TextField("http://地址:端口", text: $urlText)
+                Section("猫源脚本 MD5 地址") {
+                    TextField("index.js.md5 地址", text: $urlText)
                         .textInputAutocapitalization(.never).autocorrectionDisabled()
                         .keyboardType(.URL)
-                    Text("填猫源（CatVod 服务端）地址，保存后在媒体库出现「猫源」入口。")
+                    Text("App 内下载脚本并在本机运行（内嵌 Node），不用外部服务。更新脚本后须重启 App 生效。")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
-                Button("保存") {
-                    catBase = urlText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    dismiss()
+                Section("状态") {
+                    Text(node.status)
+                    Button("导入并启动") {
+                        Task {
+                            await node.importAndStart(md5Address: urlText.trimmingCharacters(in: .whitespacesAndNewlines))
+                            if node.running { catBase = CatNode.base }
+                        }
+                    }
+                    .disabled(node.status.contains("下载中") || node.status.contains("启动中"))
+                    if node.running {
+                        Button("配置（网盘/弹幕）") { showConfig = true }
+                    }
                 }
-                .disabled(urlText.trimmingCharacters(in: .whitespaces).isEmpty)
             }
-            .navigationTitle("添加猫源")
+            .navigationTitle("猫源")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
+                    Button("关闭") { dismiss() }
                 }
             }
-            .onAppear { urlText = catBase }
+            .sheet(isPresented: $showConfig) {
+                NavigationStack {
+                    CatConfigWebView()
+                        .navigationTitle("猫源配置")
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("完成") { showConfig = false }
+                            }
+                        }
+                }
+            }
         }
     }
+}
+
+struct CatConfigWebView: UIViewRepresentable {
+    func makeUIView(context: Context) -> WKWebView {
+        let wv = WKWebView()
+        if let url = URL(string: CatNode.base + "/website") {
+            wv.load(URLRequest(url: url))
+        }
+        return wv
+    }
+    func updateUIView(_ uiView: WKWebView, context: Context) {}
 }
 
 // MARK: - 全局搜索（跨模块 + Emby）
@@ -1952,5 +2246,42 @@ struct ModuleConfigView: View {
             }
         }
         UserDefaults.standard.set(out, forKey: "moduleConfig.\(module.id)")
+    }
+}
+
+
+struct HomeLayoutView: View {
+    static let all = ["电影", "剧集", "动漫", "欧美剧", "热门电影", "热门剧集", "高分电影", "高分剧集",
+                      "正在热映", "今日播出", "韩剧", "日剧", "动作电影", "喜剧电影", "爱情电影",
+                      "科幻电影", "综艺", "纪录片"]
+    @State private var order: [String] = []
+    @State private var hidden: Set<String> = []
+    var body: some View {
+        List {
+            ForEach(order, id: \.self) { name in
+                HStack {
+                    Text(name)
+                    Spacer()
+                    Toggle("", isOn: Binding(
+                        get: { !hidden.contains(name) },
+                        set: { on in
+                            if on { hidden.remove(name) } else { hidden.insert(name) }
+                            UserDefaults.standard.set(Array(hidden), forKey: "home.hiddenSections")
+                        }))
+                    .labelsHidden()
+                }
+            }
+            .onMove { from, to in
+                order.move(fromOffsets: from, toOffset: to)
+                UserDefaults.standard.set(order, forKey: "home.sectionOrder")
+            }
+        }
+        .environment(\.editMode, .constant(.active))
+        .navigationTitle("首页编排")
+        .onAppear {
+            let saved = UserDefaults.standard.stringArray(forKey: "home.sectionOrder") ?? []
+            order = saved + Self.all.filter { !saved.contains($0) }
+            hidden = Set(UserDefaults.standard.stringArray(forKey: "home.hiddenSections") ?? [])
+        }
     }
 }

@@ -98,3 +98,114 @@ struct TMDBPerson: Codable, Identifiable {
     var biography: String?
 }
 struct TMDBCredits: Codable { var cast: [TMDBItem] }
+
+// MARK: - Hamo person / personCredits
+struct PersonResult: Codable {
+    var id: String?
+    var name: String?
+    var avatar: String?
+    var summary: String?
+    enum CodingKeys: String, CodingKey { case id, name, avatar, summary }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = c.flexString(.id); name = c.flexString(.name)
+        avatar = c.flexString(.avatar); summary = c.flexString(.summary)
+    }
+}
+struct PersonCreditsResult: Codable {
+    var items: [Item]
+    var page: Int?
+    var totalPages: Int?
+    enum CodingKeys: String, CodingKey { case items, page, totalPages }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        items = (try? c.decodeIfPresent([Item].self, forKey: .items)) ?? nil ?? []
+        page = try? c.decodeIfPresent(Int.self, forKey: .page) ?? nil
+        totalPages = try? c.decodeIfPresent(Int.self, forKey: .totalPages) ?? nil
+    }
+}
+
+struct ModulePersonView: View {
+    let module: JSModule
+    let cast: DetailResult.CastMember
+    @State private var person: PersonResult?
+    @State private var credits: [Item] = []
+    @State private var page = 1
+    @State private var totalPages = 1
+    @State private var loading = true
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                if loading { ProgressView().frame(maxWidth: .infinity) }
+                HStack(alignment: .top, spacing: 16) {
+                    PosterImage(urlString: person?.avatar ?? cast.avatar, module: module)
+                        .frame(width: 110, height: 150)
+                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(person?.name ?? cast.name).font(.title2.bold())
+                        if let s = person?.summary, !s.isEmpty {
+                            Text(s).font(.subheadline).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                if !credits.isEmpty {
+                    Text("出演作品").font(.title3.bold())
+                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 12),
+                                        GridItem(.flexible(), spacing: 12),
+                                        GridItem(.flexible(), spacing: 12)], spacing: 16) {
+                        ForEach(credits) { item in
+                            NavigationLink { DetailView(module: module, item: item) } label: {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    PosterImage(urlString: item.poster, module: module)
+                                        .aspectRatio(2 / 3, contentMode: .fit)
+                                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                                    Text(item.title).font(.caption.bold())
+                                        .lineLimit(2).foregroundStyle(.primary)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .onAppear {
+                                if item.id == credits.last?.id, page < totalPages {
+                                    Task { await loadCredits(page + 1) }
+                                }
+                            }
+                        }
+                    }
+                } else if !loading {
+                    Text("没查到作品").foregroundStyle(.secondary)
+                }
+            }
+            .padding(20)
+        }
+        .background(Theme.bg.ignoresSafeArea())
+        .navigationTitle(cast.name)
+        .navigationBarTitleDisplayMode(.inline)
+        .edgeSwipeBack()
+        .task { await load() }
+    }
+
+    private func params(_ page: Int) -> [String: Any] {
+        var p: [String: Any] = ["personId": cast.id ?? "", "page": page, "extra": [:]]
+        p["ref"] = cast.ref?.foundation ?? [:]
+        return p
+    }
+    private func load() async {
+        defer { loading = false }
+        let host = JSModuleHost(module: module)
+        async let p: PersonResult? = try? await host.call("person", params: params(1))
+        async let c: PersonCreditsResult? = try? await host.call("personCredits", params: params(1))
+        person = await p
+        if let c = await c {
+            credits = c.items
+            totalPages = c.totalPages ?? 1
+        }
+    }
+    private func loadCredits(_ next: Int) async {
+        guard let c: PersonCreditsResult = try? await JSModuleHost(module: module)
+            .call("personCredits", params: params(next)) else { return }
+        page = next
+        credits += c.items
+        totalPages = c.totalPages ?? totalPages
+    }
+}

@@ -26,6 +26,7 @@ struct MerlinPlayerApp: App {
     var body: some Scene {
         WindowGroup {
             RootView()
+                .task { CatNode.shared.startIfDownloaded() }
                 .environmentObject(store)
                 .environmentObject(embyStore)
                 .preferredColorScheme(.light)
@@ -646,7 +647,18 @@ struct DetailView: View {
         ZStack {
             Theme.bg.ignoresSafeArea()
             if loading {
-                ProgressView().controlSize(.large)
+                VStack(alignment: .leading, spacing: 16) {
+                    Color.gray.opacity(0.18).aspectRatio(16 / 9, contentMode: .fit)
+                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                    ForEach(0..<4, id: \.self) { i in
+                        RoundedRectangle(cornerRadius: 6)
+                            .fill(Color.gray.opacity(0.18))
+                            .frame(width: i == 0 ? 180 : nil, height: 16)
+                    }
+                    Text("正在加载…").font(.subheadline).foregroundStyle(.secondary)
+                }
+                .padding(20)
+                .frame(maxHeight: .infinity, alignment: .top)
             } else if let detail {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 20) {
@@ -681,6 +693,7 @@ struct DetailView: View {
         }
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.hidden, for: .tabBar)
         .edgeSwipeBack()
         .task { if detail == nil { await load() } }
     }
@@ -745,22 +758,21 @@ struct DetailView: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Text("选集").font(.title3.bold())
-                if d.sources.indices.contains(sourceIndex) {
-                    Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(.secondary)
-                    Text(d.sources[sourceIndex].name).foregroundStyle(.secondary)
-                }
                 Spacer()
-                if d.sources.count > 1 {
-                    Menu {
+                Text("\(d.sources.count) 条线路").font(.subheadline).foregroundStyle(.secondary)
+            }
+            if !d.sources.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
                         ForEach(Array(d.sources.enumerated()), id: \.element.id) { idx, source in
                             Button(source.name) { sourceIndex = idx }
+                                .font(.subheadline.weight(.medium))
+                                .padding(.horizontal, 16).padding(.vertical, 9)
+                                .background(idx == sourceIndex
+                                            ? AnyShapeStyle(Theme.gradient)
+                                            : AnyShapeStyle(Theme.card), in: Capsule())
+                                .foregroundStyle(idx == sourceIndex ? .white : .primary)
                         }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Text(d.sources.indices.contains(sourceIndex) ? d.sources[sourceIndex].name : "线路")
-                            Image(systemName: "chevron.up.chevron.down").font(.caption)
-                        }
-                        .font(.subheadline.weight(.medium))
                     }
                 }
             }
@@ -801,7 +813,14 @@ struct DetailView: View {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 18) {
                             ForEach(Array(names.enumerated()), id: \.offset) { idx, name in
-                                NavigationLink { PersonView(name: name) } label: {
+                                NavigationLink {
+                                    if module.capabilities?.contains("person") == true,
+                                       let cast = d.cast, idx < cast.count {
+                                        ModulePersonView(module: module, cast: cast[idx])
+                                    } else {
+                                        PersonView(name: name)
+                                    }
+                                } label: {
                                 VStack(spacing: 8) {
                                     ZStack {
                                         Circle().fill(Color.gray.opacity(0.15))
@@ -855,6 +874,7 @@ struct PlayerPage: View {
     @State private var showFullscreen = false
     @State private var didAutoFullscreen = false
     @State private var currentVariant = 0
+    @Environment(\.dismiss) private var dismissPage
 
     var body: some View {
         ZStack {
@@ -864,9 +884,9 @@ struct PlayerPage: View {
                 // 这里是选集页，点播放重新进全屏。
                 if currentURL != nil && !showFullscreen {
                     ZStack {
-                        Color.black
-                        PosterImage(urlString: detail.poster, module: module)
-                            .opacity(0.55)
+                        Color.black.aspectRatio(16 / 9, contentMode: .fit)
+                            .overlay { PosterImage(urlString: detail.poster, module: module).opacity(0.55) }
+                            .clipped()
                         Button {
                             var t = Transaction(); t.disablesAnimations = true
                             withTransaction(t) { showFullscreen = true }
@@ -878,8 +898,6 @@ struct PlayerPage: View {
                                 .foregroundStyle(.white)
                         }
                     }
-                    .aspectRatio(16 / 9, contentMode: .fit)
-                    .clipped()
                 } else {
                     ZStack {
                         Color.black
@@ -946,7 +964,13 @@ struct PlayerPage: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
         .toolbarBackground(Theme.bg, for: .navigationBar)
-        .task { await resolve() }
+        .task {
+            HistoryStore.shared.record(id: "\(module.id)|\(detail.id)",
+                                       title: "\(detail.title) · \(episode.name)",
+                                       poster: detail.poster,
+                                       progressKey: "\(module.id)|\(detail.id)|\(episode.id)")
+            await resolve()
+        }
         .onAppear {
             if !didAutoFullscreen {
                 didAutoFullscreen = true
@@ -956,6 +980,11 @@ struct PlayerPage: View {
             }
         }
         .onDisappear { PreloadCache.clearAll() }
+        .onChange(of: showFullscreen) { shown in
+            // 退出全屏直接回详情，不落回海报选集页
+            if !shown && didAutoFullscreen { dismissPage() }
+        }
+        .opacity(didAutoFullscreen && !showFullscreen ? 0 : 1)
         .fullScreenCover(isPresented: $showFullscreen) {
             ZStack {
                 Color.black.ignoresSafeArea()
@@ -1064,7 +1093,20 @@ struct PlayerPage: View {
             let r: ResolveResult = try await JSModuleHost(module: module).call("resolve", params: params)
             guard gen == resolveGen else { return }
             resolved = r
-            currentVariant = 0
+            // 画质优先：默认选最高档 variant（旧版固定第 0 档，点 4K 线路播 1080）
+            if let variants = r.variants, variants.count > 1 {
+                func score(_ label: String) -> Int {
+                    let s = label.lowercased()
+                    if s.contains("4k") || s.contains("2160") { return 2160 }
+                    if s.contains("1080") { return 1080 }
+                    if s.contains("720") { return 720 }
+                    if s.contains("480") { return 480 }
+                    return 0
+                }
+                currentVariant = variants.indices.max { score(variants[$0].label) < score(variants[$1].label) } ?? 0
+            } else {
+                currentVariant = 0
+            }
             if UserDefaults.standard.object(forKey: "preloadCurrent") as? Bool != false {
                 PreloadCache.download(urlString: r.url, headers: r.headers ?? [:])
             }
@@ -1078,6 +1120,10 @@ struct PlayerPage: View {
                 } else {
                     error = "网页嗅探未找到播放地址"
                 }
+            } else if let variants = r.variants, variants.indices.contains(currentVariant),
+                      let url = URL(string: variants[currentVariant].url) {
+                currentURL = url
+                currentHeaders = variants[currentVariant].headers ?? r.headers ?? [:]
             } else if let url = URL(string: r.url) {
                 currentURL = url
                 currentHeaders = r.headers ?? [:]

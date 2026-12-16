@@ -6,11 +6,12 @@ struct CatSite: Codable, Identifiable, Hashable {
     var key: String
     var name: String
     var type: Int?
+    var api: String?
     var id: String { key }
 }
 struct CatConfig: Codable {
     var video: Video?
-    struct Video: Codable { var sites: [CatSite]? }
+    struct Video: Codable { var sites: [CatSite]?; var danmuSearchUrl: String? }
     var sites: [CatSite]?
 }
 struct CatList: Codable {
@@ -46,34 +47,82 @@ final class CatClient {
         let (data, _) = try await URLSession.shared.data(from: url)
         return data
     }
+    // 站源是 POST JSON 协议（沙箱实测，GET 返回 404）
+    private func post(_ site: CatSite, _ action: String, _ body: [String: Any]) async throws -> Data {
+        let api = site.api ?? "/spider/\(site.key)/3"
+        guard let url = URL(string: base + api + "/" + action) else {
+            throw JSError.message("猫源地址无效")
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 60
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let (data, _) = try await URLSession.shared.data(for: req)
+        return data
+    }
     func sites() async throws -> [CatSite] {
         let data = try await get("/config")
         let cfg = try JSONDecoder().decode(CatConfig.self, from: data)
-        return cfg.video?.sites ?? cfg.sites ?? []
+        return (cfg.video?.sites ?? cfg.sites ?? []).filter { ($0.type ?? 3) == 3 }
+    }
+    func danmuSearchURL() async -> String? {
+        guard let data = try? await get("/config"),
+              let cfg = try? JSONDecoder().decode(CatConfig.self, from: data) else { return nil }
+        return cfg.video?.danmuSearchUrl
     }
     func home(site: CatSite) async throws -> CatList {
-        let data = try await get("/spider/\(site.key)/home")
+        _ = try? await post(site, "init", [:])
+        let data = try await post(site, "home", [:])
         return try JSONDecoder().decode(CatList.self, from: data)
     }
     func category(site: CatSite, tid: String, page: Int) async throws -> CatList {
-        let data = try await get("/spider/\(site.key)/category?tid=\(tid)&pg=\(page)")
+        let data = try await post(site, "category",
+                                  ["id": tid, "page": page, "filter": true, "filters": [:]])
         return try JSONDecoder().decode(CatList.self, from: data)
     }
     func detail(site: CatSite, id: String) async throws -> CatItem? {
-        let data = try await get("/spider/\(site.key)/detail?id=\(id)")
+        let data = try await post(site, "detail", ["id": id])
         return try JSONDecoder().decode(CatList.self, from: data).list?.first
     }
     func search(site: CatSite, keyword: String, page: Int) async throws -> CatList {
-        let q = keyword.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? keyword
-        let data = try await get("/spider/\(site.key)/search?wd=\(q)&pg=\(page)")
+        let data = try await post(site, "search", ["wd": keyword, "page": page])
         return try JSONDecoder().decode(CatList.self, from: data)
     }
-    func play(site: CatSite, flag: String, id: String) async throws -> String {
-        let f = flag.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? flag
-        let i = id.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? id
-        let data = try await get("/spider/\(site.key)/play?flag=\(f)&id=\(i)")
-        struct Play: Codable { var url: String? }
-        return try JSONDecoder().decode(Play.self, from: data).url ?? id
+    struct PlayResult {
+        var url: String
+        var headers: [String: String] = [:]
+        var danmaku: String?
+        var variants: [(String, String)] = []
+    }
+    func play(site: CatSite, flag: String, id: String) async throws -> PlayResult {
+        let data = try await post(site, "play", ["flag": flag, "id": id])
+        guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        else { return PlayResult(url: id) }
+        var result = PlayResult(url: id)
+        if let s = obj["url"] as? String {
+            result.url = s
+        } else if let arr = obj["url"] as? [Any] {
+            // [清晰度名, 地址, 清晰度名, 地址...] 成对
+            var pairs: [(String, String)] = []
+            var i = 0
+            while i + 1 < arr.count {
+                pairs.append(("\(arr[i])", "\(arr[i + 1])"))
+                i += 2
+            }
+            result.variants = pairs
+            if let first = pairs.first { result.url = first.1 }
+        }
+        if let h = obj["header"] as? [String: Any] {
+            result.headers = h.mapValues { "\($0)" }
+        }
+        if let extra = obj["extra"] as? [String: Any] {
+            result.danmaku = extra["danmaku"] as? String
+        }
+        if result.url.hasPrefix("push://") {
+            result.url = String(result.url.dropFirst(7))
+        }
+        return result
     }
 }
 
@@ -212,6 +261,9 @@ struct CatDetailView: View {
     let item: CatItem
     @State private var detail: CatItem?
     @State private var playURL: String?
+    @State private var playHeaders: [String: String] = [:]
+    @State private var playDanmaku: String? = nil
+    @State private var playVariants: [(String, String)] = []
     @State private var playTitle = ""
     var body: some View {
         ScrollView {
@@ -250,10 +302,12 @@ struct CatDetailView: View {
                 DirectPlayerPage(title: p.title, urlString: p.url,
                                  episodeTitles: episodes.map { "\(item.vod_name) · \($0.0)" },
                                  startEpisode: episodes.firstIndex { "\(item.vod_name) · \($0.0)" == p.title } ?? 0,
+                                 variantLabels: playVariants.map { $0.0 }, variantURLs: playVariants.map { $0.1 },
+                                 headers: playHeaders, danmakuURL: playDanmaku,
                                  resolveEpisodeURL: { idx in
                                      let eps = episodes
                                      guard eps.indices.contains(idx) else { return nil }
-                                     return (try? await CatClient(base: base).play(site: site, flag: eps[idx].1, id: eps[idx].2)) ?? eps[idx].2
+                                     return (try? await CatClient(base: base).play(site: site, flag: eps[idx].1, id: eps[idx].2))?.url ?? eps[idx].2
                                  })
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) {
@@ -282,8 +336,11 @@ struct CatDetailView: View {
         return result
     }
     private func play(_ ep: (String, String, String)) async {
-        let url = (try? await CatClient(base: base).play(site: site, flag: ep.1, id: ep.2)) ?? ep.2
+        let r = try? await CatClient(base: base).play(site: site, flag: ep.1, id: ep.2)
+        playHeaders = r?.headers ?? [:]
+        playDanmaku = r?.danmaku
+        playVariants = r?.variants ?? []
         playTitle = "\(item.vod_name) · \(ep.0)"
-        playURL = url
+        playURL = r?.url ?? ep.2
     }
 }

@@ -36,6 +36,9 @@ struct JSModule: Codable, Identifiable, Hashable {
     var code: String
     var sourceURL: String?
     var configSchemaJSON: String?
+    var capabilities: [String]?
+    var envPaths: [String]?
+    var readme: String?
 }
 
 struct Category: Codable, Identifiable, Hashable {
@@ -132,7 +135,7 @@ struct DetailResult: Codable {
     var genres: [String]?
     var actors: [String]?
     var cast: [CastMember]?
-    struct CastMember: Codable, Hashable { var id: String?; var name: String; var avatar: String?; var character: String? }
+    struct CastMember: Codable, Hashable { var id: String?; var name: String; var avatar: String?; var character: String?; var ref: JSONValue? }
     var sources: [Source]
     enum CodingKeys: String, CodingKey {
         case id, title, poster, summary, year, status, genres, actors, cast, sources
@@ -178,7 +181,7 @@ struct DetailResult: Codable {
 
 struct ResolveResult: Codable {
     var url: String
-    enum CodingKeys: String, CodingKey { case url, headers, type, kernel, format, variants, audio, danmaku }
+    enum CodingKeys: String, CodingKey { case url, headers, type, kernel, format, variants, audio, danmaku, subtitles }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         url = c.flexString(.url) ?? ""
@@ -187,6 +190,14 @@ struct ResolveResult: Codable {
         variants = try? c.decodeIfPresent([Variant].self, forKey: .variants) ?? nil
         audio = try? c.decodeIfPresent(AudioTrack.self, forKey: .audio) ?? nil
         danmaku = c.flexString(.danmaku)
+        subtitles = try? c.decodeIfPresent([Subtitle].self, forKey: .subtitles) ?? nil
+    }
+    var subtitles: [Subtitle]?
+    struct Subtitle: Codable, Identifiable, Hashable {
+        var id: String { url }
+        var label: String?
+        var url: String
+        var headers: [String: String]?
     }
     var headers: [String: String]?
     var type: String?

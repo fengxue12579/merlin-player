@@ -22,6 +22,8 @@ struct RexOverlay: View {
     // 旧写法 Binding.set 里直接 seek，拖动中每变一次就触发一次
     // avformat_seek_file+flush+重新拉分片，长跳时反复重拉、转很久。
     @State private var scrubTime: Double? = nil
+    // 直播判定：总时长为 0（直播流无总时长）即专门直播界面
+    private var isLive: Bool { timemodel.totalTime == 0 }
     @AppStorage("showShortcuts") private var showShortcuts = false
     @AppStorage("seekSeconds") private var seekSeconds = 15
 
@@ -30,6 +32,11 @@ struct RexOverlay: View {
             HStack(spacing: 14) {
                 glassButton("xmark") { onClose() }
                 Text(title).font(.headline).foregroundStyle(.white).lineLimit(1)
+                if isLive {
+                    Text("LIVE").font(.caption.bold()).foregroundStyle(.white)
+                        .padding(.horizontal, 8).padding(.vertical, 3)
+                        .background(Color.red, in: Capsule())
+                }
                 Spacer()
                 if let info = infoText {
                     Text(info).font(.caption2.monospacedDigit())
@@ -37,14 +44,19 @@ struct RexOverlay: View {
                         .background(.ultraThinMaterial, in: Capsule())
                         .foregroundStyle(.white)
                 }
-                glassButton("text.bubble") { onInteract(); onPanel("danmaku") }
+                Button { onInteract(); onPanel("danmaku") } label: {
+                    Text("弹").font(.headline.bold()).foregroundStyle(.white)
+                        .frame(width: 40, height: 40)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .overlay(Circle().stroke(.white.opacity(0.25), lineWidth: 0.5))
+                }
                 glassButton("captions.bubble") { onInteract(); onPanel("tracks") }
                 Text(clockText).font(.subheadline.monospacedDigit()).foregroundStyle(.white)
             }
             .padding(.horizontal, 16).padding(.top, 12)
             Spacer()
             HStack(spacing: 36) {
-                if showShortcuts {
+                if showShortcuts && !isLive {
                     glassButton("gobackward") {
                         onInteract()
                         coordinator.seek(time: TimeInterval(max(0, timemodel.currentTime - seekSeconds)))
@@ -56,11 +68,11 @@ struct RexOverlay: View {
                     else { coordinator.playerLayer?.pause() }
                 } label: {
                     Image(systemName: coordinator.state == .paused ? "play.fill" : "pause.fill")
-                        .font(.largeTitle).foregroundStyle(.white)
-                        .frame(width: 72, height: 72)
+                        .font(.title).foregroundStyle(.white)
+                        .frame(width: 56, height: 56)
                         .background(.ultraThinMaterial, in: Circle())
                 }
-                if showShortcuts {
+                if showShortcuts && !isLive {
                     glassButton("goforward") {
                         onInteract()
                         coordinator.seek(time: TimeInterval(timemodel.currentTime + seekSeconds))
@@ -68,31 +80,46 @@ struct RexOverlay: View {
                 }
             }
             Spacer()
-            VStack(spacing: 8) {
-                Slider(value: Binding(
-                    get: { scrubTime ?? Double(timemodel.currentTime) },
-                    set: { scrubTime = $0 }),
-                       in: 0...max(1, Double(timemodel.totalTime)),
-                       onEditingChanged: { editing in
-                           onInteract()
-                           if !editing, let target = scrubTime {
-                               coordinator.seek(time: target)
-                               scrubTime = nil
-                           }
-                       })
-                .tint(.white)
-                HStack {
-                    Text(fmt(Int(scrubTime ?? Double(timemodel.currentTime)))).font(.caption.monospacedDigit())
-                    Spacer()
-                    Text(fmt(timemodel.totalTime)).font(.caption.monospacedDigit())
-                }.foregroundStyle(.white)
-            }.padding(.horizontal, 16)
+            if !isLive {
+            HStack(spacing: 10) {
+                Text(fmt(Int(scrubTime ?? Double(timemodel.currentTime))))
+                    .font(.caption.monospacedDigit()).foregroundStyle(.white)
+                GeometryReader { geo in
+                    let total = max(1, Double(timemodel.totalTime))
+                    let frac = min(1, max(0, (scrubTime ?? Double(timemodel.currentTime)) / total))
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(.white.opacity(0.3)).frame(height: 3)
+                        Capsule().fill(.white).frame(width: geo.size.width * frac, height: 3)
+                        Circle().fill(.white).frame(width: 12, height: 12)
+                            .offset(x: geo.size.width * frac - 6)
+                    }
+                    .frame(height: 24)
+                    .contentShape(Rectangle())
+                    .gesture(DragGesture(minimumDistance: 0)
+                        .onChanged { v in
+                            onInteract()
+                            scrubTime = min(total, max(0, Double(v.location.x / geo.size.width) * total))
+                        }
+                        .onEnded { _ in
+                            if let target = scrubTime {
+                                coordinator.seek(time: target)
+                                scrubTime = nil
+                            }
+                        })
+                }
+                .frame(height: 24)
+                Text(fmt(timemodel.totalTime))
+                    .font(.caption.monospacedDigit()).foregroundStyle(.white)
+            }
+            .padding(.horizontal, 16)
+            }
             HStack(spacing: 10) {
                 Menu {
                     Button("自动") { onInteract(); kernel = "auto" }
                     Button("AVPlayer") { onInteract(); kernel = "avplayer" }
                     Button("FFmpeg") { onInteract(); kernel = "ffmpeg" }
                 } label: { pill(kernel == "auto" ? "自动" : kernel == "avplayer" ? "AV" : "FF") }
+                if !isLive {
                 Menu {
                     ForEach([0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0], id: \.self) { r in
                         Button("\(r == 1.0 ? "1" : String(r))×") {
@@ -102,16 +129,17 @@ struct RexOverlay: View {
                         }
                     }
                 } label: { pill(rate == 1 ? "倍速" : "\(rate)×") }
+                }
                 Button { onInteract(); coordinator.isScaleAspectFill.toggle() } label: {
                     pill(coordinator.isScaleAspectFill ? "填充" : "适应")
                 }
                 if hasVariants {
                     Button { onInteract(); onPanel("variants") } label: { pill(variantLabel) }
                 }
-                if hasEpisodes {
+                if hasEpisodes && !isLive {
                     Button { onInteract(); onPanel("episodes") } label: { pill("选集") }
                 }
-                if let onNext {
+                if let onNext, !isLive {
                     Button { onInteract(); onNext() } label: { pill("下一集") }
                 }
                 Spacer()
@@ -151,7 +179,7 @@ struct RexOverlay: View {
     }
     private func pill(_ text: String) -> some View {
         Text(text).font(.subheadline.bold()).foregroundStyle(.white)
-            .padding(.horizontal, 16).padding(.vertical, 9)
+            .padding(.horizontal, 13).padding(.vertical, 7)
             .background(.ultraThinMaterial, in: Capsule())
             .overlay(Capsule().stroke(.white.opacity(0.25), lineWidth: 0.5))
     }
