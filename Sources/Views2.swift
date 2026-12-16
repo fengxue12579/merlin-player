@@ -889,7 +889,20 @@ struct MerlinPlayerView: View {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { seekHint = nil }
                 }
         )
-        .onAppear { liftCycleBlock?(coordinator, false) }
+        .onAppear {
+            liftCycleBlock?(coordinator, false)
+            if UserDefaults.standard.bool(forKey: "autoRotate") || UserDefaults.standard.object(forKey: "autoRotate") == nil {
+                Task {
+                    for _ in 0..<20 {
+                        try? await Task.sleep(nanoseconds: 500_000_000)
+                        if let size = coordinator.playerLayer?.player.naturalSize, size.width > 0 {
+                            if size.width > size.height && !isLandscape { toggleOrientation() }
+                            break
+                        }
+                    }
+                }
+            }
+        }
         .onDisappear { liftCycleBlock?(coordinator, true) }
     }
 
