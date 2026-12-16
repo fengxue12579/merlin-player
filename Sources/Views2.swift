@@ -938,6 +938,7 @@ struct MerlinPlayerView: View {
                     .background(.black.opacity(0.6), in: Capsule())
                     .foregroundStyle(.white)
             }
+            if coordinator.isMaskShow {
             VStack {
                 if isLandscape { Spacer() }
                 HStack {
@@ -968,6 +969,7 @@ struct MerlinPlayerView: View {
                 Spacer()
             }
             .padding(10)
+            }
         }
         .simultaneousGesture(
             DragGesture(minimumDistance: 24)
