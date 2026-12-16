@@ -267,6 +267,8 @@ struct ModuleHomeView: View {
     @State private var keyword = ""
     @State private var searching = false
     @State private var hasMore = true
+    @State private var generation = 0
+    @State private var homeMode = true
 
     private var host: JSModuleHost { JSModuleHost(module: module) }
 
@@ -394,51 +396,70 @@ struct ModuleHomeView: View {
     }
 
     private func loadHome() async {
-        loading = true; error = nil; searching = false
+        generation += 1; let gen = generation
+        loading = true; error = nil; searching = false; homeMode = true
         do {
             let r: HomeResult = try await host.call("home", params: ["extra": [:]])
+            guard gen == generation else { return }
             categories = r.categories
-            items = r.items
-            page = 1
+            items = dedupe(r.items)
+            page = 1; hasMore = false
             if selected == nil { selected = r.categories.first }
-        } catch { self.error = error.localizedDescription }
-        loading = false
+        } catch { if gen == generation { self.error = error.localizedDescription } }
+        if gen == generation { loading = false }
+    }
+    private func dedupe(_ list: [Item]) -> [Item] {
+        var seen = Set<String>(); return list.filter { seen.insert($0.id).inserted }
     }
     private func loadCategory(reset: Bool) async {
         guard let c = selected else { return }
-        if reset { page = 1 }
+        if reset { page = 1; generation += 1; homeMode = false }
+        let gen = generation
         loading = true; error = nil
         do {
             let r: ListResult = try await host.call("category", params: [
                 "categoryId": c.id, "page": page, "filters": filters, "extra": [:]])
-            if reset { items = r.items; hasMore = true } else {
+            guard gen == generation else { return }
+            if reset { items = dedupe(r.items); hasMore = !r.items.isEmpty } else {
                 let known = Set(items.map { $0.id })
-                items += r.items.filter { !known.contains($0.id) }
+                items += dedupe(r.items).filter { !known.contains($0.id) }
                 if r.items.isEmpty { hasMore = false }
             }
             if let cats = r.categories, !cats.isEmpty { categories = cats }
-        } catch { self.error = error.localizedDescription }
-        loading = false
+        } catch {
+            if gen == generation {
+                self.error = error.localizedDescription
+                if !reset { page = max(1, page - 1) }
+            }
+        }
+        if gen == generation { loading = false }
     }
     private func loadSearch(reset: Bool) async {
-        if reset { page = 1 }
+        if reset { page = 1; generation += 1; homeMode = false }
+        let gen = generation
         loading = true; error = nil
         do {
             let r: ListResult = try await host.call("search", params: [
                 "keyword": keyword, "page": page, "extra": [:]])
-            if reset { items = r.items; hasMore = true } else {
+            guard gen == generation else { return }
+            if reset { items = dedupe(r.items); hasMore = !r.items.isEmpty } else {
                 let known = Set(items.map { $0.id })
-                items += r.items.filter { !known.contains($0.id) }
+                items += dedupe(r.items).filter { !known.contains($0.id) }
                 if r.items.isEmpty { hasMore = false }
             }
-        } catch { self.error = error.localizedDescription }
-        loading = false
+        } catch {
+            if gen == generation {
+                self.error = error.localizedDescription
+                if !reset { page = max(1, page - 1) }
+            }
+        }
+        if gen == generation { loading = false }
     }
     private func loadMore() async {
         if loading || !hasMore { return }
         page += 1
         if searching { await loadSearch(reset: false) }
-        else if selected != nil { await loadCategory(reset: false) }
+        else if !homeMode, selected != nil { await loadCategory(reset: false) }
     }
 }
 
@@ -449,7 +470,7 @@ struct ItemCard: View {
         VStack(alignment: .leading, spacing: 6) {
             ZStack(alignment: .bottomLeading) {
                 Color.clear
-                    .aspectRatio(item.aspectRatio ?? 0.72, contentMode: .fit)
+                    .aspectRatio(min(max(item.aspectRatio ?? 0.72, 0.3), 3.0), contentMode: .fit)
                     .overlay { PosterImage(urlString: item.poster, module: module) }
                     .clipShape(RoundedRectangle(cornerRadius: 12))
                     .shadow(color: .black.opacity(0.35), radius: 6, y: 3)
@@ -574,7 +595,7 @@ struct DetailView: View {
         }
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
-        .task { await load() }
+        .task { if detail == nil { await load() } }
     }
 
     private func header(_ d: DetailResult) -> some View {
@@ -687,7 +708,7 @@ struct DetailView: View {
 
     private func castSection(_ d: DetailResult) -> some View {
         Group {
-            let names = d.cast?.map { $0.name } ?? d.actors ?? []
+            let names = (d.cast?.isEmpty == false) ? d.cast!.map { $0.name } : (d.actors ?? [])
             if !names.isEmpty {
                 VStack(alignment: .leading, spacing: 14) {
                     Text("演职人员").font(.title3.bold())
@@ -845,7 +866,7 @@ struct PlayerPage: View {
 
 
     private func resolve() async {
-        loading = true; error = nil; currentURL = nil
+        loading = true; error = nil; currentURL = nil; resolved = nil
         do {
             var params: [String: Any] = [
                 "itemId": detail.id, "sourceId": source.id, "episodeId": episode.id,

@@ -40,17 +40,19 @@ final class JSModuleHost {
             let queue = DispatchQueue(label: "js.host.\(module.id)")
             queue.async {
                 let ctx = JSContext()!
+                let lock = NSLock()
                 var finished = false
                 let finish: (Result<String, Error>) -> Void = { r in
-                    if finished { return }
+                    lock.lock()
+                    if finished { lock.unlock(); return }
                     finished = true
+                    lock.unlock()
                     cont.resume(with: r)
                 }
-                ctx.exceptionHandler = { _, exc in
-                    finish(.failure(JSError.message(exc?.toString() ?? "JS 异常")))
-                }
+                ctx.exceptionHandler = { _, _ in }
                 self.installBridges(ctx: ctx, queue: queue)
                 ctx.evaluateScript(Self.shim)
+                ctx.evaluateScript("$env.module.id = '\\(module.id)'; $env.app.version = '1.1.0'; $env.app.build = '13';")
                 ctx.evaluateScript(module.code)
                 if let exc = ctx.exception {
                     finish(.failure(JSError.message(exc.toString() ?? "模块加载失败")))
@@ -97,8 +99,8 @@ final class JSModuleHost {
                 }
                 promise.invokeMethod("then", withArguments: [unsafeBitCast(onOK, to: AnyObject.self),
                                                               unsafeBitCast(onErr, to: AnyObject.self)])
-                // 90 秒超时
-                queue.asyncAfter(deadline: .now() + 90) {
+                // 90 秒超时（独立队列，JS 死循环也拦得住）
+                DispatchQueue.global().asyncAfter(deadline: .now() + 90) {
                     finish(.failure(JSError.message("入口超时（90 秒）")))
                 }
             }
@@ -111,8 +113,8 @@ final class JSModuleHost {
         // __native(name, payloadJSON, callback) callback(errString, resultJSON)
         let native: @convention(block) (String, String, JSValue) -> Void = { name, payload, cb in
             let obj = (try? JSONSerialization.jsonObject(with: Data(payload.utf8))) as? [String: Any] ?? [:]
-            func done(_ err: String?, _ result: Any?) {
-                queue.async {
+            func done(_ err: String?, _ result: Any?, sync: Bool = false) {
+                let deliver = {
                     var args: [Any] = [err ?? NSNull()]
                     if let result,
                        let data = try? JSONSerialization.data(withJSONObject: result),
@@ -123,6 +125,7 @@ final class JSModuleHost {
                     }
                     cb.call(withArguments: args)
                 }
+                if sync { deliver() } else { queue.async(execute: deliver) }
             }
             switch name {
             case "http":
@@ -131,38 +134,47 @@ final class JSModuleHost {
                 let ms = min(max((obj["ms"] as? NSNumber)?.doubleValue ?? 0, 0), 60000)
                 queue.asyncAfter(deadline: .now() + ms / 1000) { done(nil, ["ok": true]) }
             case "cacheGet":
-                done(nil, ["value": KVStore.shared.cacheGet(moduleId, obj["key"] as? String ?? "") ?? NSNull()])
+                done(nil, ["value": KVStore.shared.cacheGet(moduleId, obj["key"] as? String ?? "") ?? NSNull()], sync: true)
             case "cacheSet":
                 KVStore.shared.cacheSet(moduleId, obj["key"] as? String ?? "",
                                         obj["value"], ttl: (obj["ttl"] as? NSNumber)?.doubleValue ?? 3600)
-                done(nil, ["ok": true])
+                done(nil, ["ok": true], sync: true)
             case "cacheDelete":
                 KVStore.shared.cacheDelete(moduleId, obj["key"] as? String ?? "")
-                done(nil, ["ok": true])
+                done(nil, ["ok": true], sync: true)
             case "cacheClear":
                 KVStore.shared.cacheClear(moduleId)
-                done(nil, ["ok": true])
+                done(nil, ["ok": true], sync: true)
             case "storageGet":
-                done(nil, ["value": KVStore.shared.storageGet(moduleId, obj["key"] as? String ?? "") ?? NSNull()])
+                done(nil, ["value": KVStore.shared.storageGet(moduleId, obj["key"] as? String ?? "") ?? NSNull()], sync: true)
             case "storageSet":
                 KVStore.shared.storageSet(moduleId, obj["key"] as? String ?? "", obj["value"])
-                done(nil, ["ok": true])
+                done(nil, ["ok": true], sync: true)
             case "storageDelete":
                 KVStore.shared.storageDelete(moduleId, obj["key"] as? String ?? "")
-                done(nil, ["ok": true])
+                done(nil, ["ok": true], sync: true)
             case "storageClear":
                 KVStore.shared.storageClear(moduleId)
-                done(nil, ["ok": true])
+                done(nil, ["ok": true], sync: true)
             case "crypto":
-                done(nil, CryptoBridge.handle(obj))
+                done(nil, CryptoBridge.handle(obj), sync: true)
             case "log":
                 print("[JS \(moduleId)] \(obj["msg"] ?? "")")
-                done(nil, ["ok": true])
+                done(nil, ["ok": true], sync: true)
             default:
                 done("未知桥: \(name)", nil)
             }
         }
         ctx.setObject(unsafeBitCast(native, to: AnyObject.self), forKeyedSubscript: "__native" as NSString)
+    }
+
+    private static func decodeText(_ body: Data, charset: String?) -> String {
+        if let cs = charset?.lowercased(), cs.contains("gb") || cs.contains("18030") || cs.contains("2312") {
+            let enc = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(
+                CFStringConvertIANACharSetNameToEncoding("GB18030" as CFString)))
+            if let s = String(data: body, encoding: enc) { return s }
+        }
+        return String(data: body, encoding: .utf8) ?? String(decoding: body, as: UTF8.self)
     }
 
     // MARK: - HTTP
@@ -189,8 +201,8 @@ final class JSModuleHost {
         var req = URLRequest(url: url)
         req.httpMethod = (o["method"] as? String ?? "GET").uppercased()
         req.timeoutInterval = min(max(((o["timeout"] as? NSNumber)?.doubleValue ?? 30000) / 1000, 1), 60)
-        if let headers = o["headers"] as? [String: String] {
-            for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+        if let headers = o["headers"] as? [String: Any] {
+            for (k, v) in headers { req.setValue("\(v)", forHTTPHeaderField: k) }
         }
         if let data = o["data"] {
             if let s = data as? String {
@@ -199,6 +211,12 @@ final class JSModuleHost {
                 } else {
                     req.httpBody = s.data(using: .utf8)
                 }
+            } else if (req.value(forHTTPHeaderField: "Content-Type") ?? "").contains("application/x-www-form-urlencoded"),
+                      let dict = data as? [String: Any] {
+                let body = dict.map { k, v in
+                    "\(k.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? k)=\("\(v)".addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "\(v)")"
+                }.joined(separator: "&")
+                req.httpBody = body.data(using: .utf8)
             } else if let d = try? JSONSerialization.data(withJSONObject: data) {
                 req.httpBody = d
                 if req.value(forHTTPHeaderField: "Content-Type") == nil {
@@ -226,7 +244,7 @@ final class JSModuleHost {
             case "base64", "binary":
                 result["dataBase64"] = body.base64EncodedString()
             case "text":
-                result["data"] = String(data: body, encoding: .utf8) ?? ""
+                result["data"] = Self.decodeText(body, charset: o["charset"] as? String)
             case "json":
                 if let j = try? JSONSerialization.jsonObject(with: body) {
                     result["data"] = j
@@ -237,7 +255,7 @@ final class JSModuleHost {
                 if let j = try? JSONSerialization.jsonObject(with: body) {
                     result["data"] = j
                 } else {
-                    result["data"] = String(data: body, encoding: .utf8) ?? ""
+                    result["data"] = Self.decodeText(body, charset: o["charset"] as? String)
                 }
             }
             completion(nil, result)
@@ -247,6 +265,133 @@ final class JSModuleHost {
     // MARK: - JS shim
     static let shim = #"""
     (function(){
+      // JSCore 缺失的 Web 全局 polyfill
+      if (typeof globalThis.atob !== 'function') {
+        var B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+        globalThis.btoa = function(s) {
+          var out = '', i = 0;
+          s = String(s);
+          while (i < s.length) {
+            var a = s.charCodeAt(i++), b = i < s.length ? s.charCodeAt(i++) : NaN, c = i < s.length ? s.charCodeAt(i++) : NaN;
+            out += B64[a >> 2] + B64[((a & 3) << 4) | (isNaN(b) ? 0 : b >> 4)] +
+                   (isNaN(b) ? '=' : B64[((b & 15) << 2) | (isNaN(c) ? 0 : c >> 6)]) +
+                   (isNaN(c) ? '=' : B64[c & 63]);
+          }
+          return out;
+        };
+        globalThis.atob = function(s) {
+          s = String(s).replace(/[^A-Za-z0-9+/=]/g, '');
+          var out = '', i = 0;
+          while (i < s.length) {
+            var a = B64.indexOf(s[i++]), b = B64.indexOf(s[i++]);
+            var c = s[i] === '=' ? -1 : B64.indexOf(s[i]); i++;
+            var d = s[i] === '=' ? -1 : B64.indexOf(s[i]); i++;
+            out += String.fromCharCode((a << 2) | (b >> 4));
+            if (c >= 0) out += String.fromCharCode(((b & 15) << 4) | (c >> 2));
+            if (d >= 0) out += String.fromCharCode(((c & 3) << 6) | d);
+          }
+          return out;
+        };
+      }
+      if (typeof globalThis.TextEncoder !== 'function') {
+        globalThis.TextEncoder = function() {};
+        globalThis.TextEncoder.prototype.encode = function(s) {
+          var utf8 = unescape(encodeURIComponent(String(s)));
+          var bytes = new Uint8Array(utf8.length);
+          for (var i = 0; i < utf8.length; i++) bytes[i] = utf8.charCodeAt(i);
+          return bytes;
+        };
+        globalThis.TextDecoder = function() {};
+        globalThis.TextDecoder.prototype.decode = function(bytes) {
+          var bin = '';
+          var arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+          for (var i = 0; i < arr.length; i++) bin += String.fromCharCode(arr[i]);
+          try { return decodeURIComponent(escape(bin)); } catch (e) { return bin; }
+        };
+      }
+      if (typeof globalThis.URL !== 'function') {
+        function parseURL(u) {
+          var m = /^([a-zA-Z][a-zA-Z0-9+.-]*:)?(\/\/[^/?#]*)?([^?#]*)(\?[^#]*)?(#.*)?$/.exec(String(u));
+          return {protocol: m[1] || '', host: (m[2] || '').slice(2), pathname: m[3] || '',
+                  search: m[4] || '', hash: m[5] || ''};
+        }
+        globalThis.URLSearchParams = function(init) {
+          this._pairs = [];
+          var self = this;
+          if (typeof init === 'string') {
+            init.replace(/^\?/, '').split('&').forEach(function(p) {
+              if (!p) return;
+              var i = p.indexOf('=');
+              self._pairs.push([decodeURIComponent((i < 0 ? p : p.slice(0, i)).replace(/\+/g, ' ')),
+                                decodeURIComponent((i < 0 ? '' : p.slice(i + 1)).replace(/\+/g, ' '))]);
+            });
+          } else if (init && typeof init === 'object') {
+            Object.keys(init).forEach(function(k) { self._pairs.push([k, String(init[k])]); });
+          }
+        };
+        URLSearchParams.prototype.get = function(k) {
+          for (var i = 0; i < this._pairs.length; i++) if (this._pairs[i][0] === k) return this._pairs[i][1];
+          return null;
+        };
+        URLSearchParams.prototype.getAll = function(k) {
+          return this._pairs.filter(function(p) { return p[0] === k; }).map(function(p) { return p[1]; });
+        };
+        URLSearchParams.prototype.has = function(k) { return this.get(k) !== null; };
+        URLSearchParams.prototype.set = function(k, v) {
+          this.delete(k); this._pairs.push([k, String(v)]);
+        };
+        URLSearchParams.prototype.append = function(k, v) { this._pairs.push([k, String(v)]); };
+        URLSearchParams.prototype.delete = function(k) {
+          this._pairs = this._pairs.filter(function(p) { return p[0] !== k; });
+        };
+        URLSearchParams.prototype.forEach = function(fn) {
+          this._pairs.forEach(function(p) { fn(p[1], p[0]); });
+        };
+        URLSearchParams.prototype.toString = function() {
+          return this._pairs.map(function(p) {
+            return encodeURIComponent(p[0]) + '=' + encodeURIComponent(p[1]);
+          }).join('&');
+        };
+        globalThis.URL = function(url, base) {
+          var u = String(url);
+          if (base && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(u)) {
+            var b = parseURL(base);
+            if (u.slice(0, 2) === '//') u = b.protocol + u;
+            else if (u[0] === '/') u = b.protocol + '//' + b.host + u;
+            else if (u[0] === '?' || u[0] === '#') u = b.protocol + '//' + b.host + b.pathname + u;
+            else {
+              var dir = b.pathname.replace(/[^/]*$/, '');
+              u = b.protocol + '//' + b.host + dir + u;
+            }
+            // 处理 ../ 与 ./
+            var p = parseURL(u);
+            var segs = [];
+            p.pathname.split('/').forEach(function(seg) {
+              if (seg === '..') segs.pop();
+              else if (seg !== '.') segs.push(seg);
+            });
+            u = p.protocol + '//' + p.host + segs.join('/') + p.search + p.hash;
+          }
+          var parts = parseURL(u);
+          if (!parts.protocol) throw new TypeError('Invalid URL: ' + u);
+          this.protocol = parts.protocol;
+          this.host = parts.host;
+          this.hostname = parts.host.split(':')[0];
+          this.port = parts.host.indexOf(':') >= 0 ? parts.host.split(':')[1] : '';
+          this.pathname = parts.pathname || '/';
+          this.hash = parts.hash;
+          this.origin = parts.protocol + '//' + parts.host;
+          this.searchParams = new URLSearchParams(parts.search);
+          var self = this;
+          Object.defineProperty(this, 'search', {get: function() {
+            var q = self.searchParams.toString();
+            return q ? '?' + q : '';
+          }});
+          Object.defineProperty(this, 'href', {get: function() {
+            return self.protocol + '//' + self.host + self.pathname + self.search + self.hash;
+          }});
+        };
+      }
       function call(name, payload){
         return new Promise(function(resolve, reject){
           __native(name, JSON.stringify(payload || {}), function(err, res){
@@ -290,7 +435,7 @@ final class JSModuleHost {
           });
         },
         set: function(key, value, opts){
-          return call('cacheSet', {key: String(key), value: value, ttl: (opts && opts.ttl) || 3600}).then(function(){});
+          return call('cacheSet', {key: String(key), value: value, ttl: (opts && opts.ttl !== undefined) ? opts.ttl : 3600}).then(function(){});
         },
         delete: function(key){ return call('cacheDelete', {key: String(key)}).then(function(){}); },
         clear: function(){ return call('cacheClear', {}).then(function(){}); },
@@ -322,7 +467,7 @@ final class JSModuleHost {
           var parts = [];
           for (var i = 0; i < arguments.length; i++) {
             var a = arguments[i];
-            parts.push(typeof a === 'string' ? a : JSON.stringify(a));
+            try { parts.push(typeof a === 'string' ? a : JSON.stringify(a)); } catch (e) { parts.push(String(a)); }
           }
           call('log', {msg: level + ' ' + parts.join(' ')}).catch(function(){});
         };
@@ -759,7 +904,12 @@ enum CryptoBridge {
 
     static func aes(_ data: Data, opts: [String: Any], encrypt: Bool) throws -> Data {
         let key = try bytes(opts["key"])
-        let iv = (try? bytes(opts["iv"])) ?? Data()
+        guard [16, 24, 32].contains(key.count) else {
+            throw JSError.message("AES key 长度须为 16/24/32 字节，实际 \(key.count)")
+        }
+        var iv = (try? bytes(opts["iv"])) ?? Data()
+        if iv.count < 16 { iv += Data(count: 16 - iv.count) }
+        iv = iv.prefix(16)
         let mode = (opts["mode"] as? String ?? "CBC").uppercased()
         let padding = (opts["padding"] as? String ?? "PKCS7").uppercased()
         var options: CCOptions = 0

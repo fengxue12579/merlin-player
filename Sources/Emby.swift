@@ -12,7 +12,8 @@ struct EmbyServer: Codable, Identifiable, Hashable {
 struct EmbyItem: Codable, Identifiable, Hashable {
     var Id: String
     var Name: String
-    var Type: String?
+    var type: String?
+    enum CodingKeys: String, CodingKey { case Id, Name, type = "Type", ProductionYear, Overview, ImageTags, BackdropImageTags, SeriesName, IndexNumber, ParentIndexNumber }
     var ProductionYear: Int?
     var Overview: String?
     var ImageTags: [String: String]?

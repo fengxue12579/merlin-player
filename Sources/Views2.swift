@@ -145,8 +145,10 @@ struct TMDBHomeView: View {
             async let tv = fetch("discover/tv?sort_by=popularity.desc&with_original_language=zh")
             async let anime = fetch("discover/tv?sort_by=popularity.desc&with_genres=16&with_original_language=ja")
             async let usTv = fetch("discover/tv?sort_by=popularity.desc&with_original_language=en")
-            sections = [("电影", try await movies), ("剧集", try await tv),
-                        ("动漫", try await anime), ("欧美剧", try await usTv)]
+            let m = try await movies
+            sections = [("电影", m), ("剧集", (try? await tv) ?? []),
+                        ("动漫", (try? await anime) ?? []), ("欧美剧", (try? await usTv) ?? [])]
+                .filter { !$0.1.isEmpty }
         } catch { self.error = error.localizedDescription }
         loading = false
     }
@@ -301,11 +303,11 @@ struct TMDBDetailView: View {
                     guard let r: ListResult = try? await host.call(
                         "search", params: ["keyword": title, "page": 1, "extra": [:]])
                     else { return nil }
-                    let candidates = r.items.filter {
-                        self.normalize($0.title) == self.normalize(title)
-                            || self.normalize($0.title).contains(self.normalize(title))
+                    let exact = r.items.filter { self.normalize($0.title) == self.normalize(title) }
+                    let loose = r.items.filter {
+                        self.normalize($0.title).hasPrefix(self.normalize(title))
                     }
-                    guard let hit = candidates.first else { return nil }
+                    guard let hit = (exact.first ?? loose.first) else { return nil }
                     var params: [String: Any] = ["itemId": hit.id, "extra": [:]]
                     params["ref"] = hit.ref?.foundation ?? [:]
                     guard let detail: DetailResult = try? await host.call("detail", params: params),
@@ -422,7 +424,7 @@ struct SettingsView: View {
                 }
                 Section("关于") {
                     HStack { Text("版本"); Spacer(); Text("1.1.0").foregroundStyle(.secondary) }
-                    HStack { Text("内核"); Spacer(); Text("KSPlayer（最新）").foregroundStyle(.secondary) }
+                    HStack { Text("内核"); Spacer(); Text("KSPlayer 2.3.4").foregroundStyle(.secondary) }
                 }
             }
             .scrollContentBackground(.hidden)
@@ -607,7 +609,7 @@ struct EmbyDetailView: View {
                 if let overview = item.Overview, !overview.isEmpty {
                     Text(overview).font(.subheadline).foregroundStyle(.secondary)
                 }
-                if item.Type == "Series" {
+                if item.type == "Series" {
                     if loading { ProgressView() }
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 96), spacing: 10)], spacing: 10) {
                         ForEach(episodes) { ep in
@@ -647,7 +649,7 @@ struct EmbyDetailView: View {
     }
 
     private func loadEpisodes() async {
-        guard item.Type == "Series" else { return }
+        guard item.type == "Series" else { return }
         loading = true
         if let seasons = try? await client.seasons(seriesId: item.Id) {
             var all: [EmbyItem] = []
@@ -668,7 +670,7 @@ struct DirectPlayerPage: View {
         ZStack {
             Color.black.ignoresSafeArea()
             if let url = URL(string: urlString) {
-                KSVideoPlayerView(url: url, options: PlayerOptions.make(kernel: "auto", headers: [:]), title: title)
+                KSVideoPlayerView(url: url, options: PlayerOptions.make(kernel: "ffmpeg", headers: [:]), title: title)
                     .ignoresSafeArea(edges: .bottom)
             }
         }
@@ -684,8 +686,6 @@ enum PlayerOptions {
         options.isSecondOpen = autoSwitch
         let buffer = UserDefaults.standard.object(forKey: SettingsKey.bufferSeconds) as? Double ?? 30
         options.maxBufferDuration = buffer
-        let autoRotate = UserDefaults.standard.object(forKey: SettingsKey.autoRotate) as? Bool ?? true
-        KSOptions.supportedInterfaceOrientations = autoRotate ? .allButUpsideDown : .portrait
         if !headers.isEmpty { options.appendHeader(headers) }
         let ffmpegFirst = UserDefaults.standard.bool(forKey: SettingsKey.ffmpegFirst)
         let effective = kernel == "auto" ? (resolvedKernel ?? (ffmpegFirst ? "ffmpeg" : "avplayer")) : kernel
@@ -757,7 +757,7 @@ final class WebSniffer: NSObject, WKNavigationDelegate {
 }
 
 
-enum PlayerSettings {
+@MainActor enum PlayerSettings {
     private static var restoredKeys = Set<String>()
     static func apply(coordinator: KSVideoPlayer.Coordinator, progressKey: String, isDisappear: Bool) {
         let defaults = UserDefaults.standard
@@ -798,9 +798,15 @@ struct KSVideoPlayerView: View {
     @State private var showFullscreen = false
     @State private var scrubbing = false
     @State private var scrubValue = 0.0
+    @State private var tick = 0
+    @State private var isPlaying = true
+    private let timer = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
 
     var body: some View {
-        playerBody(fullscreen: false)
+        Group {
+            if showFullscreen { Color.black } else { playerBody(fullscreen: false) }
+        }
+        .onReceive(timer) { _ in tick += 1 }
             .fullScreenCover(isPresented: $showFullscreen) {
                 playerBody(fullscreen: true)
                     .ignoresSafeArea()
@@ -813,7 +819,9 @@ struct KSVideoPlayerView: View {
     private func playerBody(fullscreen: Bool) -> some View {
         ZStack {
             Color.black
+                .onTapGesture { withAnimation { showControls.toggle() } }
             KSVideoPlayer(coordinator: coordinator, url: url, options: options)
+                .allowsHitTesting(false)
             if showControls {
                 VStack {
                     HStack {
@@ -848,19 +856,17 @@ struct KSVideoPlayerView: View {
                             Image(systemName: "gobackward.15").font(.title3)
                         }
                         Button {
-                            if coordinator.state == .bufferFinished || coordinator.state == .readyToPlay {
-                                coordinator.playerLayer?.pause()
-                            } else {
-                                coordinator.playerLayer?.play()
-                            }
+                            if isPlaying { coordinator.playerLayer?.pause() }
+                            else { coordinator.playerLayer?.play() }
+                            isPlaying.toggle()
                         } label: {
-                            Image(systemName: coordinator.state == .bufferFinished ? "pause.fill" : "play.fill")
+                            Image(systemName: isPlaying ? "pause.fill" : "play.fill")
                                 .font(.title)
                         }
                         Button { coordinator.skip(interval: 15) } label: {
                             Image(systemName: "goforward.15").font(.title3)
                         }
-                        Text(timeText(coordinator.timemodel.currentTime))
+                        Text(timeText(coordinator.timemodel.currentTime + tick * 0))
                             .font(.caption.monospacedDigit())
                         Slider(value: scrubBinding, in: 0...max(1, Double(coordinator.timemodel.totalTime))) { editing in
                             scrubbing = editing
@@ -878,8 +884,6 @@ struct KSVideoPlayerView: View {
                                    startPoint: .top, endPoint: .bottom))
             }
         }
-        .contentShape(Rectangle())
-        .onTapGesture { withAnimation { showControls.toggle() } }
     }
 
     private var scrubBinding: Binding<Double> {

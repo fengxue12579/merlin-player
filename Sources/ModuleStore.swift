@@ -5,17 +5,27 @@ import Combine
 final class ModuleStore: ObservableObject {
     @Published var modules: [JSModule] = []
     private let key = "modules.v1"
+    private var fileURL: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("modules.json")
+    }
 
     init() { load() }
 
     func load() {
-        guard let data = UserDefaults.standard.data(forKey: key),
-              let list = try? JSONDecoder().decode([JSModule].self, from: data) else { return }
-        modules = list
+        if let data = try? Data(contentsOf: fileURL),
+           let list = try? JSONDecoder().decode([JSModule].self, from: data) {
+            modules = list; return
+        }
+        // 旧版 UserDefaults 迁移
+        if let data = UserDefaults.standard.data(forKey: key),
+           let list = try? JSONDecoder().decode([JSModule].self, from: data) {
+            modules = list; save()
+        }
     }
     private func save() {
         if let data = try? JSONEncoder().encode(modules) {
-            UserDefaults.standard.set(data, forKey: key)
+            try? data.write(to: fileURL, options: .atomic)
         }
     }
     func upsert(_ m: JSModule) {
