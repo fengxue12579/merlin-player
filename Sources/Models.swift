@@ -41,6 +41,12 @@ struct Item: Codable, Identifiable, Hashable {
 struct HomeResult: Codable {
     var categories: [Category]
     var items: [Item]
+    enum CodingKeys: String, CodingKey { case categories, items }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        categories = try c.decodeIfPresent([Category].self, forKey: .categories) ?? []
+        items = try c.decodeIfPresent([Item].self, forKey: .items) ?? []
+    }
 }
 
 struct ListResult: Codable {

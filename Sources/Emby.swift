@@ -86,7 +86,7 @@ final class EmbyClient {
 
     func items(parentId: String, startIndex: Int = 0, limit: Int = 60) async throws -> [EmbyItem] {
         let path = "/Users/\(server.userId)/Items?ParentId=\(parentId)&StartIndex=\(startIndex)&Limit=\(limit)"
-            + "&Recursive=true&IncludeItemTypes=Movie,Series,Episode,Video&Fields=Overview,ProductionYear"
+            + "&Recursive=true&IncludeItemTypes=Movie,Series,Video&Fields=Overview,ProductionYear"
             + "&SortBy=DateCreated&SortOrder=Descending"
         let data = try await request(path)
         return try JSONDecoder().decode(EmbyItemsResponse.self, from: data).Items

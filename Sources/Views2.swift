@@ -127,7 +127,11 @@ struct TMDBHomeView: View {
     }
 
     private func fetch(_ path: String) async throws -> [TMDBItem] {
-        let url = URL(string: "https://api.themoviedb.org/3/\(path)&api_key=\(tmdbKey)&language=zh-CN")!
+        var comps = URLComponents(string: "https://api.themoviedb.org/3/" + path)!
+        comps.queryItems = (comps.queryItems ?? []) + [
+            URLQueryItem(name: "api_key", value: tmdbKey),
+            URLQueryItem(name: "language", value: "zh-CN")]
+        guard let url = comps.url else { throw JSError.message("TMDB 地址无效") }
         let (data, resp) = try await URLSession.shared.data(from: url)
         if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
             throw JSError.message("TMDB 请求失败 HTTP \(http.statusCode)，检查 Key")
@@ -525,8 +529,12 @@ struct EmbyDetailView: View {
     private func loadEpisodes() async {
         guard item.Type == "Series" else { return }
         loading = true
-        if let seasons = try? await client.seasons(seriesId: item.Id), let first = seasons.first {
-            episodes = (try? await client.episodes(seriesId: item.Id, seasonId: first.Id)) ?? []
+        if let seasons = try? await client.seasons(seriesId: item.Id) {
+            var all: [EmbyItem] = []
+            for season in seasons {
+                all += (try? await client.episodes(seriesId: item.Id, seasonId: season.Id)) ?? []
+            }
+            episodes = all
         }
         loading = false
     }
@@ -625,5 +633,37 @@ final class WebSniffer: NSObject, WKNavigationDelegate {
         webView?.stopLoading(); webView = nil
         continuation?.resume(returning: result)
         continuation = nil
+    }
+}
+
+
+enum PlayerSettings {
+    private static var restoredKeys = Set<String>()
+    static func apply(coordinator: KSVideoPlayer.Coordinator, progressKey: String, isDisappear: Bool) {
+        let defaults = UserDefaults.standard
+        if isDisappear {
+            if defaults.object(forKey: SettingsKey.rememberProgress) as? Bool ?? true {
+                let t = coordinator.timemodel.currentTime
+                if t > 5 {
+                    var dict = defaults.dictionary(forKey: SettingsKey.progress) as? [String: Int] ?? [:]
+                    dict[progressKey] = t
+                    defaults.set(dict, forKey: SettingsKey.progress)
+                }
+            }
+            restoredKeys.remove(progressKey)
+            return
+        }
+        let rate = defaults.object(forKey: SettingsKey.defaultRate) as? Double ?? 1.0
+        coordinator.playbackRate = Float(rate)
+        coordinator.isScaleAspectFill = defaults.bool(forKey: SettingsKey.aspectFill)
+        if defaults.object(forKey: SettingsKey.rememberProgress) as? Bool ?? true,
+           !restoredKeys.contains(progressKey),
+           let dict = defaults.dictionary(forKey: SettingsKey.progress) as? [String: Int],
+           let t = dict[progressKey], t > 5 {
+            restoredKeys.insert(progressKey)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                coordinator.seek(time: TimeInterval(t))
+            }
+        }
     }
 }

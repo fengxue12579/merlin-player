@@ -267,6 +267,7 @@ struct ModuleHomeView: View {
     @State private var error: String?
     @State private var keyword = ""
     @State private var searching = false
+    @State private var hasMore = true
 
     private var host: JSModuleHost { JSModuleHost(module: module) }
 
@@ -364,8 +365,13 @@ struct ModuleHomeView: View {
         .navigationBarTitleDisplayMode(.inline)
         .searchable(text: $keyword, prompt: "搜索")
         .onSubmit(of: .search) {
-            searching = !keyword.isEmpty
-            Task { await loadSearch(reset: true) }
+            if keyword.isEmpty {
+                searching = false
+                Task { await loadHome() }
+            } else {
+                searching = true
+                Task { await loadSearch(reset: true) }
+            }
         }
                 .task {
             if !initialKeyword.isEmpty && items.isEmpty {
@@ -406,7 +412,11 @@ struct ModuleHomeView: View {
         do {
             let r: ListResult = try await host.call("category", params: [
                 "categoryId": c.id, "page": page, "filters": filters, "extra": [:]])
-            if reset { items = r.items } else { items += r.items }
+            if reset { items = r.items; hasMore = true } else {
+                let known = Set(items.map { $0.id })
+                items += r.items.filter { !known.contains($0.id) }
+                if r.items.isEmpty { hasMore = false }
+            }
             if let cats = r.categories, !cats.isEmpty { categories = cats }
         } catch { self.error = error.localizedDescription }
         loading = false
@@ -417,12 +427,16 @@ struct ModuleHomeView: View {
         do {
             let r: ListResult = try await host.call("search", params: [
                 "keyword": keyword, "page": page, "extra": [:]])
-            if reset { items = r.items } else { items += r.items }
+            if reset { items = r.items; hasMore = true } else {
+                let known = Set(items.map { $0.id })
+                items += r.items.filter { !known.contains($0.id) }
+                if r.items.isEmpty { hasMore = false }
+            }
         } catch { self.error = error.localizedDescription }
         loading = false
     }
     private func loadMore() async {
-        if loading { return }
+        if loading || !hasMore { return }
         page += 1
         if searching { await loadSearch(reset: false) }
         else if selected != nil { await loadCategory(reset: false) }
@@ -457,6 +471,7 @@ struct ItemCard: View {
 }
 
 struct PosterImage: View {
+    static let lazyCache = NSCache<NSString, NSData>()
     let urlString: String?
     var module: JSModule? = nil
     @State private var lazyData: Data?
@@ -469,10 +484,16 @@ struct PosterImage: View {
                 } else { placeholder }
             }
             .task(id: s) {
+                if let cached = Self.lazyCache.object(forKey: s as NSString) {
+                    lazyData = cached as Data
+                    return
+                }
                 struct LazyResult: Codable { var mimeType: String?; var base64: String }
                 if let r: LazyResult = try? await JSModuleHost(module: module)
-                    .call("lazyImage", params: ["address": s]) {
-                    lazyData = Data(base64Encoded: r.base64)
+                    .call("lazyImage", params: ["address": s]),
+                   let data = Data(base64Encoded: r.base64) {
+                    Self.lazyCache.setObject(data as NSData, forKey: s as NSString)
+                    lazyData = data
                 }
             }
         } else if let s = urlString, let parsed = Self.parse(s) {
@@ -730,10 +751,15 @@ struct PlayerPage: View {
                     KSVideoPlayerView(url: url,
                                       options: PlayerOptions.make(kernel: kernel, headers: currentHeaders,
                                                                   resolvedKernel: resolved?.kernel),
-                                      title: "\(detail.title) · \(episode.name)")
+                                      title: "\(detail.title) · \(episode.name)",
+                                      liftCycleBlock: { coordinator, isDisappear in
+                                          PlayerSettings.apply(coordinator: coordinator,
+                                                               progressKey: "\(module.id)|\(detail.id)|\(episode.id)",
+                                                               isDisappear: isDisappear)
+                                      })
                         .frame(maxWidth: .infinity)
                         .aspectRatio(3 / 4, contentMode: .fit)
-                        .id(url.absoluteString + kernel)
+                        .id(url.absoluteString + kernel + currentHeaders.description)
                     if let audio = resolved?.audio, let audioURL = URL(string: audio.url) {
                         KSVideoPlayerView(url: audioURL,
                                           options: PlayerOptions.make(kernel: "ffmpeg", headers: audio.headers ?? [:]),
