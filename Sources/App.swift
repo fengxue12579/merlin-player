@@ -757,7 +757,7 @@ struct PlayerPage: View {
                                                                isDisappear: isDisappear)
                                       })
                         .frame(maxWidth: .infinity)
-                        .aspectRatio(3 / 4, contentMode: .fit)
+                        .aspectRatio(16 / 9, contentMode: .fit)
                         .id(url.absoluteString + kernel + currentHeaders.description)
                     if let audio = resolved?.audio, let audioURL = URL(string: audio.url) {
                         KSVideoPlayerView(url: audioURL,
