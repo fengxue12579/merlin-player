@@ -21,6 +21,7 @@ enum SettingsKey {
 
 // MARK: - 根标签栏
 struct RootView: View {
+    @State private var toast: String?
     var body: some View {
         TabView {
             TMDBHomeView()
@@ -33,6 +34,19 @@ struct RootView: View {
                 .tabItem { Label("设置", systemImage: "gearshape.fill") }
         }
         .tint(Theme.accent)
+        .overlay(alignment: .top) {
+            if let toast {
+                Text(toast).font(.subheadline.bold())
+                    .padding(.horizontal, 18).padding(.vertical, 10)
+                    .background(.black.opacity(0.8), in: Capsule())
+                    .foregroundStyle(.white)
+                    .padding(.top, 60)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("MerlinToast"))) { note in
+            toast = note.object as? String
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { toast = nil }
+        }
     }
 }
 
