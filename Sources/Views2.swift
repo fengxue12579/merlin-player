@@ -301,7 +301,7 @@ struct TMDBGridView: View {
             if loading { ProgressView().padding(.bottom, 20) }
         }
         .background(Theme.bg.ignoresSafeArea())
-        .navigationTitle(activeTitle)
+        .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
         .task { if items.isEmpty { items = initial } }
         }
@@ -1139,7 +1139,7 @@ struct DirectPlayerPage: View {
                     .ignoresSafeArea(edges: .bottom)
             }
         }
-        .navigationTitle(title)
+        .navigationTitle(activeTitle)
         .navigationBarTitleDisplayMode(.inline)
     }
 }
