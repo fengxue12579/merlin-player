@@ -39,7 +39,7 @@ final class JSModuleHost {
         let module = self.module
         return try await withCheckedThrowingContinuation { cont in
             let queue: DispatchQueue = DispatchQueue(label: "js.host.\(module.id)")
-            queue.async {
+            queue.async(execute: DispatchWorkItem {
                 let ctx = JSContext()!
                 let lock = NSLock()
                 var finished = false
@@ -111,7 +111,7 @@ final class JSModuleHost {
                 }
                 promise.invokeMethod("then", withArguments: [unsafeBitCast(onOK, to: AnyObject.self),
                                                               unsafeBitCast(onErr, to: AnyObject.self)])
-            }
+            })
         }
     }
 
