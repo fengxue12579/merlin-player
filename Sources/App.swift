@@ -754,6 +754,7 @@ struct PlayerPage: View {
     @State private var currentHeaders: [String: String] = [:]
     @State private var kernel: String = "auto"
     @State private var resolveGen = 0
+    @State private var showFullscreen = false
 
     var body: some View {
         ZStack {
@@ -847,7 +848,44 @@ struct PlayerPage: View {
         .toolbar(.hidden, for: .tabBar)
         .toolbarBackground(Theme.bg, for: .navigationBar)
         .task { await resolve() }
+        .onAppear { showFullscreen = true }
         .onDisappear { PreloadCache.clearAll() }
+        .fullScreenCover(isPresented: $showFullscreen) {
+            ZStack {
+                Color.black.ignoresSafeArea()
+                if let url = currentURL {
+                    MerlinPlayerView(url: url,
+                                      options: PlayerOptions.make(kernel: kernel, headers: currentHeaders,
+                                                                  resolvedKernel: resolved?.kernel),
+                                      title: "\(detail.title) · \(episode.name)",
+                                      danmakuURL: resolved?.danmaku,
+                                      kernel: $kernel,
+                                      liftCycleBlock: { coordinator, isDisappear in
+                                          PlayerSettings.apply(coordinator: coordinator,
+                                                               progressKey: "\(module.id)|\(detail.id)|\(episode.id)",
+                                                               isDisappear: isDisappear)
+                                      })
+                        .ignoresSafeArea()
+                        .id("fs" + url.absoluteString + kernel)
+                } else {
+                    ProgressView().tint(.white).controlSize(.large)
+                }
+                VStack {
+                    HStack {
+                        Button { showFullscreen = false } label: {
+                            Image(systemName: "xmark")
+                                .font(.headline).padding(10)
+                                .background(.black.opacity(0.45), in: Circle())
+                                .foregroundStyle(.white)
+                        }
+                        Spacer()
+                    }
+                    Spacer()
+                }
+                .padding(12)
+            }
+            .statusBarHidden(true)
+        }
     }
 
 
