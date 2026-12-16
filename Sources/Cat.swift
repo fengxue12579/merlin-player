@@ -135,7 +135,13 @@ final class CatClient {
                 i += 2
             }
             result.variants = pairs
-            if let first = pairs.first { result.url = first.1 }
+            func sc(_ l: String) -> Int { let s = l.lowercased()
+                    if s.contains("原画") || s.contains("蓝光") { return 4320 }
+                    if s.contains("4k") || s.contains("2160") { return 2160 }
+                    if s.contains("1080") || s.contains("超清") { return 1080 }
+                    if s.contains("720") { return 720 }
+                    return 0 }
+                if let best = pairs.max(by: { sc($0.0) < sc($1.0) }) { result.url = best.1 }
         }
         if let h = obj["header"] as? [String: Any] {
             result.headers = h.mapValues { "\($0)" }
@@ -364,11 +370,11 @@ struct CatDetailView: View {
             NavigationStack {
                 DirectPlayerPage(title: p.title, urlString: p.url,
                                  episodeTitles: (groups.indices.contains(groupIndex) ? groups[groupIndex].1 : episodes).map { "\(item.vod_name) · \($0.0)" },
-                                 startEpisode: episodes.firstIndex { "\(item.vod_name) · \($0.0)" == p.title } ?? 0,
+                                 startEpisode: (groups.indices.contains(groupIndex) ? groups[groupIndex].1 : episodes).firstIndex { "\(item.vod_name) · \($0.0)" == p.title } ?? 0,
                                  variantLabels: playVariants.map { $0.0 }, variantURLs: playVariants.map { $0.1 },
                                  headers: playHeaders, danmakuURL: playDanmaku,
                                  resolveEpisodeURL: { idx in
-                                     let eps = episodes
+                                     let eps = groups.indices.contains(groupIndex) ? groups[groupIndex].1 : episodes
                                      guard eps.indices.contains(idx) else { return nil }
                                      return (try? await CatClient(base: base).play(site: site, flag: eps[idx].1, id: eps[idx].2))?.url ?? eps[idx].2
                                  })

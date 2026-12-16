@@ -979,7 +979,7 @@ struct PlayerPage: View {
             HistoryStore.shared.record(id: "\(module.id)|\(detail.id)",
                                        title: "\(detail.title) · \(episode.name)",
                                        poster: detail.poster,
-                                       progressKey: "\(module.id)|\(detail.id)|\(episode.id)", moduleId: module.id, itemId: detail.id)
+                                       progressKey: "\(module.id)|\(detail.id)|\(source.id)|\(episode.id)|\(episode.name)", moduleId: module.id, itemId: detail.id)
             await resolve()
         }
         .onAppear {
@@ -1113,7 +1113,7 @@ struct PlayerPage: View {
                     if s.contains("4k") || s.contains("2160") { return 2160 }
                     if s.contains("2k") || s.contains("1440") { return 1440 }
                     if s.contains("1080") { return 1080 }
-                    if s.contains("超清") { return 1080 }
+                    if s.contains("超高清") || s.contains("超清") { return 1080 }
                     if s.contains("720") || s.contains("高清") { return 720 }
                     if s.contains("480") { return 480 }
                     return 0
