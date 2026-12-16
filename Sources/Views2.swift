@@ -476,13 +476,12 @@ struct TMDBDetailView: View {
                     let loose = r.items.filter {
                         self.normalize($0.title).hasPrefix(self.normalize(title))
                     }
-                    guard let hit = (exact.first ?? loose.first) else { return nil }
+                    guard let hit = (exact.first ?? loose.first ?? r.items.first) else { return nil }
                     var params: [String: Any] = ["itemId": hit.id, "extra": [:]]
                     params["ref"] = hit.ref?.foundation ?? [:]
                     guard let detail: DetailResult = try? await host.call("detail", params: params),
                           !detail.sources.isEmpty else { return nil }
-                    if !year.isEmpty, let dy = detail.year, !dy.isEmpty,
-                       !dy.contains(year) { return nil }
+
                     return (module, detail)
                 }
             }
