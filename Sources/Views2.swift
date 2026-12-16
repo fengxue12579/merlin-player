@@ -968,7 +968,7 @@ enum PlayerOptions {
         options.maxBufferDuration = buffer
         // 启播/快进/解码优化
         options.preferredForwardBufferDuration = 3
-        options.isAccurateSeek = false
+        options.isAccurateSeek = true
         options.isSeekedAutoPlay = true
         options.hardwareDecode = true
         options.asynchronousDecompression = false
