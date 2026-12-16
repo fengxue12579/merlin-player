@@ -1429,9 +1429,9 @@ enum PlayerOptions {
         let options = KSOptions()
         // isSecondOpen=秒开：音频轨够 2 帧就出声、视频没跟上＝首帧冻住有声，关掉。
         options.isSecondOpen = false
-        let buffer = UserDefaults.standard.object(forKey: SettingsKey.bufferSeconds) as? Double ?? 30
+        let buffer = UserDefaults.standard.object(forKey: SettingsKey.bufferSeconds) as? Double ?? 60
         options.maxBufferDuration = buffer
-        options.preferredForwardBufferDuration = 5
+        options.preferredForwardBufferDuration = 10
         options.isAccurateSeek = true
         options.isSeekedAutoPlay = true
         options.hardwareDecode = true
@@ -1447,6 +1447,9 @@ enum PlayerOptions {
         options.formatContextOptions["probesize"] = isLive ? "1000000" : "5000000"
         options.formatContextOptions["analyzeduration"] = isLive ? "2000000" : "5000000"
         options.decoderOptions["threads"] = "auto"
+        options.formatContextOptions["reconnect"] = "1"
+        options.formatContextOptions["reconnect_streamed"] = "1"
+        options.formatContextOptions["reconnect_delay_max"] = "5"
         options.canStartPictureInPictureAutomaticallyFromInline =
             UserDefaults.standard.object(forKey: SettingsKey.autoPiP) as? Bool ?? true
         if !headers.isEmpty { options.appendHeader(headers) }

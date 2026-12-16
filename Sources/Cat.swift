@@ -182,6 +182,8 @@ final class CatClient {
             func sc(_ l: String) -> Int { let s = l.lowercased()
                     // 预览/试看/转码档时长常只有几分钟（云初令 4:00），永不默认选
                     if s.contains("预览") || s.contains("试看") || s.contains("转码") { return -1 }
+                    // 用户定版：默认走代理（原画直连播不了/卡），代理档最高优先
+                    if s.contains("代理") { return 9999 }
                     if s.contains("原画") || s.contains("蓝光") { return 4320 }
                     if s.contains("4k") || s.contains("2160") { return 2160 }
                     if s.contains("1080") || s.contains("超清") { return 1080 }
