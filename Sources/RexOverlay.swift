@@ -21,6 +21,28 @@ struct RexOverlay: View {
             }
             .padding(.horizontal, 16).padding(.top, 12)
             Spacer()
+            Button {
+                if coordinator.state == .paused { coordinator.playerLayer?.play() }
+                else { coordinator.playerLayer?.pause() }
+            } label: {
+                Image(systemName: coordinator.state == .paused ? "play.fill" : "pause.fill")
+                    .font(.largeTitle).foregroundStyle(.white)
+                    .frame(width: 72, height: 72)
+                    .background(.ultraThinMaterial, in: Circle())
+            }
+            Spacer()
+            VStack(spacing: 8) {
+                Slider(value: Binding(
+                    get: { Double(coordinator.timemodel.currentTime) },
+                    set: { coordinator.seek(time: $0) }),
+                       in: 0...max(1, Double(coordinator.timemodel.totalTime)))
+                .tint(.white)
+                HStack {
+                    Text(fmt(coordinator.timemodel.currentTime)).font(.caption.monospacedDigit())
+                    Spacer()
+                    Text(fmt(coordinator.timemodel.totalTime)).font(.caption.monospacedDigit())
+                }.foregroundStyle(.white)
+            }.padding(.horizontal, 16)
             HStack(spacing: 10) {
                 Menu {
                     Button("自动") { kernel = "auto" }
@@ -50,6 +72,10 @@ struct RexOverlay: View {
         )
     }
 
+    private func fmt(_ s: Int) -> String {
+        s >= 3600 ? String(format: "%d:%02d:%02d", s / 3600, (s % 3600) / 60, s % 60)
+                  : String(format: "%d:%02d", s / 60, s % 60)
+    }
     private func pill(_ text: String) -> some View {
         Text(text).font(.subheadline.bold()).foregroundStyle(.white)
             .padding(.horizontal, 16).padding(.vertical, 9)
