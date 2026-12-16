@@ -268,6 +268,7 @@ struct TMDBGridView: View {
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
         .task { if items.isEmpty { items = initial } }
+        }
     }
     private func reload() async {
         page = 0; items = []
