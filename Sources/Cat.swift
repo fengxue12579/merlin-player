@@ -295,6 +295,7 @@ struct CatDetailView: View {
     @State private var playDanmaku: String? = nil
     @State private var playVariants: [(String, String)] = []
     @State private var playTitle = ""
+    @State private var groupIndex = 0
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
@@ -305,20 +306,37 @@ struct CatDetailView: View {
                 if let c = (detail ?? item).vod_content, !c.isEmpty {
                     Text(c).font(.subheadline).foregroundStyle(.secondary)
                 }
-                Text("选集").font(.headline)
-                if episodes.isEmpty {
+                if groups.isEmpty {
                     Text(detail == nil ? "加载播放源中…" : "暂无播放源（站方未返回）")
                         .font(.subheadline).foregroundStyle(.secondary)
                 }
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 96), spacing: 10)], spacing: 10) {
-                    ForEach(Array(episodes.enumerated()), id: \.offset) { _, ep in
-                        Button(ep.0) { Task { await play(ep) } }
-                            .font(.subheadline).lineLimit(1)
-                            .frame(maxWidth: .infinity).padding(.vertical, 10)
-                            .background(Theme.card, in: RoundedRectangle(cornerRadius: 10))
+                if groups.count > 1 {
+                    Menu {
+                        ForEach(Array(groups.enumerated()), id: \.offset) { i, g in
+                            Button { groupIndex = i } label: {
+                                if i == groupIndex { Label(g.0.isEmpty ? "线路\(i + 1)" : g.0, systemImage: "checkmark") }
+                                else { Text(g.0.isEmpty ? "线路\(i + 1)" : g.0) }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(groups.indices.contains(groupIndex) && !groups[groupIndex].0.isEmpty ? groups[groupIndex].0 : "选线路")
+                            Image(systemName: "chevron.down").font(.caption)
+                        }.font(.headline)
                     }
                 }
-            }.padding(16)
+                if groups.indices.contains(groupIndex) {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 10) {
+                            ForEach(Array(groups[groupIndex].1.enumerated()), id: \.offset) { _, ep in
+                                Button(ep.0) { Task { await play(ep) } }
+                                    .font(.subheadline).lineLimit(1)
+                                    .padding(.horizontal, 14).padding(.vertical, 10)
+                                    .background(Theme.card, in: RoundedRectangle(cornerRadius: 10))
+                            }
+                        }
+                    }
+                }
         }
         .background(Theme.bg.ignoresSafeArea())
         .navigationTitle(item.vod_name)
@@ -353,6 +371,19 @@ struct CatDetailView: View {
     }
     private struct PlayItem: Identifiable { let url: String; let title: String; var id: String { url } }
     // vod_play_url: 线路$$$线路，集#集，名$地址
+    private var groups: [(String, [(String, String, String)])] {
+        let d = detail ?? item
+        guard let playUrl = d.vod_play_url, !playUrl.isEmpty else { return [] }
+        let flags = (d.vod_play_from ?? "").components(separatedBy: "$$$")
+        return playUrl.components(separatedBy: "$$$").enumerated().map { i, group in
+            let flag = flags.indices.contains(i) ? flags[i] : ""
+            let eps: [(String, String, String)] = group.split(separator: "#").compactMap { ep in
+                let kv = ep.split(separator: "$", maxSplits: 1)
+                return kv.count == 2 ? (String(kv[0]), flag, String(kv[1])) : nil
+            }
+            return (flag, eps)
+        }.filter { !$0.1.isEmpty }
+    }
     private var episodes: [(String, String, String)] {
         let d = detail ?? item
         guard let playUrl = d.vod_play_url, !playUrl.isEmpty else { return [] }

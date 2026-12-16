@@ -1406,6 +1406,7 @@ struct DirectPlayerPage: View {
         }
         .navigationTitle(activeTitle)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.hidden, for: .tabBar)
     }
 }
 

@@ -121,7 +121,7 @@ struct RexOverlay: View {
                         let saved = UserDefaults.standard.integer(forKey: "skipIntro." + showKey)
                         let target = saved > 0 ? Double(saved) : 85
                         // 短集封顶：跳过值不能超过总长一半（短剧1:05被85秒跳到结尾）
-                        if timemodel.totalTime > target + 30 {
+                        if Double(timemodel.totalTime) > target + 30 {
                             coordinator.seek(time: target)
                         }
                     } label: { pill("跳过片头") }
