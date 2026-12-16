@@ -141,8 +141,13 @@ final class CatClient {
             result.headers = h.mapValues { "\($0)" }
         }
         if let extra = obj["extra"] as? [String: Any] {
-            result.danmaku = extra["danmaku"] as? String
+            if let s = extra["danmaku"] as? String { result.danmaku = s }
+            else if let a = extra["danmaku"] as? [Any], let s = a.first as? String { result.danmaku = s }
+            else if let d = extra["danmaku"] as? [String: Any] {
+                result.danmaku = (d["url"] as? String) ?? (d["api"] as? String)
+            }
         }
+        if result.danmaku == nil { result.danmaku = obj["danmaku"] as? String }
         if result.url.hasPrefix("push://") {
             result.url = String(result.url.dropFirst(7))
         }
@@ -304,11 +309,12 @@ struct CatDetailView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 PosterImage(urlString: (detail ?? item).vod_pic)
-                    .aspectRatio(16 / 9, contentMode: .fit)
+                    .frame(height: 320)
+                    .clipped()
                     .clipShape(RoundedRectangle(cornerRadius: 14))
                 Text(item.vod_name).font(.title2.bold())
                 if let c = (detail ?? item).vod_content, !c.isEmpty {
-                    Text(c).font(.subheadline).foregroundStyle(.secondary)
+                    Text(c).font(.subheadline).foregroundStyle(.secondary).lineLimit(3)
                 }
                 if groups.isEmpty {
                     Text(detail == nil ? "加载播放源中…" : "暂无播放源（站方未返回）")
@@ -401,6 +407,8 @@ struct CatDetailView: View {
         return result
     }
     private func play(_ ep: (String, String, String)) async {
+        HistoryStore.shared.record(id: "cat|\(site.name)|\(item.vod_id)", title: item.vod_name,
+                                   poster: item.vod_pic, progressKey: nil)
         let r = try? await CatClient(base: base).play(site: site, flag: ep.1, id: ep.2)
         playHeaders = r?.headers ?? [:]
         playDanmaku = r?.danmaku
