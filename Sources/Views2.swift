@@ -1457,11 +1457,8 @@ enum PlayerOptions {
             effective = "avplayer"
         } else if let resolvedKernel, resolvedKernel == "ffmpeg" || resolvedKernel == "avplayer" {
             effective = resolvedKernel
-        } else if lower.contains(".m3u8") || lower.contains(".mp4") || lower.contains(".mov") {
-            // HLS/MP4 走 AVPlayer 原生：FFmpeg 档播樱花类 HLS 卡且音画不同步；
-            // 失败自动回退 FFmpeg（secondPlayerType）。FLV/MKV 等仍 FFmpeg。
-            effective = "avplayer"
         } else {
+            // 用户定版：默认全走 FFmpeg（猫源多线程代理靠它），AVPlayer 只回退+杜比
             effective = ffmpegFirst ? "ffmpeg" : "avplayer"
         }
         if effective == "ffmpeg" {
