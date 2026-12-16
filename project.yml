@@ -16,8 +16,6 @@ targets:
     dependencies:
       - package: KSPlayer
         product: KSPlayer
-      - package: KSPlayer
-        product: KSPlayerUI
     info:
       path: Sources/Info.plist
       properties:

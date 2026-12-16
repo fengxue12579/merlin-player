@@ -1,6 +1,5 @@
 import SwiftUI
 import KSPlayer
-import KSPlayerUI
 
 // MARK: - 主题
 enum Theme {
@@ -515,13 +514,14 @@ struct PlayerPage: View {
     @State private var currentURL: URL?
     @State private var currentHeaders: [String: String] = [:]
     @State private var kernel: String = "auto"
+    @StateObject private var coordinator = KSVideoPlayer.Coordinator()
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
             VStack(spacing: 0) {
                 if let url = currentURL {
-                    KSVideoPlayerView(url: url, options: makeOptions())
+                    KSVideoPlayer(coordinator: coordinator, url: url, options: makeOptions())
                         .aspectRatio(16 / 9, contentMode: .fit)
                         .id(url.absoluteString + kernel)
                 } else {
