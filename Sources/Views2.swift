@@ -971,12 +971,12 @@ enum PlayerOptions {
         options.isAccurateSeek = false
         options.isSeekedAutoPlay = true
         options.hardwareDecode = true
-        options.asynchronousDecompression = true
+        options.asynchronousDecompression = false
         options.nobuffer = true
         options.codecLowDelay = true
         options.probesize = 1_000_000
         options.maxAnalyzeDuration = 2_000_000
-        options.cache = true
+        
         options.formatContextOptions["probesize"] = "1000000"
         options.formatContextOptions["analyzeduration"] = "2000000"
         options.decoderOptions["threads"] = "auto"
