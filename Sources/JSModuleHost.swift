@@ -55,7 +55,12 @@ final class JSModuleHost {
                 }
                 self.installBridges(ctx: ctx, queue: queue)
                 ctx.evaluateScript(Self.shim)
-                ctx.evaluateScript("$env.module.id = '\\(module.id)'; $env.app.version = '1.1.0'; $env.app.build = '13';")
+                let quark = UserDefaults.standard.string(forKey: "cookie.quark") ?? ""
+                let baidu = UserDefaults.standard.string(forKey: "cookie.baidu") ?? ""
+                let pan115 = UserDefaults.standard.string(forKey: "cookie.pan115") ?? ""
+                let envObj: [String: Any] = ["cookies": ["quark": quark.isEmpty ? NSNull() : quark, "baidu": baidu.isEmpty ? NSNull() : baidu, "pan115": pan115.isEmpty ? NSNull() : pan115]]
+                let envJSON = String(data: (try? JSONSerialization.data(withJSONObject: envObj)) ?? Data(), encoding: .utf8) ?? "{}"
+                ctx.evaluateScript("$env.module.id = '\\(module.id)'; $env.app.version = '1.1.3'; $env.app.build = '16'; Object.assign($env, \(envJSON));")
                 ctx.evaluateScript(module.code)
                 if let exc = ctx.exception {
                     finish(.failure(JSError.message(exc.toString() ?? "模块加载失败")))
