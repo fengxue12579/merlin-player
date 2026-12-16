@@ -818,17 +818,6 @@ struct PlayerPage: View {
                                 }
                             }
                         }
-                        Text("内核").font(.subheadline.bold())
-                        HStack(spacing: 8) {
-                            ForEach([("auto", "自动"), ("avplayer", "AVPlayer"), ("ffmpeg", "FFmpeg")], id: \.0) { k in
-                                Button(k.1) { kernel = k.0 }
-                                    .padding(.horizontal, 14).padding(.vertical, 7)
-                                    .background(kernel == k.0
-                                                ? AnyShapeStyle(Theme.gradient)
-                                                : AnyShapeStyle(Theme.card), in: Capsule())
-                                    .foregroundStyle(kernel == k.0 ? .white : .primary)
-                            }
-                        }
                         Text("选集").font(.subheadline.bold())
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 96), spacing: 10)], spacing: 10) {
                             ForEach(source.episodes) { ep in
