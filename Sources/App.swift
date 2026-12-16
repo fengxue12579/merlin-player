@@ -879,7 +879,13 @@ struct PlayerPage: View {
                         .ignoresSafeArea()
                         .id("fs" + url.absoluteString + kernel)
                 } else {
-                    ProgressView().tint(.white).controlSize(.large)
+                    VStack(spacing: 16) {
+                        ProgressView().tint(.white).controlSize(.large)
+                        Button("取消") { showFullscreen = false }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 20).padding(.vertical, 10)
+                            .background(.ultraThinMaterial, in: Capsule())
+                    }
                 }
             }
             .statusBarHidden(true)
