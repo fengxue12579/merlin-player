@@ -178,7 +178,7 @@ struct ImportView: View {
                     Button("取消") { dismiss() }
                 }
             }
-            .fileImporter(isPresented: $showFile, allowedContentTypes: [.data, .text, .plainText, UTType(filenameExtension: "js") ?? .data]) { result in
+            .fileImporter(isPresented: $showFile, allowedContentTypes: [.item]) { result in
                 if case .success(let url) = result {
                     Task { await importFile(url) }
                 }
