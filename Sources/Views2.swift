@@ -621,7 +621,18 @@ struct EmbyHomeView: View {
                     LazyVStack(alignment: .leading, spacing: 22) {
                         ForEach(sections, id: \.0.Id) { section in
                             VStack(alignment: .leading, spacing: 10) {
-                                Text(section.0.Name).font(.title3.bold()).padding(.horizontal, 16)
+                                NavigationLink {
+                                    EmbyGridView(server: server, section: section.0, initial: section.1)
+                                } label: {
+                                    HStack {
+                                        Text(section.0.Name).font(.title3.bold())
+                                        Image(systemName: "chevron.right").font(.subheadline.bold())
+                                            .foregroundStyle(.secondary)
+                                        Spacer()
+                                    }
+                                    .padding(.horizontal, 16)
+                                }
+                                .buttonStyle(.plain)
                                 ScrollView(.horizontal, showsIndicators: false) {
                                     LazyHStack(alignment: .top, spacing: 12) {
                                         ForEach(section.1) { item in
@@ -680,6 +691,53 @@ struct EmbyHomeView: View {
             sections = result
             if result.isEmpty { error = "没有找到媒体" }
         } catch { self.error = error.localizedDescription }
+        loading = false
+    }
+}
+
+struct EmbyGridView: View {
+    let server: EmbyServer
+    let section: EmbyItem
+    let initial: [EmbyItem]
+    @State private var items: [EmbyItem] = []
+    @State private var page = 0
+    @State private var loading = false
+    private var client: EmbyClient { EmbyClient(server: server) }
+    var body: some View {
+        ScrollView {
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 12),
+                                GridItem(.flexible(), spacing: 12),
+                                GridItem(.flexible(), spacing: 12)], spacing: 16) {
+                ForEach(items) { item in
+                    NavigationLink { EmbyDetailView(server: server, item: item) } label: {
+                        VStack(alignment: .leading, spacing: 6) {
+                            PosterImage(urlString: client.imageURL(item: item))
+                                .aspectRatio(0.72, contentMode: .fit)
+                                .clipShape(RoundedRectangle(cornerRadius: 12))
+                            Text(item.Name).font(.footnote.weight(.medium)).lineLimit(2)
+                            if let y = item.ProductionYear {
+                                Text(String(y)).font(.caption2).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .onAppear { if item.id == items.last?.id { Task { await loadMore() } } }
+                }
+            }
+            .padding(16)
+            if loading { ProgressView().padding(.bottom, 20) }
+        }
+        .background(Theme.bg.ignoresSafeArea())
+        .navigationTitle(section.Name)
+        .navigationBarTitleDisplayMode(.inline)
+        .task { if items.isEmpty { items = initial } }
+    }
+    private func loadMore() async {
+        guard !loading, !section.Id.hasPrefix("__") else { return }
+        loading = true
+        page += 1
+        let more = (try? await client.items(parentId: section.Id, startIndex: page * 60, limit: 60)) ?? []
+        items += more.filter { m in !items.contains { $0.Id == m.Id } }
         loading = false
     }
 }
