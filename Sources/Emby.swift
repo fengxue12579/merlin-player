@@ -121,6 +121,10 @@ final class EmbyClient {
         let data = try await request("/Users/\(server.userId)/Items/Latest?Limit=20&Fields=Overview,ProductionYear")
         return try JSONDecoder().decode([EmbyItem].self, from: data)
     }
+    func byTmdbId(_ tmdbId: Int) async throws -> [EmbyItem] {
+        let data = try await request("/Users/\(server.userId)/Items?AnyProviderIdEquals=tmdb.\(tmdbId)&Recursive=true&IncludeItemTypes=Movie,Series&Limit=20&Fields=Overview,ProductionYear,ProviderIds")
+        return try JSONDecoder().decode(EmbyItemsResponse.self, from: data).Items
+    }
     func search(_ keyword: String) async throws -> [EmbyItem] {
         let q = keyword.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? keyword
         let data = try await request("/Users/\(server.userId)/Items?SearchTerm=\(q)&Recursive=true&IncludeItemTypes=Movie,Series&Limit=60&Fields=Overview,ProductionYear")
