@@ -365,7 +365,7 @@ struct ModuleHomeView: View {
         .navigationTitle(module.name)
         .navigationBarTitleDisplayMode(.inline)
         .searchable(text: $keyword, prompt: "搜索")
-        .onChange(of: keyword) { _, newValue in
+        .onChange(of: keyword) { newValue in
             if newValue.isEmpty && searching {
                 searching = false
                 Task { await loadHome() }
