@@ -1101,6 +1101,7 @@ struct MerlinPlayerView: View {
     @State private var isLandscape = false
     @State private var skipTask: Task<Void, Never>?
     @State private var userExitedLandscape = false
+    @State private var showControls = true
 
     var body: some View {
         Group {
@@ -1116,10 +1117,16 @@ struct MerlinPlayerView: View {
 
     private var playerContent: some View {
         ZStack {
-            KSVideoPlayerView(coordinator: coordinator, url: url, options: options, title: title)
+            KSVideoPlayer(coordinator: coordinator, url: url, options: options)
                 .id(url.absoluteString)
             if !danmakuItems.isEmpty && UserDefaults.standard.object(forKey: "danmakuOn") as? Bool != false {
                 DanmakuOverlay(items: danmakuItems, currentTime: coordinator.timemodel.currentTime)
+            }
+            if showControls {
+                RexOverlay(coordinator: coordinator, title: title, kernel: $kernel,
+                           onClose: { if isLandscape { userExitedLandscape = true; toggleOrientation() } },
+                           onFullscreen: { toggleOrientation() })
+                    .transition(.opacity)
             }
             if let seekHint {
                 Text(seekHint)
@@ -1129,7 +1136,8 @@ struct MerlinPlayerView: View {
                     .foregroundStyle(.white)
             }
         }
-        .animation(.easeInOut(duration: 0.25), value: coordinator.isMaskShow)
+        .animation(.easeInOut(duration: 0.25), value: showControls)
+        .onTapGesture { withAnimation { showControls.toggle() } }
         .simultaneousGesture(
             DragGesture(minimumDistance: 24)
                 .onChanged { value in
