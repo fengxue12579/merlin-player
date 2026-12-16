@@ -881,25 +881,6 @@ struct PlayerPage: View {
                 } else {
                     ProgressView().tint(.white).controlSize(.large)
                 }
-                VStack {
-                    HStack {
-                        Button {
-                            AppDelegate.orientationLock = .portrait
-                            if let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene {
-                                scene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait))
-                            }
-                            showFullscreen = false
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.headline).padding(10)
-                                .background(.black.opacity(0.45), in: Circle())
-                                .foregroundStyle(.white)
-                        }
-                        Spacer()
-                    }
-                    Spacer()
-                }
-                .padding(12)
             }
             .statusBarHidden(true)
         }
