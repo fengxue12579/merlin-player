@@ -982,7 +982,7 @@ enum PlayerOptions {
         options.decoderOptions["threads"] = "auto"
         if !headers.isEmpty { options.appendHeader(headers) }
         let ffmpegFirst = UserDefaults.standard.bool(forKey: SettingsKey.ffmpegFirst)
-        let effective = kernel == "auto" ? (resolvedKernel ?? (ffmpegFirst ? "ffmpeg" : "avplayer")) : kernel
+        let effective = kernel == "auto" ? (resolvedKernel ?? "ffmpeg") : kernel
         if effective == "ffmpeg" {
             KSOptions.firstPlayerType = KSMEPlayer.self
             KSOptions.secondPlayerType = KSAVPlayer.self
