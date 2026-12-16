@@ -136,6 +136,8 @@ final class CatClient {
             }
             result.variants = pairs
             func sc(_ l: String) -> Int { let s = l.lowercased()
+                    // 预览/试看/转码档时长常只有几分钟（云初令 4:00），永不默认选
+                    if s.contains("预览") || s.contains("试看") || s.contains("转码") { return -1 }
                     if s.contains("原画") || s.contains("蓝光") { return 4320 }
                     if s.contains("4k") || s.contains("2160") { return 2160 }
                     if s.contains("1080") || s.contains("超清") { return 1080 }
@@ -143,7 +145,7 @@ final class CatClient {
                     return 0 }
                 if let best = pairs.max(by: { sc($0.0) < sc($1.0) }) { result.url = best.1 }
         }
-        if let h = obj["header"] as? [String: Any] {
+        if let h = (obj["header"] as? [String: Any]) ?? (obj["headers"] as? [String: Any]) {
             result.headers = h.mapValues { "\($0)" }
         }
         if let extra = obj["extra"] as? [String: Any] {
@@ -377,6 +379,7 @@ struct CatDetailView: View {
                                  episodeTitles: (groups.indices.contains(groupIndex) ? groups[groupIndex].1 : episodes).map { "\(item.vod_name) · \($0.0)" },
                                  startEpisode: (groups.indices.contains(groupIndex) ? groups[groupIndex].1 : episodes).firstIndex { "\(item.vod_name) · \($0.0)" == p.title } ?? 0,
                                  variantLabels: playVariants.map { $0.0 }, variantURLs: playVariants.map { $0.1 },
+                                 startVariant: playVariants.firstIndex { $0.1 == p.url } ?? 0,
                                  headers: playHeaders, danmakuURL: playDanmaku, progressKey: "cat|\(site.key)|\(item.vod_id)|\(groups.indices.contains(groupIndex) ? groups[groupIndex].0 : "")",
                                  resolveEpisodeURL: { idx in
                                      let eps = groups.indices.contains(groupIndex) ? groups[groupIndex].1 : episodes

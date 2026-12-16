@@ -78,3 +78,44 @@ struct DanmakuOverlay: View {
         .allowsHitTesting(false)
     }
 }
+
+// 弹幕搜索（danmu_api 协议）：猫源 config 的 danmuSearchUrl 为接口基址
+struct DanmakuAnime: Identifiable {
+    let id: Int
+    let title: String
+}
+enum DanmakuSearch {
+    static func baseURL() async -> String? {
+        guard let url = URL(string: "http://127.0.0.1:9988/config"),
+              let (data, _) = try? await URLSession.shared.data(from: url),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        let video = obj["video"] as? [String: Any]
+        var s = (video?["danmuSearchUrl"] as? String) ?? (obj["danmuSearchUrl"] as? String)
+        while s?.hasSuffix("/") == true { s?.removeLast() }
+        return s
+    }
+    static func search(keyword: String) async -> [DanmakuAnime] {
+        guard let base = await baseURL(),
+              let q = keyword.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+              let url = URL(string: "\(base)/api/v2/search/anime?keyword=\(q)"),
+              let (data, _) = try? await URLSession.shared.data(from: url),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let arr = obj["animes"] as? [[String: Any]] else { return [] }
+        return arr.compactMap { o in
+            guard let id = (o["animeId"] as? NSNumber)?.intValue,
+                  let t = o["animeTitle"] as? String else { return nil }
+            return DanmakuAnime(id: id, title: t)
+        }
+    }
+    static func episodeCommentURL(animeId: Int, episode: Int) async -> String? {
+        guard let base = await baseURL(),
+              let url = URL(string: "\(base)/api/v2/bangumi/\(animeId)"),
+              let (data, _) = try? await URLSession.shared.data(from: url),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let bangumi = obj["bangumi"] as? [String: Any],
+              let eps = bangumi["episodes"] as? [[String: Any]], !eps.isEmpty else { return nil }
+        let pick = eps.indices.contains(episode - 1) ? eps[episode - 1] : eps[0]
+        guard let eid = (pick["episodeId"] as? NSNumber)?.intValue else { return nil }
+        return "\(base)/api/v2/comment/\(eid)?format=xml"
+    }
+}

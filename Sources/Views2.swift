@@ -1372,12 +1372,13 @@ struct DirectPlayerPage: View {
     var startEpisode: Int = 0
     var variantLabels: [String] = []
     var variantURLs: [String] = []
+    var startVariant: Int = 0
     var headers: [String: String] = [:]
     var danmakuURL: String? = nil
     var progressKey: String = ""
     var resolveEpisodeURL: ((Int) async -> String?)? = nil
     @State private var epIndex: Int? = nil
-    @State private var variantIndex = 0
+    @State private var variantIndex: Int? = nil
     @State private var currentURL: String? = nil
     @State private var currentTitle: String? = nil
     private var activeURL: String { currentURL ?? urlString }
@@ -1397,7 +1398,7 @@ struct DirectPlayerPage: View {
                                  currentEpisode: curEp,
                                  onSelectEpisode: episodeTitles.isEmpty ? nil : { idx in selectEpisode(idx) },
                                  variantLabels: variantLabels,
-                                 currentVariant: variantIndex,
+                                 currentVariant: variantIndex ?? startVariant,
                                  onSelectVariant: variantURLs.count > 1 ? { idx in
                                      variantIndex = idx
                                      if variantURLs.indices.contains(idx) { currentURL = variantURLs[idx] }
@@ -1635,6 +1636,9 @@ struct MerlinPlayerView: View {
     @State private var hideTask: Task<Void, Never>?
     @State private var panel: String?
     @State private var danmakuImportText = ""
+    @State private var danmakuKeyword = ""
+    @State private var danmakuResults: [DanmakuAnime] = []
+    @State private var danmakuSearching = false
     @AppStorage("danmakuOn") private var danmakuOn = true
     @AppStorage("danmakuSize") private var danmakuSize = 15.0
     @AppStorage("danmakuOpacity") private var danmakuOpacity = 1.0
@@ -1747,10 +1751,10 @@ struct MerlinPlayerView: View {
                     try? await Task.sleep(nanoseconds: 1_000_000_000)
                     let cur = coordinator.timemodel.currentTime
                     let total = coordinator.timemodel.totalTime
-                    let skipIntro = UserDefaults.standard.integer(forKey: "skipIntro")
+                    // 只按本剧标记自动跳，不用全局默认秒数（用户定版）
                     let showKey = title.components(separatedBy: "·").first?.trimmingCharacters(in: .whitespaces) ?? title
-                    let perShow = UserDefaults.standard.integer(forKey: "skipOutro." + showKey)
-                    let skipOutro = perShow > 0 ? perShow : UserDefaults.standard.integer(forKey: "skipOutro")
+                    let skipIntro = UserDefaults.standard.integer(forKey: "skipIntro." + showKey)
+                    let skipOutro = UserDefaults.standard.integer(forKey: "skipOutro." + showKey)
                     if skipIntro > 0 && !skippedIntro && cur > 0 && cur < skipIntro {
                         skippedIntro = true
                         coordinator.seek(time: TimeInterval(skipIntro))
@@ -1907,8 +1911,43 @@ struct MerlinPlayerView: View {
                                 }
                             }
                             .foregroundStyle(.white)
-                            Text("搜索弹幕需接弹幕源，暂未接入；可用导入地址或模块自带弹幕。")
-                                .font(.caption).foregroundStyle(.white.opacity(0.6))
+                            HStack {
+                                TextField("搜索弹幕（剧名）", text: $danmakuKeyword)
+                                    .textFieldStyle(.roundedBorder)
+                                Button(danmakuSearching ? "搜索中" : "搜索") {
+                                    let kw = danmakuKeyword.isEmpty
+                                        ? (title.components(separatedBy: "·").first?.trimmingCharacters(in: .whitespaces) ?? title)
+                                        : danmakuKeyword
+                                    danmakuSearching = true
+                                    Task {
+                                        danmakuResults = await DanmakuSearch.search(keyword: kw)
+                                        danmakuSearching = false
+                                    }
+                                }
+                                .foregroundStyle(.white)
+                            }
+                            ForEach(danmakuResults) { anime in
+                                Button(anime.title) {
+                                    Task {
+                                        let epNum = Int(title.components(separatedBy: CharacterSet.decimalDigits.inverted)
+                                            .filter { !$0.isEmpty }.last ?? "") ?? 1
+                                        if let u = await DanmakuSearch.episodeCommentURL(animeId: anime.id, episode: epNum) {
+                                            let loaded = await DanmakuLoader.load(urlString: u)
+                                            if !loaded.isEmpty {
+                                                danmakuItems = loaded
+                                                danmakuOn = true
+                                                closePanel()
+                                            }
+                                        }
+                                    }
+                                }
+                                .foregroundStyle(.white)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            if danmakuResults.isEmpty && !danmakuSearching {
+                                Text("没搜到时检查猫源配置里的弹幕源；也可用导入地址。")
+                                    .font(.caption).foregroundStyle(.white.opacity(0.6))
+                            }
                         default: // tracks
                             TracksPanel(coordinator: coordinator)
                         }

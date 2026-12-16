@@ -55,7 +55,7 @@ struct RexOverlay: View {
                 glassButton("captions.bubble") { onInteract(); onPanel("tracks") }
                 Text(clockText).font(.subheadline.monospacedDigit()).foregroundStyle(.white).lineLimit(1).fixedSize()
             }
-            .padding(.horizontal, 16).padding(.top, 12)
+            .padding(.horizontal, 16).padding(.top, topInset)
             Spacer()
             HStack(spacing: 36) {
                 if showShortcuts && !isLive {
@@ -115,24 +115,7 @@ struct RexOverlay: View {
             }
             .padding(.horizontal, 16)
             }
-            HStack {
-                Spacer()
-                if !isLive, timemodel.currentTime < 90, timemodel.totalTime > 180 {
-                    Button {
-                        onInteract()
-                        let saved = UserDefaults.standard.integer(forKey: "skipIntro." + showKey)
-                        let target = saved > 0 ? Double(saved) : 85
-                        // 短集封顶：跳过值不能超过总长一半（短剧1:05被85秒跳到结尾）
-                        if Double(timemodel.totalTime) > target + 30 {
-                            coordinator.seek(time: target)
-                        }
-                    } label: { pill("跳过片头") }
-                } else if !isLive, timemodel.totalTime > 0,
-                          timemodel.currentTime >= timemodel.totalTime - 90, let onNext {
-                    Button { onInteract(); onNext() } label: { pill("跳过片尾 · 下一集") }
-                }
-            }
-            .padding(.horizontal, 16).padding(.bottom, 8)
+            ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 10) {
                 Menu {
                     Button("自动") { onInteract(); kernel = "auto" }
@@ -180,10 +163,11 @@ struct RexOverlay: View {
                         }
                     } label: { pill("跳过") }
                 }
-                Spacer()
                 glassButton("arrow.up.left.and.arrow.down.right") { onInteract(); onFullscreen() }
             }
-            .padding(.horizontal, 16).padding(.bottom, 14)
+            .padding(.horizontal, 16)
+            }
+            .padding(.bottom, 14)
         }
         .background(
             LinearGradient(colors: [.black.opacity(0.45), .clear, .clear, .black.opacity(0.45)],
@@ -192,6 +176,11 @@ struct RexOverlay: View {
         )
     }
 
+    private var topInset: CGFloat {
+        let inset = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }.first?.windows.first?.safeAreaInsets.top ?? 0
+        return max(12, inset + 4)
+    }
     private var showKey: String {
         title.components(separatedBy: "·").first?.trimmingCharacters(in: .whitespaces) ?? title
     }
@@ -204,9 +193,10 @@ struct RexOverlay: View {
         guard let player = coordinator.playerLayer?.player else { return nil }
         var parts: [String] = []
         let size = player.naturalSize
-        if size.height >= 2000 { parts.append("4K") }
-        else if size.height >= 1000 { parts.append("1080P") }
-        else if size.height >= 700 { parts.append("720P") }
+        // 按宽判档：4K 宽银幕 3840×1608 高只有 1608，按高会误标 1080P
+        if size.width >= 3500 || size.height >= 2000 { parts.append("4K") }
+        else if size.width >= 1900 || size.height >= 1000 { parts.append("1080P") }
+        else if size.width >= 1200 || size.height >= 700 { parts.append("720P") }
         else if size.height > 0 { parts.append("\(Int(size.width))×\(Int(size.height))") }
         if let br = player.dynamicInfo?.videoBitrate, br > 0 {
             parts.append(String(format: "%.1f Mbps", Double(br) / 1_000_000))
@@ -219,7 +209,7 @@ struct RexOverlay: View {
                   : String(format: "%d:%02d", s / 60, s % 60)
     }
     private func pill(_ text: String) -> some View {
-        Text(text).font(.subheadline.bold()).foregroundStyle(.white)
+        Text(text).font(.subheadline.bold()).foregroundStyle(.white).lineLimit(1).fixedSize()
             .padding(.horizontal, 13).padding(.vertical, 7)
             .background(.ultraThinMaterial, in: Capsule())
             .overlay(Capsule().stroke(.white.opacity(0.25), lineWidth: 0.5))
