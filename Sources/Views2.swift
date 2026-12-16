@@ -716,6 +716,20 @@ enum PlayerOptions {
         options.isSecondOpen = autoSwitch
         let buffer = UserDefaults.standard.object(forKey: SettingsKey.bufferSeconds) as? Double ?? 30
         options.maxBufferDuration = buffer
+        // 启播/快进/解码优化
+        options.preferredForwardBufferDuration = 3
+        options.isAccurateSeek = false
+        options.isSeekedAutoPlay = true
+        options.hardwareDecode = true
+        options.asynchronousDecompression = true
+        options.nobuffer = true
+        options.codecLowDelay = true
+        options.probesize = 1_000_000
+        options.maxAnalyzeDuration = 2_000_000
+        options.cache = true
+        options.formatContextOptions["probesize"] = "1000000"
+        options.formatContextOptions["analyzeduration"] = "2000000"
+        options.decoderOptions["threads"] = "auto"
         if !headers.isEmpty { options.appendHeader(headers) }
         let ffmpegFirst = UserDefaults.standard.bool(forKey: SettingsKey.ffmpegFirst)
         let effective = kernel == "auto" ? (resolvedKernel ?? (ffmpegFirst ? "ffmpeg" : "avplayer")) : kernel
