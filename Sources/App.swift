@@ -756,7 +756,7 @@ struct PlayerPage: View {
 
     var body: some View {
         ZStack {
-            Color.black.ignoresSafeArea()
+            Theme.bg.ignoresSafeArea()
             VStack(spacing: 0) {
                 if let url = currentURL {
                     MerlinPlayerView(url: url,
@@ -795,11 +795,11 @@ struct PlayerPage: View {
                 }
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
-                        Text(detail.title).font(.headline).foregroundStyle(.white)
+                        Text(detail.title).font(.headline)
                         Text("\(source.name) · \(episode.name)")
-                            .font(.subheadline).foregroundStyle(.white.opacity(0.6))
+                            .font(.subheadline).foregroundStyle(.secondary)
                         if let variants = resolved?.variants, variants.count > 1 {
-                            Text("清晰度").font(.subheadline.bold()).foregroundStyle(.white)
+                            Text("清晰度").font(.subheadline.bold())
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 8) {
                                     ForEach(variants) { v in
@@ -810,24 +810,24 @@ struct PlayerPage: View {
                                         .padding(.horizontal, 14).padding(.vertical, 7)
                                         .background(currentURL?.absoluteString == v.url
                                                     ? AnyShapeStyle(Theme.gradient)
-                                                    : AnyShapeStyle(Color.white.opacity(0.15)), in: Capsule())
-                                        .foregroundStyle(.white)
+                                                    : AnyShapeStyle(Theme.card), in: Capsule())
+                                        .foregroundStyle(currentURL?.absoluteString == v.url ? .white : .primary)
                                     }
                                 }
                             }
                         }
-                        Text("内核").font(.subheadline.bold()).foregroundStyle(.white)
+                        Text("内核").font(.subheadline.bold())
                         HStack(spacing: 8) {
                             ForEach([("auto", "自动"), ("avplayer", "AVPlayer"), ("ffmpeg", "FFmpeg")], id: \.0) { k in
                                 Button(k.1) { kernel = k.0 }
                                     .padding(.horizontal, 14).padding(.vertical, 7)
                                     .background(kernel == k.0
                                                 ? AnyShapeStyle(Theme.gradient)
-                                                : AnyShapeStyle(Color.white.opacity(0.15)), in: Capsule())
-                                    .foregroundStyle(.white)
+                                                : AnyShapeStyle(Theme.card), in: Capsule())
+                                    .foregroundStyle(kernel == k.0 ? .white : .primary)
                             }
                         }
-                        Text("选集").font(.subheadline.bold()).foregroundStyle(.white)
+                        Text("选集").font(.subheadline.bold())
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 96), spacing: 10)], spacing: 10) {
                             ForEach(source.episodes) { ep in
                                 Button(ep.name) {
@@ -840,9 +840,9 @@ struct PlayerPage: View {
                                 .padding(.vertical, 10)
                                 .background(ep.id == episode.id
                                             ? AnyShapeStyle(Theme.gradient)
-                                             : AnyShapeStyle(Color.white.opacity(0.15)),
+                                             : AnyShapeStyle(Theme.card),
                                             in: RoundedRectangle(cornerRadius: 10))
-                                .foregroundStyle(.white)
+                                .foregroundStyle(ep.id == episode.id ? .white : .primary)
                             }
                         }
                     }
@@ -853,9 +853,7 @@ struct PlayerPage: View {
         .navigationTitle(episode.name)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
-        .statusBarHidden(true)
-        .toolbarBackground(Color.black, for: .navigationBar)
-        .toolbarColorScheme(.dark, for: .navigationBar)
+        .toolbarBackground(Theme.bg, for: .navigationBar)
         .task { await resolve() }
     }
 
