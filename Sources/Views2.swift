@@ -967,7 +967,7 @@ enum PlayerOptions {
         let buffer = UserDefaults.standard.object(forKey: SettingsKey.bufferSeconds) as? Double ?? 30
         options.maxBufferDuration = buffer
         // 启播/快进/解码优化
-        options.preferredForwardBufferDuration = 3
+        options.preferredForwardBufferDuration = 1
         options.isAccurateSeek = true
         options.isSeekedAutoPlay = true
         options.hardwareDecode = true
