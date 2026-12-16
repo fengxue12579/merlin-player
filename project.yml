@@ -6,7 +6,7 @@ options:
 packages:
   KSPlayer:
     url: https://github.com/kingslay/KSPlayer.git
-    branch: GPLv3
+    revision: 08d31506c58b6e566d5648f52e9d0c7e32f6f883
   FFmpegKit:
     url: https://github.com/kingslay/FFmpegKit.git
     from: 6.1.5

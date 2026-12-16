@@ -816,6 +816,7 @@ struct MerlinPlayerView: View {
     @StateObject private var coordinator = KSVideoPlayer.Coordinator()
     var body: some View {
         KSVideoPlayerView(coordinator: coordinator, url: url, options: options, title: title)
+            .id(url.absoluteString)
             .onAppear { liftCycleBlock?(coordinator, false) }
             .onDisappear { liftCycleBlock?(coordinator, true) }
     }

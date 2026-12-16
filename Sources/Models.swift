@@ -41,15 +41,35 @@ struct Category: Codable, Identifiable, Hashable {
     var id: String
     var name: String
     var filters: [Filter]?
+    enum CodingKeys: String, CodingKey { case id, name, filters }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = c.flexString(.name) ?? ""
+        id = c.flexString(.id) ?? name
+        filters = try? c.decodeIfPresent([Filter].self, forKey: .filters) ?? nil
+    }
     struct Filter: Codable, Identifiable, Hashable {
         var key: String
         var name: String
         var options: [Option]
         var id: String { key }
+        enum CodingKeys: String, CodingKey { case key, name, options }
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            key = c.flexString(.key) ?? ""
+            name = c.flexString(.name) ?? key
+            options = (try? c.decodeIfPresent([Option].self, forKey: .options)) ?? nil ?? []
+        }
         struct Option: Codable, Identifiable, Hashable {
             var value: String
             var name: String
             var id: String { value + "|" + name }
+            enum CodingKeys: String, CodingKey { case value, name }
+            init(from decoder: Decoder) throws {
+                let c = try decoder.container(keyedBy: CodingKeys.self)
+                value = c.flexString(.value) ?? ""
+                name = c.flexString(.name) ?? value
+            }
         }
     }
 }

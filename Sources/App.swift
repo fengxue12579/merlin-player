@@ -365,6 +365,12 @@ struct ModuleHomeView: View {
         .navigationTitle(module.name)
         .navigationBarTitleDisplayMode(.inline)
         .searchable(text: $keyword, prompt: "搜索")
+        .onChange(of: keyword) { _, newValue in
+            if newValue.isEmpty && searching {
+                searching = false
+                Task { await loadHome() }
+            }
+        }
         .onSubmit(of: .search) {
             if keyword.isEmpty {
                 searching = false
@@ -388,7 +394,7 @@ struct ModuleHomeView: View {
             Text(title)
                 .font(.subheadline.weight(active ? .bold : .regular))
                 .padding(.horizontal, 14).padding(.vertical, 7)
-                .background(active ? AnyShapeStyle(Theme.gradient) : AnyShapeStyle(Theme.card),
+                .background(active ? AnyShapeStyle(Theme.gradient)  : AnyShapeStyle(Color.white.opacity(0.15)),
                             in: Capsule())
                 .foregroundStyle(active ? .white : .primary)
         }
@@ -719,7 +725,7 @@ struct DetailView: View {
                                     ZStack {
                                         Circle().fill(Color.gray.opacity(0.15))
                                             .frame(width: 76, height: 76)
-                                        if let avatar = d.cast?[idx].avatar {
+                                        if let cast = d.cast, idx < cast.count, let avatar = cast[idx].avatar {
                                             PosterImage(urlString: avatar, module: module)
                                                 .frame(width: 76, height: 76)
                                                 .clipShape(Circle())
@@ -762,6 +768,7 @@ struct PlayerPage: View {
     @State private var currentURL: URL?
     @State private var currentHeaders: [String: String] = [:]
     @State private var kernel: String = "auto"
+    @State private var resolveGen = 0
 
     var body: some View {
         ZStack {
@@ -779,7 +786,7 @@ struct PlayerPage: View {
                                       })
                         .frame(maxWidth: .infinity)
                         .aspectRatio(16 / 9, contentMode: .fit)
-                        .id(url.absoluteString + kernel + currentHeaders.description)
+                        .id(url.absoluteString + kernel + currentHeaders.sorted { $0.key < $1.key }.map { $0.key + $0.value }.joined())
                     if let audio = resolved?.audio, let audioURL = URL(string: audio.url) {
                         MerlinPlayerView(url: audioURL,
                                           options: PlayerOptions.make(kernel: "ffmpeg", headers: audio.headers ?? [:]),
@@ -819,7 +826,7 @@ struct PlayerPage: View {
                                         .padding(.horizontal, 14).padding(.vertical, 7)
                                         .background(currentURL?.absoluteString == v.url
                                                     ? AnyShapeStyle(Theme.gradient)
-                                                    : AnyShapeStyle(Theme.card), in: Capsule())
+                                                    : AnyShapeStyle(Color.white.opacity(0.15)), in: Capsule())
                                         .foregroundStyle(.white)
                                     }
                                 }
@@ -832,7 +839,7 @@ struct PlayerPage: View {
                                     .padding(.horizontal, 14).padding(.vertical, 7)
                                     .background(kernel == k.0
                                                 ? AnyShapeStyle(Theme.gradient)
-                                                : AnyShapeStyle(Theme.card), in: Capsule())
+                                                : AnyShapeStyle(Color.white.opacity(0.15)), in: Capsule())
                                     .foregroundStyle(.white)
                             }
                         }
@@ -849,7 +856,7 @@ struct PlayerPage: View {
                                 .padding(.vertical, 10)
                                 .background(ep.id == episode.id
                                             ? AnyShapeStyle(Theme.gradient)
-                                            : AnyShapeStyle(Theme.card),
+                                             : AnyShapeStyle(Color.white.opacity(0.15)),
                                             in: RoundedRectangle(cornerRadius: 10))
                                 .foregroundStyle(.white)
                             }
@@ -866,6 +873,7 @@ struct PlayerPage: View {
 
 
     private func resolve() async {
+        resolveGen += 1; let gen = resolveGen
         loading = true; error = nil; currentURL = nil; resolved = nil
         do {
             var params: [String: Any] = [
@@ -873,6 +881,7 @@ struct PlayerPage: View {
                 "mediaTitle": detail.title, "episodeName": episode.name, "extra": [:]]
             params["ref"] = episode.ref?.foundation ?? [:]
             let r: ResolveResult = try await JSModuleHost(module: module).call("resolve", params: params)
+            guard gen == resolveGen else { return }
             resolved = r
             if r.type == "web" {
                 if let pageURL = URL(string: r.url),
@@ -889,8 +898,8 @@ struct PlayerPage: View {
             } else {
                 error = "播放地址无效"
             }
-        } catch { self.error = error.localizedDescription }
-        loading = false
+        } catch { if gen == resolveGen { self.error = error.localizedDescription } }
+        if gen == resolveGen { loading = false }
     }
 }
 

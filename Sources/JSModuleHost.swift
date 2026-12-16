@@ -50,6 +50,9 @@ final class JSModuleHost {
                     cont.resume(with: r)
                 }
                 ctx.exceptionHandler = { _, _ in }
+                DispatchQueue.global().asyncAfter(deadline: .now() + 90) {
+                    finish(.failure(JSError.message("入口超时（90 秒）")))
+                }
                 self.installBridges(ctx: ctx, queue: queue)
                 ctx.evaluateScript(Self.shim)
                 ctx.evaluateScript("$env.module.id = '\\(module.id)'; $env.app.version = '1.1.0'; $env.app.build = '13';")
@@ -99,10 +102,6 @@ final class JSModuleHost {
                 }
                 promise.invokeMethod("then", withArguments: [unsafeBitCast(onOK, to: AnyObject.self),
                                                               unsafeBitCast(onErr, to: AnyObject.self)])
-                // 90 秒超时（独立队列，JS 死循环也拦得住）
-                DispatchQueue.global().asyncAfter(deadline: .now() + 90) {
-                    finish(.failure(JSError.message("入口超时（90 秒）")))
-                }
             }
         }
     }
