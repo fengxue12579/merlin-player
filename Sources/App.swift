@@ -20,8 +20,8 @@ struct MerlinPlayerApp: App {
     @StateObject private var store = ModuleStore()
     @StateObject private var embyStore = EmbyStore()
     init() {
-        KSOptions.firstPlayerType = KSAVPlayer.self
-        KSOptions.secondPlayerType = KSMEPlayer.self
+        KSOptions.firstPlayerType = KSMEPlayer.self
+        KSOptions.secondPlayerType = KSAVPlayer.self
     }
     var body: some Scene {
         WindowGroup {
@@ -38,12 +38,16 @@ struct LibraryView: View {
     @EnvironmentObject var embyStore: EmbyStore
     @State private var showImport = false
     @State private var showAddEmby = false
+    @State private var showAddCat = false
+    @State private var showGlobalSearch = false
+    @State private var configModule: JSModule?
+    @AppStorage("catBase") private var catBase = ""
 
     var body: some View {
         NavigationStack {
             ZStack {
                 Theme.bg.ignoresSafeArea()
-                if store.modules.isEmpty && embyStore.servers.isEmpty {
+                if store.modules.isEmpty && embyStore.servers.isEmpty && catBase.isEmpty {
                     emptyState
                 } else {
                     ScrollView {
@@ -54,10 +58,38 @@ struct LibraryView: View {
                                 NavigationLink(value: m) { ModuleCard(module: m) }
                                     .buttonStyle(.plain)
                                     .contextMenu {
+                                        if m.configSchemaJSON != nil {
+                                            Button { configModule = m } label: {
+                                                Label("模块配置", systemImage: "slider.horizontal.3")
+                                            }
+                                        }
                                         Button(role: .destructive) { store.remove(m) } label: {
                                             Label("删除模块", systemImage: "trash")
                                         }
                                     }
+                            }
+                            if !catBase.isEmpty {
+                                NavigationLink { CatHomeView(base: catBase) } label: {
+                                    VStack(alignment: .leading, spacing: 10) {
+                                        ZStack {
+                                            RoundedRectangle(cornerRadius: 14)
+                                                .fill(Theme.gradient.opacity(0.85))
+                                                .frame(height: 72)
+                                            Image(systemName: "cat.fill")
+                                                .font(.title).foregroundStyle(.white.opacity(0.9))
+                                        }
+                                        Text("猫源").font(.headline).lineLimit(1)
+                                        Text(catBase).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                    }
+                                    .padding(12)
+                                    .background(Theme.card, in: RoundedRectangle(cornerRadius: 18))
+                                }
+                                .buttonStyle(.plain)
+                                .contextMenu {
+                                    Button(role: .destructive) { catBase = "" } label: {
+                                        Label("删除猫源", systemImage: "trash")
+                                    }
+                                }
                             }
                             ForEach(embyStore.servers) { server in
                                 NavigationLink(value: server) { EmbyCard(server: server) }
@@ -79,6 +111,8 @@ struct LibraryView: View {
                     Menu {
                         Button { showImport = true } label: { Label("添加模块", systemImage: "puzzlepiece.extension") }
                         Button { showAddEmby = true } label: { Label("添加 Emby", systemImage: "server.rack") }
+                        Button { showAddCat = true } label: { Label("添加猫源", systemImage: "cat") }
+                        Button { showGlobalSearch = true } label: { Label("全局搜索", systemImage: "magnifyingglass") }
                     } label: {
                         Image(systemName: "plus.circle.fill")
                             .font(.title3)
@@ -94,6 +128,9 @@ struct LibraryView: View {
             }
             .sheet(isPresented: $showImport) { ImportView() }
             .sheet(isPresented: $showAddEmby) { AddEmbyView() }
+            .sheet(isPresented: $showAddCat) { AddCatView() }
+            .sheet(isPresented: $showGlobalSearch) { GlobalSearchView() }
+            .sheet(item: $configModule) { m in ModuleConfigView(module: m) }
         }
     }
 
@@ -490,9 +527,15 @@ struct ItemCard: View {
 
 struct PosterImage: View {
     static let lazyCache = NSCache<NSString, NSData>()
+    static let imageCache = NSCache<NSString, UIImage>()
+    static func clearCaches() {
+        lazyCache.removeAllObjects()
+        imageCache.removeAllObjects()
+    }
     let urlString: String?
     var module: JSModule? = nil
     @State private var lazyData: Data?
+    @State private var decodedImage: UIImage?
     var body: some View {
         if let s = urlString, s.hasPrefix("image://"), let module {
             Group {
@@ -502,6 +545,7 @@ struct PosterImage: View {
                 } else { placeholder }
             }
             .task(id: s) {
+                lazyData = nil
                 if let cached = Self.lazyCache.object(forKey: s as NSString) {
                     lazyData = cached as Data
                     return
@@ -515,10 +559,27 @@ struct PosterImage: View {
                 }
             }
         } else if let s = urlString, let parsed = Self.parse(s) {
-            AsyncImage(url: parsed.url) { phase in
-                switch phase {
-                case .success(let img): img.resizable().scaledToFill().frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
-                default: placeholder
+            // 带防盗链头请求 + 内存缓存。旧版 AsyncImage 剥头直拉，防盗链封面 403，
+            // 且无缓存滚动重复解码掉帧。
+            Group {
+                if let ui = decodedImage {
+                    Image(uiImage: ui).resizable().scaledToFill()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
+                } else { placeholder }
+            }
+            .task(id: s) {
+                decodedImage = nil
+                if let cached = Self.imageCache.object(forKey: s as NSString) {
+                    decodedImage = cached
+                    return
+                }
+                var req = URLRequest(url: parsed.url)
+                parsed.headers.forEach { req.setValue($0.value, forHTTPHeaderField: $0.key) }
+                if let (data, resp) = try? await URLSession.shared.data(for: req),
+                   (resp as? HTTPURLResponse).map({ $0.statusCode < 400 }) ?? true,
+                   let ui = UIImage(data: data) {
+                    Self.imageCache.setObject(ui, forKey: s as NSString)
+                    decodedImage = ui
                 }
             }
         } else {
@@ -531,12 +592,21 @@ struct PosterImage: View {
             Image(systemName: "photo").foregroundStyle(.secondary)
         }
     }
-    /// 支持 Hamo 防盗链后缀 <url>@Referer=..&User-Agent=..（AsyncImage 带不了头，剥掉后缀直拉）
+    /// Hamo 防盗链后缀 <url>@Referer=..&User-Agent=..，解析出头带上请求
     static func parse(_ s: String) -> (url: URL, headers: [String: String])? {
         if s.hasPrefix("image://") { return nil }
         if let at = s.range(of: "@Referer=") ?? s.range(of: "@User-Agent=") {
             let base = String(s[..<at.lowerBound])
-            if let url = URL(string: base) { return (url, [:]) }
+            guard let url = URL(string: base) else { return nil }
+            var headers: [String: String] = [:]
+            let suffix = String(s[at.lowerBound...].dropFirst()) // Referer=..&User-Agent=..
+            for pair in suffix.split(separator: "&") {
+                let kv = pair.split(separator: "=", maxSplits: 1)
+                if kv.count == 2 {
+                    headers[String(kv[0])] = String(kv[1]).removingPercentEncoding ?? String(kv[1])
+                }
+            }
+            return (url, headers)
         }
         if let url = URL(string: s) { return (url, [:]) }
         return nil
@@ -593,15 +663,15 @@ struct DetailView: View {
         }
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
+        .edgeSwipeBack()
         .task { if detail == nil { await load() } }
     }
 
     private func header(_ d: DetailResult) -> some View {
         ZStack(alignment: .bottom) {
-            Color.clear.aspectRatio(1.05, contentMode: .fit)
+            Color.clear.aspectRatio(16 / 9, contentMode: .fit)
                 .overlay {
                     PosterImage(urlString: item.backdrop ?? d.poster ?? item.poster, module: module)
-                        .scaleEffect(1.15)
                 }
                 .clipped()
             LinearGradient(colors: [.clear, Theme.bg.opacity(0.55), Theme.bg],
@@ -642,8 +712,8 @@ struct DetailView: View {
                         .foregroundStyle(.white)
                 }
             }
-            Button { watchlist.toggle(d.title) } label: {
-                Image(systemName: watchlist.contains(d.title) ? "bookmark.fill" : "bookmark")
+            Button { watchlist.toggleModule(moduleId: module.id, item: item) } label: {
+                Image(systemName: watchlist.containsModule(moduleId: module.id, item: item) || watchlist.contains(d.title) ? "bookmark.fill" : "bookmark")
                     .font(.title3)
                     .frame(width: 58, height: 54)
                     .background(Theme.card, in: RoundedRectangle(cornerRadius: 18))
@@ -766,33 +836,32 @@ struct PlayerPage: View {
     @State private var resolveGen = 0
     @State private var showFullscreen = false
     @State private var didAutoFullscreen = false
+    @State private var currentVariant = 0
 
     var body: some View {
         ZStack {
             Theme.bg.ignoresSafeArea()
             VStack(spacing: 0) {
-                if let url = currentURL, !showFullscreen {
-                    MerlinPlayerView(url: url,
-                                      options: PlayerOptions.make(kernel: kernel, headers: currentHeaders,
-                                                                  resolvedKernel: resolved?.kernel),
-                                      title: "\(detail.title) · \(episode.name)",
-                                      danmakuURL: resolved?.danmaku,
-                                      kernel: $kernel,
-                                      liftCycleBlock: { coordinator, isDisappear in
-                                          PlayerSettings.apply(coordinator: coordinator,
-                                                               progressKey: "\(module.id)|\(detail.id)|\(episode.id)",
-                                                               isDisappear: isDisappear)
-                                      })
-                        .frame(maxWidth: .infinity)
-                        .frame(height: UIScreen.main.bounds.width * 9 / 16)
-                        .id(url.absoluteString + kernel + currentHeaders.sorted { $0.key < $1.key }.map { $0.key + $0.value }.joined())
-                    if let audio = resolved?.audio, let audioURL = URL(string: audio.url) {
-                        MerlinPlayerView(url: audioURL,
-                                          options: PlayerOptions.make(kernel: "ffmpeg", headers: audio.headers ?? [:]),
-                                          title: "音轨", kernel: .constant("ffmpeg"))
-                            .frame(width: 1, height: 1).opacity(0.01)
-                            .id("audio" + audio.url)
+                // 不再放内嵌播放器：旧版退出全屏落回内嵌自动出声。播放只在全屏层，
+                // 这里是选集页，点播放重新进全屏。
+                if currentURL != nil && !showFullscreen {
+                    ZStack {
+                        Color.black
+                        PosterImage(urlString: detail.poster, module: module)
+                            .opacity(0.55)
+                        Button {
+                            var t = Transaction(); t.disablesAnimations = true
+                            withTransaction(t) { showFullscreen = true }
+                        } label: {
+                            Label("继续播放", systemImage: "play.fill")
+                                .font(.headline)
+                                .padding(.horizontal, 28).padding(.vertical, 14)
+                                .background(.ultraThinMaterial, in: Capsule())
+                                .foregroundStyle(.white)
+                        }
                     }
+                    .aspectRatio(16 / 9, contentMode: .fit)
+                    .clipped()
                 } else {
                     ZStack {
                         Color.black
@@ -817,8 +886,9 @@ struct PlayerPage: View {
                             Text("清晰度").font(.subheadline.bold())
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 8) {
-                                    ForEach(variants) { v in
+                                    ForEach(Array(variants.enumerated()), id: \.offset) { idx, v in
                                         Button(v.label) {
+                                            currentVariant = idx
                                             currentURL = URL(string: v.url)
                                             currentHeaders = v.headers ?? [:]
                                         }
@@ -859,7 +929,14 @@ struct PlayerPage: View {
         .toolbar(.hidden, for: .tabBar)
         .toolbarBackground(Theme.bg, for: .navigationBar)
         .task { await resolve() }
-        .onAppear { if !didAutoFullscreen { didAutoFullscreen = true; showFullscreen = true } }
+        .onAppear {
+            if !didAutoFullscreen {
+                didAutoFullscreen = true
+                // 无动画呈现全屏，避免 push＋cover 两段过渡叠着
+                var t = Transaction(); t.disablesAnimations = true
+                withTransaction(t) { showFullscreen = true }
+            }
+        }
         .onDisappear { PreloadCache.clearAll() }
         .fullScreenCover(isPresented: $showFullscreen) {
             ZStack {
@@ -867,7 +944,8 @@ struct PlayerPage: View {
                 if let url = currentURL {
                     MerlinPlayerView(url: url,
                                       options: PlayerOptions.make(kernel: kernel, headers: currentHeaders,
-                                                                  resolvedKernel: resolved?.kernel),
+                                                                  resolvedKernel: resolved?.kernel,
+                                                                  urlString: url.absoluteString),
                                       title: "\(detail.title) · \(episode.name)",
                                       danmakuURL: resolved?.danmaku,
                                       kernel: $kernel,
@@ -875,9 +953,48 @@ struct PlayerPage: View {
                                           PlayerSettings.apply(coordinator: coordinator,
                                                                progressKey: "\(module.id)|\(detail.id)|\(episode.id)",
                                                                isDisappear: isDisappear)
-                                      })
+                                      },
+                                      episodeNames: source.episodes.map { $0.name },
+                                      currentEpisode: source.episodes.firstIndex { $0.id == episode.id } ?? 0,
+                                      onSelectEpisode: { idx in
+                                          guard source.episodes.indices.contains(idx) else { return }
+                                          episode = source.episodes[idx]
+                                          Task { await resolve() }
+                                      },
+                                      variantLabels: (resolved?.variants ?? []).map { $0.label },
+                                      currentVariant: currentVariant,
+                                      onSelectVariant: { idx in
+                                          guard let v = resolved?.variants, v.indices.contains(idx) else { return }
+                                          currentVariant = idx
+                                          currentURL = URL(string: v[idx].url)
+                                          currentHeaders = v[idx].headers ?? [:]
+                                      },
+                                      onNext: nextEpisodeAction)
                         .ignoresSafeArea()
-                        .id("fs" + url.absoluteString + kernel)
+                        .id("fs" + url.absoluteString + kernel + episode.id)
+                    if let audio = resolved?.audio, let audioURL = URL(string: audio.url) {
+                        MerlinPlayerView(url: audioURL,
+                                          options: PlayerOptions.make(kernel: "ffmpeg", headers: audio.headers ?? [:]),
+                                          title: "音轨", kernel: .constant("ffmpeg"))
+                            .frame(width: 1, height: 1).opacity(0.01)
+                            .id("audio" + audio.url)
+                    }
+                } else if let error {
+                    VStack(spacing: 16) {
+                        Image(systemName: "play.slash").font(.largeTitle).foregroundStyle(.orange)
+                        Text(error).font(.footnote).foregroundStyle(.white.opacity(0.85))
+                            .multilineTextAlignment(.center).padding(.horizontal, 32)
+                        HStack(spacing: 14) {
+                            Button("重试") { Task { await resolve() } }
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 20).padding(.vertical, 10)
+                                .background(.ultraThinMaterial, in: Capsule())
+                            Button("取消") { showFullscreen = false }
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 20).padding(.vertical, 10)
+                                .background(.ultraThinMaterial, in: Capsule())
+                        }
+                    }
                 } else {
                     VStack(spacing: 16) {
                         ProgressView().tint(.white).controlSize(.large)
@@ -892,6 +1009,15 @@ struct PlayerPage: View {
         }
     }
 
+
+    private var nextEpisodeAction: (() -> Void)? {
+        guard let idx = source.episodes.firstIndex(where: { $0.id == episode.id }),
+              idx + 1 < source.episodes.count else { return nil }
+        return {
+            episode = source.episodes[idx + 1]
+            Task { await resolve() }
+        }
+    }
 
     private func preloadNext() {
         guard let idx = source.episodes.firstIndex(where: { $0.id == episode.id }),

@@ -11,17 +11,17 @@ struct NetdiskView: View {
     var body: some View {
         Form {
             Section("夸克网盘") {
-                statusRow(quark)
+                statusRow(quark, key: "cookie.quark")
                 Button("网页登录") { loginTarget = ("夸克", "https://pan.quark.cn/", "cookie.quark") }
                 TextField("粘贴 Cookie", text: $quark, axis: .vertical).lineLimit(2...4)
             }
             Section("百度网盘") {
-                statusRow(baidu)
+                statusRow(baidu, key: "cookie.baidu")
                 Button("网页登录") { loginTarget = ("百度", "https://pan.baidu.com/", "cookie.baidu") }
                 TextField("粘贴 Cookie", text: $baidu, axis: .vertical).lineLimit(2...4)
             }
             Section("115 网盘") {
-                statusRow(pan115)
+                statusRow(pan115, key: "cookie.pan115")
                 Button("网页登录") { loginTarget = ("115", "https://115.com/", "cookie.pan115") }
                 TextField("粘贴 Cookie", text: $pan115, axis: .vertical).lineLimit(2...4)
             }
@@ -42,12 +42,24 @@ struct NetdiskView: View {
         }
     }
 
-    private func statusRow(_ cookie: String) -> some View {
-        HStack {
-            Text(cookie.isEmpty ? "未登录" : "已保存 Cookie")
+    // 登录标志 Cookie：没有这些就是游客态，不能算已登录
+    static func hasLoginMark(key: String, cookie: String) -> Bool {
+        switch key {
+        case "cookie.quark": return cookie.contains("__puus=") || cookie.contains("_UP_A4A_11_=")
+        case "cookie.baidu": return cookie.contains("BDUSS=")
+        case "cookie.pan115": return cookie.contains("UID=") && cookie.contains("SEID=")
+        default: return !cookie.isEmpty
+        }
+    }
+    private func statusRow(_ cookie: String, key: String = "") -> some View {
+        let logged = Self.hasLoginMark(key: key, cookie: cookie)
+        return HStack {
+            Text(cookie.isEmpty ? "未登录" : (logged ? "已登录" : "Cookie 无登录标志（游客态）"))
             Spacer()
-            if !cookie.isEmpty {
+            if logged {
                 Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+            } else if !cookie.isEmpty {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
             }
         }
     }
@@ -83,6 +95,8 @@ struct CookieLoginView: UIViewRepresentable {
                 let mine = cookies.filter { $0.domain.contains(domain) }
                 guard !mine.isEmpty else { return }
                 let str = mine.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+                // 只在出现登录标志时保存，旧版任意页面加载完就存游客 Cookie 假登录
+                guard NetdiskView.hasLoginMark(key: self.storageKey, cookie: str) else { return }
                 UserDefaults.standard.set(str, forKey: self.storageKey)
             }
         }

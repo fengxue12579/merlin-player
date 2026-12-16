@@ -43,14 +43,16 @@ enum DanmakuLoader {
 struct DanmakuOverlay: View {
     let items: [DanmakuItem]
     let currentTime: Int
+    var fontSize: Double = 15
+    var opacity: Double = 1
     var body: some View {
         GeometryReader { geo in
             ZStack(alignment: .topLeading) {
                 ForEach(items.filter { currentTime >= Int($0.time) && currentTime < Int($0.time) + 8 }.prefix(30)) { item in
                     let progress = (Double(currentTime) - item.time) / 8
                     Text(item.text)
-                        .font(.subheadline.bold())
-                        .foregroundStyle(item.color)
+                        .font(.system(size: fontSize, weight: .bold))
+                        .foregroundStyle(item.color.opacity(opacity))
                         .shadow(color: .black, radius: 1, x: 1, y: 1)
                         .offset(x: geo.size.width * (1 - progress) - 100,
                                 y: CGFloat(abs(item.text.hashValue) % 6) * 24 + 8)

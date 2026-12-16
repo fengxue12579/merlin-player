@@ -24,14 +24,19 @@ final class JSModuleHost {
         catch { throw JSError.message("返回格式不对: \(error.localizedDescription)\n\(String(json.prefix(300)))") }
     }
 
-    func meta() async throws -> (id: String, name: String, version: String, icon: String?) {
+    func meta() async throws -> (id: String, name: String, version: String, icon: String?, configSchemaJSON: String?) {
         let json = try await run(entry: "__meta", params: [:])
         let obj = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any] ?? [:]
         guard let id = obj["id"] as? String, !id.isEmpty,
               let name = obj["name"] as? String, !name.isEmpty else {
             throw JSError.message("模块 meta 无效（需要 apiVersion:3 + type:source + meta.id/name）")
         }
-        return (id, name, (obj["version"] as? String) ?? "1.0.0", obj["icon"] as? String)
+        var schemaJSON: String?
+        if let schema = obj["configSchema"], !(schema is NSNull),
+           let data = try? JSONSerialization.data(withJSONObject: schema) {
+            schemaJSON = String(data: data, encoding: .utf8)
+        }
+        return (id, name, (obj["version"] as? String) ?? "1.0.0", obj["icon"] as? String, schemaJSON)
     }
 
     // MARK: - 核心执行
@@ -64,7 +69,7 @@ final class JSModuleHost {
                 let cfgObj = UserDefaults.standard.dictionary(forKey: "moduleConfig.\(module.id)") ?? [:]
                 let cfgJSON = String(data: (try? JSONSerialization.data(withJSONObject: cfgObj)) ?? Data(), encoding: .utf8) ?? "{}"
                 ctx.evaluateScript("var __config = \(cfgJSON);")
-                ctx.evaluateScript("$env.module.id = '\\(module.id)'; $env.app.version = '1.1.3'; $env.app.build = '16'; Object.assign($env, \(envJSON));")
+                ctx.evaluateScript("$env.module.id = '\\(module.id)'; $env.app.version = '1.1.5'; $env.app.build = '18'; Object.assign($env, \(envJSON));")
                 ctx.evaluateScript(module.code)
                 if let exc = ctx.exception {
                     finish(.failure(JSError.message(exc.toString() ?? "模块加载失败")))
@@ -78,7 +83,7 @@ final class JSModuleHost {
                     (function(){
                       var h = globalThis.hawk;
                       if (!h || h.apiVersion !== 3 || h.type !== 'source') throw new Error('不是 apiVersion 3 source 模块');
-                      return JSON.stringify({id:h.meta.id, name:h.meta.name, version:h.meta.version, icon:h.meta.icon||null});
+                      return JSON.stringify({id:h.meta.id, name:h.meta.name, version:h.meta.version, icon:h.meta.icon||null, configSchema:h.configSchema||null});
                     })()
                     """
                     if let v = ctx.evaluateScript(script), !v.isUndefined {

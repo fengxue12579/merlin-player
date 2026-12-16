@@ -45,7 +45,7 @@ final class ModuleStore: ObservableObject {
         let probe = JSModule(id: "probe", name: "probe", version: "0", icon: nil, code: code, sourceURL: sourceURL)
         let meta = try await JSModuleHost(module: probe).meta()
         let m = JSModule(id: meta.id, name: meta.name, version: meta.version,
-                         icon: meta.icon, code: code, sourceURL: sourceURL)
+                         icon: meta.icon, code: code, sourceURL: sourceURL, configSchemaJSON: meta.configSchemaJSON)
         upsert(m)
         return m
     }

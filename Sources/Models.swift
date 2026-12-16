@@ -35,6 +35,7 @@ struct JSModule: Codable, Identifiable, Hashable {
     var icon: String?
     var code: String
     var sourceURL: String?
+    var configSchemaJSON: String?
 }
 
 struct Category: Codable, Identifiable, Hashable {
