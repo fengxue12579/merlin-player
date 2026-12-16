@@ -439,8 +439,7 @@ struct TMDBDetailView: View {
         guard embyMatches.isEmpty else { return }
         for server in embyStore.servers {
             if let items = try? await EmbyClient(server: server).search(item.displayTitle) {
-                for it in items where normalize(it.Name) == normalize(item.displayTitle)
-                    || normalize(it.Name).hasPrefix(normalize(item.displayTitle)) {
+                for it in items {
                     embyMatches.append((server, it))
                 }
             }
