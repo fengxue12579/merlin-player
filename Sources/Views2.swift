@@ -179,9 +179,32 @@ struct TMDBHomeView: View {
             async let anime = fetch("discover/tv?sort_by=first_air_date.desc&first_air_date.lte=2026-12-31&vote_count.gte=10&with_genres=16&with_original_language=ja")
             async let usTv = fetch("discover/tv?sort_by=first_air_date.desc&first_air_date.lte=2026-12-31&vote_count.gte=10&with_original_language=en")
             let m = try await movies
-            sections = [("电影", m), ("剧集", (try? await tv) ?? []),
+            var result: [(String, [TMDBItem])] = [("电影", m), ("剧集", (try? await tv) ?? []),
                         ("动漫", (try? await anime) ?? []), ("欧美剧", (try? await usTv) ?? [])]
-                .filter { !$0.1.isEmpty }
+            let extra: [(String, String)] = [
+                ("热门电影", "movie/popular?"), ("热门剧集", "tv/popular?"),
+                ("高分电影", "movie/top_rated?"), ("高分剧集", "tv/top_rated?"),
+                ("正在热映", "movie/now_playing?"), ("今日播出", "tv/airing_today?"),
+                ("韩剧", "discover/tv?sort_by=first_air_date.desc&vote_count.gte=10&with_original_language=ko"),
+                ("日剧", "discover/tv?sort_by=first_air_date.desc&vote_count.gte=10&with_original_language=ja"),
+                ("动作电影", "discover/movie?sort_by=primary_release_date.desc&vote_count.gte=10&with_genres=28"),
+                ("喜剧电影", "discover/movie?sort_by=primary_release_date.desc&vote_count.gte=10&with_genres=35"),
+                ("爱情电影", "discover/movie?sort_by=primary_release_date.desc&vote_count.gte=10&with_genres=10749"),
+                ("科幻电影", "discover/movie?sort_by=primary_release_date.desc&vote_count.gte=10&with_genres=878"),
+                ("综艺", "discover/tv?sort_by=first_air_date.desc&vote_count.gte=10&with_genres=10764&with_original_language=zh"),
+                ("纪录片", "discover/movie?sort_by=primary_release_date.desc&vote_count.gte=10&with_genres=99"),
+            ]
+            await withTaskGroup(of: (String, [TMDBItem]).self) { group in
+                for (name, path) in extra {
+                    group.addTask { (name, (try? await self.fetch(path)) ?? []) }
+                }
+                var collected: [String: [TMDBItem]] = [:]
+                for await (name, items) in group { collected[name] = items }
+                for (name, _) in extra {
+                    if let items = collected[name], !items.isEmpty { result.append((name, items)) }
+                }
+            }
+            sections = result.filter { !$0.1.isEmpty }
         } catch { self.error = error.localizedDescription }
         loading = false
     }
