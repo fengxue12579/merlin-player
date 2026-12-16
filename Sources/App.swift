@@ -549,8 +549,24 @@ struct PlayerPage: View {
             VStack(spacing: 0) {
                 if let url = currentURL {
                     KSVideoPlayer(coordinator: coordinator, url: url, options: makeOptions())
-                        .aspectRatio(16 / 9, contentMode: .fit)
+                        .frame(maxWidth: .infinity)
+                        .aspectRatio(3 / 4, contentMode: .fit)
                         .id(url.absoluteString + kernel)
+                        .overlay(alignment: .bottomTrailing) {
+                            HStack(spacing: 12) {
+                                Button { coordinator.playerLayer?.pause() } label: {
+                                    Image(systemName: "pause.fill")
+                                }
+                                Button { coordinator.playerLayer?.play() } label: {
+                                    Image(systemName: "play.fill")
+                                }
+                            }
+                            .font(.title3)
+                            .foregroundStyle(.white)
+                            .padding(10)
+                            .background(.black.opacity(0.45), in: Capsule())
+                            .padding(10)
+                        }
                 } else {
                     ZStack {
                         Color.black
