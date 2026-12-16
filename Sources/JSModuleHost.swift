@@ -59,7 +59,7 @@ final class JSModuleHost {
                 let quark = UserDefaults.standard.string(forKey: "cookie.quark") ?? ""
                 let baidu = UserDefaults.standard.string(forKey: "cookie.baidu") ?? ""
                 let pan115 = UserDefaults.standard.string(forKey: "cookie.pan115") ?? ""
-                let envObj: [String: Any] = ["cookies": ["quark": quark.isEmpty ? NSNull() : quark, "baidu": baidu.isEmpty ? NSNull() : baidu, "pan115": pan115.isEmpty ? NSNull() : pan115]]
+                let envObj: [String: Any] = ["cookies": ["quark": quark, "baidu": baidu, "pan115": pan115]]
                 let envJSON = String(data: (try? JSONSerialization.data(withJSONObject: envObj)) ?? Data(), encoding: .utf8) ?? "{}"
                 let cfgObj = UserDefaults.standard.dictionary(forKey: "moduleConfig.\(module.id)") ?? [:]
                 let cfgJSON = String(data: (try? JSONSerialization.data(withJSONObject: cfgObj)) ?? Data(), encoding: .utf8) ?? "{}"
