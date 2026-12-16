@@ -112,6 +112,27 @@ final class EmbyClient {
         return "\(server.baseURL)/Items/\(item.Id)/Images/Primary?maxWidth=\(maxWidth)&tag=\(tag)&api_key=\(server.token)"
     }
 
+    func resume() async throws -> [EmbyItem] {
+        let data = try await request("/Users/\(server.userId)/Items/Resume?Limit=20&Fields=Overview,ProductionYear")
+        return try JSONDecoder().decode(EmbyItemsResponse.self, from: data).Items
+    }
+    func latest() async throws -> [EmbyItem] {
+        let data = try await request("/Users/\(server.userId)/Items/Latest?Limit=20&Fields=Overview,ProductionYear")
+        return try JSONDecoder().decode([EmbyItem].self, from: data)
+    }
+    func search(_ keyword: String) async throws -> [EmbyItem] {
+        let q = keyword.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? keyword
+        let data = try await request("/Users/\(server.userId)/Items?SearchTerm=\(q)&Recursive=true&IncludeItemTypes=Movie,Series&Limit=60&Fields=Overview,ProductionYear")
+        return try JSONDecoder().decode(EmbyItemsResponse.self, from: data).Items
+    }
+    func favorites() async throws -> [EmbyItem] {
+        let data = try await request("/Users/\(server.userId)/Items?Filters=IsFavorite&Recursive=true&IncludeItemTypes=Movie,Series&Limit=60&Fields=Overview,ProductionYear")
+        return try JSONDecoder().decode(EmbyItemsResponse.self, from: data).Items
+    }
+    func toggleFavorite(itemId: String, on: Bool) async {
+        _ = try? await request("/Users/\(server.userId)/FavoriteItems/\(itemId)", method: on ? "POST" : "DELETE")
+    }
+
     func streamURL(itemId: String) -> String {
         "\(server.baseURL)/Videos/\(itemId)/stream?static=true&api_key=\(server.token)"
     }

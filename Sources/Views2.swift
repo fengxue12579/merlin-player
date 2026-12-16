@@ -606,8 +606,17 @@ struct EmbyHomeView: View {
     private func load() async {
         loading = true; error = nil
         do {
-            let views = try await client.views()
             var result: [(EmbyItem, [EmbyItem])] = []
+            if let resume = try? await client.resume(), !resume.isEmpty {
+                result.append((EmbyItem(Id: "__resume", Name: "继续观看", type: "Section"), resume))
+            }
+            if let latest = try? await client.latest(), !latest.isEmpty {
+                result.append((EmbyItem(Id: "__latest", Name: "最新添加", type: "Section"), latest))
+            }
+            if let favs = try? await client.favorites(), !favs.isEmpty {
+                result.append((EmbyItem(Id: "__fav", Name: "收藏", type: "Section"), favs))
+            }
+            let views = try await client.views()
             for view in views {
                 let items = (try? await client.items(parentId: view.Id, limit: 30)) ?? []
                 if !items.isEmpty { result.append((view, items)) }
