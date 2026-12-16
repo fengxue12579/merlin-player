@@ -857,6 +857,7 @@ struct PlayerPage: View {
         .toolbar(.hidden, for: .tabBar)
         .toolbarBackground(Theme.bg, for: .navigationBar)
         .task { await resolve() }
+        .onDisappear { PreloadCache.clearAll() }
     }
 
 
@@ -869,7 +870,10 @@ struct PlayerPage: View {
                 "itemId": detail.id, "sourceId": source.id, "episodeId": next.id,
                 "mediaTitle": detail.title, "episodeName": next.name, "extra": [:]]
             params["ref"] = next.ref?.foundation ?? [:]
-            _ = try? await JSModuleHost(module: module).call("resolve", params: params) as ResolveResult
+            if let r = try? await JSModuleHost(module: module).call("resolve", params: params) as ResolveResult,
+               UserDefaults.standard.object(forKey: "preloadNext") as? Bool != false {
+                PreloadCache.download(urlString: r.url, headers: r.headers ?? [:])
+            }
         }
     }
 
