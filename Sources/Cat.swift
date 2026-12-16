@@ -25,6 +25,13 @@ struct CatClass: Codable, Identifiable, Hashable {
     var type_id: String
     var type_name: String
     var id: String { type_id }
+    enum CodingKeys: String, CodingKey { case type_id, type_name }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        type_id = (try? c.decode(String.self, forKey: .type_id))
+            ?? (try? c.decode(Int.self, forKey: .type_id)).map(String.init) ?? ""
+        type_name = (try? c.decode(String.self, forKey: .type_name)) ?? ""
+    }
 }
 struct CatItem: Codable, Identifiable, Hashable {
     var vod_id: String
@@ -36,6 +43,22 @@ struct CatItem: Codable, Identifiable, Hashable {
     var vod_play_from: String?
     var vod_play_url: String?
     var id: String { vod_id }
+    enum CodingKeys: String, CodingKey {
+        case vod_id, vod_name, vod_pic, vod_remarks, vod_year, vod_content, vod_play_from, vod_play_url
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        vod_id = (try? c.decode(String.self, forKey: .vod_id))
+            ?? (try? c.decode(Int.self, forKey: .vod_id)).map(String.init) ?? ""
+        vod_name = (try? c.decode(String.self, forKey: .vod_name)) ?? ""
+        vod_pic = try? c.decode(String.self, forKey: .vod_pic)
+        vod_remarks = try? c.decode(String.self, forKey: .vod_remarks)
+        vod_year = (try? c.decode(String.self, forKey: .vod_year))
+            ?? (try? c.decode(Int.self, forKey: .vod_year)).map(String.init)
+        vod_content = try? c.decode(String.self, forKey: .vod_content)
+        vod_play_from = try? c.decode(String.self, forKey: .vod_play_from)
+        vod_play_url = try? c.decode(String.self, forKey: .vod_play_url)
+    }
 }
 
 final class CatClient {
@@ -199,8 +222,9 @@ struct CatSiteView: View {
                     ForEach(items) { item in
                         NavigationLink { CatDetailView(base: base, site: site, item: item) } label: {
                             VStack(alignment: .leading, spacing: 6) {
-                                PosterImage(urlString: item.vod_pic)
+                                Color.clear
                                     .aspectRatio(0.72, contentMode: .fit)
+                                    .overlay { PosterImage(urlString: item.vod_pic) }
                                     .clipShape(RoundedRectangle(cornerRadius: 12))
                                 Text(item.vod_name).font(.footnote.weight(.medium)).lineLimit(2)
                                 if let r = item.vod_remarks {
@@ -230,6 +254,11 @@ struct CatSiteView: View {
             classes = r.class_ ?? []
             items = r.list ?? []
             selected = classes.first
+            if items.isEmpty, selected != nil {
+                loading = false
+                await loadCategory(reset: true)
+                return
+            }
         }
         loading = false
     }
@@ -276,6 +305,10 @@ struct CatDetailView: View {
                     Text(c).font(.subheadline).foregroundStyle(.secondary)
                 }
                 Text("选集").font(.headline)
+                if episodes.isEmpty {
+                    Text(detail == nil ? "加载播放源中…" : "暂无播放源（站方未返回）")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                }
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 96), spacing: 10)], spacing: 10) {
                     ForEach(Array(episodes.enumerated()), id: \.offset) { _, ep in
                         Button(ep.0) { Task { await play(ep) } }

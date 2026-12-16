@@ -91,6 +91,7 @@ struct TMDBItem: Codable, Identifiable, Hashable {
 struct TMDBResponse: Codable { var results: [TMDBItem] }
 
 struct TMDBHomeView: View {
+    @EnvironmentObject var store: ModuleStore
     @ObservedObject private var historyStore = HistoryStore.shared
     @AppStorage(SettingsKey.tmdbKey) private var tmdbKey = ""
     @State private var sections: [(String, [TMDBItem])] = []
@@ -142,6 +143,14 @@ struct TMDBHomeView: View {
                                     ScrollView(.horizontal, showsIndicators: false) {
                                         LazyHStack(alignment: .top, spacing: 12) {
                                             ForEach(historyStore.entries.prefix(12)) { e in
+                                                NavigationLink {
+                                                    if let mid = e.moduleId, let iid = e.itemId,
+                                                       let m = store.modules.first(where: { $0.id == mid }) {
+                                                        DetailView(module: m, item: Item(id: iid, title: e.title, poster: e.poster))
+                                                    } else {
+                                                        Text("旧记录无来源，重新播放一次即可续播").foregroundStyle(.secondary)
+                                                    }
+                                                } label: {
                                                 VStack(alignment: .leading, spacing: 6) {
                                                     Color.clear.aspectRatio(0.72, contentMode: .fit)
                                                         .frame(width: 118)
@@ -154,6 +163,8 @@ struct TMDBHomeView: View {
                                                             .font(.caption2).foregroundStyle(Theme.accent)
                                                     }
                                                 }
+                                                }
+                                                .buttonStyle(.plain)
                                             }
                                         }.padding(.horizontal, 16)
                                     }

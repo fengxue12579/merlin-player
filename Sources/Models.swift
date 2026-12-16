@@ -99,6 +99,9 @@ struct Item: Codable, Identifiable, Hashable {
     var genres: [String]?
     var ref: JSONValue?
     var aspectRatio: Double?
+    init(id: String, title: String, poster: String? = nil) {
+        self.id = id; self.title = title; self.poster = poster
+    }
 }
 
 struct HomeResult: Codable {

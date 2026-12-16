@@ -7,6 +7,8 @@ struct HistoryEntry: Codable, Identifiable, Hashable {
     var poster: String?
     var date: Date
     var progressKey: String?
+    var moduleId: String?
+    var itemId: String?
 }
 
 @MainActor
@@ -20,10 +22,10 @@ final class HistoryStore: ObservableObject {
             entries = list
         }
     }
-    func record(id: String, title: String, poster: String?, progressKey: String?) {
+    func record(id: String, title: String, poster: String?, progressKey: String?, moduleId: String? = nil, itemId: String? = nil) {
         entries.removeAll { $0.id == id }
         entries.insert(HistoryEntry(id: id, title: title, poster: poster,
-                                   date: Date(), progressKey: progressKey), at: 0)
+                                   date: Date(), progressKey: progressKey, moduleId: moduleId, itemId: itemId), at: 0)
         entries = Array(entries.prefix(100))
         if let data = try? JSONEncoder().encode(entries) {
             UserDefaults.standard.set(data, forKey: key)

@@ -640,6 +640,7 @@ struct DetailView: View {
     @State private var error: String?
     @State private var loading = false
     @State private var sourceIndex = 0
+    @State private var episodeIndex = 0
     @State private var summaryExpanded = false
     @ObservedObject var watchlist = WatchlistStore.shared
 
@@ -755,46 +756,56 @@ struct DetailView: View {
     }
 
     private func episodesSection(_ d: DetailResult) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
+        // Rex 模子：上面一整排集数点选，下面挂该集的播放资源（线路）再选
+        let epCount = d.sources.map { $0.episodes.count }.max() ?? 0
+        return VStack(alignment: .leading, spacing: 16) {
             HStack {
                 Text("选集").font(.title3.bold())
                 Spacer()
                 Text("\(d.sources.count) 条线路").font(.subheadline).foregroundStyle(.secondary)
             }
-            if !d.sources.isEmpty {
+            if epCount > 0 {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(Array(d.sources.enumerated()), id: \.element.id) { idx, source in
-                            Button(source.name) { sourceIndex = idx }
-                                .font(.subheadline.weight(.medium))
-                                .padding(.horizontal, 16).padding(.vertical, 9)
-                                .background(idx == sourceIndex
-                                            ? AnyShapeStyle(Theme.gradient)
-                                            : AnyShapeStyle(Theme.card), in: Capsule())
-                                .foregroundStyle(idx == sourceIndex ? .white : .primary)
+                    HStack(spacing: 12) {
+                        ForEach(0..<epCount, id: \.self) { i in
+                            let name = d.sources.first { $0.episodes.indices.contains(i) }?.episodes[i].name ?? "第\(i + 1)集"
+                            Button { episodeIndex = i } label: {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    Color.clear.aspectRatio(16 / 9, contentMode: .fit)
+                                        .frame(width: 168)
+                                        .overlay {
+                                            PosterImage(urlString: d.poster ?? item.poster, module: module)
+                                        }
+                                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                                        .overlay(RoundedRectangle(cornerRadius: 14)
+                                            .stroke(i == episodeIndex ? Theme.accent : .clear, lineWidth: 3))
+                                    Text(name).font(.subheadline.weight(.medium)).lineLimit(1)
+                                        .foregroundStyle(i == episodeIndex ? Theme.accent : .primary)
+                                }
+                                .frame(width: 168, alignment: .leading)
+                            }
+                            .buttonStyle(.plain)
                         }
                     }
                 }
-            }
-            if d.sources.indices.contains(sourceIndex) {
-                let source = d.sources[sourceIndex]
-                LazyVGrid(columns: [GridItem(.flexible(), spacing: 14),
-                                    GridItem(.flexible(), spacing: 14)], spacing: 16) {
-                    ForEach(source.episodes) { ep in
-                        NavigationLink {
-                            PlayerPage(module: module, detail: d, source: source, episode: ep)
-                        } label: {
-                            VStack(alignment: .leading, spacing: 8) {
-                                Color.clear.aspectRatio(16 / 9, contentMode: .fit)
-                                    .overlay {
-                                        PosterImage(urlString: ep.still ?? d.poster ?? item.poster,
-                                                    module: module)
-                                    }
-                                    .clipShape(RoundedRectangle(cornerRadius: 14))
-                                Text(ep.name).font(.subheadline.weight(.medium)).lineLimit(1)
+                Text("播放资源").font(.headline)
+                VStack(spacing: 10) {
+                    ForEach(Array(d.sources.enumerated()), id: \.offset) { idx, source in
+                        if source.episodes.indices.contains(episodeIndex) {
+                            NavigationLink {
+                                PlayerPage(module: module, detail: d, source: source,
+                                           episode: source.episodes[episodeIndex])
+                            } label: {
+                                HStack {
+                                    Text(source.name).font(.subheadline.weight(.medium))
+                                    Spacer()
+                                    Image(systemName: "play.circle.fill").foregroundStyle(Theme.accent)
+                                }
+                                .padding(.horizontal, 16).padding(.vertical, 14)
+                                .background(Theme.card, in: RoundedRectangle(cornerRadius: 14))
                             }
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
                     }
                 }
             }
@@ -968,7 +979,7 @@ struct PlayerPage: View {
             HistoryStore.shared.record(id: "\(module.id)|\(detail.id)",
                                        title: "\(detail.title) · \(episode.name)",
                                        poster: detail.poster,
-                                       progressKey: "\(module.id)|\(detail.id)|\(episode.id)")
+                                       progressKey: "\(module.id)|\(detail.id)|\(episode.id)", moduleId: module.id, itemId: detail.id)
             await resolve()
         }
         .onAppear {

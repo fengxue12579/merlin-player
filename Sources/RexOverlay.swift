@@ -31,15 +31,15 @@ struct RexOverlay: View {
         VStack(spacing: 0) {
             HStack(spacing: 14) {
                 glassButton("xmark") { onClose() }
-                Text(title).font(.headline).foregroundStyle(.white).lineLimit(1)
+                Text(title).font(.headline).foregroundStyle(.white).lineLimit(1).truncationMode(.tail).layoutPriority(-1)
                 if isLive {
-                    Text("LIVE").font(.caption.bold()).foregroundStyle(.white)
+                    Text("LIVE").font(.caption.bold()).foregroundStyle(.white).lineLimit(1).fixedSize()
                         .padding(.horizontal, 8).padding(.vertical, 3)
                         .background(Color.red, in: Capsule())
                 }
                 Spacer()
                 if let info = infoText {
-                    Text(info).font(.caption2.monospacedDigit())
+                    Text(info).font(.caption2.monospacedDigit()).lineLimit(1).fixedSize()
                         .padding(.horizontal, 10).padding(.vertical, 5)
                         .background(.ultraThinMaterial, in: Capsule())
                         .foregroundStyle(.white)
@@ -51,7 +51,7 @@ struct RexOverlay: View {
                         .overlay(Circle().stroke(.white.opacity(0.25), lineWidth: 0.5))
                 }
                 glassButton("captions.bubble") { onInteract(); onPanel("tracks") }
-                Text(clockText).font(.subheadline.monospacedDigit()).foregroundStyle(.white)
+                Text(clockText).font(.subheadline.monospacedDigit()).foregroundStyle(.white).lineLimit(1).fixedSize()
             }
             .padding(.horizontal, 16).padding(.top, 12)
             Spacer()
@@ -115,11 +115,15 @@ struct RexOverlay: View {
             }
             HStack {
                 Spacer()
-                if !isLive, timemodel.currentTime < 90, timemodel.totalTime > 0 {
+                if !isLive, timemodel.currentTime < 90, timemodel.totalTime > 180 {
                     Button {
                         onInteract()
-                        coordinator.seek(time: TimeInterval(UserDefaults.standard.integer(forKey: "skipIntro") > 0
-                            ? UserDefaults.standard.integer(forKey: "skipIntro") : 85))
+                        let saved = UserDefaults.standard.integer(forKey: "skipIntro." + showKey)
+                        let target = saved > 0 ? Double(saved) : 85
+                        // 短集封顶：跳过值不能超过总长一半（短剧1:05被85秒跳到结尾）
+                        if timemodel.totalTime > target + 30 {
+                            coordinator.seek(time: target)
+                        }
                     } label: { pill("跳过片头") }
                 } else if !isLive, timemodel.totalTime > 0,
                           timemodel.currentTime >= timemodel.totalTime - 90, let onNext {
@@ -158,18 +162,19 @@ struct RexOverlay: View {
                 }
                 if !isLive {
                     Menu {
-                        Button("跳过片头 85 秒") {
+                        Button("片头（记当前帧）") {
                             onInteract()
-                            UserDefaults.standard.set(85, forKey: "skipIntro")
+                            UserDefaults.standard.set(Int(timemodel.currentTime), forKey: "skipIntro." + showKey)
                         }
-                        Button("跳过片尾 60 秒") {
+                        Button("片尾（记当前帧）") {
                             onInteract()
-                            UserDefaults.standard.set(60, forKey: "skipOutro")
+                            let remain = max(0, Int(timemodel.totalTime - timemodel.currentTime))
+                            UserDefaults.standard.set(remain, forKey: "skipOutro." + showKey)
                         }
-                        Button("关闭跳过") {
+                        Button("重置") {
                             onInteract()
-                            UserDefaults.standard.set(0, forKey: "skipIntro")
-                            UserDefaults.standard.set(0, forKey: "skipOutro")
+                            UserDefaults.standard.removeObject(forKey: "skipIntro." + showKey)
+                            UserDefaults.standard.removeObject(forKey: "skipOutro." + showKey)
                         }
                     } label: { pill("跳过") }
                 }
@@ -185,6 +190,9 @@ struct RexOverlay: View {
         )
     }
 
+    private var showKey: String {
+        title.components(separatedBy: "·").first?.trimmingCharacters(in: .whitespaces) ?? title
+    }
     private var clockText: String {
         let f = DateFormatter(); f.dateFormat = "HH:mm"
         return f.string(from: Date())
