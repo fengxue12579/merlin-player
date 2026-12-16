@@ -22,8 +22,8 @@ extension KeyedDecodingContainer {
         (try? decodeIfPresent(FlexString.self, forKey: key))??.value
     }
     func flexStringDict(_ key: Key) -> [String: String]? {
-        guard let raw = try? decodeIfPresent([String: FlexString].self, forKey: key),
-              let raw else { return nil }
+        guard let raw = (try? decodeIfPresent([String: FlexString].self, forKey: key)) ?? nil
+        else { return nil }
         return raw.mapValues { $0.value }
     }
 }
