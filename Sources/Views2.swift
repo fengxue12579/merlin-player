@@ -433,7 +433,7 @@ struct SettingsView: View {
                         .autocorrectionDisabled()
                 }
                 Section("关于") {
-                    HStack { Text("版本"); Spacer(); Text("1.1.0").foregroundStyle(.secondary) }
+                    HStack { Text("版本"); Spacer(); Text("1.1.1").foregroundStyle(.secondary) }
                     HStack { Text("内核"); Spacer(); Text("KSPlayer GPLv3（2026-11-25）").foregroundStyle(.secondary) }
                 }
                 Section("鸣谢") {

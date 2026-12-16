@@ -785,7 +785,8 @@ struct PlayerPage: View {
                                                                isDisappear: isDisappear)
                                       })
                         .frame(maxWidth: .infinity)
-                        .aspectRatio(16 / 9, contentMode: .fit)
+                        .frame(height: UIScreen.main.bounds.width * 9 / 16)
+                        .clipped()
                         .id(url.absoluteString + kernel + currentHeaders.sorted { $0.key < $1.key }.map { $0.key + $0.value }.joined())
                     if let audio = resolved?.audio, let audioURL = URL(string: audio.url) {
                         MerlinPlayerView(url: audioURL,
@@ -868,6 +869,7 @@ struct PlayerPage: View {
         }
         .navigationTitle(episode.name)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.hidden, for: .tabBar)
         .task { await resolve() }
     }
 
