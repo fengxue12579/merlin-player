@@ -106,8 +106,24 @@ final class CatClient {
     }
     func detail(site: CatSite, id: String) async throws -> CatItem? {
         _ = try? await post(site, "init", [:])
-        let data = try await post(site, "detail", ["id": id])
-        return try JSONDecoder().decode(CatList.self, from: data).list?.first
+        // 迷你影视类站 detail 入参/回包形态不一：id 字符串、id 数组各试，
+        // 回包认 list/data 数组或顶层单对象
+        for body in [["id": id] as [String: Any], ["id": [id]] as [String: Any]] {
+            guard let data = try? await post(site, "detail", body) else { continue }
+            if let item = (try? JSONDecoder().decode(CatList.self, from: data))?.list?.first,
+               !(item.vod_play_url ?? "").isEmpty { return item }
+            if let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+                for key in ["list", "data"] {
+                    if let arr = obj[key] as? [[String: Any]], let first = arr.first,
+                       let d = try? JSONSerialization.data(withJSONObject: first),
+                       let item = try? JSONDecoder().decode(CatItem.self, from: d),
+                       !(item.vod_play_url ?? "").isEmpty { return item }
+                }
+                if obj["vod_play_url"] != nil,
+                   let item = try? JSONDecoder().decode(CatItem.self, from: data) { return item }
+            }
+        }
+        return nil
     }
     func search(site: CatSite, keyword: String, page: Int) async throws -> CatList {
         let data = try await post(site, "search", ["wd": keyword, "page": page])
@@ -313,7 +329,7 @@ struct CatDetailView: View {
     @State private var playDanmaku: String? = nil
     @State private var playVariants: [(String, String)] = []
     @State private var playTitle = ""
-    @State private var groupIndex = 0
+    @State private var groupIndex = -1
     @State private var detailError: String?
     var body: some View {
         ScrollView {
@@ -337,29 +353,38 @@ struct CatDetailView: View {
                             .font(.subheadline).foregroundStyle(.secondary)
                     }
                 }
-                if groups.count > 1 {
-                    Menu {
-                        ForEach(Array(groups.enumerated()), id: \.offset) { i, g in
-                            Button { groupIndex = i } label: {
-                                if i == groupIndex { Label(g.0.isEmpty ? "线路\(i + 1)" : g.0, systemImage: "checkmark") }
-                                else { Text(g.0.isEmpty ? "线路\(i + 1)" : g.0) }
-                            }
-                        }
+                // 迷你影视式两级：先选网盘（夸克/UC/百度…+资源数），再选资源
+                ForEach(Array(groups.enumerated()), id: \.offset) { i, g in
+                    Button {
+                        groupIndex = groupIndex == i ? -1 : i
                     } label: {
-                        HStack(spacing: 4) {
-                            Text(groups.indices.contains(groupIndex) && !groups[groupIndex].0.isEmpty ? groups[groupIndex].0 : "选线路")
-                            Image(systemName: "chevron.down").font(.caption)
-                        }.font(.headline)
+                        HStack(spacing: 12) {
+                            RoundedRectangle(cornerRadius: 10)
+                                .fill(Theme.card).frame(width: 56, height: 56)
+                                .overlay(Image(systemName: "externaldrive").foregroundStyle(.secondary))
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(g.0.isEmpty ? "线路\(i + 1)" : g.0).font(.headline).foregroundStyle(.primary)
+                                Text("\(g.1.count) 条资源").font(.subheadline).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Image(systemName: groupIndex == i ? "chevron.down" : "chevron.right")
+                                .foregroundStyle(.secondary)
+                        }
                     }
-                }
-                if groups.indices.contains(min(groupIndex, max(groups.count - 1, 0))) {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 10) {
-                            ForEach(Array(groups[min(groupIndex, max(groups.count - 1, 0))].1.enumerated()), id: \.offset) { _, ep in
-                                Button(ep.0) { Task { await play(ep) } }
-                                    .font(.subheadline).lineLimit(1)
-                                    .padding(.horizontal, 14).padding(.vertical, 10)
-                                    .background(Theme.card, in: RoundedRectangle(cornerRadius: 10))
+                    if groupIndex == i {
+                        ForEach(Array(g.1.enumerated()), id: \.offset) { _, ep in
+                            Button { Task { await play(ep) } } label: {
+                                HStack(spacing: 12) {
+                                    PosterImage(urlString: (detail ?? item).vod_pic)
+                                        .frame(width: 56, height: 56).clipped()
+                                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(ep.0).font(.subheadline).foregroundStyle(.primary)
+                                            .lineLimit(2).multilineTextAlignment(.leading)
+                                        Text(g.0).font(.caption).foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                }
                             }
                         }
                     }
