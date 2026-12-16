@@ -1,0 +1,623 @@
+import SwiftUI
+import KSPlayer
+import KSPlayerUI
+import WebKit
+
+// MARK: - 设置键
+enum SettingsKey {
+    static let tmdbKey = "settings.tmdbKey"
+    static let defaultRate = "settings.defaultRate"
+    static let aspectFill = "settings.aspectFill"
+    static let rememberProgress = "settings.rememberProgress"
+    static let autoRotate = "settings.autoRotate"
+    static let bufferSeconds = "settings.bufferSeconds"
+    static let autoSwitchKernel = "settings.autoSwitchKernel"
+    static let autoPiP = "settings.autoPiP"
+    static let mergeHistory = "settings.mergeHistory"
+    static let watchlist = "watchlist.v1"
+    static let history = "history.v1"
+    static let progress = "progress.v1"
+}
+
+// MARK: - 根标签栏
+struct RootView: View {
+    var body: some View {
+        TabView {
+            TMDBHomeView()
+                .tabItem { Label("首页", systemImage: "house.fill") }
+            LibraryView()
+                .tabItem { Label("媒体库", systemImage: "externaldrive.fill") }
+            WatchlistView()
+                .tabItem { Label("待看", systemImage: "bookmark.fill") }
+            SettingsView()
+                .tabItem { Label("设置", systemImage: "gearshape.fill") }
+        }
+        .tint(Theme.accent)
+    }
+}
+
+// MARK: - TMDB 首页
+struct TMDBItem: Codable, Identifiable, Hashable {
+    var id: Int
+    var title: String?
+    var name: String?
+    var poster_path: String?
+    var backdrop_path: String?
+    var overview: String?
+    var vote_average: Double?
+    var release_date: String?
+    var first_air_date: String?
+    var displayTitle: String { title ?? name ?? "" }
+    var year: String { String((release_date ?? first_air_date ?? "").prefix(4)) }
+    var posterURL: String? { poster_path.map { "https://image.tmdb.org/t/p/w500" + $0 } }
+}
+struct TMDBResponse: Codable { var results: [TMDBItem] }
+
+struct TMDBHomeView: View {
+    @AppStorage(SettingsKey.tmdbKey) private var tmdbKey = ""
+    @State private var sections: [(String, [TMDBItem])] = []
+    @State private var loading = false
+    @State private var error: String?
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                Theme.bg.ignoresSafeArea()
+                if tmdbKey.isEmpty {
+                    VStack(spacing: 14) {
+                        Image(systemName: "film.stack").font(.system(size: 52))
+                            .foregroundStyle(Theme.gradient)
+                        Text("首页需要 TMDB API Key").font(.title3.bold())
+                        Text("到「设置」里填入你的 TMDB API Key，\n首页会按电影 / 剧集 / 动漫分区展示热门")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    }.padding()
+                } else if loading && sections.isEmpty {
+                    ProgressView().controlSize(.large)
+                } else if let error, sections.isEmpty {
+                    VStack(spacing: 12) {
+                        Text(error).font(.footnote).foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center).padding(.horizontal)
+                        Button("重试") { Task { await load() } }
+                    }
+                } else {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 22) {
+                            ForEach(sections, id: \.0) { section in
+                                VStack(alignment: .leading, spacing: 10) {
+                                    Text(section.0).font(.title3.bold()).padding(.horizontal, 16)
+                                    ScrollView(.horizontal, showsIndicators: false) {
+                                        LazyHStack(alignment: .top, spacing: 12) {
+                                            ForEach(section.1) { item in
+                                                NavigationLink(value: item) {
+                                                    VStack(alignment: .leading, spacing: 6) {
+                                                        Color.clear
+                                                            .aspectRatio(0.72, contentMode: .fit)
+                                                            .frame(width: 118)
+                                                            .overlay { PosterImage(urlString: item.posterURL) }
+                                                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                                                        Text(item.displayTitle).font(.footnote.weight(.medium))
+                                                            .lineLimit(2).frame(width: 118, alignment: .leading)
+                                                        if let v = item.vote_average, v > 0 {
+                                                            Text(String(format: "★ %.1f  %@", v, item.year))
+                                                                .font(.caption2).foregroundStyle(.secondary)
+                                                        }
+                                                    }
+                                                }
+                                                .buttonStyle(.plain)
+                                            }
+                                        }
+                                        .padding(.horizontal, 16)
+                                    }
+                                }
+                            }
+                        }
+                        .padding(.vertical, 16)
+                    }
+                    .refreshable { await load() }
+                }
+            }
+            .navigationTitle("Merlin 播放器")
+            .navigationDestination(for: TMDBItem.self) { item in
+                TMDBDetailView(item: item)
+            }
+            .task(id: tmdbKey) { if !tmdbKey.isEmpty { await load() } }
+        }
+    }
+
+    private func fetch(_ path: String) async throws -> [TMDBItem] {
+        let url = URL(string: "https://api.themoviedb.org/3/\(path)&api_key=\(tmdbKey)&language=zh-CN")!
+        let (data, resp) = try await URLSession.shared.data(from: url)
+        if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
+            throw JSError.message("TMDB 请求失败 HTTP \(http.statusCode)，检查 Key")
+        }
+        return try JSONDecoder().decode(TMDBResponse.self, from: data).results
+    }
+
+    private func load() async {
+        loading = true; error = nil
+        do {
+            async let movies = fetch("discover/movie?sort_by=popularity.desc&with_original_language=zh")
+            async let tv = fetch("discover/tv?sort_by=popularity.desc&with_original_language=zh")
+            async let anime = fetch("discover/tv?sort_by=popularity.desc&with_genres=16&with_original_language=ja")
+            async let usTv = fetch("discover/tv?sort_by=popularity.desc&with_original_language=en")
+            sections = [("电影", try await movies), ("剧集", try await tv),
+                        ("动漫", try await anime), ("欧美剧", try await usTv)]
+        } catch { self.error = error.localizedDescription }
+        loading = false
+    }
+}
+
+struct TMDBDetailView: View {
+    let item: TMDBItem
+    @EnvironmentObject var store: ModuleStore
+    @State private var keyword = ""
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                Color.clear.aspectRatio(16 / 9, contentMode: .fit)
+                    .overlay { PosterImage(urlString: item.backdrop_path.map { "https://image.tmdb.org/t/p/w780" + $0 } ?? item.posterURL) }
+                    .clipShape(RoundedRectangle(cornerRadius: 14))
+                Text(item.displayTitle).font(.title2.bold())
+                if let v = item.vote_average, v > 0 {
+                    Text(String(format: "★ %.1f · %@", v, item.year)).foregroundStyle(.secondary)
+                }
+                if let overview = item.overview, !overview.isEmpty {
+                    Text(overview).font(.subheadline).foregroundStyle(.secondary)
+                }
+                Button {
+                    WatchlistStore.shared.toggle(item.displayTitle)
+                } label: {
+                    Label(WatchlistStore.shared.contains(item.displayTitle) ? "已在待看" : "加入待看",
+                          systemImage: "bookmark")
+                }
+                Text("在模块里搜索").font(.headline)
+                if store.modules.isEmpty {
+                    Text("媒体库还没有模块，先去添加").font(.subheadline).foregroundStyle(.secondary)
+                }
+                ForEach(store.modules) { m in
+                    NavigationLink {
+                        ModuleHomeView(module: m, initialKeyword: item.displayTitle)
+                    } label: {
+                        HStack {
+                            Image(systemName: "puzzlepiece.extension")
+                            Text(m.name)
+                            Spacer()
+                            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                        }
+                        .padding(14)
+                        .background(Theme.card, in: RoundedRectangle(cornerRadius: 12))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(16)
+        }
+        .background(Theme.bg.ignoresSafeArea())
+        .navigationTitle(item.displayTitle)
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+// MARK: - 待看
+final class WatchlistStore: ObservableObject {
+    static let shared = WatchlistStore()
+    @Published var titles: [String] = []
+    init() { titles = UserDefaults.standard.stringArray(forKey: SettingsKey.watchlist) ?? [] }
+    func contains(_ t: String) -> Bool { titles.contains(t) }
+    func toggle(_ t: String) {
+        if titles.contains(t) { titles.removeAll { $0 == t } } else { titles.insert(t, at: 0) }
+        UserDefaults.standard.set(titles, forKey: SettingsKey.watchlist)
+    }
+    func remove(at offsets: IndexSet) {
+        titles.remove(atOffsets: offsets)
+        UserDefaults.standard.set(titles, forKey: SettingsKey.watchlist)
+    }
+}
+
+struct WatchlistView: View {
+    @ObservedObject var watchlist = WatchlistStore.shared
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                Theme.bg.ignoresSafeArea()
+                if watchlist.titles.isEmpty {
+                    VStack(spacing: 12) {
+                        Image(systemName: "bookmark").font(.system(size: 44))
+                            .foregroundStyle(Theme.gradient)
+                        Text("待看是空的").font(.title3.bold())
+                        Text("在首页详情里点「加入待看」").font(.subheadline).foregroundStyle(.secondary)
+                    }
+                } else {
+                    List {
+                        ForEach(watchlist.titles, id: \.self) { t in
+                            Text(t).listRowBackground(Color.clear)
+                        }
+                        .onDelete { watchlist.remove(at: $0) }
+                    }
+                    .scrollContentBackground(.hidden)
+                }
+            }
+            .navigationTitle("待看")
+        }
+    }
+}
+
+// MARK: - 设置
+struct SettingsView: View {
+    @AppStorage(SettingsKey.tmdbKey) private var tmdbKey = ""
+    @AppStorage(SettingsKey.defaultRate) private var defaultRate = 1.0
+    @AppStorage(SettingsKey.aspectFill) private var aspectFill = false
+    @AppStorage(SettingsKey.rememberProgress) private var rememberProgress = true
+    @AppStorage(SettingsKey.autoRotate) private var autoRotate = true
+    @AppStorage(SettingsKey.bufferSeconds) private var bufferSeconds = 30.0
+    @AppStorage(SettingsKey.autoSwitchKernel) private var autoSwitchKernel = true
+    @AppStorage(SettingsKey.autoPiP) private var autoPiP = true
+    @AppStorage(SettingsKey.mergeHistory) private var mergeHistory = true
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("播放") {
+                    Picker("默认播放倍速", selection: $defaultRate) {
+                        ForEach([0.5, 0.75, 1.0, 1.25, 1.5, 2.0], id: \.self) { r in
+                            Text(r == 1.0 ? "1×" : String(format: "%g×", r)).tag(r)
+                        }
+                    }
+                    Picker("默认画面模式", selection: $aspectFill) {
+                        Text("适应").tag(false)
+                        Text("填充").tag(true)
+                    }
+                    Toggle("记忆播放进度", isOn: $rememberProgress)
+                    Toggle("播放时自动旋转屏幕", isOn: $autoRotate)
+                    HStack {
+                        Text("播放缓冲")
+                        Spacer()
+                        Text("\(Int(bufferSeconds)) 秒").foregroundStyle(.secondary)
+                    }
+                    Slider(value: $bufferSeconds, in: 5...120, step: 5)
+                }
+                Section {
+                    Toggle("自动切换内核", isOn: $autoSwitchKernel)
+                } footer: {
+                    Text("首次加载失败时尝试另一内核。仅在来源和你都未指定内核时生效。")
+                }
+                Section("后台播放") {
+                    Toggle("自动画中画", isOn: $autoPiP)
+                }
+                Section("播放记录") {
+                    Toggle("合并同一影视的多集播放记录", isOn: $mergeHistory)
+                }
+                Section("TMDB") {
+                    TextField("TMDB API Key", text: $tmdbKey)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                }
+                Section("关于") {
+                    HStack { Text("版本"); Spacer(); Text("1.1.0").foregroundStyle(.secondary) }
+                    HStack { Text("内核"); Spacer(); Text("KSPlayer（最新）").foregroundStyle(.secondary) }
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(Theme.bg.ignoresSafeArea())
+            .navigationTitle("设置")
+        }
+    }
+}
+
+// MARK: - Emby 视图
+struct EmbyCard: View {
+    let server: EmbyServer
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 14)
+                    .fill(LinearGradient(colors: [Color(red: 0.2, green: 0.75, blue: 0.45),
+                                                  Color(red: 0.1, green: 0.5, blue: 0.85)],
+                                         startPoint: .topLeading, endPoint: .bottomTrailing))
+                    .frame(height: 72)
+                Image(systemName: "server.rack").font(.title).foregroundStyle(.white.opacity(0.95))
+            }
+            Text(server.name).font(.headline).lineLimit(1)
+            Text("Emby · \(server.username)").font(.caption).foregroundStyle(.secondary)
+        }
+        .padding(12)
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: 18))
+        .overlay(RoundedRectangle(cornerRadius: 18).stroke(.white.opacity(0.08)))
+    }
+}
+
+struct AddEmbyView: View {
+    @EnvironmentObject var embyStore: EmbyStore
+    @Environment(\.dismiss) var dismiss
+    @State private var urlText = ""
+    @State private var username = ""
+    @State private var password = ""
+    @State private var busy = false
+    @State private var error: String?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("服务器") {
+                    TextField("http://地址:8096", text: $urlText)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        .keyboardType(.URL)
+                    TextField("用户名", text: $username)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    SecureField("密码", text: $password)
+                }
+                if let error {
+                    Text(error).font(.footnote).foregroundStyle(.red)
+                }
+                Button {
+                    Task { await add() }
+                } label: {
+                    HStack {
+                        if busy { ProgressView() }
+                        Text(busy ? "登录中…" : "登录并添加")
+                    }
+                }
+                .disabled(busy || urlText.isEmpty || username.isEmpty)
+            }
+            .scrollContentBackground(.hidden)
+            .background(Theme.bg.ignoresSafeArea())
+            .navigationTitle("添加 Emby")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func add() async {
+        busy = true; error = nil
+        do {
+            let server = try await EmbyClient.login(baseURL: urlText, username: username, password: password)
+            embyStore.add(server)
+            dismiss()
+        } catch { self.error = error.localizedDescription }
+        busy = false
+    }
+}
+
+struct EmbyHomeView: View {
+    let server: EmbyServer
+    @State private var sections: [(EmbyItem, [EmbyItem])] = []
+    @State private var loading = false
+    @State private var error: String?
+    private var client: EmbyClient { EmbyClient(server: server) }
+
+    var body: some View {
+        ZStack {
+            Theme.bg.ignoresSafeArea()
+            if loading && sections.isEmpty {
+                ProgressView().controlSize(.large)
+            } else if let error, sections.isEmpty {
+                VStack(spacing: 12) {
+                    Text(error).font(.footnote).foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center).padding(.horizontal)
+                    Button("重试") { Task { await load() } }
+                }
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 22) {
+                        ForEach(sections, id: \.0.Id) { section in
+                            VStack(alignment: .leading, spacing: 10) {
+                                Text(section.0.Name).font(.title3.bold()).padding(.horizontal, 16)
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    LazyHStack(alignment: .top, spacing: 12) {
+                                        ForEach(section.1) { item in
+                                            NavigationLink(value: item) {
+                                                VStack(alignment: .leading, spacing: 6) {
+                                                    Color.clear.aspectRatio(0.72, contentMode: .fit)
+                                                        .frame(width: 118)
+                                                        .overlay { PosterImage(urlString: client.imageURL(item: item)) }
+                                                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                                                    Text(item.Name).font(.footnote.weight(.medium))
+                                                        .lineLimit(2).frame(width: 118, alignment: .leading)
+                                                    if let y = item.ProductionYear {
+                                                        Text(String(y)).font(.caption2).foregroundStyle(.secondary)
+                                                    }
+                                                }
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                    }
+                                    .padding(.horizontal, 16)
+                                }
+                            }
+                        }
+                    }
+                    .padding(.vertical, 16)
+                }
+                .refreshable { await load() }
+            }
+        }
+        .navigationTitle(server.name)
+        .navigationBarTitleDisplayMode(.inline)
+        .navigationDestination(for: EmbyItem.self) { item in
+            EmbyDetailView(server: server, item: item)
+        }
+        .task { if sections.isEmpty { await load() } }
+    }
+
+    private func load() async {
+        loading = true; error = nil
+        do {
+            let views = try await client.views()
+            var result: [(EmbyItem, [EmbyItem])] = []
+            for view in views {
+                let items = (try? await client.items(parentId: view.Id, limit: 30)) ?? []
+                if !items.isEmpty { result.append((view, items)) }
+            }
+            sections = result
+            if result.isEmpty { error = "没有找到媒体" }
+        } catch { self.error = error.localizedDescription }
+        loading = false
+    }
+}
+
+struct EmbyDetailView: View {
+    let server: EmbyServer
+    let item: EmbyItem
+    @State private var episodes: [EmbyItem] = []
+    @State private var loading = false
+    private var client: EmbyClient { EmbyClient(server: server) }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                Color.clear.aspectRatio(16 / 9, contentMode: .fit)
+                    .overlay { PosterImage(urlString: client.imageURL(item: item, type: "Backdrop") ?? client.imageURL(item: item)) }
+                    .clipShape(RoundedRectangle(cornerRadius: 14))
+                Text(item.Name).font(.title2.bold())
+                if let y = item.ProductionYear {
+                    Text(String(y)).foregroundStyle(.secondary)
+                }
+                if let overview = item.Overview, !overview.isEmpty {
+                    Text(overview).font(.subheadline).foregroundStyle(.secondary)
+                }
+                if item.Type == "Series" {
+                    if loading { ProgressView() }
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 96), spacing: 10)], spacing: 10) {
+                        ForEach(episodes) { ep in
+                            NavigationLink {
+                                DirectPlayerPage(title: "\(item.Name) · \(ep.Name)",
+                                                 urlString: client.streamURL(itemId: ep.Id))
+                            } label: {
+                                Text(episodeLabel(ep)).font(.subheadline).lineLimit(1)
+                                    .frame(maxWidth: .infinity).padding(.vertical, 10)
+                                    .background(Theme.card, in: RoundedRectangle(cornerRadius: 10))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                } else {
+                    NavigationLink {
+                        DirectPlayerPage(title: item.Name, urlString: client.streamURL(itemId: item.Id))
+                    } label: {
+                        Label("播放", systemImage: "play.fill")
+                            .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 14)
+                            .background(Theme.gradient, in: RoundedRectangle(cornerRadius: 14))
+                            .foregroundStyle(.white)
+                    }
+                }
+            }
+            .padding(16)
+        }
+        .background(Theme.bg.ignoresSafeArea())
+        .navigationTitle(item.Name)
+        .navigationBarTitleDisplayMode(.inline)
+        .task { await loadEpisodes() }
+    }
+
+    private func episodeLabel(_ ep: EmbyItem) -> String {
+        if let s = ep.ParentIndexNumber, let e = ep.IndexNumber { return "S\(s)E\(e)" }
+        return ep.Name
+    }
+
+    private func loadEpisodes() async {
+        guard item.Type == "Series" else { return }
+        loading = true
+        if let seasons = try? await client.seasons(seriesId: item.Id), let first = seasons.first {
+            episodes = (try? await client.episodes(seriesId: item.Id, seasonId: first.Id)) ?? []
+        }
+        loading = false
+    }
+}
+
+// MARK: - 直连播放页（Emby 等）
+struct DirectPlayerPage: View {
+    let title: String
+    let urlString: String
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            if let url = URL(string: urlString) {
+                KSVideoPlayerView(url: url, options: PlayerOptions.make(kernel: "auto", headers: [:]), title: title)
+                    .ignoresSafeArea(edges: .bottom)
+            }
+        }
+        .navigationTitle(title)
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+enum PlayerOptions {
+    static func make(kernel: String, headers: [String: String], resolvedKernel: String? = nil) -> KSOptions {
+        let options = KSOptions()
+        let autoSwitch = UserDefaults.standard.object(forKey: SettingsKey.autoSwitchKernel) as? Bool ?? true
+        options.isSecondOpen = autoSwitch
+        let buffer = UserDefaults.standard.object(forKey: SettingsKey.bufferSeconds) as? Double ?? 30
+        options.maxBufferDuration = buffer
+        if !headers.isEmpty { options.appendHeader(headers) }
+        let effective = kernel == "auto" ? (resolvedKernel ?? "avplayer") : kernel
+        if effective == "ffmpeg" {
+            KSOptions.firstPlayerType = KSMEPlayer.self
+            KSOptions.secondPlayerType = KSAVPlayer.self
+        } else {
+            KSOptions.firstPlayerType = KSAVPlayer.self
+            KSOptions.secondPlayerType = KSMEPlayer.self
+        }
+        return options
+    }
+}
+
+// MARK: - 网页嗅探
+final class WebSniffer: NSObject, WKNavigationDelegate {
+    private var webView: WKWebView?
+    private var continuation: CheckedContinuation<String?, Never>?
+    private var timer: Timer?
+
+    func sniff(url: URL, headers: [String: String]) async -> String? {
+        await withCheckedContinuation { cont in
+            continuation = cont
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { cont.resume(returning: nil); return }
+                let config = WKWebViewConfiguration()
+                let script = WKUserScript(source: """
+                (function(){
+                  window.__found = [];
+                  function push(u){ try{ if(u && /\\.(m3u8|mp4|flv|mpd)(\\?|$)/i.test(u)) window.__found.push(String(u)); }catch(e){} }
+                  var of = window.fetch;
+                  window.fetch = function(){ try{ push(arguments[0] && arguments[0].url || arguments[0]); }catch(e){} return of.apply(this, arguments); };
+                  var oo = XMLHttpRequest.prototype.open;
+                  XMLHttpRequest.prototype.open = function(m, u){ push(u); return oo.apply(this, arguments); };
+                  setInterval(function(){
+                    document.querySelectorAll('video,source').forEach(function(v){ push(v.src || v.currentSrc); });
+                  }, 500);
+                })();
+                """, injectionTime: .atDocumentStart, forMainFrameOnly: false)
+                config.userContentController.addUserScript(script)
+                let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 844), configuration: config)
+                wv.navigationDelegate = self
+                self.webView = wv
+                var req = URLRequest(url: url)
+                headers.forEach { req.setValue($0.value, forHTTPHeaderField: $0.key) }
+                wv.load(req)
+                var ticks = 0
+                self.timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] t in
+                    guard let self else { t.invalidate(); return }
+                    ticks += 1
+                    self.webView?.evaluateJavaScript("window.__found && window.__found[0] || ''") { value, _ in
+                        if let s = value as? String, !s.isEmpty {
+                            self.finish(s)
+                        } else if ticks >= 25 {
+                            self.finish(nil)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func finish(_ result: String?) {
+        timer?.invalidate(); timer = nil
+        webView?.stopLoading(); webView = nil
+        continuation?.resume(returning: result)
+        continuation = nil
+    }
+}

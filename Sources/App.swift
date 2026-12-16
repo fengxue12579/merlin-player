@@ -1,6 +1,8 @@
 import SwiftUI
 import UniformTypeIdentifiers
 import KSPlayer
+import KSPlayerUI
+import WebKit
 
 // MARK: - 主题
 enum Theme {
@@ -15,6 +17,7 @@ enum Theme {
 @main
 struct MerlinPlayerApp: App {
     @StateObject private var store = ModuleStore()
+    @StateObject private var embyStore = EmbyStore()
     init() {
         KSOptions.firstPlayerType = KSAVPlayer.self
         KSOptions.secondPlayerType = KSMEPlayer.self
@@ -23,20 +26,23 @@ struct MerlinPlayerApp: App {
         WindowGroup {
             RootView()
                 .environmentObject(store)
+                .environmentObject(embyStore)
                 .preferredColorScheme(.dark)
         }
     }
 }
 
-struct RootView: View {
+struct LibraryView: View {
     @EnvironmentObject var store: ModuleStore
+    @EnvironmentObject var embyStore: EmbyStore
     @State private var showImport = false
+    @State private var showAddEmby = false
 
     var body: some View {
         NavigationStack {
             ZStack {
                 Theme.bg.ignoresSafeArea()
-                if store.modules.isEmpty {
+                if store.modules.isEmpty && embyStore.servers.isEmpty {
                     emptyState
                 } else {
                     ScrollView {
@@ -52,15 +58,27 @@ struct RootView: View {
                                         }
                                     }
                             }
+                            ForEach(embyStore.servers) { server in
+                                NavigationLink(value: server) { EmbyCard(server: server) }
+                                    .buttonStyle(.plain)
+                                    .contextMenu {
+                                        Button(role: .destructive) { embyStore.remove(server) } label: {
+                                            Label("删除服务器", systemImage: "trash")
+                                        }
+                                    }
+                            }
                         }
                         .padding(16)
                     }
                 }
             }
-            .navigationTitle("Merlin 播放器")
+            .navigationTitle("媒体库")
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button { showImport = true } label: {
+                    Menu {
+                        Button { showImport = true } label: { Label("添加模块", systemImage: "puzzlepiece.extension") }
+                        Button { showAddEmby = true } label: { Label("添加 Emby", systemImage: "server.rack") }
+                    } label: {
                         Image(systemName: "plus.circle.fill")
                             .font(.title3)
                             .foregroundStyle(Theme.gradient)
@@ -70,7 +88,11 @@ struct RootView: View {
             .navigationDestination(for: JSModule.self) { m in
                 ModuleHomeView(module: m)
             }
+            .navigationDestination(for: EmbyServer.self) { server in
+                EmbyHomeView(server: server)
+            }
             .sheet(isPresented: $showImport) { ImportView() }
+            .sheet(isPresented: $showAddEmby) { AddEmbyView() }
         }
     }
 
@@ -79,8 +101,8 @@ struct RootView: View {
             Image(systemName: "play.rectangle.on.rectangle.fill")
                 .font(.system(size: 56))
                 .foregroundStyle(Theme.gradient)
-            Text("还没有模块").font(.title3.bold())
-            Text("导入 Hamo 协议的 JS 模块（文件或直链），\n就能用 KSPlayer 内核播放")
+            Text("媒体库是空的").font(.title3.bold())
+            Text("添加 Hamo 协议 JS 模块或 Emby 服务器，\n用 KSPlayer 内核播放")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -234,6 +256,7 @@ struct ImportView: View {
 // MARK: - 模块首页
 struct ModuleHomeView: View {
     let module: JSModule
+    var initialKeyword: String = ""
     @State private var categories: [Category] = []
     @State private var selected: Category?
     @State private var items: [Item] = []
@@ -299,7 +322,7 @@ struct ModuleHomeView: View {
                             ForEach(items) { item in
                                 NavigationLink {
                                     DetailView(module: module, item: item)
-                                } label: { ItemCard(item: item) }
+                                } label: { ItemCard(item: item, module: module) }
                                 .buttonStyle(.plain)
                                 .onAppear {
                                     if item.id == items.last?.id { Task { await loadMore() } }
@@ -320,7 +343,13 @@ struct ModuleHomeView: View {
             searching = !keyword.isEmpty
             Task { await loadSearch(reset: true) }
         }
-        .task { if items.isEmpty { await loadHome() } }
+                .task {
+            if !initialKeyword.isEmpty && items.isEmpty {
+                keyword = initialKeyword
+                searching = true
+                await loadSearch(reset: true)
+            } else if items.isEmpty { await loadHome() }
+        }
     }
 
     private func chip(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
@@ -378,12 +407,13 @@ struct ModuleHomeView: View {
 
 struct ItemCard: View {
     let item: Item
+    var module: JSModule? = nil
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             ZStack(alignment: .bottomLeading) {
                 Color.clear
                     .aspectRatio(item.aspectRatio ?? 0.72, contentMode: .fit)
-                    .overlay { PosterImage(urlString: item.poster) }
+                    .overlay { PosterImage(urlString: item.poster, module: module) }
                     .clipShape(RoundedRectangle(cornerRadius: 12))
                 if let status = item.status, !status.isEmpty {
                     Text(status)
@@ -403,8 +433,24 @@ struct ItemCard: View {
 
 struct PosterImage: View {
     let urlString: String?
+    var module: JSModule? = nil
+    @State private var lazyData: Data?
     var body: some View {
-        if let s = urlString, let parsed = Self.parse(s) {
+        if let s = urlString, s.hasPrefix("image://"), let module {
+            Group {
+                if let lazyData, let ui = UIImage(data: lazyData) {
+                    Image(uiImage: ui).resizable().scaledToFill()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
+                } else { placeholder }
+            }
+            .task(id: s) {
+                struct LazyResult: Codable { var mimeType: String?; var base64: String }
+                if let r: LazyResult = try? await JSModuleHost(module: module)
+                    .call("lazyImage", params: ["address": s]) {
+                    lazyData = Data(base64Encoded: r.base64)
+                }
+            }
+        } else if let s = urlString, let parsed = Self.parse(s) {
             AsyncImage(url: parsed.url) { phase in
                 switch phase {
                 case .success(let img): img.resizable().scaledToFill().frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
@@ -541,36 +587,26 @@ struct PlayerPage: View {
     @State private var currentURL: URL?
     @State private var currentHeaders: [String: String] = [:]
     @State private var kernel: String = "auto"
-    @StateObject private var coordinator = KSVideoPlayer.Coordinator()
-    @State private var showFullscreen = false
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
             VStack(spacing: 0) {
                 if let url = currentURL {
-                    KSVideoPlayer(coordinator: coordinator, url: url, options: makeOptions())
+                    KSVideoPlayerView(url: url,
+                                      options: PlayerOptions.make(kernel: kernel, headers: currentHeaders,
+                                                                  resolvedKernel: resolved?.kernel),
+                                      title: "\(detail.title) · \(episode.name)")
                         .frame(maxWidth: .infinity)
                         .aspectRatio(3 / 4, contentMode: .fit)
                         .id(url.absoluteString + kernel)
-                        .overlay(alignment: .bottomTrailing) {
-                            HStack(spacing: 12) {
-                                Button { coordinator.playerLayer?.pause() } label: {
-                                    Image(systemName: "pause.fill")
-                                }
-                                Button { coordinator.playerLayer?.play() } label: {
-                                    Image(systemName: "play.fill")
-                                }
-                                Button { showFullscreen = true } label: {
-                                    Image(systemName: "arrow.up.left.and.arrow.down.right")
-                                }
-                            }
-                            .font(.title3)
-                            .foregroundStyle(.white)
-                            .padding(10)
-                            .background(.black.opacity(0.45), in: Capsule())
-                            .padding(10)
-                        }
+                    if let audio = resolved?.audio, let audioURL = URL(string: audio.url) {
+                        KSVideoPlayerView(url: audioURL,
+                                          options: PlayerOptions.make(kernel: "ffmpeg", headers: audio.headers ?? [:]),
+                                          title: "音轨")
+                            .frame(width: 1, height: 1).opacity(0.01)
+                            .id("audio" + audio.url)
+                    }
                 } else {
                     ZStack {
                         Color.black
@@ -612,7 +648,7 @@ struct PlayerPage: View {
                         Text("内核").font(.subheadline.bold()).foregroundStyle(.white)
                         HStack(spacing: 8) {
                             ForEach([("auto", "自动"), ("avplayer", "AVPlayer"), ("ffmpeg", "FFmpeg")], id: \.0) { k in
-                                Button(k.1) { coordinator.resetPlayer(); kernel = k.0 }
+                                Button(k.1) { kernel = k.0 }
                                     .padding(.horizontal, 14).padding(.vertical, 7)
                                     .background(kernel == k.0
                                                 ? AnyShapeStyle(Theme.gradient)
@@ -645,45 +681,9 @@ struct PlayerPage: View {
         }
         .navigationTitle(episode.name)
         .navigationBarTitleDisplayMode(.inline)
-        .fullScreenCover(isPresented: $showFullscreen) {
-            ZStack(alignment: .topTrailing) {
-                Color.black.ignoresSafeArea()
-                if let url = currentURL {
-                    KSVideoPlayer(coordinator: coordinator, url: url, options: makeOptions())
-                        .ignoresSafeArea()
-                }
-                Button { showFullscreen = false } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.title).foregroundStyle(.white.opacity(0.85))
-                }
-                .padding()
-            }
-        }
         .task { await resolve() }
     }
 
-    private func makeOptions() -> KSOptions {
-        let options = KSOptions()
-        options.isSecondOpen = true
-        if !currentHeaders.isEmpty { options.appendHeader(currentHeaders) }
-        switch kernel {
-        case "ffmpeg":
-            KSOptions.firstPlayerType = KSMEPlayer.self
-            KSOptions.secondPlayerType = KSAVPlayer.self
-        case "avplayer":
-            KSOptions.firstPlayerType = KSAVPlayer.self
-            KSOptions.secondPlayerType = KSMEPlayer.self
-        default:
-            if resolved?.kernel == "ffmpeg" {
-                KSOptions.firstPlayerType = KSMEPlayer.self
-                KSOptions.secondPlayerType = KSAVPlayer.self
-            } else {
-                KSOptions.firstPlayerType = KSAVPlayer.self
-                KSOptions.secondPlayerType = KSMEPlayer.self
-            }
-        }
-        return options
-    }
 
     private func resolve() async {
         loading = true; error = nil; currentURL = nil
@@ -695,7 +695,14 @@ struct PlayerPage: View {
             let r: ResolveResult = try await JSModuleHost(module: module).call("resolve", params: params)
             resolved = r
             if r.type == "web" {
-                error = "该资源需要网页嗅探，首版暂不支持"
+                if let pageURL = URL(string: r.url),
+                   let found = await WebSniffer().sniff(url: pageURL, headers: r.headers ?? [:]),
+                   let url = URL(string: found) {
+                    currentURL = url
+                    currentHeaders = r.headers ?? [:]
+                } else {
+                    error = "网页嗅探未找到播放地址"
+                }
             } else if let url = URL(string: r.url) {
                 currentURL = url
                 currentHeaders = r.headers ?? [:]

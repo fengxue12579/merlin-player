@@ -6,7 +6,7 @@ options:
 packages:
   KSPlayer:
     url: https://github.com/kingslay/KSPlayer.git
-    exactVersion: 2.3.4
+    branch: main
 targets:
   MerlinPlayer:
     type: application
@@ -21,12 +21,14 @@ targets:
     dependencies:
       - package: KSPlayer
         product: KSPlayer
+      - package: KSPlayer
+        product: KSPlayerUI
     info:
       path: Sources/Info.plist
       properties:
         CFBundleDisplayName: Merlin播放器
-        CFBundleShortVersionString: "1.0.2"
-        CFBundleVersion: "9"
+        CFBundleShortVersionString: "1.1.0"
+        CFBundleVersion: "13"
         UILaunchStoryboardName: ""
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
@@ -39,8 +41,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.merlin.player
-        MARKETING_VERSION: "1.0.2"
-        CURRENT_PROJECT_VERSION: "9"
+        MARKETING_VERSION: "1.1.0"
+        CURRENT_PROJECT_VERSION: "13"
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1,2"
         CODE_SIGNING_ALLOWED: NO
