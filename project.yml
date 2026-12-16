@@ -13,6 +13,11 @@ targets:
     platform: iOS
     sources:
       - Sources
+    preBuildScripts:
+      - name: Decode app icon
+        script: |
+          mkdir -p "$SRCROOT/Sources/Assets.xcassets/AppIcon.appiconset"
+          base64 -D -i "$SRCROOT/Sources/icon-1024.png.b64" -o "$SRCROOT/Sources/Assets.xcassets/AppIcon.appiconset/icon-1024.png"
     dependencies:
       - package: KSPlayer
         product: KSPlayer
@@ -38,3 +43,4 @@ targets:
         TARGETED_DEVICE_FAMILY: "1,2"
         CODE_SIGNING_ALLOWED: NO
         CODE_SIGNING_REQUIRED: NO
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon

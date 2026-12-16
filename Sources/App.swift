@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 import KSPlayer
 
 // MARK: - 主题
@@ -177,7 +178,7 @@ struct ImportView: View {
                     Button("取消") { dismiss() }
                 }
             }
-            .fileImporter(isPresented: $showFile, allowedContentTypes: [.data, .text]) { result in
+            .fileImporter(isPresented: $showFile, allowedContentTypes: [.data, .text, .plainText, UTType(filenameExtension: "js") ?? .data]) { result in
                 if case .success(let url) = result {
                     Task { await importFile(url) }
                 }
