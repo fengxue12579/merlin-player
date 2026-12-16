@@ -19,8 +19,10 @@ targets:
     preBuildScripts:
       - name: Decode app icon
         script: |
-          mkdir -p "$SRCROOT/Sources/Assets.xcassets/AppIcon.appiconset"
-          base64 -D -i "$SRCROOT/Sources/icon-1024.png.b64" -o "$SRCROOT/Sources/Assets.xcassets/AppIcon.appiconset/icon-1024.png"
+          DIR="$SRCROOT/Sources/Assets.xcassets/AppIcon.appiconset"
+          mkdir -p "$DIR"
+          base64 -D -i "$SRCROOT/Sources/icon-1024.png.b64" -o "$DIR/icon-1024.png"
+          for sz in 40 58 60 80 87 120 180; do sips -z $sz $sz "$DIR/icon-1024.png" --out "$DIR/icon-$sz.png" >/dev/null; done
     dependencies:
       - package: KSPlayer
         product: KSPlayer
@@ -30,8 +32,8 @@ targets:
       path: Sources/Info.plist
       properties:
         CFBundleDisplayName: Merlin播放器
-        CFBundleShortVersionString: "1.1.1"
-        CFBundleVersion: "14"
+        CFBundleShortVersionString: "1.1.2"
+        CFBundleVersion: "15"
         UILaunchStoryboardName: ""
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait

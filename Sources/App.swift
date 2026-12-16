@@ -276,22 +276,6 @@ struct ModuleHomeView: View {
         ZStack {
             Theme.bg.ignoresSafeArea()
             VStack(spacing: 0) {
-                HStack(spacing: 12) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 12).fill(Theme.gradient)
-                            .frame(width: 44, height: 44)
-                        Image(systemName: "puzzlepiece.extension.fill")
-                            .foregroundStyle(.white)
-                    }
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(module.name).font(.headline).lineLimit(1)
-                        Text("v\(module.version) · \(module.id)")
-                            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                    }
-                    Spacer()
-                    if loading { ProgressView() }
-                }
-                .padding(.horizontal, 16).padding(.vertical, 10)
                 if !categories.isEmpty && !searching {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
@@ -609,10 +593,10 @@ struct DetailView: View {
             Color.clear.aspectRatio(1.05, contentMode: .fit)
                 .overlay {
                     PosterImage(urlString: item.backdrop ?? d.poster ?? item.poster, module: module)
-                        .blur(radius: 18).scaleEffect(1.15)
+                        .blur(radius: 10).scaleEffect(1.15)
                 }
                 .clipped()
-            LinearGradient(colors: [.white.opacity(0.25), Theme.bg.opacity(0.85), Theme.bg],
+            LinearGradient(colors: [.clear, Theme.bg.opacity(0.55), Theme.bg],
                            startPoint: .top, endPoint: .bottom)
             VStack(spacing: 10) {
                 Text(d.title)
@@ -786,7 +770,6 @@ struct PlayerPage: View {
                                       })
                         .frame(maxWidth: .infinity)
                         .frame(height: UIScreen.main.bounds.width * 9 / 16)
-                        .clipped()
                         .id(url.absoluteString + kernel + currentHeaders.sorted { $0.key < $1.key }.map { $0.key + $0.value }.joined())
                     if let audio = resolved?.audio, let audioURL = URL(string: audio.url) {
                         MerlinPlayerView(url: audioURL,
@@ -870,6 +853,9 @@ struct PlayerPage: View {
         .navigationTitle(episode.name)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
+        .statusBarHidden(true)
+        .toolbarBackground(Color.black, for: .navigationBar)
+        .toolbarColorScheme(.dark, for: .navigationBar)
         .task { await resolve() }
     }
 
