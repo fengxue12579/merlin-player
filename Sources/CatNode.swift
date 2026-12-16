@@ -69,6 +69,16 @@ final class CatNode: ObservableObject {
         var m = require(\(jsString(dir + "/index.js")));
         var profile;
         try { profile = \(profile); } catch (e) { profile = undefined; }
+        // 用户定版：原画代理默认开（不然播不了）。配置页已设的值不覆盖，只补缺省。
+        try {
+          if (!profile || typeof profile !== 'object') profile = {};
+          var defs = { proxy: true, playProxy: true, originalProxy: true,
+                       proxyOriginal: true, useProxy: true, isProxy: true };
+          for (var k in defs) { if (profile[k] === undefined) profile[k] = defs[k]; }
+          if (profile.config && typeof profile.config === 'object') {
+            for (var k2 in defs) { if (profile.config[k2] === undefined) profile.config[k2] = defs[k2]; }
+          }
+        } catch (e) {}
         Promise.resolve(m.start(profile)).catch(function(e){ console.log('cat start error', e); });
         """
         let bootURL = dataDir.appendingPathComponent("boot.js")

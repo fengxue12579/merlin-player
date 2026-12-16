@@ -26,6 +26,12 @@ struct CatClass: Codable, Identifiable, Hashable {
     var type_name: String
     var id: String { type_id }
     enum CodingKeys: String, CodingKey { case type_id, type_name }
+    init(vod_id: String, vod_name: String, vod_pic: String?, vod_remarks: String?,
+         vod_year: String?, vod_content: String?, vod_play_from: String?, vod_play_url: String?) {
+        self.vod_id = vod_id; self.vod_name = vod_name; self.vod_pic = vod_pic
+        self.vod_remarks = vod_remarks; self.vod_year = vod_year; self.vod_content = vod_content
+        self.vod_play_from = vod_play_from; self.vod_play_url = vod_play_url
+    }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         type_id = (try? c.decode(String.self, forKey: .type_id))
@@ -104,12 +110,14 @@ final class CatClient {
                                   ["id": tid, "page": page, "filter": true, "filters": [:]])
         return try JSONDecoder().decode(CatList.self, from: data)
     }
+    static var lastDetailRaw = ""
     func detail(site: CatSite, id: String) async throws -> CatItem? {
         _ = try? await post(site, "init", [:])
         // 迷你影视类站 detail 入参/回包形态不一：id 字符串、id 数组各试，
         // 回包认 list/data 数组或顶层单对象
         for body in [["id": id] as [String: Any], ["id": [id]] as [String: Any]] {
             guard let data = try? await post(site, "detail", body) else { continue }
+            CatClient.lastDetailRaw = String(decoding: data.prefix(400), as: UTF8.self)
             if let item = (try? JSONDecoder().decode(CatList.self, from: data))?.list?.first,
                !(item.vod_play_url ?? "").isEmpty { return item }
             if let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
@@ -121,6 +129,26 @@ final class CatClient {
                 }
                 if obj["vod_play_url"] != nil,
                    let item = try? JSONDecoder().decode(CatItem.self, from: data) { return item }
+                // 原始字段直取：解码因某字段类型不符全灭时，仍拿播放串
+                func findPlay(_ o: Any) -> [String: Any]? {
+                    if let d = o as? [String: Any] {
+                        if let u = d["vod_play_url"] as? String, !u.isEmpty { return d }
+                        for v in d.values { if let r = findPlay(v) { return r } }
+                    } else if let a = o as? [Any] {
+                        for v in a { if let r = findPlay(v) { return r } }
+                    }
+                    return nil
+                }
+                if let d = findPlay(obj) {
+                    var item = CatItem(vod_id: id, vod_name: (d["vod_name"] as? String) ?? "",
+                                       vod_pic: d["vod_pic"] as? String,
+                                       vod_remarks: d["vod_remarks"] as? String,
+                                       vod_year: nil, vod_content: d["vod_content"] as? String,
+                                       vod_play_from: d["vod_play_from"] as? String,
+                                       vod_play_url: d["vod_play_url"] as? String)
+                    item.vod_id = id
+                    return item
+                }
             }
         }
         return nil
@@ -418,7 +446,7 @@ struct CatDetailView: View {
         detailError = nil
         do {
             detail = try await CatClient(base: base).detail(site: site, id: item.vod_id)
-            if detail == nil { detailError = "站方未返回详情" }
+            if detail == nil { detailError = "站方未返回详情 id=\(item.vod_id) 回包:\(CatClient.lastDetailRaw)" }
         } catch {
             detailError = error.localizedDescription
         }
