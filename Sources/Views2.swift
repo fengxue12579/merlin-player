@@ -310,6 +310,7 @@ struct TMDBDetailView: View {
     }
 
     private func matchEmby() async {
+        guard embyMatches.isEmpty else { return }
         for server in embyStore.servers {
             if let items = try? await EmbyClient(server: server).search(item.displayTitle) {
                 for it in items where normalize(it.Name) == normalize(item.displayTitle)
@@ -972,15 +973,18 @@ struct MerlinPlayerView: View {
     @State private var dragStartBrightness: CGFloat = 0.5
     @State private var dragStartVolume: Float = 0.5
     @State private var isLandscape = false
+    @State private var skipTask: Task<Void, Never>?
 
     var body: some View {
-        playerContent
-            .fullScreenCover(isPresented: $isLandscape) {
-                playerContent
-                    .ignoresSafeArea()
-                    .background(Color.black)
-                    .statusBarHidden(true)
-            }
+        Group {
+            if isLandscape { Color.black } else { playerContent }
+        }
+        .fullScreenCover(isPresented: $isLandscape) {
+            playerContent
+                .ignoresSafeArea()
+                .background(Color.black)
+                .statusBarHidden(true)
+        }
     }
 
     private var playerContent: some View {
@@ -999,7 +1003,7 @@ struct MerlinPlayerView: View {
             }
             if coordinator.isMaskShow {
                 RexOverlay(coordinator: coordinator, title: title, kernel: $kernel,
-                           onClose: {}, onFullscreen: { toggleOrientation() })
+                           onClose: { if isLandscape { toggleOrientation() } }, onFullscreen: { toggleOrientation() })
                     .transition(.opacity)
             }
         }
@@ -1046,7 +1050,8 @@ struct MerlinPlayerView: View {
             if let danmakuURL {
                 Task { danmakuItems = await DanmakuLoader.load(urlString: danmakuURL) }
             }
-            Task {
+            skipTask?.cancel()
+            skipTask = Task {
                 while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds: 1_000_000_000)
                     let cur = coordinator.timemodel.currentTime
@@ -1063,7 +1068,7 @@ struct MerlinPlayerView: View {
                     }
                 }
             }
-            if UserDefaults.standard.bool(forKey: "autoRotate") || UserDefaults.standard.object(forKey: "autoRotate") == nil {
+            if UserDefaults.standard.bool(forKey: "autoRotate") || UserDefaults.standard.object(forKey: SettingsKey.autoRotate) == nil {
                 Task {
                     for _ in 0..<20 {
                         try? await Task.sleep(nanoseconds: 500_000_000)
@@ -1076,6 +1081,7 @@ struct MerlinPlayerView: View {
             }
         }
         .onDisappear {
+            skipTask?.cancel(); skipTask = nil
             liftCycleBlock?(coordinator, true)
             AppDelegate.orientationLock = .portrait
             if let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene {

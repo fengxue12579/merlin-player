@@ -764,12 +764,13 @@ struct PlayerPage: View {
     @State private var kernel: String = "auto"
     @State private var resolveGen = 0
     @State private var showFullscreen = false
+    @State private var didAutoFullscreen = false
 
     var body: some View {
         ZStack {
             Theme.bg.ignoresSafeArea()
             VStack(spacing: 0) {
-                if let url = currentURL, !showFullscreen {
+                if let url = currentURL {
                     MerlinPlayerView(url: url,
                                       options: PlayerOptions.make(kernel: kernel, headers: currentHeaders,
                                                                   resolvedKernel: resolved?.kernel),
@@ -857,12 +858,12 @@ struct PlayerPage: View {
         .toolbar(.hidden, for: .tabBar)
         .toolbarBackground(Theme.bg, for: .navigationBar)
         .task { await resolve() }
-        .onAppear { showFullscreen = true }
+        .onAppear { if !didAutoFullscreen { didAutoFullscreen = true; showFullscreen = true } }
         .onDisappear { PreloadCache.clearAll() }
         .fullScreenCover(isPresented: $showFullscreen) {
             ZStack {
                 Color.black.ignoresSafeArea()
-                if let url = currentURL, !showFullscreen {
+                if let url = currentURL {
                     MerlinPlayerView(url: url,
                                       options: PlayerOptions.make(kernel: kernel, headers: currentHeaders,
                                                                   resolvedKernel: resolved?.kernel),
