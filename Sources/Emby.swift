@@ -13,7 +13,7 @@ struct EmbyItem: Codable, Identifiable, Hashable {
     var Id: String
     var Name: String
     var type: String?
-    enum CodingKeys: String, CodingKey { case Id, Name, type = "Type", ProductionYear, Overview, ImageTags, BackdropImageTags, SeriesName, IndexNumber, ParentIndexNumber }
+    enum CodingKeys: String, CodingKey { case Id, Name, type = "Type", ProductionYear, Overview, ImageTags, BackdropImageTags, SeriesName, IndexNumber, ParentIndexNumber, SeriesId }
     var ProductionYear: Int?
     var Overview: String?
     var ImageTags: [String: String]?
@@ -21,6 +21,7 @@ struct EmbyItem: Codable, Identifiable, Hashable {
     var SeriesName: String?
     var IndexNumber: Int?
     var ParentIndexNumber: Int?
+    var SeriesId: String?
     var id: String { Id }
 }
 

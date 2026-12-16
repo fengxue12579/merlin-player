@@ -658,7 +658,7 @@ struct EmbyDetailView: View {
                 if let overview = item.Overview, !overview.isEmpty {
                     Text(overview).font(.subheadline).foregroundStyle(.secondary)
                 }
-                if item.type == "Series" {
+                if item.type == "Series" || item.type == "Episode" {
                     if loading { ProgressView() }
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 96), spacing: 10)], spacing: 10) {
                         ForEach(episodes) { ep in
@@ -698,12 +698,13 @@ struct EmbyDetailView: View {
     }
 
     private func loadEpisodes() async {
-        guard item.type == "Series" else { return }
+        let seriesId = item.type == "Episode" ? item.SeriesId : item.Id
+        guard let seriesId else { return }
         loading = true
-        if let seasons = try? await client.seasons(seriesId: item.Id) {
+        if let seasons = try? await client.seasons(seriesId: seriesId) {
             var all: [EmbyItem] = []
             for season in seasons {
-                all += (try? await client.episodes(seriesId: item.Id, seasonId: season.Id)) ?? []
+                all += (try? await client.episodes(seriesId: seriesId, seasonId: season.Id)) ?? []
             }
             episodes = all
         }
