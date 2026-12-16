@@ -3,7 +3,7 @@ import SwiftUI
 import KSPlayer
 
 struct RexOverlay: View {
-    @ObservedObject var coordinator: KSVideoPlayer.Coordinator
+    @ObservedObject @ObservedObject var coordinator: KSVideoPlayer.Coordinator
     let title: String
     @Binding var kernel: String
     var onClose: () -> Void
