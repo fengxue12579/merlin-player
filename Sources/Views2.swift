@@ -453,7 +453,7 @@ struct SettingsView: View {
                         .autocorrectionDisabled()
                 }
                 Section("关于") {
-                    HStack { Text("版本"); Spacer(); Text("1.1.2").foregroundStyle(.secondary) }
+                    HStack { Text("版本"); Spacer(); Text("1.1.3").foregroundStyle(.secondary) }
                     HStack { Text("内核"); Spacer(); Text("KSPlayer GPLv3（2026-11-25）").foregroundStyle(.secondary) }
                 }
                 Section("鸣谢") {
@@ -930,7 +930,7 @@ struct MerlinPlayerView: View {
                     let dy = value.translation.height
                     if abs(dx) > abs(dy) {
                         if dragStartTime == nil { dragStartTime = coordinator.timemodel.currentTime }
-                        let delta = Int(dx / 4)
+                        let delta = Int(dx / 10)
                         let target = max(0, (dragStartTime ?? 0) + delta)
                         seekHint = "\(delta >= 0 ? "+" : "")\(delta)s  \(fmt(target)) / \(fmt(coordinator.timemodel.totalTime))"
                     } else if value.startLocation.x < UIScreen.main.bounds.width / 2 {
@@ -946,7 +946,7 @@ struct MerlinPlayerView: View {
                 .onEnded { value in
                     if abs(value.translation.width) > abs(value.translation.height),
                        let start = dragStartTime, start >= 0 {
-                        coordinator.seek(time: TimeInterval(max(0, start + Int(value.translation.width / 4))))
+                        coordinator.seek(time: TimeInterval(max(0, start + Int(value.translation.width / 10))))
                     }
                     dragStartTime = nil
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { seekHint = nil }
@@ -994,7 +994,13 @@ struct MerlinPlayerView: View {
                 }
             }
         }
-        .onDisappear { liftCycleBlock?(coordinator, true) }
+        .onDisappear {
+            liftCycleBlock?(coordinator, true)
+            AppDelegate.orientationLock = .portrait
+            if let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene {
+                scene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait))
+            }
+        }
     }
 
     private func fmt(_ s: Int) -> String {
