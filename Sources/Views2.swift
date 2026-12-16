@@ -195,7 +195,33 @@ struct TMDBGridView: View {
     @State private var items: [TMDBItem] = []
     @State private var page = 1
     @State private var loading = false
+    @State private var year = 0
+    @State private var genre = 0
+    private let genres: [(String, Int)] = [("全部",0),("动作",28),("喜剧",35),("爱情",10749),("科幻",878),("悬疑",9648),("恐怖",27),("剧情",18),("动画",16),("犯罪",80),("战争",10752)]
     var body: some View {
+        VStack(spacing: 0) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach([0,2026,2025,2024,2023,2022,2021,2020,2019,2018], id: \.self) { y in
+                        Button(y == 0 ? "全部年份" : "\(y)") { year = y; Task { await reload() } }
+                            .font(.subheadline.bold())
+                            .padding(.horizontal, 14).padding(.vertical, 7)
+                            .background(year == y ? Theme.accent : Theme.card, in: Capsule())
+                            .foregroundStyle(year == y ? .white : .primary)
+                    }
+                }.padding(.horizontal, 16).padding(.vertical, 8)
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(genres, id: \.1) { g in
+                        Button(g.0) { genre = g.1; Task { await reload() } }
+                            .font(.subheadline.bold())
+                            .padding(.horizontal, 14).padding(.vertical, 7)
+                            .background(genre == g.1 ? Theme.accent : Theme.card, in: Capsule())
+                            .foregroundStyle(genre == g.1 ? .white : .primary)
+                    }
+                }.padding(.horizontal, 16).padding(.bottom, 8)
+            }
         ScrollView {
             LazyVGrid(columns: [GridItem(.flexible(), spacing: 12),
                                 GridItem(.flexible(), spacing: 12),
@@ -220,10 +246,19 @@ struct TMDBGridView: View {
         .navigationBarTitleDisplayMode(.inline)
         .task { if items.isEmpty { items = initial } }
     }
+    private func reload() async {
+        page = 0; items = []
+        await loadMore()
+    }
     private func loadMore() async {
         guard !loading else { return }
         loading = true; page += 1
-        var comps = URLComponents(string: "https://api.themoviedb.org/3/" + path)!
+        var fullPath = path
+        if year > 0 {
+            fullPath += path.contains("movie") ? "&primary_release_year=\(year)" : "&first_air_date_year=\(year)"
+        }
+        if genre > 0 { fullPath += "&with_genres=\(genre)" }
+        var comps = URLComponents(string: "https://api.themoviedb.org/3/" + fullPath)!
         comps.queryItems = (comps.queryItems ?? []) + [
             URLQueryItem(name: "api_key", value: tmdbKey),
             URLQueryItem(name: "language", value: "zh-CN"),
