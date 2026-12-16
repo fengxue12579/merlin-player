@@ -1101,6 +1101,7 @@ struct MerlinPlayerView: View {
     @State private var skipTask: Task<Void, Never>?
     @State private var userExitedLandscape = false
     @State private var showControls = true
+    @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         Group {
@@ -1123,7 +1124,7 @@ struct MerlinPlayerView: View {
             }
             if showControls {
                 RexOverlay(coordinator: coordinator, title: title, kernel: $kernel,
-                           onClose: { if isLandscape { userExitedLandscape = true; toggleOrientation() } },
+                           onClose: { userExitedLandscape = true; if isLandscape { toggleOrientation() }; dismiss() },
                            onFullscreen: { toggleOrientation() })
                     .transition(.opacity)
             }
