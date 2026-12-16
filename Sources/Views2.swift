@@ -422,6 +422,9 @@ struct SettingsView: View {
                     Text("首次加载失败时尝试另一内核。仅在来源和你都未指定内核时生效。")
                 }
                 Section("后台播放") {
+                    Toggle("弹幕", isOn: $danmakuOn)
+                    Stepper("跳过片头 \(skipIntro) 秒", value: $skipIntro, in: 0...300, step: 5)
+                    Stepper("跳过片尾 \(skipOutro) 秒", value: $skipOutro, in: 0...300, step: 5)
                     Toggle("自动画中画", isOn: $autoPiP)
                 }
                 Section("播放记录") {
@@ -813,6 +816,10 @@ struct MerlinPlayerView: View {
     let options: KSOptions
     let title: String
     var liftCycleBlock: ((KSVideoPlayer.Coordinator, Bool) -> Void)? = nil
+    var danmakuURL: String? = nil
+    @State private var danmakuItems: [DanmakuItem] = []
+    @State private var skippedIntro = false
+    @State private var skippedOutro = false
     @StateObject private var coordinator = KSVideoPlayer.Coordinator()
     @State private var seekHint: String?
     @State private var dragStartTime: Int?
@@ -834,6 +841,9 @@ struct MerlinPlayerView: View {
         ZStack {
             KSVideoPlayerView(coordinator: coordinator, url: url, options: options, title: title)
                 .id(url.absoluteString)
+            if !danmakuItems.isEmpty && UserDefaults.standard.object(forKey: "danmakuOn") as? Bool != false {
+                DanmakuOverlay(items: danmakuItems, currentTime: coordinator.timemodel.currentTime)
+            }
             if let seekHint {
                 Text(seekHint)
                     .font(.headline.monospacedDigit())
@@ -891,6 +901,26 @@ struct MerlinPlayerView: View {
         )
         .onAppear {
             liftCycleBlock?(coordinator, false)
+            if let danmakuURL {
+                Task { danmakuItems = await DanmakuLoader.load(urlString: danmakuURL) }
+            }
+            Task {
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    let cur = coordinator.timemodel.currentTime
+                    let total = coordinator.timemodel.totalTime
+                    let skipIntro = UserDefaults.standard.integer(forKey: "skipIntro")
+                    let skipOutro = UserDefaults.standard.integer(forKey: "skipOutro")
+                    if skipIntro > 0 && !skippedIntro && cur > 0 && cur < skipIntro {
+                        skippedIntro = true
+                        coordinator.seek(time: TimeInterval(skipIntro))
+                    }
+                    if skipOutro > 0 && !skippedOutro && total > 0 && cur >= total - skipOutro {
+                        skippedOutro = true
+                        coordinator.seek(time: TimeInterval(total))
+                    }
+                }
+            }
             if UserDefaults.standard.bool(forKey: "autoRotate") || UserDefaults.standard.object(forKey: "autoRotate") == nil {
                 Task {
                     for _ in 0..<20 {

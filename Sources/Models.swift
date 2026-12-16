@@ -177,7 +177,7 @@ struct DetailResult: Codable {
 
 struct ResolveResult: Codable {
     var url: String
-    enum CodingKeys: String, CodingKey { case url, headers, type, kernel, format, variants, audio }
+    enum CodingKeys: String, CodingKey { case url, headers, type, kernel, format, variants, audio, danmaku }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         url = c.flexString(.url) ?? ""
@@ -185,12 +185,14 @@ struct ResolveResult: Codable {
         type = c.flexString(.type); kernel = c.flexString(.kernel); format = c.flexString(.format)
         variants = try? c.decodeIfPresent([Variant].self, forKey: .variants) ?? nil
         audio = try? c.decodeIfPresent(AudioTrack.self, forKey: .audio) ?? nil
+        danmaku = c.flexString(.danmaku)
     }
     var headers: [String: String]?
     var type: String?
     var kernel: String?
     var format: String?
     var variants: [Variant]?
+    var danmaku: String?
     var audio: AudioTrack?
     struct Variant: Codable, Identifiable, Hashable {
         var id: String

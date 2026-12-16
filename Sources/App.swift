@@ -764,6 +764,7 @@ struct PlayerPage: View {
                                       options: PlayerOptions.make(kernel: kernel, headers: currentHeaders,
                                                                   resolvedKernel: resolved?.kernel),
                                       title: "\(detail.title) · \(episode.name)",
+                                      danmakuURL: resolved?.danmaku,
                                       liftCycleBlock: { coordinator, isDisappear in
                                           PlayerSettings.apply(coordinator: coordinator,
                                                                progressKey: "\(module.id)|\(detail.id)|\(episode.id)",
@@ -859,6 +860,19 @@ struct PlayerPage: View {
     }
 
 
+    private func preloadNext() {
+        guard let idx = source.episodes.firstIndex(where: { $0.id == episode.id }),
+              idx + 1 < source.episodes.count else { return }
+        let next = source.episodes[idx + 1]
+        Task {
+            var params: [String: Any] = [
+                "itemId": detail.id, "sourceId": source.id, "episodeId": next.id,
+                "mediaTitle": detail.title, "episodeName": next.name, "extra": [:]]
+            params["ref"] = next.ref?.foundation ?? [:]
+            _ = try? await JSModuleHost(module: module).call("resolve", params: params) as ResolveResult
+        }
+    }
+
     private func resolve() async {
         resolveGen += 1; let gen = resolveGen
         loading = true; error = nil; currentURL = nil; resolved = nil
@@ -870,6 +884,7 @@ struct PlayerPage: View {
             let r: ResolveResult = try await JSModuleHost(module: module).call("resolve", params: params)
             guard gen == resolveGen else { return }
             resolved = r
+            preloadNext()
             if r.type == "web" {
                 if let pageURL = URL(string: r.url),
                    let found = await WebSniffer().sniff(url: pageURL, headers: r.headers ?? [:]),
