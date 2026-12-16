@@ -7,23 +7,42 @@ struct NetdiskView: View {
     @AppStorage("cookie.baidu") private var baidu = ""
     @AppStorage("cookie.pan115") private var pan115 = ""
     @State private var loginTarget: (name: String, url: String, key: String)?
+    @State private var pasteHint = ""
+    // 粘贴校验：无登录标志不保存（清空允许），防游客 Cookie 注入模块
+    private func pasteBinding(_ value: Binding<String>, key: String) -> Binding<String> {
+        Binding(get: { value.wrappedValue }, set: { v in
+            if v.isEmpty || Self.hasLoginMark(key: key, cookie: v) {
+                value.wrappedValue = v
+                pasteHint = ""
+            } else {
+                pasteHint = "粘贴的 Cookie 无登录标志，未保存（请粘贴登录后的完整 Cookie）"
+            }
+        })
+    }
 
     var body: some View {
         Form {
             Section("夸克网盘") {
                 statusRow(quark, key: "cookie.quark")
                 Button("网页登录") { loginTarget = ("夸克", "https://pan.quark.cn/", "cookie.quark") }
-                TextField("粘贴 Cookie", text: $quark, axis: .vertical).lineLimit(2...4)
+                TextField("粘贴 Cookie", text: pasteBinding($quark, key: "cookie.quark"), axis: .vertical).lineLimit(2...4)
             }
             Section("百度网盘") {
                 statusRow(baidu, key: "cookie.baidu")
                 Button("网页登录") { loginTarget = ("百度", "https://pan.baidu.com/", "cookie.baidu") }
-                TextField("粘贴 Cookie", text: $baidu, axis: .vertical).lineLimit(2...4)
+                TextField("粘贴 Cookie", text: pasteBinding($baidu, key: "cookie.baidu"), axis: .vertical).lineLimit(2...4)
             }
             Section("115 网盘") {
                 statusRow(pan115, key: "cookie.pan115")
                 Button("网页登录") { loginTarget = ("115", "https://115.com/", "cookie.pan115") }
-                TextField("粘贴 Cookie", text: $pan115, axis: .vertical).lineLimit(2...4)
+                TextField("粘贴 Cookie", text: pasteBinding($pan115, key: "cookie.pan115"), axis: .vertical).lineLimit(2...4)
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if !pasteHint.isEmpty {
+                Text(pasteHint).font(.footnote).foregroundStyle(.white)
+                    .padding(.horizontal, 14).padding(.vertical, 10)
+                    .background(.orange, in: Capsule()).padding(.bottom, 24)
             }
         }
         .navigationTitle("网盘账号")
@@ -44,10 +63,19 @@ struct NetdiskView: View {
 
     // 登录标志 Cookie：没有这些就是游客态，不能算已登录
     static func hasLoginMark(key: String, cookie: String) -> Bool {
+        // 标志须带非空值（BDUSS= 空值/子串冒充不算）
+        func hasValue(_ name: String) -> Bool {
+            for part in cookie.split(separator: ";") {
+                let kv = part.trimmingCharacters(in: .whitespaces)
+                    .split(separator: "=", maxSplits: 1)
+                if kv.count == 2, String(kv[0]) == name, !kv[1].isEmpty { return true }
+            }
+            return false
+        }
         switch key {
-        case "cookie.quark": return cookie.contains("__puus=") || cookie.contains("_UP_A4A_11_=")
-        case "cookie.baidu": return cookie.contains("BDUSS=")
-        case "cookie.pan115": return cookie.contains("UID=") && cookie.contains("SEID=")
+        case "cookie.quark": return hasValue("__puus") || hasValue("_UP_A4A_11_")
+        case "cookie.baidu": return hasValue("BDUSS")
+        case "cookie.pan115": return hasValue("UID") && hasValue("SEID")
         default: return !cookie.isEmpty
         }
     }

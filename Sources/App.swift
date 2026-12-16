@@ -555,7 +555,8 @@ struct PosterImage: View {
                     .call("lazyImage", params: ["address": s]),
                    let data = Data(base64Encoded: r.base64) {
                     Self.lazyCache.setObject(data as NSData, forKey: s as NSString)
-                    lazyData = data
+                    // 旧任务迟到回写校验：url 已变或任务已取消不写
+                    if !Task.isCancelled, urlString == s { lazyData = data }
                 }
             }
         } else if let s = urlString, let parsed = Self.parse(s) {
@@ -579,7 +580,7 @@ struct PosterImage: View {
                    (resp as? HTTPURLResponse).map({ $0.statusCode < 400 }) ?? true,
                    let ui = UIImage(data: data) {
                     Self.imageCache.setObject(ui, forKey: s as NSString)
-                    decodedImage = ui
+                    if !Task.isCancelled, urlString == s { decodedImage = ui }
                 }
             }
         } else {
@@ -595,16 +596,33 @@ struct PosterImage: View {
     /// Hamo 防盗链后缀 <url>@Referer=..&User-Agent=..，解析出头带上请求
     static func parse(_ s: String) -> (url: URL, headers: [String: String])? {
         if s.hasPrefix("image://") { return nil }
-        if let at = s.range(of: "@Referer=") ?? s.range(of: "@User-Agent=") {
+        // 取最早出现的标记（UA 在 Referer 前也认）；只按已知键名切分，
+        // 头值里含 & 不被拆坏（& 后不是已知键名= 就归当前值）
+        let markers = ["@Referer=", "@User-Agent=", "@Cookie=", "@Origin="]
+        let found = markers.compactMap { s.range(of: $0) }.min { $0.lowerBound < $1.lowerBound }
+        if let at = found {
             let base = String(s[..<at.lowerBound])
             guard let url = URL(string: base) else { return nil }
             var headers: [String: String] = [:]
-            let suffix = String(s[at.lowerBound...].dropFirst()) // Referer=..&User-Agent=..
-            for pair in suffix.split(separator: "&") {
-                let kv = pair.split(separator: "=", maxSplits: 1)
-                if kv.count == 2 {
-                    headers[String(kv[0])] = String(kv[1]).removingPercentEncoding ?? String(kv[1])
+            var rest = String(s[at.lowerBound...].dropFirst()) // Referer=..&User-Agent=..
+            while !rest.isEmpty {
+                guard let eq = rest.firstIndex(of: "=") else { break }
+                let key = String(rest[..<eq])
+                var value = String(rest[rest.index(after: eq)...])
+                var nextRest = ""
+                // 找下一个 &已知键= 的位置作为值边界
+                var searchFrom = value.startIndex
+                while let amp = value.range(of: "&", range: searchFrom..<value.endIndex) {
+                    let after = String(value[amp.upperBound...])
+                    if markers.contains(where: { after.hasPrefix(String($0.dropFirst())) }) {
+                        nextRest = after
+                        value = String(value[..<amp.lowerBound])
+                        break
+                    }
+                    searchFrom = amp.upperBound
                 }
+                headers[key] = value.removingPercentEncoding ?? value
+                rest = nextRest
             }
             return (url, headers)
         }
@@ -1046,6 +1064,7 @@ struct PlayerPage: View {
             let r: ResolveResult = try await JSModuleHost(module: module).call("resolve", params: params)
             guard gen == resolveGen else { return }
             resolved = r
+            currentVariant = 0
             if UserDefaults.standard.object(forKey: "preloadCurrent") as? Bool != false {
                 PreloadCache.download(urlString: r.url, headers: r.headers ?? [:])
             }

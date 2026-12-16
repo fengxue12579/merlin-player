@@ -247,7 +247,14 @@ struct CatDetailView: View {
             get: { playURL.map { PlayItem(url: $0, title: playTitle) } },
             set: { if $0 == nil { playURL = nil } })) { p in
             NavigationStack {
-                DirectPlayerPage(title: p.title, urlString: p.url)
+                DirectPlayerPage(title: p.title, urlString: p.url,
+                                 episodeTitles: episodes.map { "\(item.vod_name) · \($0.0)" },
+                                 startEpisode: episodes.firstIndex { "\(item.vod_name) · \($0.0)" == p.title } ?? 0,
+                                 resolveEpisodeURL: { idx in
+                                     let eps = episodes
+                                     guard eps.indices.contains(idx) else { return nil }
+                                     return (try? await CatClient(base: base).play(site: site, flag: eps[idx].1, id: eps[idx].2)) ?? eps[idx].2
+                                 })
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) {
                             Button("关闭") { playURL = nil }

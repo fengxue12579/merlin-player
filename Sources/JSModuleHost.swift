@@ -66,7 +66,17 @@ final class JSModuleHost {
                 let pan115 = UserDefaults.standard.string(forKey: "cookie.pan115") ?? ""
                 let envObj: [String: Any] = ["cookies": ["quark": quark, "baidu": baidu, "pan115": pan115]]
                 let envJSON = String(data: (try? JSONSerialization.data(withJSONObject: envObj)) ?? Data(), encoding: .utf8) ?? "{}"
-                let cfgObj = UserDefaults.standard.dictionary(forKey: "moduleConfig.\(module.id)") ?? [:]
+                var cfgObj = UserDefaults.standard.dictionary(forKey: "moduleConfig.\(module.id)") ?? [:]
+                // configSchema default 未打开配置页也注入（已保存值优先）
+                if let schemaJSON = module.configSchemaJSON,
+                   let data = schemaJSON.data(using: .utf8),
+                   let fields = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] {
+                    for f in fields {
+                        if let k = f["key"] as? String, cfgObj[k] == nil, let d = f["default"] {
+                            cfgObj[k] = d
+                        }
+                    }
+                }
                 let cfgJSON = String(data: (try? JSONSerialization.data(withJSONObject: cfgObj)) ?? Data(), encoding: .utf8) ?? "{}"
                 ctx.evaluateScript("var __config = \(cfgJSON);")
                 ctx.evaluateScript("$env.module.id = '\\(module.id)'; $env.app.version = '1.1.5'; $env.app.build = '18'; Object.assign($env, \(envJSON));")

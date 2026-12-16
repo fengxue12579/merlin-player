@@ -62,6 +62,7 @@ struct PersonView: View {
         .background(Theme.bg.ignoresSafeArea())
         .navigationTitle(name)
         .navigationBarTitleDisplayMode(.inline)
+        .edgeSwipeBack()
         .task { await load() }
     }
 

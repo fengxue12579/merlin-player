@@ -301,7 +301,7 @@ struct TMDBGridView: View {
             if loading { ProgressView().padding(.bottom, 20) }
         }
         .background(Theme.bg.ignoresSafeArea())
-        .navigationTitle(title)
+        .navigationTitle(activeTitle)
         .navigationBarTitleDisplayMode(.inline)
         .task { if items.isEmpty { items = initial } }
         }
@@ -520,22 +520,27 @@ struct TMDBDetailView: View {
                         "search", params: ["keyword": title, "page": 1, "extra": [:]])
                     else { return nil }
                     let exact = r.items.filter { self.normalize($0.title) == self.normalize(title) }
-                    let loose = r.items.filter {
-                        self.normalize($0.title).hasPrefix(self.normalize(title))
+                    // 前缀命中须紧跟季/集/版等后缀标记，防续集同名前缀误认领
+                    let loose = r.items.filter { it in
+                        let nt = self.normalize(it.title), nq = self.normalize(title)
+                        guard nt.hasPrefix(nq), nt.count > nq.count else { return false }
+                        let rest = String(nt.dropFirst(nq.count))
+                        return rest.hasPrefix("第") || rest.hasPrefix(":") || rest.hasPrefix("：")
+                            || rest.hasPrefix("(") || rest.hasPrefix("（") || rest.hasPrefix(" ")
                     }
-                    // 只认精确/前缀命中。旧版搜到第一条就无条件认领，会挂错片。
-                    guard let hit = (exact.first ?? loose.first) else { return nil }
-                    var params: [String: Any] = ["itemId": hit.id, "extra": [:]]
-                    params["ref"] = hit.ref?.foundation ?? [:]
-                    guard let detail: DetailResult = try? await host.call("detail", params: params),
-                          !detail.sources.isEmpty else { return nil }
-                    // 年份都已知且对不上（差 1 年容错）视为同名不同片，不认领
-                    if !year.isEmpty, let dy = detail.year, !dy.isEmpty,
-                       let a = Int(year.prefix(4)), let b = Int(dy.prefix(4)), abs(a - b) > 1 {
-                        return nil
+                    // 候选逐个试：精确优先，年份对不上试下一条，不整模块放弃
+                    for hit in exact + loose {
+                        var params: [String: Any] = ["itemId": hit.id, "extra": [:]]
+                        params["ref"] = hit.ref?.foundation ?? [:]
+                        guard let detail: DetailResult = try? await host.call("detail", params: params),
+                              !detail.sources.isEmpty else { continue }
+                        if !year.isEmpty, let dy = detail.year, !dy.isEmpty,
+                           let a = Int(year.prefix(4)), let b = Int(dy.prefix(4)), abs(a - b) > 1 {
+                            continue
+                        }
+                        return (module, detail)
                     }
-
-                    return (module, detail)
+                    return nil
                 }
             }
             for await result in group {
@@ -1042,7 +1047,10 @@ struct EmbyDetailView: View {
                         ForEach(episodes) { ep in
                             NavigationLink {
                                 DirectPlayerPage(title: "\(item.Name) · \(ep.Name)",
-                                                 urlString: client.streamURL(itemId: ep.Id))
+                                                 urlString: client.streamURL(itemId: ep.Id),
+                                                 episodeTitles: episodes.map { "\(item.Name) · \($0.Name)" },
+                                                 episodeURLs: episodes.map { client.streamURL(itemId: $0.Id) },
+                                                 startEpisode: episodes.firstIndex(of: ep) ?? 0)
                             } label: {
                                 Text(episodeLabel(ep)).font(.subheadline).lineLimit(1)
                                     .frame(maxWidth: .infinity).padding(.vertical, 10)
@@ -1067,6 +1075,7 @@ struct EmbyDetailView: View {
         .background(Theme.bg.ignoresSafeArea())
         .navigationTitle(item.Name)
         .navigationBarTitleDisplayMode(.inline)
+        .edgeSwipeBack()
         .task { await loadEpisodes() }
     }
 
@@ -1092,17 +1101,41 @@ struct EmbyDetailView: View {
 
 // MARK: - 直连播放页（Emby 等）
 struct DirectPlayerPage: View {
-    @State private var kernel = "ffmpeg"
+    @State private var kernel = "auto"
     let title: String
     let urlString: String
+    // 选集/清晰度/下一集（Emby 集列表、猫源集列表传入；无数据不显示对应按钮）
+    var episodeTitles: [String] = []
+    var episodeURLs: [String] = []
+    var startEpisode: Int = 0
+    var resolveEpisodeURL: ((Int) async -> String?)? = nil
+    var variantLabels: [String] = []
+    var variantURLs: [String] = []
+    @State private var epIndex: Int? = nil
+    @State private var variantIndex = 0
+    @State private var currentURL: String? = nil
+    @State private var currentTitle: String? = nil
+    private var activeURL: String { currentURL ?? urlString }
+    private var activeTitle: String { currentTitle ?? title }
+    private var curEp: Int { epIndex ?? startEpisode }
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
-            if let url = URL(string: urlString) {
+            if let url = URL(string: activeURL) {
                 MerlinPlayerView(url: url,
-                                 options: PlayerOptions.make(kernel: kernel, headers: [:], urlString: urlString),
-                                 title: title, kernel: $kernel)
-                    .id(urlString + kernel)
+                                 options: PlayerOptions.make(kernel: kernel, headers: [:], urlString: activeURL),
+                                 title: activeTitle, kernel: $kernel,
+                                 episodeNames: episodeTitles,
+                                 currentEpisode: curEp,
+                                 onSelectEpisode: episodeTitles.isEmpty ? nil : { idx in selectEpisode(idx) },
+                                 variantLabels: variantLabels,
+                                 currentVariant: variantIndex,
+                                 onSelectVariant: variantURLs.count > 1 ? { idx in
+                                     variantIndex = idx
+                                     if variantURLs.indices.contains(idx) { currentURL = variantURLs[idx] }
+                                 } : nil,
+                                 onNext: (curEp + 1 < episodeTitles.count) ? { selectEpisode(curEp + 1) } : nil)
+                    .id(activeURL + kernel)
                     .ignoresSafeArea(edges: .bottom)
             }
         }
@@ -1254,6 +1287,22 @@ final class WebSniffer: NSObject, WKNavigationDelegate {
         }
     }
 }
+extension DirectPlayerPage {
+    func selectEpisode(_ idx: Int) {
+        guard episodeTitles.indices.contains(idx) else { return }
+        epIndex = idx
+        currentTitle = episodeTitles[idx]
+        variantIndex = 0
+        if episodeURLs.indices.contains(idx), !episodeURLs[idx].isEmpty {
+            currentURL = episodeURLs[idx]
+        } else if let resolveEpisodeURL {
+            Task { @MainActor in
+                if let u = await resolveEpisodeURL(idx), epIndex == idx { currentURL = u }
+            }
+        }
+    }
+}
+
 // MARK: - 播放器（KSPlayer GPLv3 源码分支，含官方 KSVideoPlayerView）
 struct MerlinPlayerView: View {
     let url: URL
@@ -1871,7 +1920,13 @@ struct ModuleConfigView: View {
             if f.type == "boolean" {
                 bools[f.key] = (saved[f.key] as? Bool) ?? (f.defaultValue == "true" || f.defaultValue == "1")
             } else if let v = saved[f.key] {
-                values[f.key] = "\(v)"
+                if f.type == "json", !(v is String),
+                   let data = try? JSONSerialization.data(withJSONObject: v),
+                   let str = String(data: data, encoding: .utf8) {
+                    values[f.key] = str
+                } else {
+                    values[f.key] = "\(v)"
+                }
             } else if let d = f.defaultValue {
                 values[f.key] = d
             }

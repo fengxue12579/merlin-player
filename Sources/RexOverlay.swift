@@ -89,19 +89,20 @@ struct RexOverlay: View {
             }.padding(.horizontal, 16)
             HStack(spacing: 10) {
                 Menu {
-                    Button("自动") { kernel = "auto" }
-                    Button("AVPlayer") { kernel = "avplayer" }
-                    Button("FFmpeg") { kernel = "ffmpeg" }
+                    Button("自动") { onInteract(); kernel = "auto" }
+                    Button("AVPlayer") { onInteract(); kernel = "avplayer" }
+                    Button("FFmpeg") { onInteract(); kernel = "ffmpeg" }
                 } label: { pill(kernel == "auto" ? "自动" : kernel == "avplayer" ? "AV" : "FF") }
                 Menu {
                     ForEach([0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0], id: \.self) { r in
                         Button("\(r == 1.0 ? "1" : String(r))×") {
+                            onInteract()
                             rate = Float(r)
                             coordinator.playbackRate = Float(r)
                         }
                     }
                 } label: { pill(rate == 1 ? "倍速" : "\(rate)×") }
-                Button { coordinator.isScaleAspectFill.toggle() } label: {
+                Button { onInteract(); coordinator.isScaleAspectFill.toggle() } label: {
                     pill(coordinator.isScaleAspectFill ? "填充" : "适应")
                 }
                 if hasVariants {
@@ -114,7 +115,7 @@ struct RexOverlay: View {
                     Button { onInteract(); onNext() } label: { pill("下一集") }
                 }
                 Spacer()
-                glassButton("arrow.up.left.and.arrow.down.right") { onFullscreen() }
+                glassButton("arrow.up.left.and.arrow.down.right") { onInteract(); onFullscreen() }
             }
             .padding(.horizontal, 16).padding(.bottom, 14)
         }
