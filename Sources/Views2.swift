@@ -553,6 +553,8 @@ enum PlayerOptions {
         options.isSecondOpen = autoSwitch
         let buffer = UserDefaults.standard.object(forKey: SettingsKey.bufferSeconds) as? Double ?? 30
         options.maxBufferDuration = buffer
+        let autoRotate = UserDefaults.standard.object(forKey: SettingsKey.autoRotate) as? Bool ?? true
+        KSOptions.supportedInterfaceOrientations = autoRotate ? .allButUpsideDown : .portrait
         if !headers.isEmpty { options.appendHeader(headers) }
         let effective = kernel == "auto" ? (resolvedKernel ?? "avplayer") : kernel
         if effective == "ffmpeg" {
