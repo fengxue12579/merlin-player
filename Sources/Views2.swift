@@ -100,7 +100,16 @@ struct TMDBHomeView: View {
                         LazyVStack(alignment: .leading, spacing: 22) {
                             ForEach(sections, id: \.0) { section in
                                 VStack(alignment: .leading, spacing: 10) {
-                                    Text(section.0).font(.title3.bold()).padding(.horizontal, 16)
+                                    NavigationLink {
+                                        TMDBGridView(title: section.0, initial: section.1, path: sectionPath(section.0))
+                                    } label: {
+                                        HStack {
+                                            Text(section.0).font(.title3.bold())
+                                            Image(systemName: "chevron.right").font(.subheadline.bold())
+                                                .foregroundStyle(.secondary)
+                                            Spacer()
+                                        }.padding(.horizontal, 16)
+                                    }.buttonStyle(.plain)
                                     ScrollView(.horizontal, showsIndicators: false) {
                                         LazyHStack(alignment: .top, spacing: 12) {
                                             ForEach(section.1) { item in
@@ -140,6 +149,15 @@ struct TMDBHomeView: View {
         }
     }
 
+    private func sectionPath(_ name: String) -> String {
+        switch name {
+        case "电影": return "discover/movie?sort_by=primary_release_date.desc&primary_release_date.lte=2026-12-31&vote_count.gte=10&with_original_language=zh"
+        case "剧集": return "discover/tv?sort_by=first_air_date.desc&first_air_date.lte=2026-12-31&vote_count.gte=10&with_original_language=zh"
+        case "动漫": return "discover/tv?sort_by=first_air_date.desc&first_air_date.lte=2026-12-31&vote_count.gte=10&with_genres=16&with_original_language=ja"
+        default: return "discover/tv?sort_by=first_air_date.desc&first_air_date.lte=2026-12-31&vote_count.gte=10&with_original_language=en"
+        }
+    }
+
     private func fetch(_ path: String) async throws -> [TMDBItem] {
         var comps = URLComponents(string: "https://api.themoviedb.org/3/" + path)!
         comps.queryItems = (comps.queryItems ?? []) + [
@@ -165,6 +183,55 @@ struct TMDBHomeView: View {
                         ("动漫", (try? await anime) ?? []), ("欧美剧", (try? await usTv) ?? [])]
                 .filter { !$0.1.isEmpty }
         } catch { self.error = error.localizedDescription }
+        loading = false
+    }
+}
+
+struct TMDBGridView: View {
+    let title: String
+    let initial: [TMDBItem]
+    let path: String
+    @AppStorage(SettingsKey.tmdbKey) private var tmdbKey = ""
+    @State private var items: [TMDBItem] = []
+    @State private var page = 1
+    @State private var loading = false
+    var body: some View {
+        ScrollView {
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 12),
+                                GridItem(.flexible(), spacing: 12),
+                                GridItem(.flexible(), spacing: 12)], spacing: 16) {
+                ForEach(items) { item in
+                    NavigationLink { TMDBDetailView(item: item) } label: {
+                        VStack(alignment: .leading, spacing: 6) {
+                            PosterImage(urlString: item.posterURL)
+                                .aspectRatio(0.72, contentMode: .fit)
+                                .clipShape(RoundedRectangle(cornerRadius: 12))
+                            Text(item.displayTitle).font(.footnote.weight(.medium)).lineLimit(2)
+                            Text(item.year).font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }.buttonStyle(.plain)
+                    .onAppear { if item.id == items.last?.id { Task { await loadMore() } } }
+                }
+            }.padding(16)
+            if loading { ProgressView().padding(.bottom, 20) }
+        }
+        .background(Theme.bg.ignoresSafeArea())
+        .navigationTitle(title)
+        .navigationBarTitleDisplayMode(.inline)
+        .task { if items.isEmpty { items = initial } }
+    }
+    private func loadMore() async {
+        guard !loading else { return }
+        loading = true; page += 1
+        var comps = URLComponents(string: "https://api.themoviedb.org/3/" + path)!
+        comps.queryItems = (comps.queryItems ?? []) + [
+            URLQueryItem(name: "api_key", value: tmdbKey),
+            URLQueryItem(name: "language", value: "zh-CN"),
+            URLQueryItem(name: "page", value: String(page))]
+        if let url = comps.url, let (data, _) = try? await URLSession.shared.data(from: url),
+           let decoded = try? JSONDecoder().decode(TMDBResponse.self, from: data) {
+            items += decoded.results.filter { r in !items.contains { $0.id == r.id } }
+        }
         loading = false
     }
 }
