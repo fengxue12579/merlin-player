@@ -156,51 +156,172 @@ struct TMDBHomeView: View {
 struct TMDBDetailView: View {
     let item: TMDBItem
     @EnvironmentObject var store: ModuleStore
-    @State private var keyword = ""
+    @ObservedObject var watchlist = WatchlistStore.shared
+    @State private var matches: [(JSModule, DetailResult)] = []
+    @State private var matching = false
+    @State private var searchedModules = 0
+
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                Color.clear.aspectRatio(16 / 9, contentMode: .fit)
-                    .overlay { PosterImage(urlString: item.backdrop_path.map { "https://image.tmdb.org/t/p/w780" + $0 } ?? item.posterURL) }
-                    .clipShape(RoundedRectangle(cornerRadius: 14))
-                Text(item.displayTitle).font(.title2.bold())
-                if let v = item.vote_average, v > 0 {
-                    Text(String(format: "★ %.1f · %@", v, item.year)).foregroundStyle(.secondary)
-                }
-                if let overview = item.overview, !overview.isEmpty {
-                    Text(overview).font(.subheadline).foregroundStyle(.secondary)
-                }
-                Button {
-                    WatchlistStore.shared.toggle(item.displayTitle)
-                } label: {
-                    Label(WatchlistStore.shared.contains(item.displayTitle) ? "已在待看" : "加入待看",
-                          systemImage: "bookmark")
-                }
-                Text("在模块里搜索").font(.headline)
-                if store.modules.isEmpty {
-                    Text("媒体库还没有模块，先去添加").font(.subheadline).foregroundStyle(.secondary)
-                }
-                ForEach(store.modules) { m in
-                    NavigationLink {
-                        ModuleHomeView(module: m, initialKeyword: item.displayTitle)
-                    } label: {
-                        HStack {
-                            Image(systemName: "puzzlepiece.extension")
-                            Text(m.name)
-                            Spacer()
-                            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 20) {
+                ZStack(alignment: .bottom) {
+                    Color.clear.aspectRatio(1.05, contentMode: .fit)
+                        .overlay {
+                            PosterImage(urlString: item.backdrop_path.map { "https://image.tmdb.org/t/p/w780" + $0 } ?? item.posterURL)
+                                .blur(radius: 18).scaleEffect(1.15)
                         }
-                        .padding(14)
-                        .background(Theme.card, in: RoundedRectangle(cornerRadius: 12))
+                        .clipped()
+                    LinearGradient(colors: [.white.opacity(0.25), Theme.bg.opacity(0.85), Theme.bg],
+                                   startPoint: .top, endPoint: .bottom)
+                    VStack(spacing: 10) {
+                        Text(item.displayTitle).font(.title2.bold())
+                            .multilineTextAlignment(.center).lineLimit(3)
+                            .padding(.horizontal, 28)
+                        Text(metaLine).font(.subheadline).foregroundStyle(.secondary)
                     }
-                    .buttonStyle(.plain)
+                    .padding(.bottom, 8)
                 }
+                VStack(alignment: .leading, spacing: 20) {
+                    HStack(spacing: 12) {
+                        if let first = matches.first,
+                           let source = first.1.sources.first,
+                           let ep = source.episodes.first {
+                            NavigationLink {
+                                PlayerPage(module: first.0, detail: first.1, source: source, episode: ep)
+                            } label: {
+                                Label("播放", systemImage: "play.fill")
+                                    .font(.headline)
+                                    .frame(maxWidth: .infinity).padding(.vertical, 16)
+                                    .background(Color.black, in: RoundedRectangle(cornerRadius: 18))
+                                    .foregroundStyle(.white)
+                            }
+                        } else {
+                            Label(matching ? "匹配资源中…" : "暂无资源", systemImage: "play.fill")
+                                .font(.headline)
+                                .frame(maxWidth: .infinity).padding(.vertical, 16)
+                                .background(Color.gray.opacity(0.35), in: RoundedRectangle(cornerRadius: 18))
+                                .foregroundStyle(.white)
+                        }
+                        Button { watchlist.toggle(item.displayTitle) } label: {
+                            Image(systemName: watchlist.contains(item.displayTitle) ? "bookmark.fill" : "bookmark")
+                                .font(.title3)
+                                .frame(width: 58, height: 54)
+                                .background(Theme.card, in: RoundedRectangle(cornerRadius: 18))
+                                .shadow(color: .black.opacity(0.08), radius: 6, y: 2)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    if let overview = item.overview, !overview.isEmpty {
+                        Text(overview).font(.subheadline)
+                    }
+                    HStack {
+                        Text("资源").font(.title3.bold())
+                        if matching { ProgressView().controlSize(.small) }
+                        Spacer()
+                        Text("已搜 \(searchedModules)/\(store.modules.count) 个模块")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    if store.modules.isEmpty {
+                        Text("媒体库还没有模块，先去添加").font(.subheadline).foregroundStyle(.secondary)
+                    } else if matches.isEmpty && !matching {
+                        Text("没有模块匹配到《\(item.displayTitle)》")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                    }
+                    ForEach(matches, id: \.0.id) { match in
+                        VStack(alignment: .leading, spacing: 12) {
+                            HStack(spacing: 8) {
+                                Image(systemName: "puzzlepiece.extension.fill")
+                                    .foregroundStyle(Theme.accent)
+                                Text(match.0.name).font(.headline)
+                                Text(match.1.title).font(.caption).foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            ForEach(match.1.sources) { source in
+                                VStack(alignment: .leading, spacing: 10) {
+                                    if match.1.sources.count > 1 {
+                                        Text(source.name).font(.subheadline.bold())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 96), spacing: 10)],
+                                              spacing: 10) {
+                                        ForEach(source.episodes) { ep in
+                                            NavigationLink {
+                                                PlayerPage(module: match.0, detail: match.1,
+                                                           source: source, episode: ep)
+                                            } label: {
+                                                Text(ep.name).font(.subheadline).lineLimit(1)
+                                                    .frame(maxWidth: .infinity).padding(.vertical, 10)
+                                                    .background(Theme.card, in: RoundedRectangle(cornerRadius: 10))
+                                                    .shadow(color: .black.opacity(0.05), radius: 4, y: 2)
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .padding(16)
+                        .background(Theme.card, in: RoundedRectangle(cornerRadius: 18))
+                        .shadow(color: .black.opacity(0.05), radius: 6, y: 2)
+                    }
+                }
+                .padding(.horizontal, 20)
+                .padding(.bottom, 32)
             }
-            .padding(16)
         }
         .background(Theme.bg.ignoresSafeArea())
-        .navigationTitle(item.displayTitle)
+        .ignoresSafeArea(edges: .top)
+        .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
+        .task { await matchModules() }
+    }
+
+    private var metaLine: String {
+        var parts: [String] = []
+        if !item.year.isEmpty { parts.append(item.year) }
+        if let v = item.vote_average, v > 0 { parts.append(String(format: "★ %.1f", v)) }
+        return parts.joined(separator: " · ")
+    }
+
+    private func normalize(_ t: String) -> String {
+        t.lowercased()
+            .replacingOccurrences(of: " ", with: "")
+            .replacingOccurrences(of: "　", with: "")
+            .replacingOccurrences(of: "：", with: ":")
+    }
+
+    private func matchModules() async {
+        guard !store.modules.isEmpty, matches.isEmpty else { return }
+        matching = true
+        let title = item.displayTitle
+        let year = item.year
+        await withTaskGroup(of: (JSModule, DetailResult)?.self) { group in
+            for module in store.modules {
+                group.addTask {
+                    let host = JSModuleHost(module: module)
+                    guard let r: ListResult = try? await host.call(
+                        "search", params: ["keyword": title, "page": 1, "extra": [:]])
+                    else { return nil }
+                    let candidates = r.items.filter {
+                        self.normalize($0.title) == self.normalize(title)
+                            || self.normalize($0.title).contains(self.normalize(title))
+                    }
+                    guard let hit = candidates.first else { return nil }
+                    var params: [String: Any] = ["itemId": hit.id, "extra": [:]]
+                    params["ref"] = hit.ref?.foundation ?? [:]
+                    guard let detail: DetailResult = try? await host.call("detail", params: params),
+                          !detail.sources.isEmpty else { return nil }
+                    if !year.isEmpty, let dy = detail.year, !dy.isEmpty,
+                       !dy.contains(year) { return nil }
+                    return (module, detail)
+                }
+            }
+            for await result in group {
+                searchedModules += 1
+                if let result { matches.append(result) }
+            }
+        }
+        matching = false
     }
 }
 
