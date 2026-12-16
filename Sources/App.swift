@@ -325,7 +325,9 @@ struct ModuleHomeView: View {
                     }
                     Spacer()
                 } else {
+                    ScrollViewReader { proxy in
                     ScrollView {
+                        Color.clear.frame(height: 1).id("top")
                         LazyVGrid(columns: [GridItem(.flexible(), spacing: 12),
                                             GridItem(.flexible(), spacing: 12),
                                             GridItem(.flexible(), spacing: 12)],
@@ -344,6 +346,10 @@ struct ModuleHomeView: View {
                         if loading { ProgressView().padding(.bottom, 20) }
                     }
                     .refreshable { await loadHome() }
+                    .onChange(of: selected?.id) { _ in
+                        withAnimation { proxy.scrollTo("top", anchor: .top) }
+                    }
+                    }
                 }
             }
         }
