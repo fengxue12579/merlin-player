@@ -1104,15 +1104,7 @@ struct MerlinPlayerView: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        Group {
-            if isLandscape { Color.black } else { playerContent }
-        }
-        .fullScreenCover(isPresented: $isLandscape) {
-            playerContent
-                .ignoresSafeArea()
-                .background(Color.black)
-                .statusBarHidden(true)
-        }
+        playerContent
     }
 
     private var playerContent: some View {
