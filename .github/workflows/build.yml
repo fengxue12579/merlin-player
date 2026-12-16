@@ -1,0 +1,44 @@
+name: build-ipa
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Generate project
+        run: xcodegen generate
+      - name: Build unsigned app
+        run: |
+          xcodebuild -project MerlinPlayer.xcodeproj -scheme MerlinPlayer \
+            -configuration Release -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            -derivedDataPath build build
+      - name: Package IPA
+        run: |
+          APP=$(find build/Build/Products -name "MerlinPlayer.app" -maxdepth 3 | head -1)
+          echo "APP=$APP"
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qry MerlinPlayer.ipa Payload
+          ls -lh MerlinPlayer.ipa
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MerlinPlayer-ipa
+          path: MerlinPlayer.ipa
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="build-${{ github.run_number }}"
+          gh release create "$TAG" MerlinPlayer.ipa \
+            --title "MerlinPlayer $TAG" \
+            --notes "未签名 IPA，自签安装。KSPlayer 内核 + Hamo JS 模块宿主。"
