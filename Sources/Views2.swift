@@ -422,6 +422,7 @@ struct TMDBDetailView: View {
     @State private var seasons: [TMDBSeasonInfo] = []
     @State private var selectedSeason = 1
     @State private var episodes: [TMDBEpisodeInfo] = []
+    @State private var episodesLoaded = false
     @State private var selectedEpisode: TMDBEpisodeInfo?
     @State private var embyDiag = ""
     @State private var matchGen = 0
@@ -491,7 +492,7 @@ struct TMDBDetailView: View {
                         .buttonStyle(.plain)
                     }
                     if let overview = item.overview, !overview.isEmpty {
-                        Text(overview).font(.subheadline)
+                        Text(overview).font(.subheadline).lineLimit(3)
                     }
                     if item.isTV {
                         HStack {
@@ -511,7 +512,7 @@ struct TMDBDetailView: View {
                             }
                         }
                         if episodes.isEmpty {
-                            Text("集数加载中…").font(.subheadline).foregroundStyle(.secondary)
+                            Text(episodesLoaded ? "暂无集数" : "集数加载中…").font(.subheadline).foregroundStyle(.secondary)
                         }
                         ForEach(episodes) { ep in
                             Button {
@@ -657,6 +658,7 @@ struct TMDBDetailView: View {
         let d: TMDBSeasonDetail? = await tmdbGet("tv/\(item.id)/season/\(selectedSeason)")
         guard gen == seasonGen else { return }
         episodes = d?.episodes ?? []
+        episodesLoaded = true
     }
 
     private func matchEmby() async {
@@ -1291,7 +1293,7 @@ struct EmbyDetailView: View {
                     Text(String(y)).foregroundStyle(.secondary)
                 }
                 if let overview = item.Overview, !overview.isEmpty {
-                    Text(overview).font(.subheadline).foregroundStyle(.secondary)
+                    Text(overview).font(.subheadline).foregroundStyle(.secondary).lineLimit(3)
                 }
                 if item.type == "Series" || item.type == "Episode" {
                     if loading { ProgressView() }
