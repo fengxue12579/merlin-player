@@ -17,7 +17,7 @@ struct RexOverlay: View {
                 glassButton("xmark") { onClose() }
                 Text(title).font(.headline).foregroundStyle(.white).lineLimit(1)
                 Spacer()
-                glassButton("house") { onClose() }
+                
             }
             .padding(.horizontal, 16).padding(.top, 12)
             Spacer()

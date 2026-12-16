@@ -943,13 +943,14 @@ struct EmbyDetailView: View {
 
 // MARK: - 直连播放页（Emby 等）
 struct DirectPlayerPage: View {
+    @State private var kernel = "ffmpeg"
     let title: String
     let urlString: String
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
             if let url = URL(string: urlString) {
-                MerlinPlayerView(url: url, options: PlayerOptions.make(kernel: "ffmpeg", headers: [:]), title: title, kernel: .constant("ffmpeg"))
+                MerlinPlayerView(url: url, options: PlayerOptions.make(kernel: "ffmpeg", headers: [:]), title: title, kernel: $kernel)
                     .ignoresSafeArea(edges: .bottom)
             }
         }
