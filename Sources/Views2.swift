@@ -392,6 +392,16 @@ struct SettingsView: View {
     @AppStorage(SettingsKey.autoPiP) private var autoPiP = true
     @AppStorage(SettingsKey.mergeHistory) private var mergeHistory = true
     @AppStorage(SettingsKey.ffmpegFirst) private var ffmpegFirst = false
+    @AppStorage("danmakuOn") private var danmakuOn = true
+    @AppStorage("skipIntro") private var skipIntro = 0
+    @AppStorage("skipOutro") private var skipOutro = 0
+    @AppStorage("preloadCurrent") private var preloadCurrent = false
+    @AppStorage("preloadNext") private var preloadNext = true
+    @AppStorage("packetMB") private var packetMB = 64
+    @AppStorage("diskGB") private var diskGB = 2
+    @AppStorage("showShortcuts") private var showShortcuts = false
+    @AppStorage("seekSeconds") private var seekSeconds = 15
+    @AppStorage("controlHide") private var controlHide = 5
 
     var body: some View {
         NavigationStack {
@@ -845,9 +855,9 @@ struct MerlinPlayerView: View {
     let url: URL
     let options: KSOptions
     let title: String
-    var liftCycleBlock: ((KSVideoPlayer.Coordinator, Bool) -> Void)? = nil
     var danmakuURL: String? = nil
     @Binding var kernel: String
+    var liftCycleBlock: ((KSVideoPlayer.Coordinator, Bool) -> Void)? = nil
     @State private var danmakuItems: [DanmakuItem] = []
     @State private var skippedIntro = false
     @State private var skippedOutro = false
@@ -947,7 +957,7 @@ struct MerlinPlayerView: View {
             Task {
                 for _ in 0..<10 {
                     try? await Task.sleep(nanoseconds: 500_000_000)
-                    if coordinator.state != .playing {
+                    if coordinator.state != KSPlayerState.playing {
                         coordinator.playerLayer?.play()
                     } else { break }
                 }
