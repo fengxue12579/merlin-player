@@ -1109,9 +1109,11 @@ struct PlayerPage: View {
             if let variants = r.variants, variants.count > 1 {
                 func score(_ label: String) -> Int {
                     let s = label.lowercased()
+                    if s.contains("原画") || s.contains("原盘") || s.contains("uhd") { return 4320 }
                     if s.contains("4k") || s.contains("2160") { return 2160 }
+                    if s.contains("2k") || s.contains("1440") { return 1440 }
                     if s.contains("1080") { return 1080 }
-                    if s.contains("720") { return 720 }
+                    if s.contains("720") || s.contains("高清") { return 720 }
                     if s.contains("480") { return 480 }
                     return 0
                 }

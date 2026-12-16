@@ -105,6 +105,7 @@ final class CatClient {
         return try JSONDecoder().decode(CatList.self, from: data)
     }
     func detail(site: CatSite, id: String) async throws -> CatItem? {
+        _ = try? await post(site, "init", [:])
         let data = try await post(site, "detail", ["id": id])
         return try JSONDecoder().decode(CatList.self, from: data).list?.first
     }
