@@ -157,8 +157,10 @@ struct TMDBHomeView: View {
 struct TMDBDetailView: View {
     let item: TMDBItem
     @EnvironmentObject var store: ModuleStore
+    @EnvironmentObject var embyStore: EmbyStore
     @ObservedObject var watchlist = WatchlistStore.shared
     @State private var matches: [(JSModule, DetailResult)] = []
+    @State private var embyMatches: [(EmbyServer, EmbyItem)] = []
     @State private var matching = false
     @State private var searchedModules = 0
 
@@ -169,10 +171,9 @@ struct TMDBDetailView: View {
                     Color.clear.aspectRatio(1.05, contentMode: .fit)
                         .overlay {
                             PosterImage(urlString: item.backdrop_path.map { "https://image.tmdb.org/t/p/w780" + $0 } ?? item.posterURL)
-                                .blur(radius: 18).scaleEffect(1.15)
-                        }
+                                                        }
                         .clipped()
-                    LinearGradient(colors: [.white.opacity(0.25), Theme.bg.opacity(0.85), Theme.bg],
+                    LinearGradient(colors: [.clear, Theme.bg.opacity(0.55), Theme.bg],
                                    startPoint: .top, endPoint: .bottom)
                     VStack(spacing: 10) {
                         Text(item.displayTitle).font(.title2.bold())
@@ -228,6 +229,22 @@ struct TMDBDetailView: View {
                         Text("没有模块匹配到《\(item.displayTitle)》")
                             .font(.subheadline).foregroundStyle(.secondary)
                     }
+                    ForEach(embyMatches, id: \.1.Id) { em in
+                        NavigationLink {
+                            EmbyDetailView(server: em.0, item: em.1)
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "server.rack").foregroundStyle(Theme.accent)
+                                Text("Emby · \(em.0.name)").font(.headline)
+                                Text(em.1.Name).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                Spacer()
+                                Image(systemName: "chevron.right").foregroundStyle(.secondary)
+                            }
+                            .padding(16)
+                            .background(Theme.card, in: RoundedRectangle(cornerRadius: 18))
+                        }
+                        .buttonStyle(.plain)
+                    }
                     ForEach(matches, id: \.0.id) { match in
                         VStack(alignment: .leading, spacing: 12) {
                             HStack(spacing: 8) {
@@ -274,7 +291,18 @@ struct TMDBDetailView: View {
         .ignoresSafeArea(edges: .top)
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
-        .task { await matchModules() }
+        .task { await matchModules(); await matchEmby() }
+    }
+
+    private func matchEmby() async {
+        for server in embyStore.servers {
+            if let items = try? await EmbyClient(server: server).search(item.displayTitle) {
+                for it in items where normalize(it.Name) == normalize(item.displayTitle)
+                    || normalize(it.Name).hasPrefix(normalize(item.displayTitle)) {
+                    embyMatches.append((server, it))
+                }
+            }
+        }
     }
 
     private var metaLine: String {
