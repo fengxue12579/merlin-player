@@ -1,0 +1,646 @@
+import SwiftUI
+import KSPlayer
+import KSPlayerUI
+
+// MARK: - 主题
+enum Theme {
+    static let bg = Color(red: 0.05, green: 0.05, blue: 0.08)
+    static let card = Color.white.opacity(0.06)
+    static let accent = Color(red: 0.55, green: 0.45, blue: 1.0)
+    static let accent2 = Color(red: 0.2, green: 0.8, blue: 0.95)
+    static let gradient = LinearGradient(colors: [accent, accent2],
+                                         startPoint: .topLeading, endPoint: .bottomTrailing)
+}
+
+@main
+struct MerlinPlayerApp: App {
+    @StateObject private var store = ModuleStore()
+    init() {
+        KSOptions.firstPlayerType = KSAVPlayer.self
+        KSOptions.secondPlayerType = KSMEPlayer.self
+    }
+    var body: some Scene {
+        WindowGroup {
+            RootView()
+                .environmentObject(store)
+                .preferredColorScheme(.dark)
+        }
+    }
+}
+
+struct RootView: View {
+    @EnvironmentObject var store: ModuleStore
+    @State private var showImport = false
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                Theme.bg.ignoresSafeArea()
+                if store.modules.isEmpty {
+                    emptyState
+                } else {
+                    ScrollView {
+                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 14),
+                                            GridItem(.flexible(), spacing: 14)],
+                                  spacing: 14) {
+                            ForEach(store.modules) { m in
+                                NavigationLink(value: m) { ModuleCard(module: m) }
+                                    .buttonStyle(.plain)
+                                    .contextMenu {
+                                        Button(role: .destructive) { store.remove(m) } label: {
+                                            Label("删除模块", systemImage: "trash")
+                                        }
+                                    }
+                            }
+                        }
+                        .padding(16)
+                    }
+                }
+            }
+            .navigationTitle("Merlin 播放器")
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button { showImport = true } label: {
+                        Image(systemName: "plus.circle.fill")
+                            .font(.title3)
+                            .foregroundStyle(Theme.gradient)
+                    }
+                }
+            }
+            .navigationDestination(for: JSModule.self) { m in
+                ModuleHomeView(module: m)
+            }
+            .sheet(isPresented: $showImport) { ImportView() }
+        }
+    }
+
+    private var emptyState: some View {
+        VStack(spacing: 16) {
+            Image(systemName: "play.rectangle.on.rectangle.fill")
+                .font(.system(size: 56))
+                .foregroundStyle(Theme.gradient)
+            Text("还没有模块").font(.title3.bold())
+            Text("导入 Hamo 协议的 JS 模块（文件或直链），\n就能用 KSPlayer 内核播放")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            Button { showImport = true } label: {
+                Text("导入模块")
+                    .font(.headline)
+                    .padding(.horizontal, 28).padding(.vertical, 12)
+                    .background(Theme.gradient, in: Capsule())
+                    .foregroundStyle(.white)
+            }
+        }
+        .padding()
+    }
+}
+
+struct ModuleCard: View {
+    let module: JSModule
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 14)
+                    .fill(Theme.gradient.opacity(0.85))
+                    .frame(height: 72)
+                if let icon = module.icon, let url = URL(string: icon) {
+                    AsyncImage(url: url) { img in
+                        img.resizable().scaledToFill()
+                    } placeholder: { Color.clear }
+                    .frame(height: 72)
+                    .clipShape(RoundedRectangle(cornerRadius: 14))
+                } else {
+                    Image(systemName: "film.fill")
+                        .font(.title)
+                        .foregroundStyle(.white.opacity(0.9))
+                }
+            }
+            Text(module.name).font(.headline).lineLimit(1)
+            Text("v\(module.version)").font(.caption).foregroundStyle(.secondary)
+        }
+        .padding(12)
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: 18))
+        .overlay(RoundedRectangle(cornerRadius: 18).stroke(.white.opacity(0.08)))
+    }
+}
+
+struct ImportView: View {
+    @EnvironmentObject var store: ModuleStore
+    @Environment(\.dismiss) var dismiss
+    @State private var urlText = ""
+    @State private var busy = false
+    @State private var error: String?
+    @State private var showFile = false
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                Theme.bg.ignoresSafeArea()
+                VStack(alignment: .leading, spacing: 18) {
+                    Text("从直链导入").font(.headline)
+                    TextField("https://…/module.js", text: $urlText)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .padding(14)
+                        .background(Theme.card, in: RoundedRectangle(cornerRadius: 12))
+                    Button {
+                        Task { await importURL() }
+                    } label: {
+                        HStack {
+                            if busy { ProgressView().tint(.white) }
+                            Text(busy ? "导入中…" : "导入")
+                                .font(.headline)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 14)
+                        .background(Theme.gradient, in: RoundedRectangle(cornerRadius: 14))
+                        .foregroundStyle(.white)
+                    }
+                    .disabled(busy || urlText.isEmpty)
+                    Button { showFile = true } label: {
+                        Label("从文件导入", systemImage: "doc.badge.plus")
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 14)
+                            .background(Theme.card, in: RoundedRectangle(cornerRadius: 14))
+                    }
+                    if let error {
+                        Text(error).font(.footnote).foregroundStyle(.red)
+                    }
+                    Spacer()
+                }
+                .padding(20)
+            }
+            .navigationTitle("导入模块")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+            }
+            .fileImporter(isPresented: $showFile, allowedContentTypes: [.data, .text]) { result in
+                if case .success(let url) = result {
+                    Task { await importFile(url) }
+                }
+            }
+        }
+    }
+
+    private func importURL() async {
+        busy = true; error = nil
+        do {
+            _ = try await store.importURL(urlText)
+            dismiss()
+        } catch { self.error = error.localizedDescription }
+        busy = false
+    }
+    private func importFile(_ url: URL) async {
+        busy = true; error = nil
+        do {
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            let code = try String(contentsOf: url, encoding: .utf8)
+            _ = try await store.importCode(code, sourceURL: nil)
+            dismiss()
+        } catch { self.error = error.localizedDescription }
+        busy = false
+    }
+}
+
+// MARK: - 模块首页
+struct ModuleHomeView: View {
+    let module: JSModule
+    @State private var categories: [Category] = []
+    @State private var selected: Category?
+    @State private var items: [Item] = []
+    @State private var page = 1
+    @State private var filters: [String: String] = [:]
+    @State private var loading = false
+    @State private var error: String?
+    @State private var keyword = ""
+    @State private var searching = false
+
+    private var host: JSModuleHost { JSModuleHost(module: module) }
+
+    var body: some View {
+        ZStack {
+            Theme.bg.ignoresSafeArea()
+            VStack(spacing: 0) {
+                if !categories.isEmpty && !searching {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(categories) { c in
+                                chip(c.name, active: selected?.id == c.id) {
+                                    selected = c
+                                    filters = [:]
+                                    Task { await loadCategory(reset: true) }
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 16).padding(.vertical, 10)
+                    }
+                    if let f = selected?.filters, !f.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(f) { filter in
+                                    ForEach(filter.options) { opt in
+                                        chip(opt.name, active: (filters[filter.key] ?? "") == opt.value) {
+                                            filters[filter.key] = opt.value
+                                            Task { await loadCategory(reset: true) }
+                                        }
+                                    }
+                                }
+                            }
+                            .padding(.horizontal, 16).padding(.bottom, 10)
+                        }
+                    }
+                }
+                if loading && items.isEmpty {
+                    Spacer(); ProgressView().controlSize(.large); Spacer()
+                } else if let error, items.isEmpty {
+                    Spacer()
+                    VStack(spacing: 12) {
+                        Image(systemName: "exclamationmark.triangle").font(.largeTitle).foregroundStyle(.orange)
+                        Text(error).font(.footnote).foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center).padding(.horizontal)
+                        Button("重试") { Task { await loadHome() } }
+                    }
+                    Spacer()
+                } else {
+                    ScrollView {
+                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 12),
+                                            GridItem(.flexible(), spacing: 12),
+                                            GridItem(.flexible(), spacing: 12)],
+                                  spacing: 16) {
+                            ForEach(items) { item in
+                                NavigationLink {
+                                    DetailView(module: module, item: item)
+                                } label: { ItemCard(item: item) }
+                                .buttonStyle(.plain)
+                                .onAppear {
+                                    if item.id == items.last?.id { Task { await loadMore() } }
+                                }
+                            }
+                        }
+                        .padding(16)
+                        if loading { ProgressView().padding(.bottom, 20) }
+                    }
+                    .refreshable { await loadHome() }
+                }
+            }
+        }
+        .navigationTitle(module.name)
+        .navigationBarTitleDisplayMode(.inline)
+        .searchable(text: $keyword, prompt: "搜索")
+        .onSubmit(of: .search) {
+            searching = !keyword.isEmpty
+            Task { await loadSearch(reset: true) }
+        }
+        .task { if items.isEmpty { await loadHome() } }
+    }
+
+    private func chip(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.subheadline.weight(active ? .bold : .regular))
+                .padding(.horizontal, 14).padding(.vertical, 7)
+                .background(active ? AnyShapeStyle(Theme.gradient) : AnyShapeStyle(Theme.card),
+                            in: Capsule())
+                .foregroundStyle(active ? .white : .primary)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func loadHome() async {
+        loading = true; error = nil; searching = false
+        do {
+            let r: HomeResult = try await host.call("home", params: ["extra": [:]])
+            categories = r.categories
+            items = r.items
+            page = 1
+            if selected == nil { selected = r.categories.first }
+        } catch { self.error = error.localizedDescription }
+        loading = false
+    }
+    private func loadCategory(reset: Bool) async {
+        guard let c = selected else { return }
+        if reset { page = 1 }
+        loading = true; error = nil
+        do {
+            let r: ListResult = try await host.call("category", params: [
+                "categoryId": c.id, "page": page, "filters": filters, "extra": [:]])
+            if reset { items = r.items } else { items += r.items }
+            if let cats = r.categories, !cats.isEmpty { categories = cats }
+        } catch { self.error = error.localizedDescription }
+        loading = false
+    }
+    private func loadSearch(reset: Bool) async {
+        if reset { page = 1 }
+        loading = true; error = nil
+        do {
+            let r: ListResult = try await host.call("search", params: [
+                "keyword": keyword, "page": page, "extra": [:]])
+            if reset { items = r.items } else { items += r.items }
+        } catch { self.error = error.localizedDescription }
+        loading = false
+    }
+    private func loadMore() async {
+        if loading { return }
+        page += 1
+        if searching { await loadSearch(reset: false) }
+        else if selected != nil { await loadCategory(reset: false) }
+    }
+}
+
+struct ItemCard: View {
+    let item: Item
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ZStack(alignment: .bottomLeading) {
+                PosterImage(urlString: item.poster)
+                    .aspectRatio(item.aspectRatio ?? 0.72, contentMode: .fit)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                if let status = item.status, !status.isEmpty {
+                    Text(status)
+                        .font(.caption2.weight(.medium))
+                        .padding(.horizontal, 6).padding(.vertical, 3)
+                        .background(.black.opacity(0.65), in: Capsule())
+                        .foregroundStyle(.white)
+                        .padding(6)
+                }
+            }
+            Text(item.title).font(.footnote.weight(.medium)).lineLimit(2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
+struct PosterImage: View {
+    let urlString: String?
+    var body: some View {
+        if let s = urlString, let parsed = Self.parse(s) {
+            AsyncImage(url: parsed.url) { phase in
+                switch phase {
+                case .success(let img): img.resizable().scaledToFill()
+                default: placeholder
+                }
+            }
+        } else {
+            placeholder
+        }
+    }
+    private var placeholder: some View {
+        ZStack {
+            Theme.card
+            Image(systemName: "photo").foregroundStyle(.secondary)
+        }
+    }
+    /// 支持 Hamo 防盗链后缀 <url>@Referer=..&User-Agent=..（AsyncImage 带不了头，剥掉后缀直拉）
+    static func parse(_ s: String) -> (url: URL, headers: [String: String])? {
+        if s.hasPrefix("image://") { return nil }
+        if let at = s.range(of: "@Referer=") ?? s.range(of: "@User-Agent=") {
+            let base = String(s[..<at.lowerBound])
+            if let url = URL(string: base) { return (url, [:]) }
+        }
+        if let url = URL(string: s) { return (url, [:]) }
+        return nil
+    }
+}
+
+// MARK: - 详情
+struct DetailView: View {
+    let module: JSModule
+    let item: Item
+    @State private var detail: DetailResult?
+    @State private var error: String?
+    @State private var loading = false
+
+    var body: some View {
+        ZStack {
+            Theme.bg.ignoresSafeArea()
+            if loading {
+                ProgressView().controlSize(.large)
+            } else if let detail {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 18) {
+                        header(detail)
+                        ForEach(detail.sources) { source in
+                            VStack(alignment: .leading, spacing: 10) {
+                                Text(source.name).font(.headline)
+                                LazyVGrid(columns: [GridItem(.adaptive(minimum: 96), spacing: 10)],
+                                          spacing: 10) {
+                                    ForEach(source.episodes) { ep in
+                                        NavigationLink {
+                                            PlayerPage(module: module, detail: detail,
+                                                       source: source, episode: ep)
+                                        } label: {
+                                            Text(ep.name)
+                                                .font(.subheadline)
+                                                .lineLimit(1)
+                                                .frame(maxWidth: .infinity)
+                                                .padding(.vertical, 10)
+                                                .background(Theme.card, in: RoundedRectangle(cornerRadius: 10))
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                            }
+                        }
+                        if detail.sources.isEmpty {
+                            Text("无播放资源").foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(16)
+                }
+            } else if let error {
+                VStack(spacing: 12) {
+                    Image(systemName: "exclamationmark.triangle").font(.largeTitle).foregroundStyle(.orange)
+                    Text(error).font(.footnote).foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center).padding(.horizontal)
+                    Button("重试") { Task { await load() } }
+                }
+            }
+        }
+        .navigationTitle(item.title)
+        .navigationBarTitleDisplayMode(.inline)
+        .task { await load() }
+    }
+
+    private func header(_ d: DetailResult) -> some View {
+        HStack(alignment: .top, spacing: 14) {
+            PosterImage(urlString: d.poster ?? item.poster)
+                .frame(width: 110, height: 152)
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+            VStack(alignment: .leading, spacing: 6) {
+                Text(d.title).font(.title3.bold())
+                if let year = d.year { metaRow("年份", year) }
+                if let status = d.status { metaRow("状态", status) }
+                if let genres = d.genres, !genres.isEmpty {
+                    metaRow("类型", genres.joined(separator: " / "))
+                }
+                if let actors = d.actors, !actors.isEmpty {
+                    metaRow("演员", actors.prefix(6).joined(separator: " / "))
+                }
+            }
+            Spacer()
+        }
+        .overlay(alignment: .bottomLeading) { EmptyView() }
+    }
+    private func metaRow(_ k: String, _ v: String) -> some View {
+        HStack(alignment: .top, spacing: 6) {
+            Text(k).font(.caption).foregroundStyle(.secondary)
+            Text(v).font(.caption).lineLimit(2)
+        }
+    }
+    private func load() async {
+        loading = true; error = nil
+        do {
+            var params: [String: Any] = ["itemId": item.id, "itemTitle": item.title, "extra": [:]]
+            params["ref"] = item.ref?.foundation ?? [:]
+            detail = try await JSModuleHost(module: module).call("detail", params: params)
+        } catch { self.error = error.localizedDescription }
+        loading = false
+    }
+}
+
+// MARK: - 播放页
+struct PlayerPage: View {
+    let module: JSModule
+    let detail: DetailResult
+    let source: DetailResult.Source
+    @State var episode: DetailResult.Episode
+    @State private var resolved: ResolveResult?
+    @State private var error: String?
+    @State private var loading = false
+    @State private var currentURL: URL?
+    @State private var currentHeaders: [String: String] = [:]
+    @State private var kernel: String = "auto"
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            VStack(spacing: 0) {
+                if let url = currentURL {
+                    KSVideoPlayerView(url: url, options: makeOptions())
+                        .aspectRatio(16 / 9, contentMode: .fit)
+                        .id(url.absoluteString + kernel)
+                } else {
+                    ZStack {
+                        Color.black
+                        if loading { ProgressView().tint(.white).controlSize(.large) }
+                        else if let error {
+                            VStack(spacing: 10) {
+                                Image(systemName: "play.slash").font(.largeTitle).foregroundStyle(.orange)
+                                Text(error).font(.footnote).foregroundStyle(.white.opacity(0.8))
+                                    .multilineTextAlignment(.center).padding(.horizontal)
+                                Button("重试") { Task { await resolve() } }
+                            }
+                        }
+                    }
+                    .aspectRatio(16 / 9, contentMode: .fit)
+                }
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        Text(detail.title).font(.headline).foregroundStyle(.white)
+                        Text("\(source.name) · \(episode.name)")
+                            .font(.subheadline).foregroundStyle(.white.opacity(0.6))
+                        if let variants = resolved?.variants, variants.count > 1 {
+                            Text("清晰度").font(.subheadline.bold()).foregroundStyle(.white)
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    ForEach(variants) { v in
+                                        Button(v.label) {
+                                            currentURL = URL(string: v.url)
+                                            currentHeaders = v.headers ?? [:]
+                                        }
+                                        .padding(.horizontal, 14).padding(.vertical, 7)
+                                        .background(currentURL?.absoluteString == v.url
+                                                    ? AnyShapeStyle(Theme.gradient)
+                                                    : AnyShapeStyle(Theme.card), in: Capsule())
+                                        .foregroundStyle(.white)
+                                    }
+                                }
+                            }
+                        }
+                        Text("内核").font(.subheadline.bold()).foregroundStyle(.white)
+                        HStack(spacing: 8) {
+                            ForEach([("auto", "自动"), ("avplayer", "AVPlayer"), ("ffmpeg", "FFmpeg")], id: \.0) { k in
+                                Button(k.1) { kernel = k.0 }
+                                    .padding(.horizontal, 14).padding(.vertical, 7)
+                                    .background(kernel == k.0
+                                                ? AnyShapeStyle(Theme.gradient)
+                                                : AnyShapeStyle(Theme.card), in: Capsule())
+                                    .foregroundStyle(.white)
+                            }
+                        }
+                        Text("选集").font(.subheadline.bold()).foregroundStyle(.white)
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 96), spacing: 10)], spacing: 10) {
+                            ForEach(source.episodes) { ep in
+                                Button(ep.name) {
+                                    episode = ep
+                                    Task { await resolve() }
+                                }
+                                .font(.subheadline)
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                                .background(ep.id == episode.id
+                                            ? AnyShapeStyle(Theme.gradient)
+                                            : AnyShapeStyle(Theme.card),
+                                            in: RoundedRectangle(cornerRadius: 10))
+                                .foregroundStyle(.white)
+                            }
+                        }
+                    }
+                    .padding(16)
+                }
+            }
+        }
+        .navigationTitle(episode.name)
+        .navigationBarTitleDisplayMode(.inline)
+        .task { await resolve() }
+    }
+
+    private func makeOptions() -> KSOptions {
+        let options = KSOptions()
+        if !currentHeaders.isEmpty { options.appendHeader(currentHeaders) }
+        switch kernel {
+        case "ffmpeg":
+            KSOptions.firstPlayerType = KSMEPlayer.self
+            KSOptions.secondPlayerType = KSAVPlayer.self
+        case "avplayer":
+            KSOptions.firstPlayerType = KSAVPlayer.self
+            KSOptions.secondPlayerType = KSMEPlayer.self
+        default:
+            if resolved?.kernel == "ffmpeg" {
+                KSOptions.firstPlayerType = KSMEPlayer.self
+                KSOptions.secondPlayerType = KSAVPlayer.self
+            } else {
+                KSOptions.firstPlayerType = KSAVPlayer.self
+                KSOptions.secondPlayerType = KSMEPlayer.self
+            }
+        }
+        return options
+    }
+
+    private func resolve() async {
+        loading = true; error = nil; currentURL = nil
+        do {
+            var params: [String: Any] = [
+                "itemId": detail.id, "sourceId": source.id, "episodeId": episode.id,
+                "mediaTitle": detail.title, "episodeName": episode.name, "extra": [:]]
+            params["ref"] = episode.ref?.foundation ?? [:]
+            let r: ResolveResult = try await JSModuleHost(module: module).call("resolve", params: params)
+            resolved = r
+            if r.type == "web" {
+                error = "该资源需要网页嗅探，首版暂不支持"
+            } else if let url = URL(string: r.url) {
+                currentURL = url
+                currentHeaders = r.headers ?? [:]
+            } else {
+                error = "播放地址无效"
+            }
+        } catch { self.error = error.localizedDescription }
+        loading = false
+    }
+}
