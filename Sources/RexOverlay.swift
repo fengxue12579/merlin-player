@@ -88,7 +88,7 @@ struct RexOverlay: View {
                     let total = max(1, Double(timemodel.totalTime))
                     let frac = min(1, max(0, (scrubTime ?? Double(timemodel.currentTime)) / total))
                     ZStack(alignment: .leading) {
-                        Capsule().fill(.white.opacity(0.3)).frame(height: 3)
+                        Capsule().fill(.white.opacity(0.35)).frame(height: 3)
                         Capsule().fill(.white).frame(width: geo.size.width * frac, height: 3)
                         Circle().fill(.white).frame(width: 12, height: 12)
                             .offset(x: geo.size.width * frac - 6)
@@ -113,6 +113,20 @@ struct RexOverlay: View {
             }
             .padding(.horizontal, 16)
             }
+            HStack {
+                Spacer()
+                if !isLive, timemodel.currentTime < 90, timemodel.totalTime > 0 {
+                    Button {
+                        onInteract()
+                        coordinator.seek(time: TimeInterval(UserDefaults.standard.integer(forKey: "skipIntro") > 0
+                            ? UserDefaults.standard.integer(forKey: "skipIntro") : 85))
+                    } label: { pill("跳过片头") }
+                } else if !isLive, timemodel.totalTime > 0,
+                          timemodel.currentTime >= timemodel.totalTime - 90, let onNext {
+                    Button { onInteract(); onNext() } label: { pill("跳过片尾 · 下一集") }
+                }
+            }
+            .padding(.horizontal, 16).padding(.bottom, 8)
             HStack(spacing: 10) {
                 Menu {
                     Button("自动") { onInteract(); kernel = "auto" }
