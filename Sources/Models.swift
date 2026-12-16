@@ -58,6 +58,8 @@ struct DetailResult: Codable {
     var status: String?
     var genres: [String]?
     var actors: [String]?
+    var cast: [CastMember]?
+    struct CastMember: Codable, Hashable { var id: String?; var name: String; var avatar: String?; var character: String? }
     var sources: [Source]
     struct Source: Codable, Identifiable, Hashable {
         var id: String

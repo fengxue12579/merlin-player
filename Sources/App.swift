@@ -6,12 +6,13 @@ import WebKit
 
 // MARK: - 主题
 enum Theme {
-    static let bg = Color(red: 0.05, green: 0.05, blue: 0.08)
-    static let card = Color.white.opacity(0.06)
-    static let accent = Color(red: 0.55, green: 0.45, blue: 1.0)
-    static let accent2 = Color(red: 0.2, green: 0.8, blue: 0.95)
-    static let gradient = LinearGradient(colors: [accent, accent2],
-                                         startPoint: .topLeading, endPoint: .bottomTrailing)
+    static let bg = Color(red: 0.96, green: 0.96, blue: 0.98)
+    static let card = Color.white
+    static let accent = Color(red: 0.45, green: 0.35, blue: 0.95)
+    static let gradient = LinearGradient(
+        colors: [Color(red: 0.55, green: 0.35, blue: 0.98),
+                 Color(red: 0.25, green: 0.55, blue: 0.98)],
+        startPoint: .topLeading, endPoint: .bottomTrailing)
 }
 
 @main
@@ -27,7 +28,7 @@ struct MerlinPlayerApp: App {
             RootView()
                 .environmentObject(store)
                 .environmentObject(embyStore)
-                .preferredColorScheme(.dark)
+                .preferredColorScheme(.light)
         }
     }
 }
@@ -503,7 +504,7 @@ struct PosterImage: View {
     }
 }
 
-// MARK: - 详情
+// MARK: - 详情（Hamo 形态）
 struct DetailView: View {
     let module: JSModule
     let item: Item
@@ -512,6 +513,7 @@ struct DetailView: View {
     @State private var loading = false
     @State private var sourceIndex = 0
     @State private var summaryExpanded = false
+    @ObservedObject var watchlist = WatchlistStore.shared
 
     var body: some View {
         ZStack {
@@ -520,59 +522,24 @@ struct DetailView: View {
                 ProgressView().controlSize(.large)
             } else if let detail {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 18) {
+                    VStack(alignment: .leading, spacing: 20) {
                         header(detail)
-                        VStack(alignment: .leading, spacing: 16) {
+                        VStack(alignment: .leading, spacing: 20) {
+                            playRow(detail)
                             if let summary = detail.summary, !summary.isEmpty {
-                                VStack(alignment: .leading, spacing: 6) {
+                                HStack(alignment: .bottom, spacing: 8) {
                                     Text(summary)
-                                        .font(.subheadline).foregroundStyle(.secondary)
+                                        .font(.subheadline)
                                         .lineLimit(summaryExpanded ? nil : 3)
                                     Button(summaryExpanded ? "收起" : "展开") { summaryExpanded.toggle() }
-                                        .font(.caption)
+                                        .font(.subheadline.bold())
                                 }
                             }
-                            if detail.sources.count > 1 {
-                                ScrollView(.horizontal, showsIndicators: false) {
-                                    HStack(spacing: 8) {
-                                        ForEach(Array(detail.sources.enumerated()), id: \.element.id) { idx, source in
-                                            Button(source.name) { sourceIndex = idx }
-                                                .padding(.horizontal, 14).padding(.vertical, 7)
-                                                .background(sourceIndex == idx
-                                                            ? AnyShapeStyle(Theme.gradient)
-                                                            : AnyShapeStyle(Theme.card), in: Capsule())
-                                                .foregroundStyle(.white)
-                                        }
-                                    }
-                                }
-                            }
-                            if detail.sources.indices.contains(sourceIndex) {
-                                let source = detail.sources[sourceIndex]
-                                Text("选集 · \(source.episodes.count)").font(.headline)
-                                LazyVGrid(columns: [GridItem(.adaptive(minimum: 96), spacing: 10)],
-                                          spacing: 10) {
-                                    ForEach(source.episodes) { ep in
-                                        NavigationLink {
-                                            PlayerPage(module: module, detail: detail,
-                                                       source: source, episode: ep)
-                                        } label: {
-                                            Text(ep.name)
-                                                .font(.subheadline)
-                                                .lineLimit(1)
-                                                .frame(maxWidth: .infinity)
-                                                .padding(.vertical, 10)
-                                                .background(Theme.card, in: RoundedRectangle(cornerRadius: 10))
-                                        }
-                                        .buttonStyle(.plain)
-                                    }
-                                }
-                            }
-                            if detail.sources.isEmpty {
-                                Text("无播放资源").foregroundStyle(.secondary)
-                            }
+                            episodesSection(detail)
+                            castSection(detail)
                         }
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, 24)
+                        .padding(.horizontal, 20)
+                        .padding(.bottom, 32)
                     }
                 }
                 .ignoresSafeArea(edges: .top)
@@ -585,56 +552,156 @@ struct DetailView: View {
                 }
             }
         }
-        .navigationTitle(item.title)
+        .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
         .task { await load() }
     }
 
     private func header(_ d: DetailResult) -> some View {
-        ZStack(alignment: .bottomLeading) {
-            Color.clear.aspectRatio(16 / 10, contentMode: .fit)
-                .overlay { PosterImage(urlString: item.backdrop ?? d.poster ?? item.poster, module: module) }
+        ZStack(alignment: .bottom) {
+            Color.clear.aspectRatio(1.05, contentMode: .fit)
+                .overlay {
+                    PosterImage(urlString: item.backdrop ?? d.poster ?? item.poster, module: module)
+                        .blur(radius: 18).scaleEffect(1.15)
+                }
                 .clipped()
-            LinearGradient(colors: [.clear, Theme.bg.opacity(0.75), Theme.bg],
-                           startPoint: .center, endPoint: .bottom)
-            HStack(alignment: .bottom, spacing: 14) {
-                PosterImage(urlString: d.poster ?? item.poster, module: module)
-                    .frame(width: 96, height: 134)
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
-                    .shadow(radius: 8)
-                VStack(alignment: .leading, spacing: 7) {
-                    Text(d.title).font(.title3.bold()).lineLimit(2)
-                    HStack(spacing: 6) {
-                        if let year = d.year { chip(year) }
-                        if let status = d.status { chip(status) }
-                        if let genres = d.genres?.first { chip(genres) }
-                    }
-                    if let actors = d.actors, !actors.isEmpty {
-                        Text(actors.prefix(4).joined(separator: " / "))
-                            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                    }
+            LinearGradient(colors: [.white.opacity(0.25), Theme.bg.opacity(0.85), Theme.bg],
+                           startPoint: .top, endPoint: .bottom)
+            VStack(spacing: 10) {
+                Text(d.title)
+                    .font(.title2.bold())
+                    .multilineTextAlignment(.center)
+                    .lineLimit(3)
+                    .padding(.horizontal, 28)
+                Text(metaLine(d))
+                    .font(.subheadline).foregroundStyle(.secondary)
+            }
+            .padding(.bottom, 8)
+        }
+    }
+
+    private func metaLine(_ d: DetailResult) -> String {
+        var parts: [String] = []
+        if let year = d.year, !year.isEmpty { parts.append(year) }
+        if let genres = d.genres, !genres.isEmpty { parts.append(genres.prefix(3).joined(separator: " / ")) }
+        if let status = d.status, !status.isEmpty { parts.append(status) }
+        return parts.joined(separator: " · ")
+    }
+
+    private func playRow(_ d: DetailResult) -> some View {
+        HStack(spacing: 12) {
+            if d.sources.indices.contains(sourceIndex),
+               let first = d.sources[sourceIndex].episodes.first {
+                NavigationLink {
+                    PlayerPage(module: module, detail: d,
+                               source: d.sources[sourceIndex], episode: first)
+                } label: {
+                    Label("播放", systemImage: "play.fill")
+                        .font(.headline)
+                        .frame(maxWidth: .infinity).padding(.vertical, 16)
+                        .background(Color.black, in: RoundedRectangle(cornerRadius: 18))
+                        .foregroundStyle(.white)
+                }
+            }
+            Button { watchlist.toggle(d.title) } label: {
+                Image(systemName: watchlist.contains(d.title) ? "bookmark.fill" : "bookmark")
+                    .font(.title3)
+                    .frame(width: 58, height: 54)
+                    .background(Theme.card, in: RoundedRectangle(cornerRadius: 18))
+                    .shadow(color: .black.opacity(0.08), radius: 6, y: 2)
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private func episodesSection(_ d: DetailResult) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("选集").font(.title3.bold())
+                if d.sources.indices.contains(sourceIndex) {
+                    Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(.secondary)
+                    Text(d.sources[sourceIndex].name).foregroundStyle(.secondary)
                 }
                 Spacer()
+                if d.sources.count > 1 {
+                    Menu {
+                        ForEach(Array(d.sources.enumerated()), id: \.element.id) { idx, source in
+                            Button(source.name) { sourceIndex = idx }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(d.sources.indices.contains(sourceIndex) ? d.sources[sourceIndex].name : "线路")
+                            Image(systemName: "chevron.up.chevron.down").font(.caption)
+                        }
+                        .font(.subheadline.weight(.medium))
+                    }
+                }
             }
-            .padding(.horizontal, 16)
-            .padding(.bottom, 4)
+            if d.sources.indices.contains(sourceIndex) {
+                let source = d.sources[sourceIndex]
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 14),
+                                    GridItem(.flexible(), spacing: 14)], spacing: 16) {
+                    ForEach(source.episodes) { ep in
+                        NavigationLink {
+                            PlayerPage(module: module, detail: d, source: source, episode: ep)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Color.clear.aspectRatio(16 / 9, contentMode: .fit)
+                                    .overlay {
+                                        PosterImage(urlString: ep.still ?? d.poster ?? item.poster,
+                                                    module: module)
+                                    }
+                                    .clipShape(RoundedRectangle(cornerRadius: 14))
+                                Text(ep.name).font(.subheadline.weight(.medium)).lineLimit(1)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            if d.sources.isEmpty {
+                Text("无播放资源").foregroundStyle(.secondary)
+            }
         }
     }
-    private func chip(_ text: String) -> some View {
-        Text(text).font(.caption2.weight(.medium))
-            .padding(.horizontal, 8).padding(.vertical, 3)
-            .background(.white.opacity(0.14), in: Capsule())
-    }
-    private func metaRow(_ k: String, _ v: String) -> some View {
-        HStack(alignment: .top, spacing: 6) {
-            Text(k).font(.caption).foregroundStyle(.secondary)
-            Text(v).font(.caption).lineLimit(2)
+
+    private func castSection(_ d: DetailResult) -> some View {
+        Group {
+            let names = d.cast?.map { $0.name } ?? d.actors ?? []
+            if !names.isEmpty {
+                VStack(alignment: .leading, spacing: 14) {
+                    Text("演职人员").font(.title3.bold())
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 18) {
+                            ForEach(Array(names.enumerated()), id: \.offset) { idx, name in
+                                VStack(spacing: 8) {
+                                    ZStack {
+                                        Circle().fill(Color.gray.opacity(0.15))
+                                            .frame(width: 76, height: 76)
+                                        if let avatar = d.cast?[idx].avatar {
+                                            PosterImage(urlString: avatar, module: module)
+                                                .frame(width: 76, height: 76)
+                                                .clipShape(Circle())
+                                        } else {
+                                            Image(systemName: "person.fill")
+                                                .font(.title2).foregroundStyle(.gray.opacity(0.5))
+                                        }
+                                    }
+                                    Text(name).font(.caption).foregroundStyle(.secondary)
+                                        .lineLimit(1).frame(width: 84)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
+
     private func load() async {
         loading = true; error = nil
         do {
-            var params: [String: Any] = ["itemId": item.id, "itemTitle": item.title, "extra": [:]]
+            var params: [String: Any] = ["itemId": item.id, "extra": [:]]
             params["ref"] = item.ref?.foundation ?? [:]
             detail = try await JSModuleHost(module: module).call("detail", params: params)
         } catch { self.error = error.localizedDescription }
