@@ -542,6 +542,7 @@ struct PlayerPage: View {
     @State private var currentHeaders: [String: String] = [:]
     @State private var kernel: String = "auto"
     @StateObject private var coordinator = KSVideoPlayer.Coordinator()
+    @State private var showFullscreen = false
 
     var body: some View {
         ZStack {
@@ -559,6 +560,9 @@ struct PlayerPage: View {
                                 }
                                 Button { coordinator.playerLayer?.play() } label: {
                                     Image(systemName: "play.fill")
+                                }
+                                Button { showFullscreen = true } label: {
+                                    Image(systemName: "arrow.up.left.and.arrow.down.right")
                                 }
                             }
                             .font(.title3)
@@ -608,7 +612,7 @@ struct PlayerPage: View {
                         Text("内核").font(.subheadline.bold()).foregroundStyle(.white)
                         HStack(spacing: 8) {
                             ForEach([("auto", "自动"), ("avplayer", "AVPlayer"), ("ffmpeg", "FFmpeg")], id: \.0) { k in
-                                Button(k.1) { kernel = k.0 }
+                                Button(k.1) { coordinator.resetPlayer(); kernel = k.0 }
                                     .padding(.horizontal, 14).padding(.vertical, 7)
                                     .background(kernel == k.0
                                                 ? AnyShapeStyle(Theme.gradient)
@@ -641,11 +645,26 @@ struct PlayerPage: View {
         }
         .navigationTitle(episode.name)
         .navigationBarTitleDisplayMode(.inline)
+        .fullScreenCover(isPresented: $showFullscreen) {
+            ZStack(alignment: .topTrailing) {
+                Color.black.ignoresSafeArea()
+                if let url = currentURL {
+                    KSVideoPlayer(coordinator: coordinator, url: url, options: makeOptions())
+                        .ignoresSafeArea()
+                }
+                Button { showFullscreen = false } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.title).foregroundStyle(.white.opacity(0.85))
+                }
+                .padding()
+            }
+        }
         .task { await resolve() }
     }
 
     private func makeOptions() -> KSOptions {
         let options = KSOptions()
+        options.isSecondOpen = true
         if !currentHeaders.isEmpty { options.appendHeader(currentHeaders) }
         switch kernel {
         case "ffmpeg":
