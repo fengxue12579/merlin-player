@@ -132,6 +132,7 @@ struct ImportView: View {
     @State private var busy = false
     @State private var error: String?
     @State private var showFile = false
+    @State private var pasteText = ""
 
     var body: some View {
         NavigationStack {
@@ -164,6 +165,21 @@ struct ImportView: View {
                             .padding(.vertical, 14)
                             .background(Theme.card, in: RoundedRectangle(cornerRadius: 14))
                     }
+                    Text("粘贴代码导入").font(.headline)
+                    TextEditor(text: $pasteText)
+                        .frame(height: 90)
+                        .padding(8)
+                        .background(Theme.card, in: RoundedRectangle(cornerRadius: 12))
+                        .scrollContentBackground(.hidden)
+                    Button {
+                        Task { await importPaste() }
+                    } label: {
+                        Text("导入粘贴的代码").font(.headline)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 14)
+                            .background(Theme.card, in: RoundedRectangle(cornerRadius: 14))
+                    }
+                    .disabled(busy || pasteText.isEmpty)
                     if let error {
                         Text(error).font(.footnote).foregroundStyle(.red)
                     }
@@ -178,8 +194,8 @@ struct ImportView: View {
                     Button("取消") { dismiss() }
                 }
             }
-            .fileImporter(isPresented: $showFile, allowedContentTypes: [.item]) { result in
-                if case .success(let url) = result {
+            .sheet(isPresented: $showFile) {
+                DocumentPicker { url in
                     Task { await importFile(url) }
                 }
             }
@@ -190,6 +206,14 @@ struct ImportView: View {
         busy = true; error = nil
         do {
             _ = try await store.importURL(urlText)
+            dismiss()
+        } catch { self.error = error.localizedDescription }
+        busy = false
+    }
+    private func importPaste() async {
+        busy = true; error = nil
+        do {
+            _ = try await store.importCode(pasteText, sourceURL: nil)
             dismiss()
         } catch { self.error = error.localizedDescription }
         busy = false
@@ -643,5 +667,30 @@ struct PlayerPage: View {
             }
         } catch { self.error = error.localizedDescription }
         loading = false
+    }
+}
+
+
+struct DocumentPicker: UIViewControllerRepresentable {
+    var onPick: (URL) -> Void
+    @Environment(\.dismiss) var dismiss
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: true)
+        picker.delegate = context.coordinator
+        picker.allowsMultipleSelection = false
+        return picker
+    }
+    func updateUIViewController(_ vc: UIDocumentPickerViewController, context: Context) {}
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let parent: DocumentPicker
+        init(_ parent: DocumentPicker) { self.parent = parent }
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            if let url = urls.first { parent.onPick(url) }
+            parent.dismiss()
+        }
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            parent.dismiss()
+        }
     }
 }
