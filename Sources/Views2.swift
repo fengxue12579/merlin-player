@@ -453,6 +453,16 @@ struct TMDBDetailView: View {
                                     .background(Color.black, in: RoundedRectangle(cornerRadius: 18))
                                     .foregroundStyle(.white)
                             }
+                        } else if let em = embyMatches.first {
+                            NavigationLink {
+                                EmbyDetailView(server: em.0, item: em.1, focusSeason: selectedSeason, focusEpisode: selectedEpisode?.episode_number)
+                            } label: {
+                                Label("播放（Emby）", systemImage: "play.fill")
+                                    .font(.headline)
+                                    .frame(maxWidth: .infinity).padding(.vertical, 16)
+                                    .background(Color.black, in: RoundedRectangle(cornerRadius: 18))
+                                    .foregroundStyle(.white)
+                            }
                         } else {
                             Label(matching ? "匹配资源中…" : "暂无资源", systemImage: "play.fill")
                                 .font(.headline)
@@ -497,7 +507,7 @@ struct TMDBDetailView: View {
                                 selectedEpisode = ep
                                 matchGen += 1
                                 matches = []; embyMatches = []; searchedModules = 0; embyDiag = ""
-                                Task { await matchModules(); await matchEmby() }
+                                Task { async let a: Void = matchEmby(); async let b: Void = matchModules(); _ = await (a, b) }
                             } label: {
                                 HStack(spacing: 12) {
                                     PosterImage(urlString: ep.still_path.map { "https://image.tmdb.org/t/p/w300" + $0 })
@@ -534,7 +544,7 @@ struct TMDBDetailView: View {
                     }
                     if store.modules.isEmpty {
                         Text("媒体库还没有模块，先去添加").font(.subheadline).foregroundStyle(.secondary)
-                    } else if matches.isEmpty && !matching {
+                    } else if matches.isEmpty && embyMatches.isEmpty && !matching {
                         Text("没有模块匹配到《\(item.displayTitle)》")
                             .font(.subheadline).foregroundStyle(.secondary)
                     }
@@ -608,8 +618,11 @@ struct TMDBDetailView: View {
         .toolbar(.hidden, for: .tabBar)
         .edgeSwipeBack()
         .task {
+            // 进页即匹配（Emby 与模块并行），点集只定位不再重搜
             if item.isTV { await loadSeasons() }
-            else { await matchModules(); await matchEmby() }
+            async let a: Void = matchEmby()
+            async let b: Void = matchModules()
+            _ = await (a, b)
         }
     }
 
@@ -681,7 +694,7 @@ struct TMDBDetailView: View {
         let enabled = store.modules.filter {
             UserDefaults.standard.object(forKey: "match.module.\($0.id)") as? Bool ?? true
         }
-        guard !enabled.isEmpty, matches.isEmpty else { return }
+        guard !enabled.isEmpty else { return }
         let gen = matchGen
         matching = true
         let title = item.displayTitle
@@ -1347,6 +1360,7 @@ struct DirectPlayerPage: View {
     var variantURLs: [String] = []
     var headers: [String: String] = [:]
     var danmakuURL: String? = nil
+    var progressKey: String = "direct"
     var resolveEpisodeURL: ((Int) async -> String?)? = nil
     @State private var epIndex: Int? = nil
     @State private var variantIndex = 0
@@ -1362,6 +1376,9 @@ struct DirectPlayerPage: View {
                 MerlinPlayerView(url: url,
                                  options: PlayerOptions.make(kernel: kernel, headers: headers, urlString: activeURL),
                                  title: activeTitle, danmakuURL: danmakuURL, kernel: $kernel,
+                                 liftCycleBlock: { [key = progressKey + "|\(curEp)"] coordinator, isDisappear in
+                                     PlayerSettings.apply(coordinator: coordinator, progressKey: key, isDisappear: isDisappear)
+                                 },
                                  episodeNames: episodeTitles,
                                  currentEpisode: curEp,
                                  onSelectEpisode: episodeTitles.isEmpty ? nil : { idx in selectEpisode(idx) },
@@ -1372,7 +1389,7 @@ struct DirectPlayerPage: View {
                                      if variantURLs.indices.contains(idx) { currentURL = variantURLs[idx] }
                                  } : nil,
                                  onNext: (curEp + 1 < episodeTitles.count) ? { selectEpisode(curEp + 1) } : nil)
-                    .id(activeURL + kernel)
+                    .id(activeURL + kernel + "|\(curEp)")
                     .ignoresSafeArea(edges: .bottom)
             }
         }
@@ -1519,7 +1536,12 @@ final class WebSniffer: NSObject, WKNavigationDelegate {
         if isDisappear {
             if defaults.object(forKey: SettingsKey.rememberProgress) as? Bool ?? true {
                 let t = coordinator.timemodel.currentTime
-                if t > 5 {
+                let total = coordinator.timemodel.totalTime
+                if total > 0 && t >= total - 10 {
+                    var dict = defaults.dictionary(forKey: SettingsKey.progress) as? [String: Int] ?? [:]
+                    dict.removeValue(forKey: progressKey)
+                    defaults.set(dict, forKey: SettingsKey.progress)
+                } else if t > 5 {
                     var dict = defaults.dictionary(forKey: SettingsKey.progress) as? [String: Int] ?? [:]
                     dict[progressKey] = t
                     defaults.set(dict, forKey: SettingsKey.progress)

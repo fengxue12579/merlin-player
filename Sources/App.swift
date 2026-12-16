@@ -996,9 +996,10 @@ struct PlayerPage: View {
                                       title: "\(detail.title) · \(episode.name)",
                                       danmakuURL: resolved?.danmaku,
                                       kernel: $kernel,
-                                      liftCycleBlock: { coordinator, isDisappear in
+                                      liftCycleBlock: { [key = "\(module.id)|\(detail.id)|\(source.id)|\(episode.id)|\(episode.name)"] coordinator, isDisappear in
+                                          // key 按值捕获：切集后旧视图消失保存不能写进新集 key
                                           PlayerSettings.apply(coordinator: coordinator,
-                                                               progressKey: "\(module.id)|\(detail.id)|\(episode.id)",
+                                                               progressKey: key,
                                                                isDisappear: isDisappear)
                                       },
                                       episodeNames: source.episodes.map { $0.name },
@@ -1014,7 +1015,7 @@ struct PlayerPage: View {
                                           guard let v = resolved?.variants, v.indices.contains(idx) else { return }
                                           currentVariant = idx
                                           currentURL = URL(string: v[idx].url)
-                                          currentHeaders = v[idx].headers ?? [:]
+                                          currentHeaders = v[idx].headers ?? resolved?.headers ?? [:]
                                       },
                                       onNext: nextEpisodeAction)
                         .ignoresSafeArea()

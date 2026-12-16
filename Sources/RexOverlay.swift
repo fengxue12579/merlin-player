@@ -142,6 +142,23 @@ struct RexOverlay: View {
                 if let onNext, !isLive {
                     Button { onInteract(); onNext() } label: { pill("下一集") }
                 }
+                if !isLive {
+                    Menu {
+                        Button("跳过片头 85 秒") {
+                            onInteract()
+                            UserDefaults.standard.set(85, forKey: "skipIntro")
+                        }
+                        Button("跳过片尾 60 秒") {
+                            onInteract()
+                            UserDefaults.standard.set(60, forKey: "skipOutro")
+                        }
+                        Button("关闭跳过") {
+                            onInteract()
+                            UserDefaults.standard.set(0, forKey: "skipIntro")
+                            UserDefaults.standard.set(0, forKey: "skipOutro")
+                        }
+                    } label: { pill("跳过") }
+                }
                 Spacer()
                 glassButton("arrow.up.left.and.arrow.down.right") { onInteract(); onFullscreen() }
             }
