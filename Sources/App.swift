@@ -273,6 +273,22 @@ struct ModuleHomeView: View {
         ZStack {
             Theme.bg.ignoresSafeArea()
             VStack(spacing: 0) {
+                HStack(spacing: 12) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 12).fill(Theme.gradient)
+                            .frame(width: 44, height: 44)
+                        Image(systemName: "puzzlepiece.extension.fill")
+                            .foregroundStyle(.white)
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(module.name).font(.headline).lineLimit(1)
+                        Text("v\(module.version) · \(module.id)")
+                            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    Spacer()
+                    if loading { ProgressView() }
+                }
+                .padding(.horizontal, 16).padding(.vertical, 10)
                 if !categories.isEmpty && !searching {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
@@ -287,19 +303,26 @@ struct ModuleHomeView: View {
                         .padding(.horizontal, 16).padding(.vertical, 10)
                     }
                     if let f = selected?.filters, !f.isEmpty {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 8) {
-                                ForEach(f) { filter in
-                                    ForEach(filter.options) { opt in
-                                        chip(opt.name, active: (filters[filter.key] ?? "") == opt.value) {
-                                            filters[filter.key] = opt.value
-                                            Task { await loadCategory(reset: true) }
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(f) { filter in
+                                HStack(alignment: .center, spacing: 8) {
+                                    Text(filter.name).font(.caption.bold())
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 44, alignment: .leading)
+                                    ScrollView(.horizontal, showsIndicators: false) {
+                                        HStack(spacing: 8) {
+                                            ForEach(filter.options) { opt in
+                                                chip(opt.name, active: (filters[filter.key] ?? "") == opt.value) {
+                                                    filters[filter.key] = opt.value
+                                                    Task { await loadCategory(reset: true) }
+                                                }
+                                            }
                                         }
                                     }
                                 }
                             }
-                            .padding(.horizontal, 16).padding(.bottom, 10)
                         }
+                        .padding(.horizontal, 16).padding(.bottom, 10)
                     }
                 }
                 if loading && items.isEmpty {
@@ -415,6 +438,7 @@ struct ItemCard: View {
                     .aspectRatio(item.aspectRatio ?? 0.72, contentMode: .fit)
                     .overlay { PosterImage(urlString: item.poster, module: module) }
                     .clipShape(RoundedRectangle(cornerRadius: 12))
+                    .shadow(color: .black.opacity(0.35), radius: 6, y: 3)
                 if let status = item.status, !status.isEmpty {
                     Text(status)
                         .font(.caption2.weight(.medium))
@@ -425,7 +449,7 @@ struct ItemCard: View {
                 }
             }
             Text(item.title).font(.footnote.weight(.medium)).lineLimit(2)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(maxWidth: .infinity, minHeight: 34, alignment: .topLeading)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
