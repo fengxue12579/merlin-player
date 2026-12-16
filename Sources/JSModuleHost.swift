@@ -61,6 +61,9 @@ final class JSModuleHost {
                 let pan115 = UserDefaults.standard.string(forKey: "cookie.pan115") ?? ""
                 let envObj: [String: Any] = ["cookies": ["quark": quark.isEmpty ? NSNull() : quark, "baidu": baidu.isEmpty ? NSNull() : baidu, "pan115": pan115.isEmpty ? NSNull() : pan115]]
                 let envJSON = String(data: (try? JSONSerialization.data(withJSONObject: envObj)) ?? Data(), encoding: .utf8) ?? "{}"
+                let cfgObj = UserDefaults.standard.dictionary(forKey: "moduleConfig.\(module.id)") ?? [:]
+                let cfgJSON = String(data: (try? JSONSerialization.data(withJSONObject: cfgObj)) ?? Data(), encoding: .utf8) ?? "{}"
+                ctx.evaluateScript("var __config = \(cfgJSON);")
                 ctx.evaluateScript("$env.module.id = '\\(module.id)'; $env.app.version = '1.1.3'; $env.app.build = '16'; Object.assign($env, \(envJSON));")
                 ctx.evaluateScript(module.code)
                 if let exc = ctx.exception {
@@ -90,7 +93,7 @@ final class JSModuleHost {
                   var h = globalThis.hawk;
                   if (!h || typeof h['\(entry)'] !== 'function') throw new Error('模块没有 \(entry) 入口');
                   var params = \(paramsJSON);
-                  var context = {config:{}, instanceId:'default', requestId:'r'+Date.now(), forceRefresh:false};
+                  var context = {config:__config, instanceId:'default', requestId:'r'+Date.now(), forceRefresh:false};
                   var r = await h['\(entry)'](params, context);
                   return JSON.stringify(r === undefined ? null : r);
                 })()
