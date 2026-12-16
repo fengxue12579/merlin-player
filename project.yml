@@ -6,10 +6,10 @@ options:
 packages:
   KSPlayer:
     url: https://github.com/kingslay/KSPlayer.git
-    branch: main
+    exactVersion: 2.3.4
   FFmpegKit:
     url: https://github.com/kingslay/FFmpegKit.git
-    from: 9.0.2
+    from: 6.1.3
 targets:
   MerlinPlayer:
     type: application
@@ -24,8 +24,6 @@ targets:
     dependencies:
       - package: KSPlayer
         product: KSPlayer
-      - package: KSPlayer
-        product: KSPlayerUI
       - package: FFmpegKit
         product: FFmpegKit
     info:

@@ -1,6 +1,5 @@
 import SwiftUI
 import KSPlayer
-import KSPlayerUI
 import WebKit
 
 // MARK: - 设置键
@@ -786,5 +785,112 @@ enum PlayerSettings {
                 coordinator.seek(time: TimeInterval(t))
             }
         }
+    }
+}
+// MARK: - 播放器（KSPlayer 2.3.4 核心 + 自研控制层）
+struct KSVideoPlayerView: View {
+    let url: URL
+    let options: KSOptions
+    let title: String
+    var liftCycleBlock: ((KSVideoPlayer.Coordinator, Bool) -> Void)? = nil
+    @StateObject private var coordinator = KSVideoPlayer.Coordinator()
+    @State private var showControls = true
+    @State private var showFullscreen = false
+    @State private var scrubbing = false
+    @State private var scrubValue = 0.0
+
+    var body: some View {
+        playerBody(fullscreen: false)
+            .fullScreenCover(isPresented: $showFullscreen) {
+                playerBody(fullscreen: true)
+                    .ignoresSafeArea()
+                    .background(Color.black)
+            }
+            .onAppear { liftCycleBlock?(coordinator, false) }
+            .onDisappear { liftCycleBlock?(coordinator, true) }
+    }
+
+    private func playerBody(fullscreen: Bool) -> some View {
+        ZStack {
+            Color.black
+            KSVideoPlayer(coordinator: coordinator, url: url, options: options)
+            if showControls {
+                VStack {
+                    HStack {
+                        if fullscreen {
+                            Button { showFullscreen = false } label: {
+                                Image(systemName: "chevron.down").font(.headline)
+                            }
+                        }
+                        Text(title).font(.subheadline.weight(.medium)).lineLimit(1)
+                        Spacer()
+                        Menu {
+                            ForEach([0.5, 0.75, 1.0, 1.25, 1.5, 2.0], id: \.self) { r in
+                                Button(String(format: "%g×", r)) {
+                                    coordinator.playbackRate = Float(r)
+                                }
+                            }
+                        } label: {
+                            Text(String(format: "%g×", coordinator.playbackRate))
+                                .font(.subheadline.weight(.medium))
+                        }
+                        if !fullscreen {
+                            Button { showFullscreen = true } label: {
+                                Image(systemName: "arrow.up.left.and.arrow.down.right")
+                            }
+                        }
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14).padding(.top, fullscreen ? 24 : 10)
+                    Spacer()
+                    HStack(spacing: 18) {
+                        Button { coordinator.skip(interval: -15) } label: {
+                            Image(systemName: "gobackward.15").font(.title3)
+                        }
+                        Button {
+                            if coordinator.state == .bufferFinished || coordinator.state == .readyToPlay {
+                                coordinator.playerLayer?.pause()
+                            } else {
+                                coordinator.playerLayer?.play()
+                            }
+                        } label: {
+                            Image(systemName: coordinator.state == .bufferFinished ? "pause.fill" : "play.fill")
+                                .font(.title)
+                        }
+                        Button { coordinator.skip(interval: 15) } label: {
+                            Image(systemName: "goforward.15").font(.title3)
+                        }
+                        Text(timeText(coordinator.timemodel.currentTime))
+                            .font(.caption.monospacedDigit())
+                        Slider(value: scrubBinding, in: 0...max(1, Double(coordinator.timemodel.totalTime))) { editing in
+                            scrubbing = editing
+                            if !editing { coordinator.seek(time: scrubValue) }
+                        }
+                        .tint(.white)
+                        Text(timeText(coordinator.timemodel.totalTime))
+                            .font(.caption.monospacedDigit())
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14).padding(.bottom, fullscreen ? 24 : 10)
+                }
+                .background(
+                    LinearGradient(colors: [.black.opacity(0.45), .clear, .clear, .black.opacity(0.45)],
+                                   startPoint: .top, endPoint: .bottom))
+            }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture { withAnimation { showControls.toggle() } }
+    }
+
+    private var scrubBinding: Binding<Double> {
+        Binding(get: { scrubbing ? scrubValue : Double(coordinator.timemodel.currentTime) },
+                set: { scrubValue = $0 })
+    }
+
+    private func timeText(_ seconds: Int) -> String {
+        let s = max(0, seconds)
+        return s >= 3600
+            ? String(format: "%d:%02d:%02d", s / 3600, (s % 3600) / 60, s % 60)
+            : String(format: "%d:%02d", s / 60, s % 60)
     }
 }
