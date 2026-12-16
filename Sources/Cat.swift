@@ -325,10 +325,10 @@ struct CatDetailView: View {
                         }.font(.headline)
                     }
                 }
-                if groups.indices.contains(groupIndex) {
+                if groups.indices.contains(min(groupIndex, max(groups.count - 1, 0))) {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 10) {
-                            ForEach(Array(groups[groupIndex].1.enumerated()), id: \.offset) { _, ep in
+                            ForEach(Array(groups[min(groupIndex, max(groups.count - 1, 0))].1.enumerated()), id: \.offset) { _, ep in
                                 Button(ep.0) { Task { await play(ep) } }
                                     .font(.subheadline).lineLimit(1)
                                     .padding(.horizontal, 14).padding(.vertical, 10)
@@ -337,6 +337,7 @@ struct CatDetailView: View {
                         }
                     }
                 }
+            }.padding(16)
         }
         .background(Theme.bg.ignoresSafeArea())
         .navigationTitle(item.vod_name)
