@@ -888,6 +888,9 @@ struct PlayerPage: View {
             let r: ResolveResult = try await JSModuleHost(module: module).call("resolve", params: params)
             guard gen == resolveGen else { return }
             resolved = r
+            if UserDefaults.standard.object(forKey: "preloadCurrent") as? Bool != false {
+                PreloadCache.download(urlString: r.url, headers: r.headers ?? [:])
+            }
             preloadNext()
             if r.type == "web" {
                 if let pageURL = URL(string: r.url),
