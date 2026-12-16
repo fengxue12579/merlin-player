@@ -878,7 +878,13 @@ struct PlayerPage: View {
                 }
                 VStack {
                     HStack {
-                        Button { showFullscreen = false } label: {
+                        Button {
+                            AppDelegate.orientationLock = .portrait
+                            if let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene {
+                                scene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait))
+                            }
+                            showFullscreen = false
+                        } label: {
                             Image(systemName: "xmark")
                                 .font(.headline).padding(10)
                                 .background(.black.opacity(0.45), in: Circle())
