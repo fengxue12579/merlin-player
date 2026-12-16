@@ -1323,6 +1323,7 @@ struct EmbyDetailView: View {
                 } else {
                     NavigationLink {
                         DirectPlayerPage(title: item.Name, urlString: client.streamURL(itemId: item.Id))
+                            .onAppear { HistoryStore.shared.record(id: "emby|\(item.Id)", title: item.Name, poster: client.imageURL(item: item), progressKey: nil) }
                     } label: {
                         Label("播放", systemImage: "play.fill")
                             .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 14)
