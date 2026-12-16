@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 import JavaScriptCore
 import CommonCrypto
 
@@ -162,6 +163,17 @@ final class JSModuleHost {
                 done(nil, ["ok": true], sync: true)
             case "crypto":
                 done(nil, CryptoBridge.handle(obj), sync: true)
+            case "toast":
+                let msg = obj["msg"] as? String ?? ""
+                DispatchQueue.main.async {
+                    NotificationCenter.default.post(name: Notification.Name("MerlinToast"), object: msg)
+                }
+                done(nil, ["ok": true], sync: true)
+            case "openURL":
+                if let u = URL(string: obj["url"] as? String ?? "") {
+                    DispatchQueue.main.async { UIApplication.shared.open(u) }
+                }
+                done(nil, ["ok": true], sync: true)
             case "log":
                 print("[JS \(moduleId)] \(obj["msg"] ?? "")")
                 done(nil, ["ok": true], sync: true)
@@ -479,9 +491,9 @@ final class JSModuleHost {
       globalThis.$log = {log: logFn('log'), debug: logFn('debug'), info: logFn('info'), warn: logFn('warn'), error: logFn('error')};
       globalThis.console = globalThis.$log;
       globalThis.$toast = {
-        show: function(){ return Promise.resolve(true); },
-        success: function(){ return Promise.resolve(true); },
-        error: function(){ return Promise.resolve(true); }
+        show: function(msg){ return call('toast', {msg: String(msg || '')}); },
+        success: function(msg){ return call('toast', {msg: String(msg || '')}); },
+        error: function(msg){ return call('toast', {msg: String(msg || '')}); }
       };
       globalThis.$url = {
         resolve: function(rel, base){
@@ -746,9 +758,9 @@ final class JSModuleHost {
         }
       };
       globalThis.$app = {
-        openURL: function(){ return Promise.resolve(false); },
-        toast: function(){ return Promise.resolve(true); },
-        alert: function(){ return Promise.resolve(true); },
+        openURL: function(url){ return call('openURL', {url: String(url || '')}); },
+        toast: function(msg){ return call('toast', {msg: String(msg || '')}); },
+        alert: function(msg){ return call('toast', {msg: String(msg || '')}); },
         confirm: function(){ return Promise.resolve(false); },
         prompt: function(){ return Promise.resolve(null); }
       };
