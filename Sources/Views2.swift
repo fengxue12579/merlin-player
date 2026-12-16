@@ -156,10 +156,10 @@ struct TMDBHomeView: View {
     private func load() async {
         loading = true; error = nil
         do {
-            async let movies = fetch("discover/movie?sort_by=popularity.desc&with_original_language=zh")
-            async let tv = fetch("discover/tv?sort_by=popularity.desc&with_original_language=zh")
-            async let anime = fetch("discover/tv?sort_by=popularity.desc&with_genres=16&with_original_language=ja")
-            async let usTv = fetch("discover/tv?sort_by=popularity.desc&with_original_language=en")
+            async let movies = fetch("discover/movie?sort_by=primary_release_date.desc&primary_release_date.lte=2026-12-31&vote_count.gte=10&with_original_language=zh")
+            async let tv = fetch("discover/tv?sort_by=first_air_date.desc&first_air_date.lte=2026-12-31&vote_count.gte=10&with_original_language=zh")
+            async let anime = fetch("discover/tv?sort_by=first_air_date.desc&first_air_date.lte=2026-12-31&vote_count.gte=10&with_genres=16&with_original_language=ja")
+            async let usTv = fetch("discover/tv?sort_by=first_air_date.desc&first_air_date.lte=2026-12-31&vote_count.gte=10&with_original_language=en")
             let m = try await movies
             sections = [("电影", m), ("剧集", (try? await tv) ?? []),
                         ("动漫", (try? await anime) ?? []), ("欧美剧", (try? await usTv) ?? [])]
