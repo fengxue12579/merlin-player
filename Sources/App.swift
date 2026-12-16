@@ -601,7 +601,7 @@ struct DetailView: View {
             Color.clear.aspectRatio(1.05, contentMode: .fit)
                 .overlay {
                     PosterImage(urlString: item.backdrop ?? d.poster ?? item.poster, module: module)
-                        .blur(radius: 10).scaleEffect(1.15)
+                        .scaleEffect(1.15)
                 }
                 .clipped()
             LinearGradient(colors: [.clear, Theme.bg.opacity(0.55), Theme.bg],
