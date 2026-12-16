@@ -14,6 +14,7 @@ enum SettingsKey {
     static let autoSwitchKernel = "settings.autoSwitchKernel"
     static let autoPiP = "settings.autoPiP"
     static let mergeHistory = "settings.mergeHistory"
+    static let ffmpegFirst = "settings.ffmpegFirst"
     static let watchlist = "watchlist.v1"
     static let history = "history.v1"
     static let progress = "progress.v1"
@@ -254,6 +255,7 @@ struct SettingsView: View {
     @AppStorage(SettingsKey.autoSwitchKernel) private var autoSwitchKernel = true
     @AppStorage(SettingsKey.autoPiP) private var autoPiP = true
     @AppStorage(SettingsKey.mergeHistory) private var mergeHistory = true
+    @AppStorage(SettingsKey.ffmpegFirst) private var ffmpegFirst = false
 
     var body: some View {
         NavigationStack {
@@ -278,6 +280,7 @@ struct SettingsView: View {
                     Slider(value: $bufferSeconds, in: 5...120, step: 5)
                 }
                 Section {
+                    Toggle("FFmpeg 内核优先", isOn: $ffmpegFirst)
                     Toggle("自动切换内核", isOn: $autoSwitchKernel)
                 } footer: {
                     Text("首次加载失败时尝试另一内核。仅在来源和你都未指定内核时生效。")
@@ -556,7 +559,8 @@ enum PlayerOptions {
         let autoRotate = UserDefaults.standard.object(forKey: SettingsKey.autoRotate) as? Bool ?? true
         KSOptions.supportedInterfaceOrientations = autoRotate ? .allButUpsideDown : .portrait
         if !headers.isEmpty { options.appendHeader(headers) }
-        let effective = kernel == "auto" ? (resolvedKernel ?? "avplayer") : kernel
+        let ffmpegFirst = UserDefaults.standard.bool(forKey: SettingsKey.ffmpegFirst)
+        let effective = kernel == "auto" ? (resolvedKernel ?? (ffmpegFirst ? "ffmpeg" : "avplayer")) : kernel
         if effective == "ffmpeg" {
             KSOptions.firstPlayerType = KSMEPlayer.self
             KSOptions.secondPlayerType = KSAVPlayer.self
