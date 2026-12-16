@@ -425,6 +425,9 @@ struct SettingsView: View {
                     Toggle("弹幕", isOn: $danmakuOn)
                     Stepper("跳过片头 \(skipIntro) 秒", value: $skipIntro, in: 0...300, step: 5)
                     Stepper("跳过片尾 \(skipOutro) 秒", value: $skipOutro, in: 0...300, step: 5)
+                    Toggle("显示快捷按钮", isOn: $showShortcuts)
+                    Stepper("快进/快退 \(seekSeconds) 秒", value: $seekSeconds, in: 5...60, step: 5)
+                    Stepper("控制栏自动隐藏 \(controlHide) 秒", value: $controlHide, in: 2...15)
                     Toggle("自动画中画", isOn: $autoPiP)
                 }
                 Section("播放记录") {
