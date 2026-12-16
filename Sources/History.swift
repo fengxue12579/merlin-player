@@ -41,21 +41,13 @@ final class HistoryStore: ObservableObject {
 
 struct HistoryView: View {
     @ObservedObject var store = HistoryStore.shared
+    @EnvironmentObject var modules: ModuleStore
     var body: some View {
         List(store.entries) { e in
-            HStack(spacing: 12) {
-                PosterImage(urlString: e.poster)
-                    .frame(width: 46, height: 64)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(e.title).font(.subheadline.bold()).lineLimit(2)
-                    Text(e.date, style: .relative).font(.caption).foregroundStyle(.secondary)
-                    if let s = store.progressSeconds(e), s > 0 {
-                        Text("看到 \(s / 60):\(String(format: "%02d", s % 60))")
-                            .font(.caption).foregroundStyle(Theme.accent)
-                    }
-                }
-            }
+            if let mid = e.moduleId, let iid = e.itemId,
+               let m = modules.modules.first(where: { $0.id == mid }) {
+                NavigationLink { DetailView(module: m, item: Item(id: iid, title: e.title, poster: e.poster)) } label: { row(e) }
+            } else { row(e) }
         }
         .overlay {
             if store.entries.isEmpty {
@@ -64,5 +56,19 @@ struct HistoryView: View {
         }
         .navigationTitle("历史记录")
         .navigationBarTitleDisplayMode(.inline)
+    }
+    @ViewBuilder private func row(_ e: HistoryEntry) -> some View {
+        HStack(spacing: 12) {
+            PosterImage(urlString: e.poster).frame(width: 46, height: 64)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            VStack(alignment: .leading, spacing: 4) {
+                Text(e.title).font(.subheadline.bold()).lineLimit(2)
+                Text(e.date, style: .relative).font(.caption).foregroundStyle(.secondary)
+                if let s = store.progressSeconds(e), s > 0 {
+                    Text("看到 \(s / 60):\(String(format: "%02d", s % 60))")
+                        .font(.caption).foregroundStyle(Theme.accent)
+                }
+            }
+        }
     }
 }

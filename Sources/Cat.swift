@@ -216,7 +216,9 @@ struct CatSiteView: View {
                     }.padding(12)
                 }
             }
+            ScrollViewReader { proxy in
             ScrollView {
+                Color.clear.frame(height: 1).id("top")
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 12),
                                     GridItem(.flexible(), spacing: 12),
                                     GridItem(.flexible(), spacing: 12)], spacing: 16) {
@@ -240,6 +242,8 @@ struct CatSiteView: View {
                     }
                 }.padding(16)
                 if loading { ProgressView().padding(.bottom, 20) }
+            }
+            .onChange(of: selected?.id) { _ in proxy.scrollTo("top", anchor: .top) }
             }
         }
         .background(Theme.bg.ignoresSafeArea())
@@ -362,11 +366,6 @@ struct CatDetailView: View {
                                      guard eps.indices.contains(idx) else { return nil }
                                      return (try? await CatClient(base: base).play(site: site, flag: eps[idx].1, id: eps[idx].2))?.url ?? eps[idx].2
                                  })
-                    .toolbar {
-                        ToolbarItem(placement: .cancellationAction) {
-                            Button("关闭") { playURL = nil }
-                        }
-                    }
             }
         }
     }

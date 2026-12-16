@@ -1729,7 +1729,9 @@ struct MerlinPlayerView: View {
                     let cur = coordinator.timemodel.currentTime
                     let total = coordinator.timemodel.totalTime
                     let skipIntro = UserDefaults.standard.integer(forKey: "skipIntro")
-                    let skipOutro = UserDefaults.standard.integer(forKey: "skipOutro")
+                    let showKey = title.components(separatedBy: "·").first?.trimmingCharacters(in: .whitespaces) ?? title
+                    let perShow = UserDefaults.standard.integer(forKey: "skipOutro." + showKey)
+                    let skipOutro = perShow > 0 ? perShow : UserDefaults.standard.integer(forKey: "skipOutro")
                     if skipIntro > 0 && !skippedIntro && cur > 0 && cur < skipIntro {
                         skippedIntro = true
                         coordinator.seek(time: TimeInterval(skipIntro))
