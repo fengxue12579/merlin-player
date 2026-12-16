@@ -486,6 +486,8 @@ struct DetailView: View {
     @State private var detail: DetailResult?
     @State private var error: String?
     @State private var loading = false
+    @State private var sourceIndex = 0
+    @State private var summaryExpanded = false
 
     var body: some View {
         ZStack {
@@ -496,9 +498,33 @@ struct DetailView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 18) {
                         header(detail)
-                        ForEach(detail.sources) { source in
-                            VStack(alignment: .leading, spacing: 10) {
-                                Text(source.name).font(.headline)
+                        VStack(alignment: .leading, spacing: 16) {
+                            if let summary = detail.summary, !summary.isEmpty {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text(summary)
+                                        .font(.subheadline).foregroundStyle(.secondary)
+                                        .lineLimit(summaryExpanded ? nil : 3)
+                                    Button(summaryExpanded ? "收起" : "展开") { summaryExpanded.toggle() }
+                                        .font(.caption)
+                                }
+                            }
+                            if detail.sources.count > 1 {
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 8) {
+                                        ForEach(Array(detail.sources.enumerated()), id: \.element.id) { idx, source in
+                                            Button(source.name) { sourceIndex = idx }
+                                                .padding(.horizontal, 14).padding(.vertical, 7)
+                                                .background(sourceIndex == idx
+                                                            ? AnyShapeStyle(Theme.gradient)
+                                                            : AnyShapeStyle(Theme.card), in: Capsule())
+                                                .foregroundStyle(.white)
+                                        }
+                                    }
+                                }
+                            }
+                            if detail.sources.indices.contains(sourceIndex) {
+                                let source = detail.sources[sourceIndex]
+                                Text("选集 · \(source.episodes.count)").font(.headline)
                                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 96), spacing: 10)],
                                           spacing: 10) {
                                     ForEach(source.episodes) { ep in
@@ -517,13 +543,15 @@ struct DetailView: View {
                                     }
                                 }
                             }
+                            if detail.sources.isEmpty {
+                                Text("无播放资源").foregroundStyle(.secondary)
+                            }
                         }
-                        if detail.sources.isEmpty {
-                            Text("无播放资源").foregroundStyle(.secondary)
-                        }
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 24)
                     }
-                    .padding(16)
                 }
+                .ignoresSafeArea(edges: .top)
             } else if let error {
                 VStack(spacing: 12) {
                     Image(systemName: "exclamationmark.triangle").font(.largeTitle).foregroundStyle(.orange)
@@ -539,24 +567,39 @@ struct DetailView: View {
     }
 
     private func header(_ d: DetailResult) -> some View {
-        HStack(alignment: .top, spacing: 14) {
-            PosterImage(urlString: d.poster ?? item.poster)
-                .frame(width: 110, height: 152)
-                .clipShape(RoundedRectangle(cornerRadius: 12))
-            VStack(alignment: .leading, spacing: 6) {
-                Text(d.title).font(.title3.bold())
-                if let year = d.year { metaRow("年份", year) }
-                if let status = d.status { metaRow("状态", status) }
-                if let genres = d.genres, !genres.isEmpty {
-                    metaRow("类型", genres.joined(separator: " / "))
+        ZStack(alignment: .bottomLeading) {
+            Color.clear.aspectRatio(16 / 10, contentMode: .fit)
+                .overlay { PosterImage(urlString: item.backdrop ?? d.poster ?? item.poster, module: module) }
+                .clipped()
+            LinearGradient(colors: [.clear, Theme.bg.opacity(0.75), Theme.bg],
+                           startPoint: .center, endPoint: .bottom)
+            HStack(alignment: .bottom, spacing: 14) {
+                PosterImage(urlString: d.poster ?? item.poster, module: module)
+                    .frame(width: 96, height: 134)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                    .shadow(radius: 8)
+                VStack(alignment: .leading, spacing: 7) {
+                    Text(d.title).font(.title3.bold()).lineLimit(2)
+                    HStack(spacing: 6) {
+                        if let year = d.year { chip(year) }
+                        if let status = d.status { chip(status) }
+                        if let genres = d.genres?.first { chip(genres) }
+                    }
+                    if let actors = d.actors, !actors.isEmpty {
+                        Text(actors.prefix(4).joined(separator: " / "))
+                            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
                 }
-                if let actors = d.actors, !actors.isEmpty {
-                    metaRow("演员", actors.prefix(6).joined(separator: " / "))
-                }
+                Spacer()
             }
-            Spacer()
+            .padding(.horizontal, 16)
+            .padding(.bottom, 4)
         }
-        .overlay(alignment: .bottomLeading) { EmptyView() }
+    }
+    private func chip(_ text: String) -> some View {
+        Text(text).font(.caption2.weight(.medium))
+            .padding(.horizontal, 8).padding(.vertical, 3)
+            .background(.white.opacity(0.14), in: Capsule())
     }
     private func metaRow(_ k: String, _ v: String) -> some View {
         HStack(alignment: .top, spacing: 6) {
