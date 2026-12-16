@@ -381,8 +381,9 @@ struct ItemCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             ZStack(alignment: .bottomLeading) {
-                PosterImage(urlString: item.poster)
+                Color.clear
                     .aspectRatio(item.aspectRatio ?? 0.72, contentMode: .fit)
+                    .overlay { PosterImage(urlString: item.poster) }
                     .clipShape(RoundedRectangle(cornerRadius: 12))
                 if let status = item.status, !status.isEmpty {
                     Text(status)
@@ -396,6 +397,7 @@ struct ItemCard: View {
             Text(item.title).font(.footnote.weight(.medium)).lineLimit(2)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -405,7 +407,7 @@ struct PosterImage: View {
         if let s = urlString, let parsed = Self.parse(s) {
             AsyncImage(url: parsed.url) { phase in
                 switch phase {
-                case .success(let img): img.resizable().scaledToFill()
+                case .success(let img): img.resizable().scaledToFill().frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
                 default: placeholder
                 }
             }
