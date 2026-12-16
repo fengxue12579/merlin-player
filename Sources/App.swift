@@ -771,7 +771,7 @@ struct PlayerPage: View {
         ZStack {
             Theme.bg.ignoresSafeArea()
             VStack(spacing: 0) {
-                if let url = currentURL {
+                if let url = currentURL, !showFullscreen {
                     MerlinPlayerView(url: url,
                                       options: PlayerOptions.make(kernel: kernel, headers: currentHeaders,
                                                                   resolvedKernel: resolved?.kernel),

@@ -1100,6 +1100,7 @@ struct MerlinPlayerView: View {
     @State private var dragStartVolume: Float = 0.5
     @State private var isLandscape = false
     @State private var skipTask: Task<Void, Never>?
+    @State private var userExitedLandscape = false
 
     var body: some View {
         Group {
@@ -1129,7 +1130,7 @@ struct MerlinPlayerView: View {
             }
             if coordinator.isMaskShow {
                 RexOverlay(coordinator: coordinator, title: title, kernel: $kernel,
-                           onClose: { if isLandscape { toggleOrientation() } }, onFullscreen: { toggleOrientation() })
+                           onClose: { if isLandscape { userExitedLandscape = true; toggleOrientation() } }, onFullscreen: { toggleOrientation() })
                     .transition(.opacity)
             }
         }
@@ -1194,7 +1195,7 @@ struct MerlinPlayerView: View {
                     }
                 }
             }
-            if UserDefaults.standard.bool(forKey: "autoRotate") || UserDefaults.standard.object(forKey: SettingsKey.autoRotate) == nil {
+            if !userExitedLandscape && (UserDefaults.standard.object(forKey: SettingsKey.autoRotate) as? Bool ?? true) {
                 Task {
                     for _ in 0..<20 {
                         try? await Task.sleep(nanoseconds: 500_000_000)
@@ -1209,6 +1210,7 @@ struct MerlinPlayerView: View {
         .onDisappear {
             skipTask?.cancel(); skipTask = nil
             liftCycleBlock?(coordinator, true)
+            guard !isLandscape else { return }
             AppDelegate.orientationLock = .portrait
             if let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene {
                 scene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait))
