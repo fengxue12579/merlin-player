@@ -372,6 +372,16 @@ struct WatchlistView: View {
 
 // MARK: - 设置
 struct SettingsView: View {
+    private func creditRow(_ name: String, _ desc: String, _ link: String?) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack {
+                Text(name)
+                Spacer()
+                if let link { Text(link).font(.footnote).foregroundStyle(.secondary) }
+            }
+            Text(desc).font(.footnote).foregroundStyle(.secondary)
+        }
+    }
     @AppStorage(SettingsKey.tmdbKey) private var tmdbKey = ""
     @AppStorage(SettingsKey.defaultRate) private var defaultRate = 1.0
     @AppStorage(SettingsKey.aspectFill) private var aspectFill = false
@@ -425,6 +435,16 @@ struct SettingsView: View {
                 Section("关于") {
                     HStack { Text("版本"); Spacer(); Text("1.1.0").foregroundStyle(.secondary) }
                     HStack { Text("内核"); Spacer(); Text("KSPlayer GPLv3（2026-11-25）").foregroundStyle(.secondary) }
+                }
+                Section("鸣谢") {
+                    creditRow("KSPlayer", "播放内核（GPLv3 分支）", "github.com/kingslay/KSPlayer")
+                    creditRow("FFmpegKit", "FFmpeg 解码库", "github.com/kingslay/FFmpegKit")
+                    creditRow("FFmpeg", "音视频编解码", "ffmpeg.org")
+                    creditRow("Hamo", "JS 模块协议参考（apiVersion 3）", nil)
+                    creditRow("TMDB", "影视元数据", "themoviedb.org")
+                    creditRow("Emby", "媒体服务器接口", "emby.media")
+                    Text("本应用为个人自用工具，模块与媒体内容由用户自行添加。")
+                        .font(.footnote).foregroundStyle(.secondary)
                 }
             }
             .scrollContentBackground(.hidden)
