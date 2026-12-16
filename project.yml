@@ -7,6 +7,9 @@ packages:
   KSPlayer:
     url: https://github.com/kingslay/KSPlayer.git
     branch: main
+  FFmpegKit:
+    url: https://github.com/kingslay/FFmpegKit.git
+    from: 9.0.2
 targets:
   MerlinPlayer:
     type: application
@@ -23,6 +26,8 @@ targets:
         product: KSPlayer
       - package: KSPlayer
         product: KSPlayerUI
+      - package: FFmpegKit
+        product: FFmpegKit
     info:
       path: Sources/Info.plist
       properties:
