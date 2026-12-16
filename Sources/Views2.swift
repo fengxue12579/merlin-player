@@ -922,6 +922,14 @@ struct MerlinPlayerView: View {
         )
         .onAppear {
             liftCycleBlock?(coordinator, false)
+            Task {
+                for _ in 0..<10 {
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    if coordinator.state != .playing {
+                        coordinator.playerLayer?.play()
+                    } else { break }
+                }
+            }
             if let danmakuURL {
                 Task { danmakuItems = await DanmakuLoader.load(urlString: danmakuURL) }
             }
