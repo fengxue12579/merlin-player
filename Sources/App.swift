@@ -353,6 +353,7 @@ struct ModuleHomeView: View {
                 }
             }
         }
+        .animation(.spring(response: 0.35, dampingFraction: 0.85), value: items.count)
         .navigationTitle(module.name)
         .navigationBarTitleDisplayMode(.inline)
         .searchable(text: $keyword, prompt: "搜索")
