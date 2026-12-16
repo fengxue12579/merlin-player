@@ -38,7 +38,7 @@ final class JSModuleHost {
     private func run(entry: String, params: [String: Any]) async throws -> String {
         let module = self.module
         return try await withCheckedThrowingContinuation { cont in
-            let queue = DispatchQueue(label: "js.host.\(module.id)")
+            let queue: DispatchQueue = DispatchQueue(label: "js.host.\(module.id)")
             queue.async {
                 let ctx = JSContext()!
                 let lock = NSLock()
