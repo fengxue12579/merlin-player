@@ -821,6 +821,16 @@ struct MerlinPlayerView: View {
     @State private var isLandscape = false
 
     var body: some View {
+        playerContent
+            .fullScreenCover(isPresented: $isLandscape) {
+                playerContent
+                    .ignoresSafeArea()
+                    .background(Color.black)
+                    .statusBarHidden(true)
+            }
+    }
+
+    private var playerContent: some View {
         ZStack {
             KSVideoPlayerView(coordinator: coordinator, url: url, options: options, title: title)
                 .id(url.absoluteString)
