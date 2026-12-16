@@ -874,6 +874,7 @@ struct MerlinPlayerView: View {
                     .foregroundStyle(.white)
             }
             VStack {
+                if isLandscape { Spacer() }
                 HStack {
                     Spacer()
                     Menu {
