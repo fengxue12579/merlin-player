@@ -700,7 +700,7 @@ struct DirectPlayerPage: View {
         ZStack {
             Color.black.ignoresSafeArea()
             if let url = URL(string: urlString) {
-                MerlinPlayerView(url: url, options: PlayerOptions.make(kernel: "ffmpeg", headers: [:]), title: title)
+                MerlinPlayerView(url: url, options: PlayerOptions.make(kernel: "ffmpeg", headers: [:]), title: title, kernel: .constant("ffmpeg"))
                     .ignoresSafeArea(edges: .bottom)
             }
         }
@@ -838,6 +838,7 @@ struct MerlinPlayerView: View {
     let title: String
     var liftCycleBlock: ((KSVideoPlayer.Coordinator, Bool) -> Void)? = nil
     var danmakuURL: String? = nil
+    @Binding var kernel: String
     @State private var danmakuItems: [DanmakuItem] = []
     @State private var skippedIntro = false
     @State private var skippedOutro = false
@@ -875,6 +876,17 @@ struct MerlinPlayerView: View {
             VStack {
                 HStack {
                     Spacer()
+                    Menu {
+                        Button("自动") { kernel = "auto" }
+                        Button("AVPlayer") { kernel = "avplayer" }
+                        Button("FFmpeg") { kernel = "ffmpeg" }
+                    } label: {
+                        Text(kernel == "auto" ? "自动" : kernel == "avplayer" ? "AV" : "FF")
+                            .font(.caption.bold())
+                            .padding(.horizontal, 10).padding(.vertical, 8)
+                            .background(.black.opacity(0.45), in: Capsule())
+                            .foregroundStyle(.white)
+                    }
                     Button {
                         toggleOrientation()
                     } label: {

@@ -765,6 +765,7 @@ struct PlayerPage: View {
                                                                   resolvedKernel: resolved?.kernel),
                                       title: "\(detail.title) · \(episode.name)",
                                       danmakuURL: resolved?.danmaku,
+                                      kernel: $kernel,
                                       liftCycleBlock: { coordinator, isDisappear in
                                           PlayerSettings.apply(coordinator: coordinator,
                                                                progressKey: "\(module.id)|\(detail.id)|\(episode.id)",
@@ -776,7 +777,7 @@ struct PlayerPage: View {
                     if let audio = resolved?.audio, let audioURL = URL(string: audio.url) {
                         MerlinPlayerView(url: audioURL,
                                           options: PlayerOptions.make(kernel: "ffmpeg", headers: audio.headers ?? [:]),
-                                          title: "音轨")
+                                          title: "音轨", kernel: .constant("ffmpeg"))
                             .frame(width: 1, height: 1).opacity(0.01)
                             .id("audio" + audio.url)
                     }
