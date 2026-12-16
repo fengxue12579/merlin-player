@@ -12,4 +12,4 @@ jobs:
         working-directory: probe
         run: |
           xcodebuild -list
-          xcodebuild build -scheme Probe -destination 'generic/platform=iOS' -derivedDataPath /tmp/dd CODE_SIGNING_ALLOWED=NO
+          xcodebuild build -scheme Probe-Package -destination 'generic/platform=iOS' -derivedDataPath /tmp/dd CODE_SIGNING_ALLOWED=NO
