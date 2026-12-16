@@ -28,12 +28,15 @@ targets:
         product: KSPlayer
       - package: FFmpegKit
         product: FFmpegKit
+      - framework: Vendor/NodeMobile.xcframework
+        embed: true
+        codeSign: true
     info:
       path: Sources/Info.plist
       properties:
         CFBundleDisplayName: Merlin播放器
-        CFBundleShortVersionString: "1.1.5"
-        CFBundleVersion: "18"
+        CFBundleShortVersionString: "1.1.6"
+        CFBundleVersion: "19"
         UILaunchStoryboardName: ""
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
@@ -49,6 +52,8 @@ targets:
         MARKETING_VERSION: "1.1.0"
         CURRENT_PROJECT_VERSION: "13"
         SWIFT_VERSION: "5.0"
+        SWIFT_OBJC_BRIDGING_HEADER: Sources/BridgingHeader.h
+        ENABLE_BITCODE: NO
         TARGETED_DEVICE_FAMILY: "1"
         SUPPORTS_MACCATALYST: NO
         SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
