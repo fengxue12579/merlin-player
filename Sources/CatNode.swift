@@ -140,10 +140,15 @@ final class CatNode: ObservableObject {
         guard let obj = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any]
         else { return }
         let action = obj["action"] as? String ?? ""
-        if action == "saveProfile", let opt = obj["opt"],
-           let data = try? JSONSerialization.data(withJSONObject: opt),
-           let s = String(data: data, encoding: .utf8) {
-            UserDefaults.standard.set(s, forKey: "cat.profile")
+        if action == "saveProfile", let opt = obj["opt"] {
+            // opt 可能是对象，也可能是 JSON 字符串；两种都持久化，
+            // 否则网盘（UC/夸克等）配置重启就丢、资源加载不出
+            if let s = opt as? String {
+                UserDefaults.standard.set(s, forKey: "cat.profile")
+            } else if let data = try? JSONSerialization.data(withJSONObject: opt),
+                      let s = String(data: data, encoding: .utf8) {
+                UserDefaults.standard.set(s, forKey: "cat.profile")
+            }
         }
     }
 

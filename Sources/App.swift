@@ -523,6 +523,7 @@ struct ItemCard: View {
                 .frame(maxWidth: .infinity, minHeight: 34, alignment: .topLeading)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
     }
 }
 
@@ -543,6 +544,7 @@ struct PosterImage: View {
                 if let lazyData, let ui = UIImage(data: lazyData) {
                     Image(uiImage: ui).resizable().scaledToFill()
                         .frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
+                        .contentShape(Rectangle())
                 } else { placeholder }
             }
             .task(id: s) {
@@ -567,6 +569,7 @@ struct PosterImage: View {
                 if let ui = decodedImage {
                     Image(uiImage: ui).resizable().scaledToFill()
                         .frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
+                        .contentShape(Rectangle())
                 } else { placeholder }
             }
             .task(id: s) {
@@ -735,7 +738,7 @@ struct DetailView: View {
                let first = d.sources[sourceIndex].episodes.first {
                 NavigationLink {
                     PlayerPage(module: module, detail: d,
-                               source: d.sources[sourceIndex], episode: first)
+                               source: d.sources[sourceIndex], episode: first, sourceItem: item)
                 } label: {
                     Label("播放", systemImage: "play.fill")
                         .font(.headline)
@@ -794,7 +797,7 @@ struct DetailView: View {
                         if source.episodes.indices.contains(episodeIndex) {
                             NavigationLink {
                                 PlayerPage(module: module, detail: d, source: source,
-                                           episode: source.episodes[episodeIndex])
+                                           episode: source.episodes[episodeIndex], sourceItem: item)
                             } label: {
                                 HStack {
                                     Text(source.name).font(.subheadline.weight(.medium))
@@ -861,9 +864,24 @@ struct DetailView: View {
     private func load() async {
         loading = true; error = nil
         do {
+            let host = JSModuleHost(module: module)
             var params: [String: Any] = ["itemId": item.id, "extra": [:]]
             params["ref"] = item.ref?.foundation ?? [:]
-            detail = try await JSModuleHost(module: module).call("detail", params: params)
+            do {
+                detail = try await host.call("detail", params: params)
+            } catch {
+                // 旧历史记录没存 ref（聚合模块靠 ref.pluginId 路由，会报 undefined）：
+                // 按标题搜回原条目，带 ref 重试详情
+                guard item.ref == nil else { throw error }
+                let keyword = item.title.components(separatedBy: " · ").first ?? item.title
+                let r: ListResult = try await host.call("search", params: ["keyword": keyword, "page": 1, "extra": [:]])
+                guard let hit = r.items.first(where: { $0.id == item.id })
+                        ?? r.items.first(where: { $0.title == keyword })
+                        ?? r.items.first else { throw error }
+                var p2: [String: Any] = ["itemId": hit.id, "extra": [:]]
+                p2["ref"] = hit.ref?.foundation ?? [:]
+                detail = try await host.call("detail", params: p2)
+            }
         } catch { self.error = error.localizedDescription }
         loading = false
     }
@@ -875,6 +893,7 @@ struct PlayerPage: View {
     let detail: DetailResult
     let source: DetailResult.Source
     @State var episode: DetailResult.Episode
+    var sourceItem: Item? = nil
     @State private var resolved: ResolveResult?
     @State private var error: String?
     @State private var loading = false
@@ -886,6 +905,9 @@ struct PlayerPage: View {
     @State private var didAutoFullscreen = false
     @State private var currentVariant = 0
     @Environment(\.dismiss) private var dismissPage
+    @StateObject private var videoCoordinator = KSVideoPlayer.Coordinator()
+    @StateObject private var audioCoordinator = KSVideoPlayer.Coordinator()
+    @State private var syncTask: Task<Void, Never>?
 
     var body: some View {
         ZStack {
@@ -979,10 +1001,29 @@ struct PlayerPage: View {
             HistoryStore.shared.record(id: "\(module.id)|\(detail.id)",
                                        title: "\(detail.title) · \(episode.name)",
                                        poster: detail.poster,
-                                       progressKey: "\(module.id)|\(detail.id)|\(source.id)|\(episode.id)|\(episode.name)", moduleId: module.id, itemId: detail.id)
+                                       progressKey: "\(module.id)|\(detail.id)|\(source.id)|\(episode.id)|\(episode.name)", moduleId: module.id, itemId: sourceItem?.id ?? detail.id, itemRef: sourceItem?.ref)
             await resolve()
         }
         .onAppear {
+            syncTask?.cancel()
+            syncTask = Task { @MainActor in
+                // split 分离音轨同步：音轨跟随视频的播放/暂停/倍速，偏差 >0.35s 拉回
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    guard resolved?.audio != nil else { continue }
+                    let v = videoCoordinator, a = audioCoordinator
+                    if v.state == .paused {
+                        if a.state != .paused { a.playerLayer?.pause() }
+                    } else if a.state == .paused || a.state == .readyToPlay {
+                        a.playerLayer?.play()
+                    }
+                    a.playbackRate = v.playbackRate
+                    let diff = Double(a.timemodel.currentTime - v.timemodel.currentTime)
+                    if v.timemodel.currentTime > 0, abs(diff) > 0.35 {
+                        a.seek(time: TimeInterval(v.timemodel.currentTime))
+                    }
+                }
+            }
             if !didAutoFullscreen {
                 didAutoFullscreen = true
                 // 无动画呈现全屏，避免 push＋cover 两段过渡叠着
@@ -990,7 +1031,7 @@ struct PlayerPage: View {
                 withTransaction(t) { showFullscreen = true }
             }
         }
-        .onDisappear { PreloadCache.clearAll() }
+        .onDisappear { syncTask?.cancel(); PreloadCache.clearAll() }
         .onChange(of: showFullscreen) { shown in
             // 退出全屏直接回详情，不落回海报选集页
             if !shown && didAutoFullscreen { dismissPage() }
@@ -1028,13 +1069,15 @@ struct PlayerPage: View {
                                           currentURL = URL(string: v[idx].url)
                                           currentHeaders = v[idx].headers ?? resolved?.headers ?? [:]
                                       },
-                                      onNext: nextEpisodeAction)
+                                      onNext: nextEpisodeAction,
+                                      externalCoordinator: videoCoordinator)
                         .ignoresSafeArea()
                         .id("fs" + url.absoluteString + kernel + episode.id)
                     if let audio = resolved?.audio, let audioURL = URL(string: audio.url) {
                         MerlinPlayerView(url: audioURL,
                                           options: PlayerOptions.make(kernel: "ffmpeg", headers: audio.headers ?? [:]),
-                                          title: "音轨", kernel: .constant("ffmpeg"))
+                                          title: "音轨", kernel: .constant("ffmpeg"),
+                                          externalCoordinator: audioCoordinator, audioOnly: true)
                             .frame(width: 1, height: 1).opacity(0.01)
                             .id("audio" + audio.url)
                     }
@@ -1083,6 +1126,8 @@ struct PlayerPage: View {
               idx + 1 < source.episodes.count else { return }
         let next = source.episodes[idx + 1]
         Task {
+            // 下一集预载延迟 45 秒，别和当前集起播抢带宽
+            try? await Task.sleep(nanoseconds: 45_000_000_000)
             var params: [String: Any] = [
                 "itemId": detail.id, "sourceId": source.id, "episodeId": next.id,
                 "mediaTitle": detail.title, "episodeName": next.name, "extra": [:]]
@@ -1122,9 +1167,7 @@ struct PlayerPage: View {
             } else {
                 currentVariant = 0
             }
-            if UserDefaults.standard.object(forKey: "preloadCurrent") as? Bool != false {
-                PreloadCache.download(urlString: r.url, headers: r.headers ?? [:])
-            }
+            // 不预下载当前集：整文件下载与播放抢带宽且播放器不用该缓存＝起播延迟
             preloadNext()
             if r.type == "web" {
                 if let pageURL = URL(string: r.url),

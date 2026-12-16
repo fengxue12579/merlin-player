@@ -29,10 +29,26 @@ enum DanmakuLoader {
                                  blue: Double(c & 255) / 255)))
             }
         }
-        if items.isEmpty, let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
-            for o in arr {
-                if let t = (o["time"] as? NSNumber)?.doubleValue, let txt = o["text"] as? String {
-                    items.append(DanmakuItem(time: t, text: txt, color: .white))
+        if items.isEmpty, let obj = try? JSONSerialization.jsonObject(with: data) {
+            // danmu_api: {"danmuku":[[time,mode,color,uid,text],...]}；也认 comments/data/顶层数组、对象数组
+            var rows: [Any] = []
+            if let d = obj as? [String: Any] {
+                for k in ["danmuku", "comments", "data", "list"] {
+                    if let a = d[k] as? [Any] { rows = a; break }
+                }
+            } else if let a = obj as? [Any] { rows = a }
+            for row in rows {
+                if let a = row as? [Any], a.count >= 5,
+                   let t = (a[0] as? NSNumber)?.doubleValue, let txt = a[4] as? String {
+                    let c = (a[2] as? NSNumber)?.intValue ?? 16777215
+                    items.append(DanmakuItem(time: t, text: txt,
+                        color: Color(red: Double((c >> 16) & 255) / 255,
+                                     green: Double((c >> 8) & 255) / 255,
+                                     blue: Double(c & 255) / 255)))
+                } else if let o = row as? [String: Any] {
+                    let t = (o["time"] as? NSNumber)?.doubleValue ?? (o["p"] as? NSNumber)?.doubleValue
+                    let txt = (o["text"] as? String) ?? (o["m"] as? String) ?? (o["content"] as? String)
+                    if let t, let txt { items.append(DanmakuItem(time: t, text: txt, color: .white)) }
                 }
             }
         }

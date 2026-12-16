@@ -9,6 +9,7 @@ struct HistoryEntry: Codable, Identifiable, Hashable {
     var progressKey: String?
     var moduleId: String?
     var itemId: String?
+    var itemRef: JSONValue?
 }
 
 @MainActor
@@ -22,10 +23,10 @@ final class HistoryStore: ObservableObject {
             entries = list
         }
     }
-    func record(id: String, title: String, poster: String?, progressKey: String?, moduleId: String? = nil, itemId: String? = nil) {
+    func record(id: String, title: String, poster: String?, progressKey: String?, moduleId: String? = nil, itemId: String? = nil, itemRef: JSONValue? = nil) {
         entries.removeAll { $0.id == id }
         entries.insert(HistoryEntry(id: id, title: title, poster: poster,
-                                   date: Date(), progressKey: progressKey, moduleId: moduleId, itemId: itemId), at: 0)
+                                   date: Date(), progressKey: progressKey, moduleId: moduleId, itemId: itemId, itemRef: itemRef), at: 0)
         entries = Array(entries.prefix(100))
         if let data = try? JSONEncoder().encode(entries) {
             UserDefaults.standard.set(data, forKey: key)
@@ -46,7 +47,7 @@ struct HistoryView: View {
         List(store.entries) { e in
             if let mid = e.moduleId, let iid = e.itemId,
                let m = modules.modules.first(where: { $0.id == mid }) {
-                NavigationLink { DetailView(module: m, item: Item(id: iid, title: e.title, poster: e.poster)) } label: { row(e) }
+                NavigationLink { DetailView(module: m, item: { var it = Item(id: iid, title: e.title, poster: e.poster); it.ref = e.itemRef; return it }()) } label: { row(e) }
             } else { row(e) }
         }
         .overlay {

@@ -148,7 +148,7 @@ struct RexOverlay: View {
                     }
                 } label: { pill(rate == 1 ? "倍速" : "\(rate)×") }
                 }
-                Button { onInteract(); coordinator.isScaleAspectFill.toggle() } label: {
+                Button { onInteract(); coordinator.isScaleAspectFill.toggle(); UserDefaults.standard.set(coordinator.isScaleAspectFill, forKey: SettingsKey.aspectFill) } label: {
                     pill(coordinator.isScaleAspectFill ? "填充" : "适应")
                 }
                 if hasVariants {

@@ -192,7 +192,13 @@ struct ResolveResult: Codable {
         type = c.flexString(.type); kernel = c.flexString(.kernel); format = c.flexString(.format)
         variants = try? c.decodeIfPresent([Variant].self, forKey: .variants) ?? nil
         audio = try? c.decodeIfPresent(AudioTrack.self, forKey: .audio) ?? nil
-        danmaku = c.flexString(.danmaku)
+        // danmaku 形态：字符串 / [字符串] / {url|api}
+        if let s = c.flexString(.danmaku), s.hasPrefix("http") { danmaku = s }
+        else if let a = (try? c.decodeIfPresent([FlexString].self, forKey: .danmaku)) ?? nil {
+            danmaku = a.first?.value
+        } else if let d = (try? c.decodeIfPresent([String: FlexString].self, forKey: .danmaku)) ?? nil {
+            danmaku = d["url"]?.value ?? d["api"]?.value
+        } else { danmaku = nil }
         subtitles = try? c.decodeIfPresent([Subtitle].self, forKey: .subtitles) ?? nil
     }
     var subtitles: [Subtitle]?

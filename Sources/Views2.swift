@@ -146,7 +146,7 @@ struct TMDBHomeView: View {
                                                 NavigationLink {
                                                     if let mid = e.moduleId, let iid = e.itemId,
                                                        let m = store.modules.first(where: { $0.id == mid }) {
-                                                        DetailView(module: m, item: Item(id: iid, title: e.title, poster: e.poster))
+                                                        DetailView(module: m, item: { var it = Item(id: iid, title: e.title, poster: e.poster); it.ref = e.itemRef; return it }())
                                                     } else {
                                                         Text("旧记录无来源，重新播放一次即可续播").foregroundStyle(.secondary)
                                                     }
@@ -415,7 +415,7 @@ struct TMDBDetailView: View {
     @EnvironmentObject var store: ModuleStore
     @EnvironmentObject var embyStore: EmbyStore
     @ObservedObject var watchlist = WatchlistStore.shared
-    @State private var matches: [(JSModule, DetailResult)] = []
+    @State private var matches: [(JSModule, DetailResult, Item)] = []
     @State private var embyMatches: [(EmbyServer, EmbyItem)] = []
     @State private var matching = false
     @State private var searchedModules = 0
@@ -457,7 +457,7 @@ struct TMDBDetailView: View {
                                    ? source.episodes[sel.episode_number - 1] : nil
                            }) ?? source.episodes.first {
                             NavigationLink {
-                                PlayerPage(module: first.0, detail: first.1, source: source, episode: ep)
+                                PlayerPage(module: first.0, detail: first.1, source: source, episode: ep, sourceItem: first.2)
                             } label: {
                                 Label("播放", systemImage: "play.fill")
                                     .font(.headline)
@@ -601,7 +601,7 @@ struct TMDBDetailView: View {
                                         }.map { $0.element }) { ep in
                                             NavigationLink {
                                                 PlayerPage(module: match.0, detail: match.1,
-                                                           source: source, episode: ep)
+                                                           source: source, episode: ep, sourceItem: match.2)
                                             } label: {
                                                 Text(ep.name).font(.subheadline).lineLimit(1)
                                                     .frame(maxWidth: .infinity).padding(.vertical, 10)
@@ -712,7 +712,7 @@ struct TMDBDetailView: View {
         matching = true
         let title = item.displayTitle
         let year = item.year
-        await withTaskGroup(of: (JSModule, DetailResult)?.self) { group in
+        await withTaskGroup(of: (JSModule, DetailResult, Item)?.self) { group in
             for module in enabled {
                 group.addTask {
                     let host = JSModuleHost(module: module)
@@ -738,7 +738,7 @@ struct TMDBDetailView: View {
                            let a = Int(year.prefix(4)), let b = Int(dy.prefix(4)), abs(a - b) > 1 {
                             continue
                         }
-                        return (module, detail)
+                        return (module, detail, hit)
                     }
                     return nil
                 }
@@ -1304,7 +1304,7 @@ struct EmbyDetailView: View {
                                                  urlString: client.streamURL(itemId: ep.Id),
                                                  episodeTitles: episodes.map { "\(item.Name) · \($0.Name)" },
                                                  episodeURLs: episodes.map { client.streamURL(itemId: $0.Id) },
-                                                 startEpisode: episodes.firstIndex(of: ep) ?? 0)
+                                                 startEpisode: episodes.firstIndex(of: ep) ?? 0, progressKey: "emby|\(server.id)|\(item.SeriesId ?? item.Id)")
                             } label: {
                                 Text(episodeLabel(ep)).font(.subheadline).lineLimit(1)
                                     .frame(maxWidth: .infinity).padding(.vertical, 10)
@@ -1322,7 +1322,7 @@ struct EmbyDetailView: View {
                     }
                 } else {
                     NavigationLink {
-                        DirectPlayerPage(title: item.Name, urlString: client.streamURL(itemId: item.Id))
+                        DirectPlayerPage(title: item.Name, urlString: client.streamURL(itemId: item.Id), progressKey: "emby|\(server.id)|\(item.Id)")
                             .onAppear { HistoryStore.shared.record(id: "emby|\(item.Id)", title: item.Name, poster: client.imageURL(item: item), progressKey: nil) }
                     } label: {
                         Label("播放", systemImage: "play.fill")
@@ -1374,7 +1374,7 @@ struct DirectPlayerPage: View {
     var variantURLs: [String] = []
     var headers: [String: String] = [:]
     var danmakuURL: String? = nil
-    var progressKey: String = "direct"
+    var progressKey: String = ""
     var resolveEpisodeURL: ((Int) async -> String?)? = nil
     @State private var epIndex: Int? = nil
     @State private var variantIndex = 0
@@ -1390,7 +1390,7 @@ struct DirectPlayerPage: View {
                 MerlinPlayerView(url: url,
                                  options: PlayerOptions.make(kernel: kernel, headers: headers, urlString: activeURL),
                                  title: activeTitle, danmakuURL: danmakuURL, kernel: $kernel,
-                                 liftCycleBlock: { [key = progressKey + "|\(curEp)"] coordinator, isDisappear in
+                                 liftCycleBlock: { [key = (progressKey.isEmpty ? "direct|\(title)|\(urlString)" : progressKey) + "|\(curEp)"] coordinator, isDisappear in
                                      PlayerSettings.apply(coordinator: coordinator, progressKey: key, isDisappear: isDisappear)
                                  },
                                  episodeNames: episodeTitles,
@@ -1404,12 +1404,13 @@ struct DirectPlayerPage: View {
                                  } : nil,
                                  onNext: (curEp + 1 < episodeTitles.count) ? { selectEpisode(curEp + 1) } : nil)
                     .id(activeURL + kernel + "|\(curEp)")
-                    .ignoresSafeArea(edges: .bottom)
+                    .ignoresSafeArea()
             }
         }
         .navigationTitle(activeTitle)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
+        .toolbar(.hidden, for: .navigationBar)
     }
 }
 
@@ -1614,7 +1615,10 @@ struct MerlinPlayerView: View {
     @State private var danmakuItems: [DanmakuItem] = []
     @State private var skippedIntro = false
     @State private var skippedOutro = false
-    @StateObject private var coordinator = KSVideoPlayer.Coordinator()
+    @StateObject private var ownCoordinator = KSVideoPlayer.Coordinator()
+    var externalCoordinator: KSVideoPlayer.Coordinator? = nil
+    var audioOnly = false
+    private var coordinator: KSVideoPlayer.Coordinator { externalCoordinator ?? ownCoordinator }
     @State private var seekHint: String?
     @State private var dragStartTime: Int?
     @State private var dragStartBrightness: CGFloat = 0.5
@@ -1647,11 +1651,11 @@ struct MerlinPlayerView: View {
         ZStack {
             KSVideoPlayer(coordinator: coordinator, url: url, options: options)
                 .id(url.absoluteString)
-            if !danmakuItems.isEmpty && danmakuOn {
+            if !audioOnly, !danmakuItems.isEmpty && danmakuOn {
                 DanmakuLive(items: filteredDanmaku, timemodel: coordinator.timemodel,
                             fontSize: danmakuSize, opacity: danmakuOpacity)
             }
-            if showControls {
+            if showControls && !audioOnly {
                 RexOverlay(coordinator: coordinator, timemodel: coordinator.timemodel,
                            title: title, kernel: $kernel,
                            onClose: { closePlayer() },
@@ -1726,7 +1730,7 @@ struct MerlinPlayerView: View {
                 Task { danmakuItems = await DanmakuLoader.load(urlString: danmakuURL) }
             }
             skipTask?.cancel()
-            skipTask = Task {
+            if !audioOnly { skipTask = Task {
                 while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds: 1_000_000_000)
                     let cur = coordinator.timemodel.currentTime
@@ -1744,8 +1748,8 @@ struct MerlinPlayerView: View {
                         coordinator.seek(time: TimeInterval(total))
                     }
                 }
-            }
-            if !userExitedLandscape && (UserDefaults.standard.object(forKey: SettingsKey.autoRotate) as? Bool ?? true) {
+            } }
+            if !audioOnly, !userExitedLandscape && (UserDefaults.standard.object(forKey: SettingsKey.autoRotate) as? Bool ?? true) {
                 Task {
                     // 100ms 轮询、拿到尺寸立刻转，旧版先睡 500ms 才查＝先竖一会
                     for _ in 0..<100 {
@@ -1763,10 +1767,12 @@ struct MerlinPlayerView: View {
             hideTask?.cancel(); hideTask = nil
             coordinator.playerLayer?.pause()
             liftCycleBlock?(coordinator, true)
-            isLandscape = false
-            AppDelegate.orientationLock = .portrait
-            if let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene {
-                scene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait))
+            if !audioOnly {
+                isLandscape = false
+                AppDelegate.orientationLock = .portrait
+                if let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene {
+                    scene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait))
+                }
             }
         }
     }

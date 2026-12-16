@@ -245,6 +245,7 @@ struct CatSiteView: View {
                                     Text(r).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                                 }
                             }
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .onAppear {
@@ -311,6 +312,7 @@ struct CatDetailView: View {
     @State private var playVariants: [(String, String)] = []
     @State private var playTitle = ""
     @State private var groupIndex = 0
+    @State private var detailError: String?
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
@@ -323,8 +325,15 @@ struct CatDetailView: View {
                     Text(c).font(.subheadline).foregroundStyle(.secondary).lineLimit(3)
                 }
                 if groups.isEmpty {
-                    Text(detail == nil ? "加载播放源中…" : "暂无播放源（站方未返回）")
-                        .font(.subheadline).foregroundStyle(.secondary)
+                    if let detailError {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("播放源加载失败：\(detailError)").font(.subheadline).foregroundStyle(.secondary)
+                            Button("重试") { Task { await loadDetail() } }
+                        }
+                    } else {
+                        Text(detail == nil ? "加载播放源中…" : "暂无播放源（站方未返回）")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                    }
                 }
                 if groups.count > 1 {
                     Menu {
@@ -359,11 +368,7 @@ struct CatDetailView: View {
         .navigationTitle(item.vod_name)
         .navigationBarTitleDisplayMode(.inline)
         .edgeSwipeBack()
-        .task {
-            if detail == nil {
-                detail = try? await CatClient(base: base).detail(site: site, id: item.vod_id)
-            }
-        }
+        .task { if detail == nil { await loadDetail() } }
         .fullScreenCover(item: Binding(
             get: { playURL.map { PlayItem(url: $0, title: playTitle) } },
             set: { if $0 == nil { playURL = nil } })) { p in
@@ -372,13 +377,22 @@ struct CatDetailView: View {
                                  episodeTitles: (groups.indices.contains(groupIndex) ? groups[groupIndex].1 : episodes).map { "\(item.vod_name) · \($0.0)" },
                                  startEpisode: (groups.indices.contains(groupIndex) ? groups[groupIndex].1 : episodes).firstIndex { "\(item.vod_name) · \($0.0)" == p.title } ?? 0,
                                  variantLabels: playVariants.map { $0.0 }, variantURLs: playVariants.map { $0.1 },
-                                 headers: playHeaders, danmakuURL: playDanmaku,
+                                 headers: playHeaders, danmakuURL: playDanmaku, progressKey: "cat|\(site.key)|\(item.vod_id)|\(groups.indices.contains(groupIndex) ? groups[groupIndex].0 : "")",
                                  resolveEpisodeURL: { idx in
                                      let eps = groups.indices.contains(groupIndex) ? groups[groupIndex].1 : episodes
                                      guard eps.indices.contains(idx) else { return nil }
                                      return (try? await CatClient(base: base).play(site: site, flag: eps[idx].1, id: eps[idx].2))?.url ?? eps[idx].2
                                  })
             }
+        }
+    }
+    private func loadDetail() async {
+        detailError = nil
+        do {
+            detail = try await CatClient(base: base).detail(site: site, id: item.vod_id)
+            if detail == nil { detailError = "站方未返回详情" }
+        } catch {
+            detailError = error.localizedDescription
         }
     }
     private struct PlayItem: Identifiable { let url: String; let title: String; var id: String { url } }
