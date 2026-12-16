@@ -273,7 +273,7 @@ final class JSModuleHost {
                 let hit = HamoFile.cachedURL(moduleId: moduleId, version: moduleVersion,
                                              key: obj["key"] as? String ?? "",
                                              ext: obj["ext"] as? String ?? "mp4")
-                done(nil, ["url": hit ?? NSNull()], sync: true)
+                done(nil, ["url": hit ?? NSNull()] as [String: Any], sync: true)
             case "fileRead":
                 if let data = HamoFile.read(moduleId: moduleId, version: moduleVersion,
                                             key: obj["key"] as? String ?? "",
