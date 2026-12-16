@@ -9,8 +9,8 @@ let package = Package(
         .package(url: "https://github.com/kingslay/FFmpegKit.git", from: "6.1.5")
     ],
     targets: [
-        .target(name: "Probe", dependencies: [
-            .product(name: "AetherEngine", package: "AetherEngine"),
+        .target(name: "ProbeAether", dependencies: [.product(name: "AetherEngine", package: "AetherEngine")]),
+        .target(name: "ProbeKS", dependencies: [
             .product(name: "KSPlayer", package: "KSPlayer"),
             .product(name: "FFmpegKit", package: "FFmpegKit")
         ])
