@@ -626,7 +626,7 @@ struct SettingsView: View {
                     NavigationLink("网盘账号（夸克/百度/115）") { NetdiskView() }
                 }
                 Section("关于") {
-                    HStack { Text("版本"); Spacer(); Text("1.1.3").foregroundStyle(.secondary) }
+                    HStack { Text("版本"); Spacer(); Text("1.1.4").foregroundStyle(.secondary) }
                     HStack { Text("内核"); Spacer(); Text("KSPlayer GPLv3（2026-11-25）").foregroundStyle(.secondary) }
                 }
                 Section("鸣谢") {
