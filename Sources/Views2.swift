@@ -1128,11 +1128,6 @@ struct MerlinPlayerView: View {
                     .background(.black.opacity(0.6), in: Capsule())
                     .foregroundStyle(.white)
             }
-            if coordinator.isMaskShow {
-                RexOverlay(coordinator: coordinator, title: title, kernel: $kernel,
-                           onClose: { if isLandscape { userExitedLandscape = true; toggleOrientation() } }, onFullscreen: { toggleOrientation() })
-                    .transition(.opacity)
-            }
         }
         .animation(.easeInOut(duration: 0.25), value: coordinator.isMaskShow)
         .simultaneousGesture(
