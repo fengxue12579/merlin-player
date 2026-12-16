@@ -939,38 +939,12 @@ struct MerlinPlayerView: View {
                     .foregroundStyle(.white)
             }
             if coordinator.isMaskShow {
-            VStack {
-                if isLandscape { Spacer() }
-                HStack {
-                    Spacer()
-                    Menu {
-                        Button("自动") { kernel = "auto" }
-                        Button("AVPlayer") { kernel = "avplayer" }
-                        Button("FFmpeg") { kernel = "ffmpeg" }
-                    } label: {
-                        Text(kernel == "auto" ? "自动" : kernel == "avplayer" ? "AV" : "FF")
-                            .font(.caption.bold())
-                            .padding(.horizontal, 10).padding(.vertical, 8)
-                            .background(.black.opacity(0.45), in: Capsule())
-                            .foregroundStyle(.white)
-                    }
-                    Button {
-                        toggleOrientation()
-                    } label: {
-                        Image(systemName: isLandscape
-                              ? "arrow.down.right.and.arrow.up.left"
-                              : "arrow.up.left.and.arrow.down.right")
-                            .font(.headline)
-                            .padding(10)
-                            .background(.black.opacity(0.45), in: Circle())
-                            .foregroundStyle(.white)
-                    }
-                }
-                Spacer()
-            }
-            .padding(10)
+                RexOverlay(coordinator: coordinator, title: title, kernel: $kernel,
+                           onClose: {}, onFullscreen: { toggleOrientation() })
+                    .transition(.opacity)
             }
         }
+        .animation(.easeInOut(duration: 0.25), value: coordinator.isMaskShow)
         .simultaneousGesture(
             DragGesture(minimumDistance: 24)
                 .onChanged { value in
