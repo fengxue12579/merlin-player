@@ -1454,8 +1454,12 @@ enum PlayerOptions {
             effective = kernel
         } else if looksDolby(urlString) || looksDolby(resolvedKernel) {
             effective = "avplayer"
-        } else if let resolvedKernel, !resolvedKernel.isEmpty {
+        } else if let resolvedKernel, resolvedKernel == "ffmpeg" || resolvedKernel == "avplayer" {
             effective = resolvedKernel
+        } else if lower.contains(".m3u8") || lower.contains(".mp4") || lower.contains(".mov") {
+            // HLS/MP4 走 AVPlayer 原生：FFmpeg 档播樱花类 HLS 卡且音画不同步；
+            // 失败自动回退 FFmpeg（secondPlayerType）。FLV/MKV 等仍 FFmpeg。
+            effective = "avplayer"
         } else {
             effective = ffmpegFirst ? "ffmpeg" : "avplayer"
         }
@@ -1627,6 +1631,7 @@ struct MerlinPlayerView: View {
     @State private var skipTask: Task<Void, Never>?
     @State private var userExitedLandscape = false
     @State private var showControls = true
+    @State private var videoRotation = 0
     @State private var hideTask: Task<Void, Never>?
     @State private var panel: String?
     @State private var danmakuImportText = ""
@@ -1649,8 +1654,14 @@ struct MerlinPlayerView: View {
 
     private var playerContent: some View {
         ZStack {
-            KSVideoPlayer(coordinator: coordinator, url: url, options: options)
-                .id(url.absoluteString)
+            GeometryReader { geo in
+                KSVideoPlayer(coordinator: coordinator, url: url, options: options)
+                    .id(url.absoluteString)
+                    .frame(width: videoRotation % 180 == 0 ? geo.size.width : geo.size.height,
+                           height: videoRotation % 180 == 0 ? geo.size.height : geo.size.width)
+                    .rotationEffect(.degrees(Double(videoRotation)))
+                    .position(x: geo.size.width / 2, y: geo.size.height / 2)
+            }
             if !audioOnly, !danmakuItems.isEmpty && danmakuOn {
                 DanmakuLive(items: filteredDanmaku, timemodel: coordinator.timemodel,
                             fontSize: danmakuSize, opacity: danmakuOpacity)
@@ -1660,6 +1671,7 @@ struct MerlinPlayerView: View {
                            title: title, kernel: $kernel,
                            onClose: { closePlayer() },
                            onFullscreen: { toggleOrientation() },
+                           onRotate: { videoRotation = (videoRotation + 90) % 360 },
                            onInteract: { scheduleHide() },
                            onPanel: { panel = $0 },
                            hasEpisodes: !episodeNames.isEmpty,

@@ -10,6 +10,7 @@ struct RexOverlay: View {
     @Binding var kernel: String
     var onClose: () -> Void
     var onFullscreen: () -> Void
+    var onRotate: () -> Void = {}
     var onInteract: () -> Void = {}
     // Rex 式面板入口：episodes / variants / danmaku / tracks
     var onPanel: (String) -> Void = { _ in }
@@ -50,6 +51,7 @@ struct RexOverlay: View {
                         .background(.ultraThinMaterial, in: Circle())
                         .overlay(Circle().stroke(.white.opacity(0.25), lineWidth: 0.5))
                 }
+                glassButton("rotate.right") { onInteract(); onRotate() }
                 glassButton("captions.bubble") { onInteract(); onPanel("tracks") }
                 Text(clockText).font(.subheadline.monospacedDigit()).foregroundStyle(.white).lineLimit(1).fixedSize()
             }
