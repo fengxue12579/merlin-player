@@ -424,7 +424,7 @@ struct SettingsView: View {
                 }
                 Section("关于") {
                     HStack { Text("版本"); Spacer(); Text("1.1.0").foregroundStyle(.secondary) }
-                    HStack { Text("内核"); Spacer(); Text("KSPlayer 2.3.4").foregroundStyle(.secondary) }
+                    HStack { Text("内核"); Spacer(); Text("KSPlayer GPLv3（2026-11-25）").foregroundStyle(.secondary) }
                 }
             }
             .scrollContentBackground(.hidden)
@@ -670,7 +670,7 @@ struct DirectPlayerPage: View {
         ZStack {
             Color.black.ignoresSafeArea()
             if let url = URL(string: urlString) {
-                KSVideoPlayerView(url: url, options: PlayerOptions.make(kernel: "ffmpeg", headers: [:]), title: title)
+                MerlinPlayerView(url: url, options: PlayerOptions.make(kernel: "ffmpeg", headers: [:]), title: title)
                     .ignoresSafeArea(edges: .bottom)
             }
         }
@@ -787,114 +787,16 @@ final class WebSniffer: NSObject, WKNavigationDelegate {
         }
     }
 }
-// MARK: - 播放器（KSPlayer 2.3.4 核心 + 自研控制层）
-struct KSVideoPlayerView: View {
+// MARK: - 播放器（KSPlayer GPLv3 源码分支，含官方 KSVideoPlayerView）
+struct MerlinPlayerView: View {
     let url: URL
     let options: KSOptions
     let title: String
     var liftCycleBlock: ((KSVideoPlayer.Coordinator, Bool) -> Void)? = nil
     @StateObject private var coordinator = KSVideoPlayer.Coordinator()
-    @State private var showControls = true
-    @State private var showFullscreen = false
-    @State private var scrubbing = false
-    @State private var scrubValue = 0.0
-    @State private var tick = 0
-    @State private var isPlaying = true
-    private let timer = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
-
     var body: some View {
-        Group {
-            if showFullscreen { Color.black } else { playerBody(fullscreen: false) }
-        }
-        .onReceive(timer) { _ in tick += 1 }
-            .fullScreenCover(isPresented: $showFullscreen) {
-                playerBody(fullscreen: true)
-                    .ignoresSafeArea()
-                    .background(Color.black)
-            }
+        KSVideoPlayerView(coordinator: coordinator, url: url, options: options, title: title)
             .onAppear { liftCycleBlock?(coordinator, false) }
             .onDisappear { liftCycleBlock?(coordinator, true) }
-    }
-
-    private func playerBody(fullscreen: Bool) -> some View {
-        ZStack {
-            Color.black
-                .onTapGesture { withAnimation { showControls.toggle() } }
-            KSVideoPlayer(coordinator: coordinator, url: url, options: options)
-                .allowsHitTesting(false)
-            if showControls {
-                VStack {
-                    HStack {
-                        if fullscreen {
-                            Button { showFullscreen = false } label: {
-                                Image(systemName: "chevron.down").font(.headline)
-                            }
-                        }
-                        Text(title).font(.subheadline.weight(.medium)).lineLimit(1)
-                        Spacer()
-                        Menu {
-                            ForEach([0.5, 0.75, 1.0, 1.25, 1.5, 2.0], id: \.self) { r in
-                                Button(String(format: "%g×", r)) {
-                                    coordinator.playbackRate = Float(r)
-                                }
-                            }
-                        } label: {
-                            Text(String(format: "%g×", coordinator.playbackRate))
-                                .font(.subheadline.weight(.medium))
-                        }
-                        if !fullscreen {
-                            Button { showFullscreen = true } label: {
-                                Image(systemName: "arrow.up.left.and.arrow.down.right")
-                            }
-                        }
-                    }
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 14).padding(.top, fullscreen ? 24 : 10)
-                    Spacer()
-                    HStack(spacing: 18) {
-                        Button { coordinator.skip(interval: -15) } label: {
-                            Image(systemName: "gobackward.15").font(.title3)
-                        }
-                        Button {
-                            if isPlaying { coordinator.playerLayer?.pause() }
-                            else { coordinator.playerLayer?.play() }
-                            isPlaying.toggle()
-                        } label: {
-                            Image(systemName: isPlaying ? "pause.fill" : "play.fill")
-                                .font(.title)
-                        }
-                        Button { coordinator.skip(interval: 15) } label: {
-                            Image(systemName: "goforward.15").font(.title3)
-                        }
-                        Text(timeText(coordinator.timemodel.currentTime + tick * 0))
-                            .font(.caption.monospacedDigit())
-                        Slider(value: scrubBinding, in: 0...max(1, Double(coordinator.timemodel.totalTime))) { editing in
-                            scrubbing = editing
-                            if !editing { coordinator.seek(time: scrubValue) }
-                        }
-                        .tint(.white)
-                        Text(timeText(coordinator.timemodel.totalTime))
-                            .font(.caption.monospacedDigit())
-                    }
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 14).padding(.bottom, fullscreen ? 24 : 10)
-                }
-                .background(
-                    LinearGradient(colors: [.black.opacity(0.45), .clear, .clear, .black.opacity(0.45)],
-                                   startPoint: .top, endPoint: .bottom))
-            }
-        }
-    }
-
-    private var scrubBinding: Binding<Double> {
-        Binding(get: { scrubbing ? scrubValue : Double(coordinator.timemodel.currentTime) },
-                set: { scrubValue = $0 })
-    }
-
-    private func timeText(_ seconds: Int) -> String {
-        let s = max(0, seconds)
-        return s >= 3600
-            ? String(format: "%d:%02d:%02d", s / 3600, (s % 3600) / 60, s % 60)
-            : String(format: "%d:%02d", s / 60, s % 60)
     }
 }

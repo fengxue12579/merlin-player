@@ -768,7 +768,7 @@ struct PlayerPage: View {
             Color.black.ignoresSafeArea()
             VStack(spacing: 0) {
                 if let url = currentURL {
-                    KSVideoPlayerView(url: url,
+                    MerlinPlayerView(url: url,
                                       options: PlayerOptions.make(kernel: kernel, headers: currentHeaders,
                                                                   resolvedKernel: resolved?.kernel),
                                       title: "\(detail.title) · \(episode.name)",
@@ -781,7 +781,7 @@ struct PlayerPage: View {
                         .aspectRatio(16 / 9, contentMode: .fit)
                         .id(url.absoluteString + kernel + currentHeaders.description)
                     if let audio = resolved?.audio, let audioURL = URL(string: audio.url) {
-                        KSVideoPlayerView(url: audioURL,
+                        MerlinPlayerView(url: audioURL,
                                           options: PlayerOptions.make(kernel: "ffmpeg", headers: audio.headers ?? [:]),
                                           title: "音轨")
                             .frame(width: 1, height: 1).opacity(0.01)
