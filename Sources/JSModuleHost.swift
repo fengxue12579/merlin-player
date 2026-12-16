@@ -581,10 +581,12 @@ enum CryptoBridge {
         }
         guard createStatus == kCCSuccess, let cryptor else { return createStatus }
         defer { CCCryptorRelease(cryptor) }
+        let outCount = out.count
+        let dataCount = data.count
         let status = out.withUnsafeMutableBytes { outBuf in
             data.withUnsafeBytes { inBuf in
-                CCCryptorUpdate(cryptor, inBuf.baseAddress, data.count,
-                                outBuf.baseAddress, out.count, &moved)
+                CCCryptorUpdate(cryptor, inBuf.baseAddress, dataCount,
+                                outBuf.baseAddress, outCount, &moved)
             }
         }
         return status
