@@ -1,0 +1,15 @@
+name: aether-probe
+on: workflow_dispatch
+jobs:
+  probe:
+    runs-on: macos-15
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v4
+      - run: xcodebuild -version && swift --version
+      - name: Build AetherEngine probe for iOS device
+        working-directory: probe
+        run: |
+          xcodebuild -list
+          xcodebuild build -scheme Probe -destination 'generic/platform=iOS' -derivedDataPath /tmp/dd CODE_SIGNING_ALLOWED=NO
