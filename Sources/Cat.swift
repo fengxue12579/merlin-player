@@ -26,12 +26,6 @@ struct CatClass: Codable, Identifiable, Hashable {
     var type_name: String
     var id: String { type_id }
     enum CodingKeys: String, CodingKey { case type_id, type_name }
-    init(vod_id: String, vod_name: String, vod_pic: String?, vod_remarks: String?,
-         vod_year: String?, vod_content: String?, vod_play_from: String?, vod_play_url: String?) {
-        self.vod_id = vod_id; self.vod_name = vod_name; self.vod_pic = vod_pic
-        self.vod_remarks = vod_remarks; self.vod_year = vod_year; self.vod_content = vod_content
-        self.vod_play_from = vod_play_from; self.vod_play_url = vod_play_url
-    }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         type_id = (try? c.decode(String.self, forKey: .type_id))
@@ -51,6 +45,12 @@ struct CatItem: Codable, Identifiable, Hashable {
     var id: String { vod_id }
     enum CodingKeys: String, CodingKey {
         case vod_id, vod_name, vod_pic, vod_remarks, vod_year, vod_content, vod_play_from, vod_play_url
+    }
+    init(vod_id: String, vod_name: String, vod_pic: String?, vod_remarks: String?,
+         vod_year: String?, vod_content: String?, vod_play_from: String?, vod_play_url: String?) {
+        self.vod_id = vod_id; self.vod_name = vod_name; self.vod_pic = vod_pic
+        self.vod_remarks = vod_remarks; self.vod_year = vod_year; self.vod_content = vod_content
+        self.vod_play_from = vod_play_from; self.vod_play_url = vod_play_url
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
