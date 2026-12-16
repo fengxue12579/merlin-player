@@ -814,10 +814,93 @@ struct MerlinPlayerView: View {
     let title: String
     var liftCycleBlock: ((KSVideoPlayer.Coordinator, Bool) -> Void)? = nil
     @StateObject private var coordinator = KSVideoPlayer.Coordinator()
+    @State private var seekHint: String?
+    @State private var dragStartTime: Int?
+    @State private var dragStartBrightness: CGFloat = 0.5
+    @State private var dragStartVolume: Float = 0.5
+    @State private var isLandscape = false
+
     var body: some View {
-        KSVideoPlayerView(coordinator: coordinator, url: url, options: options, title: title)
-            .id(url.absoluteString)
-            .onAppear { liftCycleBlock?(coordinator, false) }
-            .onDisappear { liftCycleBlock?(coordinator, true) }
+        ZStack {
+            KSVideoPlayerView(coordinator: coordinator, url: url, options: options, title: title)
+                .id(url.absoluteString)
+            if let seekHint {
+                Text(seekHint)
+                    .font(.headline.monospacedDigit())
+                    .padding(.horizontal, 16).padding(.vertical, 8)
+                    .background(.black.opacity(0.6), in: Capsule())
+                    .foregroundStyle(.white)
+            }
+            VStack {
+                HStack {
+                    Spacer()
+                    Button {
+                        toggleOrientation()
+                    } label: {
+                        Image(systemName: isLandscape
+                              ? "arrow.down.right.and.arrow.up.left"
+                              : "arrow.up.left.and.arrow.down.right")
+                            .font(.headline)
+                            .padding(10)
+                            .background(.black.opacity(0.45), in: Circle())
+                            .foregroundStyle(.white)
+                    }
+                }
+                Spacer()
+            }
+            .padding(10)
+        }
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 24)
+                .onChanged { value in
+                    let dx = value.translation.width
+                    let dy = value.translation.height
+                    if abs(dx) > abs(dy) {
+                        if dragStartTime == nil { dragStartTime = coordinator.timemodel.currentTime }
+                        let delta = Int(dx / 4)
+                        let target = max(0, (dragStartTime ?? 0) + delta)
+                        seekHint = "\(delta >= 0 ? "+" : "")\(delta)s  \(fmt(target)) / \(fmt(coordinator.timemodel.totalTime))"
+                    } else if value.startLocation.x < UIScreen.main.bounds.width / 2 {
+                        if dragStartTime == nil { dragStartBrightness = UIScreen.main.brightness; dragStartTime = -1 }
+                        UIScreen.main.brightness = min(1, max(0, dragStartBrightness - dy / 300))
+                        seekHint = "亮度 \(Int(UIScreen.main.brightness * 100))%"
+                    } else {
+                        if dragStartTime == nil { dragStartVolume = coordinator.playbackVolume; dragStartTime = -1 }
+                        coordinator.playbackVolume = min(1, max(0, dragStartVolume - Float(dy) / 300))
+                        seekHint = "音量 \(Int(coordinator.playbackVolume * 100))%"
+                    }
+                }
+                .onEnded { value in
+                    if abs(value.translation.width) > abs(value.translation.height),
+                       let start = dragStartTime, start >= 0 {
+                        coordinator.seek(time: TimeInterval(max(0, start + Int(value.translation.width / 4))))
+                    }
+                    dragStartTime = nil
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { seekHint = nil }
+                }
+        )
+        .onAppear { liftCycleBlock?(coordinator, false) }
+        .onDisappear { liftCycleBlock?(coordinator, true) }
+    }
+
+    private func fmt(_ s: Int) -> String {
+        s >= 3600 ? String(format: "%d:%02d:%02d", s / 3600, (s % 3600) / 60, s % 60)
+                  : String(format: "%d:%02d", s / 60, s % 60)
+    }
+
+    private func toggleOrientation() {
+        isLandscape.toggle()
+        AppDelegate.orientationLock = isLandscape ? .landscape : .portrait
+        guard let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene else { return }
+        scene.requestGeometryUpdate(.iOS(interfaceOrientations: isLandscape ? .landscape : .portrait))
+        scene.windows.first?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+    }
+}
+
+final class AppDelegate: NSObject, UIApplicationDelegate {
+    static var orientationLock: UIInterfaceOrientationMask = .allButUpsideDown
+    func application(_ application: UIApplication,
+                     supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
+        Self.orientationLock
     }
 }

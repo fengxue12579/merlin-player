@@ -16,6 +16,7 @@ enum Theme {
 
 @main
 struct MerlinPlayerApp: App {
+    @UIApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     @StateObject private var store = ModuleStore()
     @StateObject private var embyStore = EmbyStore()
     init() {
