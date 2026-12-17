@@ -1,4 +1,4 @@
-import AetherEngine
+@_implementationOnly import AetherEngine
 import SwiftUI
 
 public struct AetherTrialView: View {
