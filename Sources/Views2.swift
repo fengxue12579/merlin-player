@@ -93,6 +93,7 @@ struct TMDBResponse: Codable { var results: [TMDBItem] }
 
 struct TMDBHomeView: View {
     @EnvironmentObject var store: ModuleStore
+    @EnvironmentObject var embyStore: EmbyStore
     @ObservedObject private var historyStore = HistoryStore.shared
     @AppStorage(SettingsKey.tmdbKey) private var tmdbKey = ""
     @State private var sections: [(String, [TMDBItem])] = []
@@ -153,6 +154,11 @@ struct TMDBHomeView: View {
                                                         } else {
                                                             Text("旧记录无来源，重新播放一次即可续播").foregroundStyle(.secondary)
                                                         }
+                                                    } else if let mid = e.moduleId, mid.hasPrefix("emby|"), let iid = e.itemId,
+                                                              let server = embyStore.servers.first(where: { "emby|" + $0.id == mid }) {
+                                                        EmbyDetailView(server: server,
+                                                                       item: EmbyItem(Id: iid, Name: e.title,
+                                                                                      type: { if case .string(let t)? = e.itemRef { return t }; return nil }()))
                                                     } else if let mid = e.moduleId, let iid = e.itemId,
                                                        let m = store.modules.first(where: { $0.id == mid }) {
                                                         DetailView(module: m, item: { var it = Item(id: iid, title: e.title, poster: e.poster); it.ref = e.itemRef; return it }())
@@ -1313,7 +1319,10 @@ struct EmbyDetailView: View {
                                                  urlString: client.streamURL(itemId: ep.Id),
                                                  episodeTitles: episodes.map { "\(item.Name) · \($0.Name)" },
                                                  episodeURLs: episodes.map { client.streamURL(itemId: $0.Id) },
-                                                 startEpisode: episodes.firstIndex(of: ep) ?? 0, startKernel: "ffmpeg", progressKey: "emby|\(server.id)|\(item.SeriesId ?? item.Id)")
+                                                 startEpisode: episodes.firstIndex(of: ep) ?? 0, startKernel: "ffmpeg", progressKey: "emby|\(server.id)|\(item.SeriesId ?? item.Id)",
+                                                 historyId: "emby|\(item.SeriesId ?? item.Id)", historyTitle: item.SeriesName ?? item.Name,
+                                                 historyPoster: client.imageURL(item: item), historyModuleId: "emby|\(server.id)",
+                                                 historyItemId: item.SeriesId ?? item.Id, historyItemRef: .string("Series"))
                             } label: {
                                 Text(episodeLabel(ep)).font(.subheadline).lineLimit(1)
                                     .frame(maxWidth: .infinity).padding(.vertical, 10)
@@ -1331,8 +1340,10 @@ struct EmbyDetailView: View {
                     }
                 } else {
                     NavigationLink {
-                        DirectPlayerPage(title: item.Name, urlString: client.streamURL(itemId: item.Id), startKernel: "ffmpeg", progressKey: "emby|\(server.id)|\(item.Id)")
-                            .onAppear { HistoryStore.shared.record(id: "emby|\(item.Id)", title: item.Name, poster: client.imageURL(item: item), progressKey: nil) }
+                        DirectPlayerPage(title: item.Name, urlString: client.streamURL(itemId: item.Id), startKernel: "ffmpeg", progressKey: "emby|\(server.id)|\(item.Id)",
+                                         historyId: "emby|\(item.Id)", historyTitle: item.Name,
+                                         historyPoster: client.imageURL(item: item), historyModuleId: "emby|\(server.id)",
+                                         historyItemId: item.Id, historyItemRef: .string(item.type ?? "Movie"))
                     } label: {
                         Label("播放", systemImage: "play.fill")
                             .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 14)
@@ -1374,7 +1385,6 @@ struct EmbyDetailView: View {
 struct DirectPlayerPage: View {
     @Environment(\.dismiss) private var dismiss
     @State private var kernel: String? = nil
-    var startKernel: String = "aether"
     let title: String
     let urlString: String
     // 选集/清晰度/下一集（Emby 集列表、猫源集列表传入；无数据不显示对应按钮）
@@ -1386,7 +1396,15 @@ struct DirectPlayerPage: View {
     var startVariant: Int = 0
     var headers: [String: String] = [:]
     var danmakuURL: String? = nil
+    var startKernel: String = "aether"
     var progressKey: String = ""
+    // 历史记录身份（猫源/Emby 传入）：记录的 progressKey 与保存 key 同为 progressKey|集序，切集同步更新
+    var historyId: String? = nil
+    var historyTitle: String? = nil
+    var historyPoster: String? = nil
+    var historyModuleId: String? = nil
+    var historyItemId: String? = nil
+    var historyItemRef: JSONValue? = nil
     var resolveEpisodeURL: ((Int) async -> String?)? = nil
     @State private var epIndex: Int? = nil
     @State private var variantIndex: Int? = nil
@@ -1402,20 +1420,20 @@ struct DirectPlayerPage: View {
             Color.black.ignoresSafeArea()
             if let url = URL(string: activeURL) {
                 if (kernel ?? startKernel) == "aether" {
-                    makeAetherTrialView(url: url, headers: headers, onClose: { AppDelegate.orientationLock = .portrait; (UIApplication.shared.connectedScenes.first as? UIWindowScene)?.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)); dismiss() }, onFullscreen: { let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene; let isLand = (scene?.interfaceOrientation.isLandscape ?? false); AppDelegate.orientationLock = isLand ? .portrait : .landscape; scene?.requestGeometryUpdate(.iOS(interfaceOrientations: isLand ? .portrait : .landscape)) }, title: activeTitle, episodeNames: episodeTitles, currentEpisode: curEp, onSelectEpisode: episodeTitles.isEmpty ? nil : { idx in selectEpisode(idx) }, variantLabels: variantLabels, currentVariant: variantIndex ?? startVariant, onSelectVariant: variantURLs.count > 1 ? { idx in variantIndex = idx; if variantURLs.indices.contains(idx) { currentURL = variantURLs[idx] } } : nil, onNext: (curEp + 1 < episodeTitles.count) ? { selectEpisode(curEp + 1) } : nil, onKernel: { k in kernel = k }, onTime: { t in
+                    makeAetherTrialView(url: url, headers: headers, onClose: { AppDelegate.orientationLock = .portrait; (UIApplication.shared.connectedScenes.first as? UIWindowScene)?.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)); dismiss() }, onFullscreen: { let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene; let isLand = (scene?.interfaceOrientation.isLandscape ?? false); AppDelegate.orientationLock = isLand ? .portrait : .landscape; scene?.requestGeometryUpdate(.iOS(interfaceOrientations: isLand ? .portrait : .landscape)) }, title: activeTitle, episodeNames: episodeTitles, currentEpisode: curEp, onSelectEpisode: episodeTitles.isEmpty ? nil : { idx in selectEpisode(idx) }, variantLabels: variantLabels, currentVariant: variantIndex ?? startVariant, onSelectVariant: variantURLs.count > 1 ? { idx in variantIndex = idx; if variantURLs.indices.contains(idx) { currentURL = variantURLs[idx] } } : nil, onNext: (curEp + 1 < episodeTitles.count) ? { selectEpisode(curEp + 1) } : nil, isLive: title.contains("直播"), onKernel: { k in kernel = k }, onTime: { t in
                             if abs(t - aetherTime) >= 1 {
                                 aetherTime = t
                                 let key = (progressKey.isEmpty ? "direct|\(title)|\(urlString)" : progressKey) + "|\(curEp)"
-                                if t > 5 {
+                                if t > 5 && (UserDefaults.standard.object(forKey: SettingsKey.rememberProgress) as? Bool ?? true) {
                                     var dict = UserDefaults.standard.dictionary(forKey: SettingsKey.progress) as? [String: Int] ?? [:]
                                     dict[key] = Int(t)
                                     UserDefaults.standard.set(dict, forKey: SettingsKey.progress)
                                 }
                             }
-                        }, startAt: max(Double((UserDefaults.standard.dictionary(forKey: SettingsKey.progress) as? [String: Int] ?? [:])[(progressKey.isEmpty ? "direct|\(title)|\(urlString)" : progressKey) + "|\(curEp)"] ?? 0), Double(UserDefaults.standard.integer(forKey: "skipIntro." + (title.components(separatedBy: "·").first?.trimmingCharacters(in: .whitespaces) ?? title)))))
+                        }, startAt: max((UserDefaults.standard.object(forKey: SettingsKey.rememberProgress) as? Bool ?? true) ? Double((UserDefaults.standard.dictionary(forKey: SettingsKey.progress) as? [String: Int] ?? [:])[(progressKey.isEmpty ? "direct|\(title)|\(urlString)" : progressKey) + "|\(curEp)"] ?? 0) : 0, Double(UserDefaults.standard.integer(forKey: "skipIntro." + (title.components(separatedBy: "·").first?.trimmingCharacters(in: .whitespaces) ?? title)))))
                         .id(activeURL + "|aether|\(curEp)")
                         .ignoresSafeArea()
-                        .onAppear { AppDelegate.orientationLock = .allButUpsideDown }
+                        .onAppear { AppDelegate.orientationLock = title.contains("直播") ? .portrait : .allButUpsideDown }
                         .onDisappear { AppDelegate.orientationLock = .portrait; (UIApplication.shared.connectedScenes.first as? UIWindowScene)?.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) }
                         .overlay { if !danmakuItems.isEmpty && (UserDefaults.standard.object(forKey: "danmakuOn") as? Bool ?? true) { DanmakuOverlay(items: danmakuItems, currentTime: Int(aetherTime)) } }
                         .task(id: danmakuURL) { if let u = danmakuURL { danmakuItems = await DanmakuLoader.load(urlString: u) } }
@@ -1445,6 +1463,14 @@ struct DirectPlayerPage: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
         .toolbar(.hidden, for: .navigationBar)
+        .onAppear { recordHistory(ep: curEp) }
+    }
+    // 与进度保存同 key：progressKey|集序，继续观看「看到 mm:ss」才查得到
+    func recordHistory(ep: Int) {
+        guard let historyId, !progressKey.isEmpty else { return }
+        HistoryStore.shared.record(id: historyId, title: historyTitle ?? title,
+                                   poster: historyPoster, progressKey: "\(progressKey)|\(ep)",
+                                   moduleId: historyModuleId, itemId: historyItemId, itemRef: historyItemRef)
     }
 }
 
@@ -1623,6 +1649,7 @@ extension DirectPlayerPage {
     func selectEpisode(_ idx: Int) {
         guard episodeTitles.indices.contains(idx) else { return }
         epIndex = idx
+        recordHistory(ep: idx)
         currentTitle = episodeTitles[idx]
         variantIndex = 0
         if episodeURLs.indices.contains(idx), !episodeURLs[idx].isEmpty {

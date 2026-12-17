@@ -119,6 +119,7 @@ struct RexOverlay: View {
             HStack(spacing: 10) {
                 Menu {
                     Button("自动") { onInteract(); kernel = "auto" }
+                    Button("Aether") { onInteract(); kernel = "aether" }
                     Button("AVPlayer") { onInteract(); kernel = "avplayer" }
                     Button("FFmpeg") { onInteract(); kernel = "ffmpeg" }
                 } label: { pill(kernel == "auto" ? "自动" : kernel == "avplayer" ? "AV" : "FF") }

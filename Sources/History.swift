@@ -33,19 +33,54 @@ final class HistoryStore: ObservableObject {
         }
     }
     func progressSeconds(_ e: HistoryEntry) -> Int? {
-        guard let k = e.progressKey,
-              let dict = UserDefaults.standard.dictionary(forKey: SettingsKey.progress) as? [String: Int]
+        guard let dict = UserDefaults.standard.dictionary(forKey: SettingsKey.progress) as? [String: Int]
         else { return nil }
-        return dict[k]
+        if let k = e.progressKey {
+            if let exact = dict[k] { return exact }
+            // 旧记录只存到剧级 key（猫源缺 flag/集序），保存 key 是它的下级：取集序最大的一条兜底
+            let candidates = dict.filter { $0.key.hasPrefix(k + "|") }
+            if let best = candidates.max(by: {
+                (Int($0.key.split(separator: "|").last ?? "") ?? -1, $0.value)
+                    < (Int($1.key.split(separator: "|").last ?? "") ?? -1, $1.value)
+            }) { return best.value }
+            return nil
+        }
+        // 旧 Emby 记录 progressKey 为 nil，id 形如 emby|<itemId>，保存 key 形如 emby|<serverId>|<itemId>|<集序>
+        if e.id.hasPrefix("emby|") {
+            let itemId = String(e.id.dropFirst("emby|".count))
+            let candidates = dict.filter {
+                let parts = $0.key.split(separator: "|").map(String.init)
+                return parts.count >= 4 && parts.first == "emby" && parts[parts.count - 2] == itemId
+            }
+            return candidates.max(by: { $0.value < $1.value })?.value
+        }
+        return nil
     }
 }
 
 struct HistoryView: View {
     @ObservedObject var store = HistoryStore.shared
     @EnvironmentObject var modules: ModuleStore
+    @EnvironmentObject var embyStore: EmbyStore
     var body: some View {
         List(store.entries) { e in
-            if let mid = e.moduleId, let iid = e.itemId,
+            if let mid = e.moduleId, mid.hasPrefix("cat|"), let iid = e.itemId {
+                // moduleId 形如 cat|<base>|<site.key>|<site.name>，与继续观看同口径
+                let parts = mid.split(separator: "|", maxSplits: 3).map(String.init)
+                if parts.count == 4 {
+                    NavigationLink {
+                        CatDetailView(base: parts[1], site: CatSite(key: parts[2], name: parts[3], type: 3, api: nil),
+                                      item: CatItem(vod_id: iid, vod_name: e.title, vod_pic: e.poster, vod_remarks: nil, vod_year: nil, vod_content: nil, vod_play_from: nil, vod_play_url: nil))
+                    } label: { row(e) }
+                } else { row(e) }
+            } else if let mid = e.moduleId, mid.hasPrefix("emby|"), let iid = e.itemId,
+                      let server = embyStore.servers.first(where: { "emby|" + $0.id == mid }) {
+                NavigationLink {
+                    EmbyDetailView(server: server,
+                                   item: EmbyItem(Id: iid, Name: e.title,
+                                                  type: { if case .string(let t)? = e.itemRef { return t }; return nil }()))
+                } label: { row(e) }
+            } else if let mid = e.moduleId, let iid = e.itemId,
                let m = modules.modules.first(where: { $0.id == mid }) {
                 NavigationLink { DetailView(module: m, item: { var it = Item(id: iid, title: e.title, poster: e.poster); it.ref = e.itemRef; return it }()) } label: { row(e) }
             } else { row(e) }

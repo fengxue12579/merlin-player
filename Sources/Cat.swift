@@ -446,6 +446,9 @@ struct CatDetailView: View {
                                  variantLabels: playVariants.map { $0.0 }, variantURLs: playVariants.map { $0.1 },
                                  startVariant: playVariants.firstIndex { $0.1 == p.url } ?? 0,
                                  headers: playHeaders, danmakuURL: playDanmaku, progressKey: "cat|\(site.key)|\(item.vod_id)|\(groups.indices.contains(groupIndex) ? groups[groupIndex].0 : "")",
+                                 historyId: "cat|\(site.name)|\(item.vod_id)", historyTitle: item.vod_name,
+                                 historyPoster: (detail ?? item).vod_pic, historyModuleId: "cat|\(base)|\(site.key)|\(site.name)",
+                                 historyItemId: item.vod_id,
                                  resolveEpisodeURL: { idx in
                                      let eps = groups.indices.contains(groupIndex) ? groups[groupIndex].1 : episodes
                                      guard eps.indices.contains(idx) else { return nil }
@@ -495,8 +498,12 @@ struct CatDetailView: View {
         return result
     }
     private func play(_ ep: (String, String, String)) async {
+        // progressKey 与播放页保存 key 对齐：cat|site.key|vod_id|flag|集序（集序口径同播放页 startEpisode）
+        let eps = groups.indices.contains(groupIndex) ? groups[groupIndex].1 : episodes
+        let epIdx = eps.firstIndex { $0.0 == ep.0 } ?? 0
+        let flag = groups.indices.contains(groupIndex) ? groups[groupIndex].0 : ""
         HistoryStore.shared.record(id: "cat|\(site.name)|\(item.vod_id)", title: item.vod_name,
-                                   poster: item.vod_pic, progressKey: "cat|\(site.key)|\(item.vod_id)",
+                                   poster: (detail ?? item).vod_pic, progressKey: "cat|\(site.key)|\(item.vod_id)|\(flag)|\(epIdx)",
                                    moduleId: "cat|\(base)|\(site.key)|\(site.name)", itemId: item.vod_id)
         let r = try? await CatClient(base: base).play(site: site, flag: ep.1, id: ep.2)
         playHeaders = r?.headers ?? [:]

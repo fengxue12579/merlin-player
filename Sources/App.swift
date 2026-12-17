@@ -909,6 +909,22 @@ struct PlayerPage: View {
     @StateObject private var videoCoordinator = KSVideoPlayer.Coordinator()
     @StateObject private var audioCoordinator = KSVideoPlayer.Coordinator()
     @State private var syncTask: Task<Void, Never>?
+    @State private var aetherTime: Double = 0
+    @State private var danmakuItems: [DanmakuItem] = []
+
+    // 与 KS 路径同一进度 key / 同一按剧标记 key，两内核互通续播与片头片尾
+    private var progressKey: String { "\(module.id)|\(detail.id)|\(source.id)|\(episode.id)|\(episode.name)" }
+    private var isLiveStream: Bool {
+        resolved?.type == "live" || detail.title.contains("直播") || episode.name.contains("直播")
+    }
+    private var aetherStartAt: Double {
+        guard !isLiveStream else { return 0 }
+        let defaults = UserDefaults.standard
+        let saved = (defaults.object(forKey: SettingsKey.rememberProgress) as? Bool ?? true)
+            ? Double((defaults.dictionary(forKey: SettingsKey.progress) as? [String: Int] ?? [:])[progressKey] ?? 0) : 0
+        // 只按本剧标记跳片头，不用全局默认秒数（用户定版）；续播位置更靠后时以续播为准
+        return max(saved, Double(defaults.integer(forKey: "skipIntro." + detail.title)))
+    }
 
     var body: some View {
         ZStack {
@@ -1063,11 +1079,40 @@ struct PlayerPage: View {
                                                 currentHeaders = v[idx].headers ?? resolved?.headers ?? [:]
                                             },
                                             onNext: nextEpisodeAction,
-                                            onKernel: { k in kernel = k })
+                                            isLive: isLiveStream,
+                                            onKernel: { k in kernel = k },
+                                            onTime: { [key = progressKey, live = isLiveStream] t in
+                                                if abs(t - aetherTime) >= 1 {
+                                                    aetherTime = t
+                                                    // 直播不记进度；点播按设置节流落盘（key 按值捕获，切集不串写）
+                                                    if !live && t > 5 && (UserDefaults.standard.object(forKey: SettingsKey.rememberProgress) as? Bool ?? true) {
+                                                        var dict = UserDefaults.standard.dictionary(forKey: SettingsKey.progress) as? [String: Int] ?? [:]
+                                                        dict[key] = Int(t)
+                                                        UserDefaults.standard.set(dict, forKey: SettingsKey.progress)
+                                                    }
+                                                }
+                                            },
+                                            startAt: aetherStartAt,
+                                            onMarkIntro: { [show = detail.title] t in
+                                                UserDefaults.standard.set(Int(t), forKey: "skipIntro." + show)
+                                            },
+                                            onMarkOutro: { [show = detail.title] remain in
+                                                UserDefaults.standard.set(Int(remain), forKey: "skipOutro." + show)
+                                            },
+                                            onResetSkip: { [show = detail.title] in
+                                                UserDefaults.standard.removeObject(forKey: "skipIntro." + show)
+                                                UserDefaults.standard.removeObject(forKey: "skipOutro." + show)
+                                            },
+                                            skipOutro: isLiveStream ? 0 : Double(UserDefaults.standard.integer(forKey: "skipOutro." + detail.title)))
                             .ignoresSafeArea()
                             .id("aether" + url.absoluteString + episode.id)
-                            .onAppear { AppDelegate.orientationLock = .allButUpsideDown }
+                            .onAppear { AppDelegate.orientationLock = isLiveStream ? .portrait : .allButUpsideDown }
                             .onDisappear { AppDelegate.orientationLock = .portrait; (UIApplication.shared.connectedScenes.first as? UIWindowScene)?.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) }
+                            .overlay { if !danmakuItems.isEmpty && (UserDefaults.standard.object(forKey: "danmakuOn") as? Bool ?? true) { DanmakuOverlay(items: danmakuItems, currentTime: Int(aetherTime)) } }
+                            .task(id: resolved?.danmaku) {
+                                danmakuItems = []
+                                if let u = resolved?.danmaku { danmakuItems = await DanmakuLoader.load(urlString: u) }
+                            }
                     } else {
                     MerlinPlayerView(url: url,
                                       options: PlayerOptions.make(kernel: kernel, headers: currentHeaders,
@@ -1170,7 +1215,7 @@ struct PlayerPage: View {
 
     private func resolve() async {
         resolveGen += 1; let gen = resolveGen
-        loading = true; error = nil; currentURL = nil; resolved = nil
+        loading = true; error = nil; currentURL = nil; resolved = nil; aetherTime = 0; danmakuItems = []
         do {
             var params: [String: Any] = [
                 "itemId": detail.id, "sourceId": source.id, "episodeId": episode.id,
