@@ -496,7 +496,8 @@ struct CatDetailView: View {
     }
     private func play(_ ep: (String, String, String)) async {
         HistoryStore.shared.record(id: "cat|\(site.name)|\(item.vod_id)", title: item.vod_name,
-                                   poster: item.vod_pic, progressKey: nil)
+                                   poster: item.vod_pic, progressKey: "cat|\(site.key)|\(item.vod_id)",
+                                   moduleId: "cat|\(base)|\(site.key)|\(site.name)", itemId: item.vod_id)
         let r = try? await CatClient(base: base).play(site: site, flag: ep.1, id: ep.2)
         playHeaders = r?.headers ?? [:]
         playDanmaku = r?.danmaku

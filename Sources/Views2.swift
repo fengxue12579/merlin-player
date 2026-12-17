@@ -145,7 +145,15 @@ struct TMDBHomeView: View {
                                         LazyHStack(alignment: .top, spacing: 12) {
                                             ForEach(historyStore.entries.prefix(12)) { e in
                                                 NavigationLink {
-                                                    if let mid = e.moduleId, let iid = e.itemId,
+                                                    if let mid = e.moduleId, mid.hasPrefix("cat|"), let iid = e.itemId {
+                                                        let parts = mid.split(separator: "|", maxSplits: 3).map(String.init)
+                                                        if parts.count == 4 {
+                                                            CatDetailView(base: parts[1], site: CatSite(key: parts[2], name: parts[3], type: 3, api: nil),
+                                                                          item: CatItem(vod_id: iid, vod_name: e.title, vod_pic: e.poster, vod_remarks: nil, vod_year: nil, vod_content: nil, vod_play_from: nil, vod_play_url: nil))
+                                                        } else {
+                                                            Text("旧记录无来源，重新播放一次即可续播").foregroundStyle(.secondary)
+                                                        }
+                                                    } else if let mid = e.moduleId, let iid = e.itemId,
                                                        let m = store.modules.first(where: { $0.id == mid }) {
                                                         DetailView(module: m, item: { var it = Item(id: iid, title: e.title, poster: e.poster); it.ref = e.itemRef; return it }())
                                                     } else {
@@ -1364,6 +1372,7 @@ struct EmbyDetailView: View {
 
 // MARK: - 直连播放页（Emby 等）
 struct DirectPlayerPage: View {
+    @Environment(\.dismiss) private var dismiss
     @State private var kernel = "aether"
     let title: String
     let urlString: String
@@ -1381,6 +1390,8 @@ struct DirectPlayerPage: View {
     @State private var epIndex: Int? = nil
     @State private var variantIndex: Int? = nil
     @State private var currentURL: String? = nil
+    @State private var aetherTime: Double = 0
+    @State private var danmakuItems: [DanmakuItem] = []
     @State private var currentTitle: String? = nil
     private var activeURL: String { currentURL ?? urlString }
     private var activeTitle: String { currentTitle ?? title }
@@ -1390,9 +1401,23 @@ struct DirectPlayerPage: View {
             Color.black.ignoresSafeArea()
             if let url = URL(string: activeURL) {
                 if kernel == "aether" {
-                    makeAetherTrialView(url: url, headers: headers)
+                    makeAetherTrialView(url: url, headers: headers, onClose: { AppDelegate.orientationLock = .portrait; dismiss() }, onFullscreen: { AppDelegate.orientationLock = .landscape; (UIApplication.shared.connectedScenes.first as? UIWindowScene)?.requestGeometryUpdate(.iOS(interfaceOrientations: .landscape)) }, title: activeTitle, episodeNames: episodeTitles, currentEpisode: curEp, onSelectEpisode: episodeTitles.isEmpty ? nil : { idx in selectEpisode(idx) }, variantLabels: variantLabels, currentVariant: variantIndex ?? startVariant, onSelectVariant: variantURLs.count > 1 ? { idx in variantIndex = idx; if variantURLs.indices.contains(idx) { currentURL = variantURLs[idx] } } : nil, onNext: (curEp + 1 < episodeTitles.count) ? { selectEpisode(curEp + 1) } : nil, onKernel: { k in kernel = k }, onTime: { t in
+                            if abs(t - aetherTime) >= 1 {
+                                aetherTime = t
+                                let key = (progressKey.isEmpty ? "direct|\(title)|\(urlString)" : progressKey) + "|\(curEp)"
+                                if t > 5 {
+                                    var dict = UserDefaults.standard.dictionary(forKey: SettingsKey.progress) as? [String: Int] ?? [:]
+                                    dict[key] = Int(t)
+                                    UserDefaults.standard.set(dict, forKey: SettingsKey.progress)
+                                }
+                            }
+                        }, startAt: max(Double((UserDefaults.standard.dictionary(forKey: SettingsKey.progress) as? [String: Int] ?? [:])[(progressKey.isEmpty ? "direct|\(title)|\(urlString)" : progressKey) + "|\(curEp)"] ?? 0), Double(UserDefaults.standard.integer(forKey: "skipIntro." + (title.components(separatedBy: "·").first?.trimmingCharacters(in: .whitespaces) ?? title)))))
                         .id(activeURL + "|aether|\(curEp)")
                         .ignoresSafeArea()
+                        .onAppear { AppDelegate.orientationLock = .landscape; (UIApplication.shared.connectedScenes.first as? UIWindowScene)?.requestGeometryUpdate(.iOS(interfaceOrientations: .landscape)) }
+                        .onDisappear { AppDelegate.orientationLock = .portrait; (UIApplication.shared.connectedScenes.first as? UIWindowScene)?.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) }
+                        .overlay { if !danmakuItems.isEmpty && (UserDefaults.standard.object(forKey: "danmakuOn") as? Bool ?? true) { DanmakuOverlay(items: danmakuItems, currentTime: Int(aetherTime)) } }
+                        .task(id: danmakuURL) { if let u = danmakuURL { danmakuItems = await DanmakuLoader.load(urlString: u) } }
                 } else {
                 MerlinPlayerView(url: url,
                                  options: PlayerOptions.make(kernel: kernel, headers: headers, urlString: activeURL),
