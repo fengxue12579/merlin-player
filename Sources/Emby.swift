@@ -134,10 +134,6 @@ final class EmbyClient {
         let data = try await request("/Users/\(server.userId)/Items?Filters=IsFavorite&Recursive=true&IncludeItemTypes=Movie,Series&Limit=60&Fields=Overview,ProductionYear")
         return try JSONDecoder().decode(EmbyItemsResponse.self, from: data).Items
     }
-    func toggleFavorite(itemId: String, on: Bool) async {
-        _ = try? await request("/Users/\(server.userId)/FavoriteItems/\(itemId)", method: on ? "POST" : "DELETE")
-    }
-
     func streamURL(itemId: String) -> String {
         "\(server.baseURL)/Videos/\(itemId)/stream?static=true&api_key=\(server.token)"
     }

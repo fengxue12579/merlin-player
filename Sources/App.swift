@@ -776,14 +776,24 @@ struct DetailView: View {
     }
 
     private func playRow(_ d: DetailResult) -> some View {
-        HStack(spacing: 12) {
-            if d.sources.indices.contains(sourceIndex),
-               let first = d.sources[sourceIndex].episodes.first {
+        // 大播放键播当前选中的集（默认恢复上次看到的集），不再恒播第 1 集
+        let source = d.sources.indices.contains(sourceIndex) ? d.sources[sourceIndex] : d.sources.first
+        let episode = source.flatMap {
+            $0.episodes.indices.contains(episodeIndex) ? $0.episodes[episodeIndex] : $0.episodes.first
+        }
+        let epCount = d.sources.map { $0.episodes.count }.max() ?? 0
+        let resume = (source != nil && episode != nil)
+            ? (UserDefaults.standard.dictionary(forKey: SettingsKey.progress) as? [String: Int] ?? [:])
+                ["\(module.id)|\(d.id)|\(source!.id)|\(episode!.id)|\(episode!.name)"] ?? 0
+            : 0
+        return HStack(spacing: 12) {
+            if let source, let episode {
                 NavigationLink {
                     PlayerPage(module: module, detail: d,
-                               source: d.sources[sourceIndex], episode: first, sourceItem: item)
+                               source: source, episode: episode, sourceItem: item)
                 } label: {
-                    Label("播放", systemImage: "play.fill")
+                    Label(resume > 0 ? "继续播放" : (epCount > 1 ? "播放第 \(episodeIndex + 1) 集" : "播放"),
+                          systemImage: "play.fill")
                         .font(.headline)
                         .frame(maxWidth: .infinity).padding(.vertical, 16)
                         .background(Color.black, in: RoundedRectangle(cornerRadius: 18))
@@ -926,7 +936,21 @@ struct DetailView: View {
                 detail = try await host.call("detail", params: p2)
             }
         } catch { self.error = error.localizedDescription }
+        if let detail { restoreSelection(detail) }
         loading = false
+    }
+
+    // 恢复上次看到的线路/集，大播放键与选集高亮都对准它
+    private func restoreSelection(_ d: DetailResult) {
+        guard let entry = HistoryStore.shared.entries.first(where: { $0.id == "\(module.id)|\(d.id)" }),
+              let key = entry.progressKey else { return }
+        let parts = key.split(separator: "|", maxSplits: 4).map(String.init)
+        guard parts.count == 5,
+              let si = d.sources.firstIndex(where: { $0.id == parts[2] }),
+              let ei = d.sources[si].episodes.firstIndex(where: { $0.id == parts[3] })
+        else { return }
+        sourceIndex = si
+        episodeIndex = ei
     }
 }
 
@@ -1090,7 +1114,7 @@ struct PlayerPage: View {
                 withTransaction(t) { showFullscreen = true }
             }
         }
-        .onDisappear { syncTask?.cancel(); PreloadCache.clearAll() }
+        .onDisappear { syncTask?.cancel() }
         .onChange(of: showFullscreen) { shown in
             // 退出全屏直接回详情，不落回海报选集页
             if !shown && didAutoFullscreen { dismissPage() }
@@ -1237,24 +1261,6 @@ struct PlayerPage: View {
         }
     }
 
-    private func preloadNext() {
-        guard let idx = source.episodes.firstIndex(where: { $0.id == episode.id }),
-              idx + 1 < source.episodes.count else { return }
-        let next = source.episodes[idx + 1]
-        Task {
-            // 下一集预载延迟 45 秒，别和当前集起播抢带宽
-            try? await Task.sleep(nanoseconds: 45_000_000_000)
-            var params: [String: Any] = [
-                "itemId": detail.id, "sourceId": source.id, "episodeId": next.id,
-                "mediaTitle": detail.title, "episodeName": next.name, "extra": [:]]
-            params["ref"] = next.ref?.foundation ?? [:]
-            if let r = try? await JSModuleHost(module: module).call("resolve", params: params) as ResolveResult,
-               UserDefaults.standard.object(forKey: "preloadNext") as? Bool != false {
-                PreloadCache.download(urlString: r.url, headers: r.headers ?? [:])
-            }
-        }
-    }
-
     private func resolve() async {
         resolveGen += 1; let gen = resolveGen
         loading = true; error = nil; currentURL = nil; resolved = nil; aetherTime = 0; danmakuItems = []
@@ -1283,8 +1289,7 @@ struct PlayerPage: View {
             } else {
                 currentVariant = 0
             }
-            // 不预下载当前集：整文件下载与播放抢带宽且播放器不用该缓存＝起播延迟
-            preloadNext()
+            // 不预下载：整文件下载与播放抢带宽且播放器不用该缓存（PreloadCache 已下线）
             if r.type == "web" {
                 if let pageURL = URL(string: r.url),
                    let found = await WebSniffer().sniff(url: pageURL, headers: r.headers ?? [:]),

@@ -33,10 +33,7 @@ enum SettingsKey {
     static let autoRotate = "settings.autoRotate"
     static let bufferSeconds = "settings.bufferSeconds"
     static let autoPiP = "settings.autoPiP"
-    static let mergeHistory = "settings.mergeHistory"
-    static let ffmpegFirst = "settings.ffmpegFirst"
     static let watchlist = "watchlist.v1"
-    static let history = "history.v1"
     static let progress = "progress.v1"
 }
 
@@ -525,8 +522,14 @@ struct TMDBDetailView: View {
                                         Button(s.name ?? "第\(s.season_number)季") {
                                             selectedSeason = s.season_number
                                             selectedEpisode = nil; matchGen += 1
-                                            matches = []; embyMatches = []; embyDiag = ""; episodes = []; searchedModules = 0; matching = false
-                                            Task { await loadEpisodes() }
+                                            matches = []; embyMatches = []; embyDiag = ""; episodes = []; episodesLoaded = false; searchedModules = 0; matching = false
+                                            // 切季清了资源就必须重搜，不能只重拉集数
+                                            Task {
+                                                await loadEpisodes()
+                                                async let a: Void = matchEmby()
+                                                async let b: Void = matchModules()
+                                                _ = await (a, b)
+                                            }
                                         }
                                     }
                                 }
@@ -964,13 +967,7 @@ struct SettingsView: View {
     @AppStorage(SettingsKey.autoRotate) private var autoRotate = true
     @AppStorage(SettingsKey.bufferSeconds) private var bufferSeconds = 30.0
     @AppStorage(SettingsKey.autoPiP) private var autoPiP = true
-    @AppStorage(SettingsKey.ffmpegFirst) private var ffmpegFirst = true
     @AppStorage("danmakuOn") private var danmakuOn = true
-    @AppStorage("skipIntro") private var skipIntro = 0
-    @AppStorage("skipOutro") private var skipOutro = 0
-    @AppStorage("preloadCurrent") private var preloadCurrent = true
-    @AppStorage("preloadNext") private var preloadNext = true
-    @AppStorage("packetMB") private var packetMB = 64
     @AppStorage("showShortcuts") private var showShortcuts = false
     @AppStorage("seekSeconds") private var seekSeconds = 15
     @AppStorage("controlHide") private var controlHide = 5
@@ -997,18 +994,8 @@ struct SettingsView: View {
                     }
                     Slider(value: $bufferSeconds, in: 5...120, step: 5)
                 }
-                Section {
-                    Toggle("FFmpeg 内核优先", isOn: $ffmpegFirst)
-                } footer: {
-                    Text("默认 FFmpeg 优先；识别到杜比标记切 AVPlayer 原生解。模块自报内核时以模块为准。")
-                }
                 Section("后台播放") {
                     Toggle("弹幕", isOn: $danmakuOn)
-                    Stepper("跳过片头 \(skipIntro) 秒", value: $skipIntro, in: 0...300, step: 5)
-                    Stepper("跳过片尾 \(skipOutro) 秒", value: $skipOutro, in: 0...300, step: 5)
-                    Toggle("预加载当前集", isOn: $preloadCurrent)
-                    Toggle("短剧下一集预加载", isOn: $preloadNext)
-                    Stepper("数据包内存上限 \(packetMB) MiB", value: $packetMB, in: 16...256, step: 16)
                     Toggle("显示快捷按钮", isOn: $showShortcuts)
                     Stepper("快进/快退 \(seekSeconds) 秒", value: $seekSeconds, in: 5...60, step: 5)
                     Stepper("控制栏自动隐藏 \(controlHide) 秒", value: $controlHide, in: 2...15)
@@ -1022,7 +1009,7 @@ struct SettingsView: View {
                         NotificationCenter.default.post(name: Notification.Name("MerlinToast"),
                                                         object: "缓存已清理")
                     } label: {
-                        Label("清理图片与预加载缓存", systemImage: "trash")
+                        Label("清理图片缓存", systemImage: "trash")
                     }
                 }
                 Section("首页编排") {
@@ -1288,7 +1275,8 @@ struct EmbyGridView: View {
         guard !loading, !section.Id.hasPrefix("__") else { return }
         loading = true
         page += 1
-        let more = (try? await client.items(parentId: section.Id, startIndex: page * 60, limit: 60)) ?? []
+        // 首页只拉 30 条，下一页必须从已有条数续拉，写死 page*60 会漏掉 31-60 条
+        let more = (try? await client.items(parentId: section.Id, startIndex: items.count, limit: 60)) ?? []
         items += more.filter { m in !items.contains { $0.Id == m.Id } }
         loading = false
     }
@@ -1518,7 +1506,6 @@ enum PlayerOptions {
         options.canStartPictureInPictureAutomaticallyFromInline =
             UserDefaults.standard.object(forKey: SettingsKey.autoPiP) as? Bool ?? true
         if !headers.isEmpty { options.appendHeader(headers) }
-        let ffmpegFirst = UserDefaults.standard.object(forKey: SettingsKey.ffmpegFirst) as? Bool ?? true
         let effective: String
         if kernel != "auto" {
             effective = kernel
@@ -1528,7 +1515,7 @@ enum PlayerOptions {
             effective = resolvedKernel
         } else {
             // 用户定版：默认全走 FFmpeg（猫源多线程代理靠它），AVPlayer 只回退+杜比
-            effective = ffmpegFirst ? "ffmpeg" : "avplayer"
+            effective = "ffmpeg"
         }
         if effective == "ffmpeg" {
             KSOptions.firstPlayerType = KSMEPlayer.self
@@ -2159,7 +2146,7 @@ struct AddCatView: View {
                             if node.running { catBase = CatNode.base }
                         }
                     }
-                    .disabled(node.status.contains("下载中") || node.status.contains("启动中"))
+                    .disabled(node.importing)
                     if node.running {
                         Button("配置（网盘/弹幕）") { showConfig = true }
                     }

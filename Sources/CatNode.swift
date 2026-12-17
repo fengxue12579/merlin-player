@@ -11,7 +11,14 @@ final class CatNode: ObservableObject {
     static let shared = CatNode()
     @Published var status = "未启动"
     @Published var running = false
+    @Published var importing = false
     private var started = false
+    private var nodeThreadFinished = true
+    // 代次守卫：每次 startNode 递增。旧代的 pollCheck 超时/线程结束回调
+    // 迟到时一律丢弃，防止把新一代 started 复位后双开 node_start。
+    private var generation = 0
+    private var restartAttempts = 0
+    private var watchdogTask: Task<Void, Never>?
     private var listener: NWListener?
 
     static let md5URL = "https://raw.githubusercontent.com/fiihxrt/cat/refs/heads/main/index.js.md5"
@@ -26,6 +33,9 @@ final class CatNode: ObservableObject {
     }
 
     func importAndStart(md5Address: String) async {
+        guard !importing else { return }
+        importing = true
+        defer { importing = false }
         status = "下载脚本中…"
         do {
             let md5Text = try await fetchText(md5Address.isEmpty ? Self.md5URL : md5Address)
@@ -39,6 +49,16 @@ final class CatNode: ObservableObject {
             }
             try js.write(to: dataDir.appendingPathComponent("index.js"), options: .atomic)
             UserDefaults.standard.set(expected, forKey: "cat.md5")
+            if running {
+                status = "脚本已更新，重启 App 后生效（当前服务运行中）"
+                return
+            }
+            if started && nodeThreadFinished { started = false }
+            guard !started else {
+                status = "服务启动中，保活监测中…"
+                ensureWatchdog()
+                return
+            }
             status = "脚本已下载，启动中…（更新脚本后须重启 App 生效）"
             startNode()
         } catch {
@@ -47,9 +67,11 @@ final class CatNode: ObservableObject {
     }
 
     func startIfDownloaded() {
+        if running { ensureWatchdog(); return }
+        if started && nodeThreadFinished { started = false }
         guard !started,
               FileManager.default.fileExists(atPath: dataDir.appendingPathComponent("index.js").path)
-        else { return }
+        else { if started { ensureWatchdog() }; return }
         status = "启动中…"
         startNode()
     }
@@ -57,6 +79,8 @@ final class CatNode: ObservableObject {
     private func startNode() {
         guard !started else { return }
         started = true
+        generation += 1
+        let gen = generation
         startMsgServer()
         let dir = dataDir.path
         let profile = UserDefaults.standard.string(forKey: "cat.profile") ?? "undefined"
@@ -79,33 +103,139 @@ final class CatNode: ObservableObject {
             for (var k2 in defs) { if (profile.config[k2] === undefined) profile.config[k2] = defs[k2]; }
           }
         } catch (e) {}
-        Promise.resolve(m.start(profile)).catch(function(e){ console.log('cat start error', e); });
+        var catTries = 0;
+        var catBooting = false;
+        var catBootAt = 0;
+        var catRestartTimer = null;
+        function bootCat() {
+          // 去重：start 进行中不双开；超过 30 秒未 settle 视为挂死，允许重试
+          if (catBooting && Date.now() - catBootAt < 30000) return;
+          catBooting = true;
+          catBootAt = Date.now();
+          Promise.resolve().then(function(){ return m.start(profile); }).then(
+            function(){ catBooting = false; catTries = 0; },
+            function(e){ catBooting = false; console.log('cat start error', e); scheduleCatRestart(); });
+        }
+        function scheduleCatRestart() {
+          // 去重：已有待执行的重启定时器时，异常风暴只排一次
+          if (catRestartTimer !== null) return;
+          if (catTries >= 10) { console.log('cat restart gave up'); return; }
+          catTries++;
+          catRestartTimer = setTimeout(function() {
+            catRestartTimer = null;
+            // 服务还活着就不重复 start（防 EADDRINUSE 双开），死了才自愈重启
+            var probeDone = false;
+            function probeResult(alive) {
+              if (probeDone) return;
+              probeDone = true;
+              if (alive) catTries = 0; else bootCat();
+            }
+            var req = require('http').get('http://127.0.0.1:9988/check', function(res) {
+              var body = '';
+              res.on('data', function(c) { body += c; });
+              res.on('end', function() { probeResult(body.indexOf('true') >= 0); });
+            });
+            req.on('error', function() { probeResult(false); });
+            req.setTimeout(3000, function() { req.destroy(); probeResult(false); });
+          }, 3000);
+        }
+        process.on('uncaughtException', function(e) { console.log('cat uncaught', e); scheduleCatRestart(); });
+        process.on('unhandledRejection', function(e) { console.log('cat rejection', e); scheduleCatRestart(); });
+        bootCat();
         """
         let bootURL = dataDir.appendingPathComponent("boot.js")
         try? boot.write(to: bootURL, atomically: true, encoding: .utf8)
+        nodeThreadFinished = false
         let thread = Thread {
             var args: [UnsafeMutablePointer<CChar>?] = [
                 strdup("node"), strdup(bootURL.path), nil
             ]
             _ = node_start(2, &args)
+            Task { @MainActor in CatNode.shared.nodeThreadDidFinish(gen: gen) }
         }
         thread.stackSize = 2 * 1024 * 1024
         thread.start()
-        Task { await pollCheck() }
+        Task { await pollCheck(gen: gen) }
     }
 
-    private func pollCheck() async {
+    private func checkAlive() async -> Bool {
+        guard let url = URL(string: Self.base + "/check") else { return false }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 5
+        guard let (data, _) = try? await URLSession.shared.data(for: req) else { return false }
+        return String(data: data, encoding: .utf8)?.contains("true") == true
+    }
+
+    private func pollCheck(gen: Int) async {
         for _ in 0..<60 {
-            if let url = URL(string: Self.base + "/check"),
-               let (data, _) = try? await URLSession.shared.data(from: url),
-               String(data: data, encoding: .utf8)?.contains("true") == true {
+            guard gen == generation else { return }
+            if await checkAlive() {
+                guard gen == generation else { return }
                 running = true
+                restartAttempts = 0
                 status = "运行中"
+                ensureWatchdog()
                 return
             }
             try? await Task.sleep(nanoseconds: 1_000_000_000)
         }
-        status = "启动超时（60 秒未就绪）"
+        // 旧代 poll 超时迟到：新一代已在跑，不许复位它的 started/running
+        guard gen == generation else { return }
+        running = false
+        if nodeThreadFinished {
+            // 超时且线程已死：复位状态机，允许重新导入/启动，不再锁死
+            started = false
+            status = "启动超时，可重新导入重试"
+        } else {
+            status = "启动超时，保活监测中…"
+            ensureWatchdog()
+        }
+    }
+
+    private func nodeThreadDidFinish(gen: Int) {
+        // 旧代线程结束回调迟到（或与看门狗重复触发）：新一代已启动时丢弃，防双开
+        guard gen == generation else { return }
+        nodeThreadFinished = true
+        running = false
+        guard started else { return }
+        started = false
+        if restartAttempts < 5 {
+            restartAttempts += 1
+            status = "服务已退出，自动重启中（第 \(restartAttempts) 次）…"
+            startNode()
+        } else {
+            status = "服务反复退出，自动重启已停止，请重启 App"
+        }
+    }
+
+    // 保活看门狗：每 15 秒探活；线程死了自动重启，线程活着但无响应靠 JS 层自愈，
+    // 这里只报状态不重复拉起 Node（同进程双开 node_start 不安全）
+    private func ensureWatchdog() {
+        guard watchdogTask == nil else { return }
+        watchdogTask = Task { @MainActor [weak self] in
+            var failStreak = 0
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 15_000_000_000)
+                guard let self, self.started else { continue }
+                let gen = self.generation
+                let alive = await self.checkAlive()
+                // 探活期间已重启换代：本轮结论作废，下一轮按新代探
+                guard gen == self.generation, self.started else { continue }
+                if alive {
+                    failStreak = 0
+                    if !self.running { self.running = true; self.restartAttempts = 0 }
+                    if self.status != "运行中" { self.status = "运行中" }
+                } else {
+                    failStreak += 1
+                    self.running = false
+                    if self.nodeThreadFinished {
+                        self.nodeThreadDidFinish(gen: gen)
+                    } else if failStreak >= 3 {
+                        self.status = "服务无响应，自愈重启中…"
+                    }
+                }
+            }
+        }
     }
 
     // msg 服务：收 saveProfile 持久化，其余 action 暂存日志

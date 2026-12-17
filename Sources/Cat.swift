@@ -11,7 +11,7 @@ struct CatSite: Codable, Identifiable, Hashable {
 }
 struct CatConfig: Codable {
     var video: Video?
-    struct Video: Codable { var sites: [CatSite]?; var danmuSearchUrl: String? }
+    struct Video: Codable { var sites: [CatSite]? }
     var sites: [CatSite]?
 }
 struct CatList: Codable {
@@ -94,11 +94,6 @@ final class CatClient {
         let data = try await get("/config")
         let cfg = try JSONDecoder().decode(CatConfig.self, from: data)
         return (cfg.video?.sites ?? cfg.sites ?? []).filter { ($0.type ?? 3) == 3 }
-    }
-    func danmuSearchURL() async -> String? {
-        guard let data = try? await get("/config"),
-              let cfg = try? JSONDecoder().decode(CatConfig.self, from: data) else { return nil }
-        return cfg.video?.danmuSearchUrl
     }
     func home(site: CatSite) async throws -> CatList {
         _ = try? await post(site, "init", [:])
