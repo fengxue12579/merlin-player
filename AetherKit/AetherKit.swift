@@ -63,16 +63,16 @@ struct AetherTrialView: View {
                     HStack {
                         Button { engine?.stop(); onClose() } label: {
                             Image(systemName: "xmark").font(.title3.bold()).foregroundStyle(.white)
-                                .padding(10).background(.black.opacity(0.45), in: Circle())
+                                .padding(10).background(.ultraThinMaterial, in: Circle())
                         }
                         Text(title).foregroundStyle(.white).lineLimit(1).truncationMode(.tail).frame(maxWidth: 180, alignment: .leading)
                         Spacer()
                         if !episodeNames.isEmpty {
-                            Menu { {
+                            Menu {
                                 ForEach(Array(episodeNames.enumerated()), id: \.offset) { i, n in
                                     Button((i == currentEpisode ? "✓ " : "") + n) { onSelectEpisode?(i) }
                                 }
-                            }.foregroundStyle(.white)
+                            } label: { Image(systemName: "list.bullet").foregroundStyle(.white) }
                         }
                         if variantLabels.count > 1 {
                             Menu {
@@ -98,7 +98,7 @@ struct AetherTrialView: View {
                             onFullscreen()
                         } label: {
                             Image(systemName: "arrow.up.left.and.arrow.down.right").foregroundStyle(.white)
-                                .padding(10).background(.black.opacity(0.45), in: Circle())
+                                .padding(10).background(.ultraThinMaterial, in: Circle())
                         }
                     }
                     Spacer()
@@ -122,7 +122,7 @@ struct AetherTrialView: View {
                         Text(fmt(dur)).font(.caption).foregroundStyle(.white)
                     }
                     .padding(.horizontal, 16).padding(.vertical, 10)
-                    .background(.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 14))
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
                 }
                 .padding()
                 .transition(.opacity)
