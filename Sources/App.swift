@@ -1,4 +1,5 @@
 import SwiftUI
+import AetherKit
 import UniformTypeIdentifiers
 import KSPlayer
 import WebKit
@@ -899,7 +900,7 @@ struct PlayerPage: View {
     @State private var loading = false
     @State private var currentURL: URL?
     @State private var currentHeaders: [String: String] = [:]
-    @State private var kernel: String = "auto"
+    @State private var kernel: String = "aether"
     @State private var resolveGen = 0
     @State private var showFullscreen = false
     @State private var didAutoFullscreen = false
@@ -1041,6 +1042,33 @@ struct PlayerPage: View {
             ZStack {
                 Color.black.ignoresSafeArea()
                 if let url = currentURL {
+                    if kernel == "aether" && resolved?.audio == nil {
+                        makeAetherTrialView(url: url, headers: currentHeaders,
+                                            onClose: { showFullscreen = false },
+                                            onFullscreen: { AppDelegate.orientationLock = .landscape; (UIApplication.shared.connectedScenes.first as? UIWindowScene)?.requestGeometryUpdate(.iOS(interfaceOrientations: .landscape)) },
+                                            title: "\(detail.title) · \(episode.name)",
+                                            episodeNames: source.episodes.map { $0.name },
+                                            currentEpisode: source.episodes.firstIndex { $0.id == episode.id } ?? 0,
+                                            onSelectEpisode: { idx in
+                                                guard source.episodes.indices.contains(idx) else { return }
+                                                episode = source.episodes[idx]
+                                                Task { await resolve() }
+                                            },
+                                            variantLabels: (resolved?.variants ?? []).map { $0.label },
+                                            currentVariant: currentVariant,
+                                            onSelectVariant: { idx in
+                                                guard let v = resolved?.variants, v.indices.contains(idx) else { return }
+                                                currentVariant = idx
+                                                currentURL = URL(string: v[idx].url)
+                                                currentHeaders = v[idx].headers ?? resolved?.headers ?? [:]
+                                            },
+                                            onNext: nextEpisodeAction,
+                                            onKernel: { k in kernel = k })
+                            .ignoresSafeArea()
+                            .id("aether" + url.absoluteString + episode.id)
+                            .onAppear { AppDelegate.orientationLock = .landscape; (UIApplication.shared.connectedScenes.first as? UIWindowScene)?.requestGeometryUpdate(.iOS(interfaceOrientations: .landscape)) }
+                            .onDisappear { AppDelegate.orientationLock = .portrait; (UIApplication.shared.connectedScenes.first as? UIWindowScene)?.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) }
+                    } else {
                     MerlinPlayerView(url: url,
                                       options: PlayerOptions.make(kernel: kernel, headers: currentHeaders,
                                                                   resolvedKernel: resolved?.kernel,
@@ -1073,6 +1101,7 @@ struct PlayerPage: View {
                                       externalCoordinator: videoCoordinator)
                         .ignoresSafeArea()
                         .id("fs" + url.absoluteString + kernel + episode.id)
+                    }
                     if let audio = resolved?.audio, let audioURL = URL(string: audio.url) {
                         MerlinPlayerView(url: audioURL,
                                           options: PlayerOptions.make(kernel: "ffmpeg", headers: audio.headers ?? [:]),
