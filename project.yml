@@ -55,9 +55,9 @@ targets:
     info:
       path: Sources/Info.plist
       properties:
-        CFBundleDisplayName: Merlin试验版
-        CFBundleShortVersionString: "1.1.14"
-        CFBundleVersion: "27"
+        CFBundleDisplayName: MerlinPlayer
+        CFBundleShortVersionString: "1.1.15"
+        CFBundleVersion: "28"
         UILaunchStoryboardName: ""
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
@@ -69,7 +69,7 @@ targets:
           - audio
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.merlin.player.aether
+        PRODUCT_BUNDLE_IDENTIFIER: com.merlin.player
         MARKETING_VERSION: "1.1.0"
         CURRENT_PROJECT_VERSION: "13"
         SWIFT_VERSION: "5.0"
