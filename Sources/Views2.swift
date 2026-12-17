@@ -1,5 +1,6 @@
 import SwiftUI
 import KSPlayer
+import AetherKit
 import WebKit
 import MediaPlayer
 
@@ -1363,7 +1364,7 @@ struct EmbyDetailView: View {
 
 // MARK: - 直连播放页（Emby 等）
 struct DirectPlayerPage: View {
-    @State private var kernel = "auto"
+    @State private var kernel = "aether"
     let title: String
     let urlString: String
     // 选集/清晰度/下一集（Emby 集列表、猫源集列表传入；无数据不显示对应按钮）
@@ -1388,6 +1389,11 @@ struct DirectPlayerPage: View {
         ZStack {
             Color.black.ignoresSafeArea()
             if let url = URL(string: activeURL) {
+                if kernel == "aether" {
+                    AetherTrialView(url: url, headers: headers)
+                        .id(activeURL + "|aether|\(curEp)")
+                        .ignoresSafeArea()
+                } else {
                 MerlinPlayerView(url: url,
                                  options: PlayerOptions.make(kernel: kernel, headers: headers, urlString: activeURL),
                                  title: activeTitle, danmakuURL: danmakuURL, kernel: $kernel,
@@ -1406,6 +1412,7 @@ struct DirectPlayerPage: View {
                                  onNext: (curEp + 1 < episodeTitles.count) ? { selectEpisode(curEp + 1) } : nil)
                     .id(activeURL + kernel + "|\(curEp)")
                     .ignoresSafeArea()
+                }
             }
         }
         .navigationTitle(activeTitle)
