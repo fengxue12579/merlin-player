@@ -1044,8 +1044,8 @@ struct PlayerPage: View {
                 if let url = currentURL {
                     if kernel == "aether" && resolved?.audio == nil {
                         makeAetherTrialView(url: url, headers: currentHeaders,
-                                            onClose: { showFullscreen = false },
-                                            onFullscreen: { AppDelegate.orientationLock = .landscape; (UIApplication.shared.connectedScenes.first as? UIWindowScene)?.requestGeometryUpdate(.iOS(interfaceOrientations: .landscape)) },
+                                            onClose: { AppDelegate.orientationLock = .portrait; (UIApplication.shared.connectedScenes.first as? UIWindowScene)?.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)); showFullscreen = false },
+                                            onFullscreen: { let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene; let isLand = (scene?.interfaceOrientation.isLandscape ?? false); AppDelegate.orientationLock = isLand ? .portrait : .landscape; scene?.requestGeometryUpdate(.iOS(interfaceOrientations: isLand ? .portrait : .landscape)) },
                                             title: "\(detail.title) · \(episode.name)",
                                             episodeNames: source.episodes.map { $0.name },
                                             currentEpisode: source.episodes.firstIndex { $0.id == episode.id } ?? 0,
@@ -1066,7 +1066,7 @@ struct PlayerPage: View {
                                             onKernel: { k in kernel = k })
                             .ignoresSafeArea()
                             .id("aether" + url.absoluteString + episode.id)
-                            .onAppear { AppDelegate.orientationLock = .landscape; (UIApplication.shared.connectedScenes.first as? UIWindowScene)?.requestGeometryUpdate(.iOS(interfaceOrientations: .landscape)) }
+                            .onAppear { AppDelegate.orientationLock = .allButUpsideDown }
                             .onDisappear { AppDelegate.orientationLock = .portrait; (UIApplication.shared.connectedScenes.first as? UIWindowScene)?.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) }
                     } else {
                     MerlinPlayerView(url: url,
