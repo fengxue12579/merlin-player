@@ -115,7 +115,17 @@ final class CatClient {
         _ = try? await post(site, "init", [:])
         // 迷你影视类站 detail 入参/回包形态不一：id 字符串、id 数组各试，
         // 回包认 list/data 数组或顶层单对象
-        for body in [["id": id] as [String: Any], ["id": [id]] as [String: Any]] {
+        var ids = [id]
+        if let c = id.firstIndex(of: ":") { ids.append(String(id[id.index(after: c)...])) }
+        for cand in ids {
+            let std = cand.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+            if let d = Data(base64Encoded: std + String(repeating: "=", count: (4 - std.count % 4) % 4)),
+               let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] {
+                if let inner = o["id"] as? String { ids.append(inner) }
+                else if let inner = o["id"] as? Int { ids.append(String(inner)) }
+            }
+        }
+        for body in ids.flatMap({ [["id": $0] as [String: Any], ["id": [$0]] as [String: Any]] }) {
             guard let data = try? await post(site, "detail", body) else { continue }
             CatClient.lastDetailRaw = String(decoding: data.prefix(400), as: UTF8.self)
             if let item = (try? JSONDecoder().decode(CatList.self, from: data))?.list?.first,
