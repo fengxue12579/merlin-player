@@ -380,7 +380,7 @@ struct CatDetailView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 14))
                 Text(item.vod_name).font(.title2.bold())
                 if let c = (detail ?? item).vod_content, !c.isEmpty {
-                    Text(c).font(.subheadline).foregroundStyle(.secondary).lineLimit(3)
+                    ExpandableText(text: c, color: .secondary)
                 }
                 if groups.isEmpty {
                     if let detailError {

@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import AetherKit
 import UniformTypeIdentifiers
 import KSPlayer
@@ -13,6 +14,40 @@ enum Theme {
         colors: [Color(red: 0.55, green: 0.35, blue: 0.98),
                  Color(red: 0.25, green: 0.55, blue: 0.98)],
         startPoint: .topLeading, endPoint: .bottomTrailing)
+}
+
+// 按压反馈：缩放 + 轻触觉。卡片/chip/播放按钮/控制层共用，替代 .plain 无反馈。
+struct PressableButtonStyle: ButtonStyle {
+    var scale: CGFloat = 0.96
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? scale : 1)
+            .opacity(configuration.isPressed ? 0.85 : 1)
+            .animation(.spring(response: 0.25, dampingFraction: 0.7), value: configuration.isPressed)
+            .onChange(of: configuration.isPressed) { pressed in
+                if pressed { UIImpactFeedbackGenerator(style: .light).impactOccurred() }
+            }
+    }
+}
+
+// 简介展开：3 行截断 + 展开/收起，高度动画。TMDB/Emby/猫源/Hamo 详情共用。
+struct ExpandableText: View {
+    let text: String
+    var color: Color = .primary
+    @State private var expanded = false
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(text).font(.subheadline).foregroundStyle(color)
+                .lineLimit(expanded ? nil : 3)
+            if text.count > 90 {
+                Button(expanded ? "收起" : "展开") {
+                    withAnimation(.easeInOut(duration: 0.25)) { expanded.toggle() }
+                }
+                .font(.subheadline.bold())
+                .buttonStyle(PressableButtonStyle())
+            }
+        }
+    }
 }
 
 @main
@@ -58,7 +93,7 @@ struct LibraryView: View {
                                   spacing: 14) {
                             ForEach(store.modules) { m in
                                 NavigationLink(value: m) { ModuleCard(module: m) }
-                                    .buttonStyle(.plain)
+                                    .buttonStyle(PressableButtonStyle())
                                     .contextMenu {
                                         if m.configSchemaJSON != nil {
                                             Button { configModule = m } label: {
@@ -95,7 +130,7 @@ struct LibraryView: View {
                             }
                             ForEach(embyStore.servers) { server in
                                 NavigationLink(value: server) { EmbyCard(server: server) }
-                                    .buttonStyle(.plain)
+                                    .buttonStyle(PressableButtonStyle())
                                     .contextMenu {
                                         Button(role: .destructive) { embyStore.remove(server) } label: {
                                             Label("删除服务器", systemImage: "trash")
@@ -167,9 +202,11 @@ struct ModuleCard: View {
                     .fill(Theme.gradient.opacity(0.85))
                     .frame(height: 72)
                 if let icon = module.icon, let url = URL(string: icon) {
-                    AsyncImage(url: url) { img in
-                        img.resizable().scaledToFill()
-                    } placeholder: { Color.clear }
+                    AsyncImage(url: url, transaction: Transaction(animation: .easeIn(duration: 0.3))) { phase in
+                        if let img = phase.image {
+                            img.resizable().scaledToFill().transition(.opacity)
+                        } else { Color.clear }
+                    }
                     .frame(height: 72)
                     .clipShape(RoundedRectangle(cornerRadius: 14))
                 } else {
@@ -309,6 +346,7 @@ struct ModuleHomeView: View {
     @State private var hasMore = true
     @State private var generation = 0
     @State private var homeMode = true
+    @Namespace private var chipNS
 
     private var host: JSModuleHost { JSModuleHost(module: module) }
 
@@ -320,7 +358,7 @@ struct ModuleHomeView: View {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
                             ForEach(categories) { c in
-                                chip(c.name, active: selected?.id == c.id) {
+                                chip(c.name, active: selected?.id == c.id, slideId: "chip-cat") {
                                     selected = c
                                     filters = [:]
                                     Task { await loadCategory(reset: true) }
@@ -339,7 +377,7 @@ struct ModuleHomeView: View {
                                     ScrollView(.horizontal, showsIndicators: false) {
                                         HStack(spacing: 8) {
                                             ForEach(filter.options) { opt in
-                                                chip(opt.name, active: (filters[filter.key] ?? "") == opt.value) {
+                                                chip(opt.name, active: (filters[filter.key] ?? "") == opt.value, slideId: "chip-\(filter.key)") {
                                                     filters[filter.key] = opt.value
                                                     Task { await loadCategory(reset: true) }
                                                 }
@@ -375,7 +413,7 @@ struct ModuleHomeView: View {
                                 NavigationLink {
                                     DetailView(module: module, item: item)
                                 } label: { ItemCard(item: item, module: module) }
-                                .buttonStyle(.plain)
+                                .buttonStyle(PressableButtonStyle())
                                 .onAppear {
                                     if item.id == items.last?.id { Task { await loadMore() } }
                                 }
@@ -420,16 +458,25 @@ struct ModuleHomeView: View {
         }
     }
 
-    private func chip(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+    private func chip(_ title: String, active: Bool, slideId: String, action: @escaping () -> Void) -> some View {
+        Button {
+            withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) { action() }
+        } label: {
             Text(title)
                 .font(.subheadline.weight(active ? .bold : .regular))
                 .padding(.horizontal, 14).padding(.vertical, 7)
-                .background(active ? AnyShapeStyle(Theme.gradient)  : AnyShapeStyle(Color.white.opacity(0.15)),
-                            in: Capsule())
+                .background {
+                    // 选中高亮在 chip 间滑动（matchedGeometry），同行共用 slideId、行间隔离防串
+                    if active {
+                        Capsule().fill(Theme.gradient)
+                            .matchedGeometryEffect(id: slideId, in: chipNS)
+                    } else {
+                        Capsule().fill(Color.white.opacity(0.15))
+                    }
+                }
                 .foregroundStyle(active ? .white : .primary)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressableButtonStyle())
     }
 
     private func loadHome() async {
@@ -546,6 +593,7 @@ struct PosterImage: View {
                     Image(uiImage: ui).resizable().scaledToFill()
                         .frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
                         .contentShape(Rectangle())
+                        .transition(.opacity)
                 } else { placeholder }
             }
             .task(id: s) {
@@ -560,7 +608,7 @@ struct PosterImage: View {
                    let data = Data(base64Encoded: r.base64) {
                     Self.lazyCache.setObject(data as NSData, forKey: s as NSString)
                     // 旧任务迟到回写校验：url 已变或任务已取消不写
-                    if !Task.isCancelled, urlString == s { lazyData = data }
+                    if !Task.isCancelled, urlString == s { withAnimation(.easeIn(duration: 0.3)) { lazyData = data } }
                 }
             }
         } else if let s = urlString, let parsed = Self.parse(s) {
@@ -571,6 +619,7 @@ struct PosterImage: View {
                     Image(uiImage: ui).resizable().scaledToFill()
                         .frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
                         .contentShape(Rectangle())
+                        .transition(.opacity)
                 } else { placeholder }
             }
             .task(id: s) {
@@ -585,7 +634,7 @@ struct PosterImage: View {
                    (resp as? HTTPURLResponse).map({ $0.statusCode < 400 }) ?? true,
                    let ui = UIImage(data: data) {
                     Self.imageCache.setObject(ui, forKey: s as NSString)
-                    if !Task.isCancelled, urlString == s { decodedImage = ui }
+                    if !Task.isCancelled, urlString == s { withAnimation(.easeIn(duration: 0.3)) { decodedImage = ui } }
                 }
             }
         } else {
@@ -645,7 +694,6 @@ struct DetailView: View {
     @State private var loading = false
     @State private var sourceIndex = 0
     @State private var episodeIndex = 0
-    @State private var summaryExpanded = false
     @ObservedObject var watchlist = WatchlistStore.shared
 
     var body: some View {
@@ -671,13 +719,7 @@ struct DetailView: View {
                         VStack(alignment: .leading, spacing: 20) {
                             playRow(detail)
                             if let summary = detail.summary, !summary.isEmpty {
-                                HStack(alignment: .bottom, spacing: 8) {
-                                    Text(summary)
-                                        .font(.subheadline)
-                                        .lineLimit(summaryExpanded ? nil : 3)
-                                    Button(summaryExpanded ? "收起" : "展开") { summaryExpanded.toggle() }
-                                        .font(.subheadline.bold())
-                                }
+                                ExpandableText(text: summary)
                             }
                             episodesSection(detail)
                             castSection(detail)

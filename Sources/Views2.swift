@@ -43,6 +43,7 @@ enum SettingsKey {
 // MARK: - 根标签栏
 struct RootView: View {
     @State private var toast: String?
+    @State private var toastToken = UUID()
     var body: some View {
         TabView {
             TMDBHomeView()
@@ -62,11 +63,16 @@ struct RootView: View {
                     .background(.black.opacity(0.8), in: Capsule())
                     .foregroundStyle(.white)
                     .padding(.top, 60)
+                    .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
+        .animation(.spring(response: 0.35, dampingFraction: 0.85), value: toast)
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("MerlinToast"))) { note in
-            toast = note.object as? String
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { toast = nil }
+            let token = UUID(); toastToken = token
+            withAnimation { toast = note.object as? String }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+                if toastToken == token { withAnimation { toast = nil } }
+            }
         }
     }
 }
@@ -507,7 +513,7 @@ struct TMDBDetailView: View {
                         .buttonStyle(.plain)
                     }
                     if let overview = item.overview, !overview.isEmpty {
-                        Text(overview).font(.subheadline).lineLimit(3)
+                        ExpandableText(text: overview)
                     }
                     if item.isTV {
                         HStack {
@@ -1308,7 +1314,7 @@ struct EmbyDetailView: View {
                     Text(String(y)).foregroundStyle(.secondary)
                 }
                 if let overview = item.Overview, !overview.isEmpty {
-                    Text(overview).font(.subheadline).foregroundStyle(.secondary).lineLimit(3)
+                    ExpandableText(text: overview, color: .secondary)
                 }
                 if item.type == "Series" || item.type == "Episode" {
                     if loading { ProgressView() }
@@ -1744,7 +1750,9 @@ struct MerlinPlayerView: View {
                            variantLabel: variantLabels.indices.contains(currentVariant)
                                ? variantLabels[currentVariant] : "清晰度",
                            onNext: onNext)
-                    .transition(.opacity)
+                    .buttonStyle(PressableButtonStyle())
+                    .transition(.asymmetric(insertion: .move(edge: .bottom).combined(with: .opacity),
+                                            removal: .opacity))
             }
             if let panel {
                 panelView(panel)
