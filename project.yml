@@ -72,7 +72,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.merlin.player.aether
         MARKETING_VERSION: "1.1.0"
         CURRENT_PROJECT_VERSION: "13"
-        SWIFT_VERSION: "6.0"
+        SWIFT_VERSION: "5.0"
         SWIFT_OBJC_BRIDGING_HEADER: Sources/BridgingHeader.h
         ENABLE_BITCODE: NO
         TARGETED_DEVICE_FAMILY: "1"
