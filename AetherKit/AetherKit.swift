@@ -1,16 +1,16 @@
 @_implementationOnly import AetherEngine
 import SwiftUI
 
-public struct AetherTrialView: View {
+struct AetherTrialView: View {
     let url: URL
     let headers: [String: String]
     @State private var engine: AetherEngine?
     @State private var failed = false
-    public init(url: URL, headers: [String: String]) {
+    init(url: URL, headers: [String: String]) {
         self.url = url
         self.headers = headers
     }
-    public var body: some View {
+    var body: some View {
         ZStack {
             Color.black
             if let engine {
@@ -31,4 +31,8 @@ public struct AetherTrialView: View {
         .onAppear { if engine == nil { engine = try? AetherEngine() } }
         .onDisappear { engine?.stop() }
     }
+}
+
+public func makeAetherTrialView(url: URL, headers: [String: String]) -> AnyView {
+    AnyView(AetherTrialView(url: url, headers: headers))
 }
