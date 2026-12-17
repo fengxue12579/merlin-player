@@ -2,7 +2,7 @@ name: MerlinPlayer
 options:
   bundleIdPrefix: com.merlin
   deploymentTarget:
-    iOS: "16.0"
+    iOS: "17.4"
 packages:
   KSPlayer:
     url: https://github.com/kingslay/KSPlayer.git
@@ -10,7 +10,25 @@ packages:
   FFmpegKit:
     url: https://github.com/kingslay/FFmpegKit.git
     from: 6.1.5
+  AetherEngine:
+    url: https://github.com/superuser404notfound/AetherEngine
+    exactVersion: 7.83.1
 targets:
+  AetherKit:
+    type: framework
+    platform: iOS
+    sources:
+      - AetherKit
+    dependencies:
+      - package: AetherEngine
+        product: AetherEngine
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.merlin.aetherkit
+        SWIFT_VERSION: "5.0"
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        BUILD_LIBRARY_FOR_DISTRIBUTION: YES
   MerlinPlayer:
     type: application
     platform: iOS
@@ -28,15 +46,18 @@ targets:
         product: KSPlayer
       - package: FFmpegKit
         product: FFmpegKit
+      - target: AetherKit
+        embed: true
+        codeSign: true
       - framework: Vendor/NodeMobile.xcframework
         embed: true
         codeSign: true
     info:
       path: Sources/Info.plist
       properties:
-        CFBundleDisplayName: Merlin播放器
-        CFBundleShortVersionString: "1.1.13"
-        CFBundleVersion: "26"
+        CFBundleDisplayName: Merlin试验版
+        CFBundleShortVersionString: "1.1.14"
+        CFBundleVersion: "27"
         UILaunchStoryboardName: ""
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
@@ -48,7 +69,7 @@ targets:
           - audio
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.merlin.player
+        PRODUCT_BUNDLE_IDENTIFIER: com.merlin.player.aether
         MARKETING_VERSION: "1.1.0"
         CURRENT_PROJECT_VERSION: "13"
         SWIFT_VERSION: "5.0"
