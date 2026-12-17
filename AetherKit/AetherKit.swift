@@ -31,6 +31,19 @@ final class AetherPiPSession: NSObject, AVPictureInPictureControllerDelegate {
     }
 }
 
+// 按压反馈：缩放 + 轻触觉（与主模块 PressableButtonStyle 同规格，framework 独立一份）
+struct AetherPressableButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.9 : 1)
+            .opacity(configuration.isPressed ? 0.85 : 1)
+            .animation(.spring(response: 0.25, dampingFraction: 0.7), value: configuration.isPressed)
+            .onChange(of: configuration.isPressed) { pressed in
+                if pressed { UIImpactFeedbackGenerator(style: .light).impactOccurred() }
+            }
+    }
+}
+
 struct AetherTrialView: View {
     let url: URL
     let headers: [String: String]
@@ -92,7 +105,7 @@ struct AetherTrialView: View {
                     // 双击优先于单击（exclusively），单击不再闪烁。
                     .gesture(TapGesture(count: 2).onEnded { togglePlay() }
                         .exclusively(before: TapGesture().onEnded {
-                            showControls.toggle()
+                            withAnimation(.easeInOut(duration: 0.25)) { showControls.toggle() }
                             if showControls { scheduleHide() } else { hideTask?.cancel() }
                         }))
                     .simultaneousGesture(DragGesture(minimumDistance: 30).onEnded { v in
@@ -204,7 +217,9 @@ struct AetherTrialView: View {
                 .padding(.bottom, max(12, geo.safeAreaInsets.bottom + 4))
                 .padding(.leading, max(12, geo.safeAreaInsets.leading + 4))
                 .padding(.trailing, max(12, geo.safeAreaInsets.trailing + 4))
-                .transition(.opacity)
+                .buttonStyle(AetherPressableButtonStyle())
+                .transition(.asymmetric(insertion: .move(edge: .bottom).combined(with: .opacity),
+                                        removal: .opacity))
             }
         }
         .animation(.easeInOut(duration: 0.2), value: showControls)
@@ -320,7 +335,7 @@ struct AetherTrialView: View {
         hideTask = Task {
             try? await Task.sleep(nanoseconds: 4_000_000_000)
             // 暂停/拖动中不自动隐藏
-            if !Task.isCancelled && playing && !scrubbing { showControls = false }
+            if !Task.isCancelled && playing && !scrubbing { withAnimation(.easeInOut(duration: 0.25)) { showControls = false } }
         }
     }
     // PiP 双路：软件路径用 softwarePiPSource 造 controller，native 路径用 nativePlayerLayer。
