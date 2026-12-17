@@ -1039,8 +1039,8 @@ struct SettingsView: View {
                     NavigationLink("网盘账号（夸克/百度/115）") { NetdiskView() }
                 }
                 Section("关于") {
-                    HStack { Text("版本"); Spacer(); Text("1.1.6").foregroundStyle(.secondary) }
-                    HStack { Text("内核"); Spacer(); Text("KSPlayer GPLv3（2026-11-25）").foregroundStyle(.secondary) }
+                    HStack { Text("版本"); Spacer(); Text(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "").foregroundStyle(.secondary) }
+                    HStack { Text("内核"); Spacer(); Text("Aether 默认 / KSPlayer 回退").foregroundStyle(.secondary) }
                 }
                 Section("鸣谢") {
                     creditRow("KSPlayer", "播放内核（GPLv3 分支）", "github.com/kingslay/KSPlayer")
@@ -1313,7 +1313,7 @@ struct EmbyDetailView: View {
                                                  urlString: client.streamURL(itemId: ep.Id),
                                                  episodeTitles: episodes.map { "\(item.Name) · \($0.Name)" },
                                                  episodeURLs: episodes.map { client.streamURL(itemId: $0.Id) },
-                                                 startEpisode: episodes.firstIndex(of: ep) ?? 0, progressKey: "emby|\(server.id)|\(item.SeriesId ?? item.Id)")
+                                                 startEpisode: episodes.firstIndex(of: ep) ?? 0, startKernel: "ffmpeg", progressKey: "emby|\(server.id)|\(item.SeriesId ?? item.Id)")
                             } label: {
                                 Text(episodeLabel(ep)).font(.subheadline).lineLimit(1)
                                     .frame(maxWidth: .infinity).padding(.vertical, 10)
@@ -1331,7 +1331,7 @@ struct EmbyDetailView: View {
                     }
                 } else {
                     NavigationLink {
-                        DirectPlayerPage(title: item.Name, urlString: client.streamURL(itemId: item.Id), progressKey: "emby|\(server.id)|\(item.Id)")
+                        DirectPlayerPage(title: item.Name, urlString: client.streamURL(itemId: item.Id), startKernel: "ffmpeg", progressKey: "emby|\(server.id)|\(item.Id)")
                             .onAppear { HistoryStore.shared.record(id: "emby|\(item.Id)", title: item.Name, poster: client.imageURL(item: item), progressKey: nil) }
                     } label: {
                         Label("播放", systemImage: "play.fill")
@@ -1373,7 +1373,8 @@ struct EmbyDetailView: View {
 // MARK: - 直连播放页（Emby 等）
 struct DirectPlayerPage: View {
     @Environment(\.dismiss) private var dismiss
-    @State private var kernel = "aether"
+    @State private var kernel: String? = nil
+    var startKernel: String = "aether"
     let title: String
     let urlString: String
     // 选集/清晰度/下一集（Emby 集列表、猫源集列表传入；无数据不显示对应按钮）
@@ -1400,7 +1401,7 @@ struct DirectPlayerPage: View {
         ZStack {
             Color.black.ignoresSafeArea()
             if let url = URL(string: activeURL) {
-                if kernel == "aether" {
+                if (kernel ?? startKernel) == "aether" {
                     makeAetherTrialView(url: url, headers: headers, onClose: { AppDelegate.orientationLock = .portrait; (UIApplication.shared.connectedScenes.first as? UIWindowScene)?.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)); dismiss() }, onFullscreen: { let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene; let isLand = (scene?.interfaceOrientation.isLandscape ?? false); AppDelegate.orientationLock = isLand ? .portrait : .landscape; scene?.requestGeometryUpdate(.iOS(interfaceOrientations: isLand ? .portrait : .landscape)) }, title: activeTitle, episodeNames: episodeTitles, currentEpisode: curEp, onSelectEpisode: episodeTitles.isEmpty ? nil : { idx in selectEpisode(idx) }, variantLabels: variantLabels, currentVariant: variantIndex ?? startVariant, onSelectVariant: variantURLs.count > 1 ? { idx in variantIndex = idx; if variantURLs.indices.contains(idx) { currentURL = variantURLs[idx] } } : nil, onNext: (curEp + 1 < episodeTitles.count) ? { selectEpisode(curEp + 1) } : nil, onKernel: { k in kernel = k }, onTime: { t in
                             if abs(t - aetherTime) >= 1 {
                                 aetherTime = t
@@ -1420,8 +1421,8 @@ struct DirectPlayerPage: View {
                         .task(id: danmakuURL) { if let u = danmakuURL { danmakuItems = await DanmakuLoader.load(urlString: u) } }
                 } else {
                 MerlinPlayerView(url: url,
-                                 options: PlayerOptions.make(kernel: kernel, headers: headers, urlString: activeURL),
-                                 title: activeTitle, danmakuURL: danmakuURL, kernel: $kernel,
+                                 options: PlayerOptions.make(kernel: kernel ?? startKernel, headers: headers, urlString: activeURL),
+                                 title: activeTitle, danmakuURL: danmakuURL, kernel: Binding(get: { kernel ?? startKernel }, set: { kernel = $0 }),
                                  liftCycleBlock: { [key = (progressKey.isEmpty ? "direct|\(title)|\(urlString)" : progressKey) + "|\(curEp)"] coordinator, isDisappear in
                                      PlayerSettings.apply(coordinator: coordinator, progressKey: key, isDisappear: isDisappear)
                                  },
@@ -1435,7 +1436,7 @@ struct DirectPlayerPage: View {
                                      if variantURLs.indices.contains(idx) { currentURL = variantURLs[idx] }
                                  } : nil,
                                  onNext: (curEp + 1 < episodeTitles.count) ? { selectEpisode(curEp + 1) } : nil)
-                    .id(activeURL + kernel + "|\(curEp)")
+                    .id(activeURL + (kernel ?? startKernel) + "|\(curEp)")
                     .ignoresSafeArea()
                 }
             }
