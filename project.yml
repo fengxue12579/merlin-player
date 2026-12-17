@@ -56,8 +56,8 @@ targets:
       path: Sources/Info.plist
       properties:
         CFBundleDisplayName: MerlinPlayer
-        CFBundleShortVersionString: "1.1.15"
-        CFBundleVersion: "28"
+        CFBundleShortVersionString: "1.1.16"
+        CFBundleVersion: "29"
         UILaunchStoryboardName: ""
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
