@@ -1390,7 +1390,7 @@ struct DirectPlayerPage: View {
             Color.black.ignoresSafeArea()
             if let url = URL(string: activeURL) {
                 if kernel == "aether" {
-                    AetherTrialView(url: url, headers: headers)
+                    makeAetherTrialView(url: url, headers: headers)
                         .id(activeURL + "|aether|\(curEp)")
                         .ignoresSafeArea()
                 } else {
