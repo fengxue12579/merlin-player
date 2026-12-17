@@ -32,6 +32,8 @@ jobs:
       - name: Package IPA
         run: |
           APP=$(find build/Build/Products -name "MerlinPlayer.app" -maxdepth 3 | head -1)
+          for fw in $(find build/Build/Products -name "AetherLib*.framework" -maxdepth 3); do cp -R "$fw" "$APP/Frameworks/"; done
+          ls "$APP/Frameworks" | grep Aether
           echo "APP=$APP"
           mkdir -p Payload
           cp -R "$APP" Payload/
