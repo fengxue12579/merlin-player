@@ -65,27 +65,27 @@ struct AetherTrialView: View {
                             Image(systemName: "xmark").font(.title3.bold()).foregroundStyle(.white)
                                 .padding(10).background(.black.opacity(0.45), in: Circle())
                         }
-                        Text(title).foregroundStyle(.white).lineLimit(1)
+                        Text(title).foregroundStyle(.white).lineLimit(1).truncationMode(.tail).frame(maxWidth: 180, alignment: .leading)
                         Spacer()
                         if !episodeNames.isEmpty {
-                            Menu("选集") {
+                            Menu { {
                                 ForEach(Array(episodeNames.enumerated()), id: \.offset) { i, n in
                                     Button((i == currentEpisode ? "✓ " : "") + n) { onSelectEpisode?(i) }
                                 }
                             }.foregroundStyle(.white)
                         }
                         if variantLabels.count > 1 {
-                            Menu("清晰度") {
+                            Menu {
                                 ForEach(Array(variantLabels.enumerated()), id: \.offset) { i, n in
                                     Button((i == currentVariant ? "✓ " : "") + n) { onSelectVariant?(i) }
                                 }
-                            }.foregroundStyle(.white)
+                            } label: { Text("清晰度").foregroundStyle(.white).fixedSize() }
                         }
-                        Menu("内核") {
+                        Menu {
                             Button("✓ Aether") {}
                             Button("FFmpeg") { onKernel?("ffmpeg") }
                             Button("AVPlayer") { onKernel?("avplayer") }
-                        }.foregroundStyle(.white)
+                        } label: { Text("内核").foregroundStyle(.white).fixedSize() }
                         Menu(String(format: "%.2gx", rate)) {
                             ForEach([Float(0.5), 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3], id: \.self) { r in
                                 Button(String(format: "%.2gx", r)) { rate = r; engine?.setRate(r) }
@@ -125,8 +125,10 @@ struct AetherTrialView: View {
                     .background(.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 14))
                 }
                 .padding()
+                .transition(.opacity)
             }
         }
+        .animation(.easeInOut(duration: 0.2), value: showControls)
         .contentShape(Rectangle())
         .simultaneousGesture(DragGesture(minimumDistance: 30).onEnded { v in
             if abs(v.translation.width) > abs(v.translation.height), let engine {
