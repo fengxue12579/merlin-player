@@ -49,10 +49,6 @@ targets:
       - target: AetherKit
         embed: true
         codeSign: true
-      - package: AetherEngine
-        product: AetherEngine
-        embed: true
-        codeSign: true
       - framework: Vendor/NodeMobile.xcframework
         embed: true
         codeSign: true
