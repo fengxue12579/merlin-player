@@ -29,6 +29,8 @@ struct StreamProbeResult {
     var audioPlaylistURL: URL? = nil
     // master RESOLUTION 探到的画面尺寸（自动旋转用；无 master/未声明为 nil）
     var videoSize: CGSize? = nil
+    // 探不到/超时/取头失败：结论不可靠，不进缓存（下次进页重探，不钉死黑屏）
+    var inconclusive = false
 }
 
 enum StreamProbe {
@@ -55,13 +57,15 @@ enum StreamProbe {
             Task { once.resume(returning: await probeUncached(url: url, headers: headers, isLive: isLive)) }
             Task {
                 try? await Task.sleep(nanoseconds: 8_000_000_000)
-                once.resume(returning: StreamProbeResult())
+                var r = StreamProbeResult(); r.inconclusive = true; once.resume(returning: r)
             }
         }) ?? StreamProbeResult()
-        cacheLock.lock()
-        if cache.count > 64 { cache.removeAll() }
-        cache[key] = (Date(), result)
-        cacheLock.unlock()
+        if !result.inconclusive {
+            cacheLock.lock()
+            if cache.count > 64 { cache.removeAll() }
+            cache[key] = (Date(), result)
+            cacheLock.unlock()
+        }
         return result
     }
 
@@ -78,6 +82,7 @@ enum StreamProbe {
                 result.isHLS = true
                 return await probeHLS(url: url, headers: headers, firstText: nil)
             }
+            result.inconclusive = true
             return result
         }
         if isPlaylist(head) || ext == "m3u8" {
@@ -109,7 +114,7 @@ enum StreamProbe {
         if text == nil || !(text?.contains("#EXTM3U") ?? false) {
             text = await fetchText(url: url, headers: headers)
         }
-        guard let text, text.contains("#EXTM3U") else { return result }
+        guard let text, text.contains("#EXTM3U") else { result.inconclusive = true; return result }
         var codecs = ""
         if text.contains("#EXT-X-STREAM-INF") {
             // master：画质优先选最高码率档（与选档口径一致），记它的 CODECS
@@ -118,7 +123,7 @@ enum StreamProbe {
             codecs = best.codecs.lowercased()
             playlistURL = best.url
             result.audioPlaylistURL = parseAudioRendition(text, base: url)
-            guard let media = await fetchText(url: playlistURL, headers: headers) else { return result }
+            guard let media = await fetchText(url: playlistURL, headers: headers) else { result.inconclusive = true; return result }
             var probed = await probeMediaPlaylist(media, playlistURL: playlistURL, headers: headers, codecs: codecs)
             probed.audioPlaylistURL = result.audioPlaylistURL
             if best.width > 0, best.height > 0 {
@@ -142,25 +147,93 @@ enum StreamProbe {
             return result
         }
         // fMP4 HLS（EXT-X-MAP + ftyp 分片）是规矩流，HEVC 也能硬解，不路由
+        let declaredHEVC = codecs.contains("hvc1") || codecs.contains("hev1") || codecs.contains("hevc")
         let sniffURL = parsed.mapURL ?? parsed.segments.first?.url
-        guard let sniffURL, let head = await fetchHead(url: sniffURL, headers: headers, limit: 65536) else {
-            // 分片探不到：只凭 CODECS 声明判 HEVC 也不够（fMP4 的 HEVC 是规矩的），维持原路
+        guard let sniffURL, var head = await fetchHead(url: sniffURL, headers: headers, limit: 65536) else {
+            // 分片探不到：无 EXT-X-MAP（非 fMP4）且 master 明声明 HEVC codec，
+            // 分片只能是 TS 装 HEVC（黑屏有声实锤形态），凭声明直达重封装；
+            // 有 MAP 的 fMP4 HEVC 是规矩流，维持原路。探不到标 inconclusive 不缓存。
+            if declaredHEVC && parsed.mapURL == nil {
+                result.useRemux = true; result.reason = "HEVC-in-TS（CODECS 声明）"
+            } else {
+                result.inconclusive = true
+            }
             return result
+        }
+        // AES-128 加密分片：密文嗅探恒 unknown（看剧AI 海外线漏判嫌疑），
+        // 取 key 解密头部再嗅探。CBC 解截断头须无填充、长度取 16 倍数。
+        if parsed.mapURL == nil, let seg = parsed.segments.first,
+           seg.keyMethod == "AES-128", let keyURI = seg.keyURI,
+           let keyURL = URL(string: keyURI, relativeTo: playlistURL)?.absoluteURL,
+           let key = await fetchData(url: keyURL, headers: headers), key.count == 16,
+           let plain = aes128DecryptHead(head, key: key, ivHex: seg.keyIV, sequence: seg.sequence) {
+            head = plain
         }
         switch sniffContainer(head) {
         case .ts:
             // 只有 HEVC-in-TS 直达（CODECS 声明或分片 PMT 实锤任一）；
             // TS 内其余 codec 先 Aether，失败看门狗降 remux。
-            let declaredHEVC = codecs.contains("hvc1") || codecs.contains("hev1") || codecs.contains("hevc")
             if declaredHEVC || tsVideoCodec(head) == "hevc" {
                 result.useRemux = true; result.reason = "HEVC-in-TS"
             }
         case .flv, .mkv, .avi, .asf, .mpegPS:
             result.useRemux = true; result.reason = "HLS 分片实为 \(sniffContainer(head).label) 容器"
-        case .mp4, .unknown:
+        case .mp4:
             break
+        case .unknown:
+            // 嗅探不出容器但 master 明声明 HEVC 且无 MAP：TS 装 HEVC 嫌疑最大
+            // （加密/伪装头），直达重封装胜过 Aether 黑屏有声；无声明标不可靠重探。
+            if declaredHEVC && parsed.mapURL == nil {
+                result.useRemux = true; result.reason = "HEVC-in-TS（CODECS 声明）"
+            } else if parsed.mapURL == nil {
+                result.inconclusive = true
+            }
         }
         return result
+    }
+
+    // AES-128-CBC 解密截断头部（无填充）：供加密分片嗅探
+    static func aes128DecryptHead(_ data: Data, key: Data, ivHex: String?, sequence: Int) -> Data? {
+        var iv = Data(count: 16)
+        if let ivHex {
+            let hex = ivHex.hasPrefix("0x") || ivHex.hasPrefix("0X") ? String(ivHex.dropFirst(2)) : ivHex
+            var bytes: [UInt8] = []
+            var idx = hex.startIndex
+            while idx < hex.endIndex {
+                let next = hex.index(idx, offsetBy: 2, limitedBy: hex.endIndex) ?? hex.endIndex
+                bytes.append(UInt8(hex[idx..<next], radix: 16) ?? 0)
+                idx = next
+            }
+            if bytes.count == 16 { iv = Data(bytes) }
+        } else {
+            var seq = UInt64(sequence)
+            for i in (0..<8).reversed() {
+                iv[8 + i] = UInt8(seq & 0xFF)
+                seq >>= 8
+            }
+        }
+        let usable = data.count - data.count % 16
+        guard usable >= 188 else { return nil }
+        let input = Data(data.prefix(usable))
+        var out = Data(count: usable + kCCBlockSizeAES128)
+        var moved = 0
+        let status = out.withUnsafeMutableBytes { outBuf in
+            input.withUnsafeBytes { inBuf in
+                key.withUnsafeBytes { keyBuf in
+                    iv.withUnsafeBytes { ivBuf in
+                        CCCrypt(CCOperation(kCCDecrypt), CCAlgorithm(kCCAlgorithmAES),
+                                CCOptions(0),
+                                keyBuf.baseAddress, key.count,
+                                ivBuf.baseAddress,
+                                inBuf.baseAddress, input.count,
+                                outBuf.baseAddress, outBuf.count, &moved)
+                    }
+                }
+            }
+        }
+        guard status == kCCSuccess, moved > 0 else { return nil }
+        out.count = moved
+        return out
     }
 
     struct MasterVariant { var url: URL; var bandwidth: Int; var codecs: String; var width = 0; var height = 0 }
@@ -294,7 +367,19 @@ enum StreamProbe {
                     let streamType = bytes[p]
                     let esInfoLen = (Int(bytes[p + 3] & 0x0F) << 8) | Int(bytes[p + 4])
                     switch streamType {
-                    case 0x24: return "hevc"
+                    case 0x24, 0x27: return "hevc"
+                    case 0x06:
+                        // 私有流带 registration descriptor（tag 0x05）声明 HEVC/HVC1
+                        var q = p + 5
+                        let descEnd = min(p + 5 + esInfoLen, sectionEnd - 4)
+                        while q + 2 <= descEnd {
+                            let tag = bytes[q]; let dlen = Int(bytes[q + 1])
+                            if tag == 0x05, q + 2 + min(dlen, 4) <= descEnd {
+                                let reg = String(bytes: bytes[(q + 2)..<(q + 2 + min(dlen, 4))], encoding: .ascii) ?? ""
+                                if reg == "HEVC" || reg == "HVC1" { return "hevc" }
+                            }
+                            q += 2 + dlen
+                        }
                     case 0x1B: return "h264"
                     case 0x02, 0x01: return "mpeg2"
                     case 0x10: return "mpeg4"
@@ -330,7 +415,9 @@ enum StreamProbe {
 
     static func fetchHead(url: URL, headers: [String: String], limit: Int) async -> Data? {
         let req = makeRequest(url: url, headers: headers, range: "bytes=0-\(limit - 1)")
-        return await HeadFetcher.fetch(request: req, limit: limit)
+        if let data = await HeadFetcher.fetch(request: req, limit: limit) { return data }
+        // 部分 CDN 拒 Range（403/416）：无 Range 重试，HeadFetcher 够 limit 即取消
+        return await HeadFetcher.fetch(request: makeRequest(url: url, headers: headers), limit: limit)
     }
 
     static func fetchText(url: URL, headers: [String: String]) async -> String? {
