@@ -801,6 +801,7 @@ struct AetherTrialView: View {
         switch currentKernel {
         case "auto": return "自动"
         case "aether": return "Aether"
+        case "fsplayer": return "FSPlayer"
         case "remux": return "重封装"
         case "avplayer": return "AV"
         case "": return "内核"
@@ -899,7 +900,7 @@ struct AetherTrialView: View {
                                 }
                             }
                         case "kernel":
-                            ForEach([("auto", "自动"), ("aether", "Aether"), ("remux", "重封装"), ("avplayer", "AVPlayer")], id: \.0) { value, label in
+                            ForEach([("auto", "自动"), ("aether", "Aether"), ("fsplayer", "FSPlayer"), ("remux", "重封装"), ("avplayer", "AVPlayer")], id: \.0) { value, label in
                                 panelRow(label, selected: currentKernel == value) {
                                     closePanel()
                                     // 同值不上报不 stop：宿主 kernel 不变视图不重建，停引擎画面死住；

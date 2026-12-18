@@ -7,6 +7,9 @@ packages:
   AetherEngine:
     url: https://github.com/superuser404notfound/AetherEngine
     exactVersion: 7.83.1
+  FSPlayer:
+    url: https://github.com/debugly/fsplayer-spm
+    exactVersion: 1.1.5
 targets:
   AetherKit:
     type: framework
@@ -20,6 +23,21 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.merlin.aetherkit
         SWIFT_VERSION: "6.0"
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        GENERATE_INFOPLIST_FILE: YES
+  FSKit:
+    type: framework
+    platform: iOS
+    sources:
+      - FSKit
+    dependencies:
+      - package: FSPlayer
+        product: FSPlayer
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.merlin.fskit
+        SWIFT_VERSION: "5.0"
         CODE_SIGNING_ALLOWED: NO
         CODE_SIGNING_REQUIRED: NO
         GENERATE_INFOPLIST_FILE: YES
@@ -76,13 +94,16 @@ targets:
       - target: RemuxKit
         embed: true
         codeSign: true
+      - target: FSKit
+        embed: true
+        codeSign: true
       - framework: Vendor/NodeMobile.xcframework
         embed: true
         codeSign: true
     info:
       path: Sources/Info.plist
       properties:
-        CFBundleDisplayName: MerlinPlayer
+        CFBundleDisplayName: Merlin试验版
         CFBundleShortVersionString: "1.1.19"
         CFBundleVersion: "32"
         UILaunchStoryboardName: ""
@@ -96,7 +117,7 @@ targets:
           - audio
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.merlin.player
+        PRODUCT_BUNDLE_IDENTIFIER: com.merlin.player.fs
         MARKETING_VERSION: "1.1.19"
         CURRENT_PROJECT_VERSION: "32"
         SWIFT_VERSION: "5.0"

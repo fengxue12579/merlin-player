@@ -1,6 +1,7 @@
 import SwiftUI
 import UIKit
 import AetherKit
+import FSKit
 import UniformTypeIdentifiers
 import WebKit
 
@@ -1569,7 +1570,7 @@ struct PlayerPage: View {
         // 直播守卫（片A P0）：分离音轨强制/预探自动路由不进重封装（贴边缘冻结）；
         // kernel=="remux" 是用户手动选，保留。直播分离音轨落 Aether/AV 并有无声 notice
         return kernel == "remux"
-            || (!isLiveStream && resolved?.audio != nil && kernel != "avplayer")
+            || (!isLiveStream && resolved?.audio != nil && kernel != "avplayer" && kernel != "fsplayer")
             || (!isLiveStream && probeRoutedRemux)
     }
     private var probePending: Bool {
@@ -1760,6 +1761,15 @@ struct PlayerPage: View {
                                         onNext: nextEpisodeAction)
                             .ignoresSafeArea()
                             .id("remux" + url.absoluteString + episode.id)
+                    } else if kernel == "fsplayer" {
+                        makeFSPlayerTrialView(url: url, headers: currentHeaders,
+                                              title: "\(detail.title) · \(episode.name)",
+                                              isLive: isLiveStream, startAt: aetherStartAt,
+                                              onClose: { OrientationResolver.exitPlayer(); showFullscreen = false },
+                                              onKernel: { k in kernelManuallySet = true; kernel = k },
+                                              onTime: { aetherTime = $0 })
+                            .ignoresSafeArea()
+                            .id("fsplayer" + url.absoluteString + episode.id)
                     } else if (kernel == "aether" || kernel == "auto") && resolved?.audio == nil {
                         makeAetherTrialView(url: url, headers: currentHeaders,
                                             onClose: { OrientationResolver.exitPlayer(); showFullscreen = false },
@@ -1974,7 +1984,7 @@ struct PlayerPage: View {
                     // 清单只有几秒产出、贴直播边缘播一下就停且控制无反应；Aether 直开
                     // 低延迟。用户仍可在内核菜单手动切重封装。
                     kernel = "aether"
-                } else if k == "avplayer" || k == "aether" || k == "remux" || k == "auto" { kernel = k }
+                } else if k == "avplayer" || k == "aether" || k == "remux" || k == "auto" || k == "fsplayer" { kernel = k }
                 else if k == "ffmpeg" { kernel = "auto" }
             }
             // 画质优先：默认选最高档 variant（旧版固定第 0 档，点 4K 线路播 1080）

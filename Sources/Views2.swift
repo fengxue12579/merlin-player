@@ -1,5 +1,6 @@
 import SwiftUI
 import AetherKit
+import FSKit
 import WebKit
 import MediaPlayer
 
@@ -1613,6 +1614,14 @@ struct DirectPlayerPage: View {
                                     onNext: (curEp + 1 < episodeTitles.count) ? { selectEpisode(curEp + 1) } : nil)
                         .id(activeURL + "|remux|\(curEp)")
                         .ignoresSafeArea()
+                } else if (kernel ?? startKernel) == "fsplayer" {
+                    makeFSPlayerTrialView(url: url, headers: headers, title: activeTitle,
+                                          isLive: isLive, startAt: aetherStartAt,
+                                          onClose: { OrientationResolver.exitPlayer(); dismiss() },
+                                          onKernel: { k in kernel = k },
+                                          onTime: { aetherTime = $0 })
+                        .id(activeURL + "|fsplayer|\(curEp)")
+                        .ignoresSafeArea()
                 } else if (kernel ?? startKernel) == "aether" || (kernel ?? startKernel) == "auto" {
                     makeAetherTrialView(
                         url: url, headers: headers,
@@ -2296,7 +2305,7 @@ struct MerlinPlayerView: View {
                                 }
                             }
                         case "kernel":
-                            ForEach([("auto", "自动"), ("aether", "Aether"), ("remux", "重封装"), ("avplayer", "AVPlayer")], id: \.0) { value, label in
+                            ForEach([("auto", "自动"), ("aether", "Aether"), ("fsplayer", "FSPlayer"), ("remux", "重封装"), ("avplayer", "AVPlayer")], id: \.0) { value, label in
                                 Button {
                                     closePanel()
                                     kernel = value
