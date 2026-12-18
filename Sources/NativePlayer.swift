@@ -196,15 +196,36 @@ final class NativePlayerCoordinator: NSObject, ObservableObject, AVPictureInPict
         play()
     }
 
-    // 重封装 EVENT 清单时长随产出增长：续播等产出超过目标再 seek，不落空
-    private func applyPendingStartAt() {
-        guard pendingStartAt > 5, let item = player.currentItem else { return }
+    // 已产出可 seek 末端（EVENT 清单随产出增长）；规矩 VOD 回总时长，
+    // 探不到回 0。预览钳制/续播重试/跳片头判定共用同一口径。
+    var seekableEnd: Double {
+        guard let item = player.currentItem else { return 0 }
         let total = item.duration.seconds
-        if !total.isFinite || pendingStartAt < total - 10 {
-            let target = pendingStartAt
-            pendingStartAt = 0
-            seek(time: target)
+        if total.isFinite && total > 0 { return total }
+        if let lastRange = item.seekableTimeRanges.last?.timeRangeValue {
+            let end = (lastRange.start + lastRange.duration).seconds
+            if end.isFinite && end > 0 { return end }
         }
+        return 0
+    }
+
+    // 目标是否已在可 seek 范围内（未知范围时不拦，交给 seek 钳制）
+    func canSeek(to target: Double) -> Bool {
+        let end = seekableEnd
+        return end <= 0 || target <= max(0, end - 1)
+    }
+
+    // 重封装 EVENT 清单时长随产出增长：续播等产出超过目标再 seek，不落空。
+    // 旧版 item.duration 非有限就立即 seek 并清 pendingStartAt，seek 被钳到
+    // 已产出边缘后永不重试，续播落在边缘。现产出未追上目标就保留 pending，
+    // updateTimes 每 0.5 秒重试，追上才 seek 并清。
+    private func applyPendingStartAt() {
+        guard pendingStartAt > 5, player.currentItem != nil else { return }
+        let end = seekableEnd
+        if end > 0 && pendingStartAt > max(0, end - 1) { return }
+        let target = pendingStartAt
+        pendingStartAt = 0
+        seek(time: target)
     }
 
     private func refreshTotalTime() {
@@ -381,13 +402,11 @@ final class NativePlayerCoordinator: NSObject, ObservableObject, AVPictureInPict
         // 重封装 EVENT 清单：只能 seek 到已产出分片范围内，拖到未产出处
         // AVPlayer 会贴边缘等数据像冻住；按 seekableTimeRanges 末端钳制，
         // 产出追上后范围自然变大。规矩 VOD 全范围不受影响。
-        if knownDuration > 0, let item = player.currentItem,
-           !item.duration.seconds.isFinite,
-           let lastRange = item.seekableTimeRanges.last?.timeRangeValue {
-            let seekableEnd = (lastRange.start + lastRange.duration).seconds
-            if seekableEnd.isFinite && seekableEnd > 0 {
-                clamped = min(clamped, max(0, seekableEnd - 1))
-            }
+        // 不以 knownDuration>0 为门：总时长未知（demuxer 没探到）时横滑/
+        // 快进/跳片头同样不许 seek 到未产出处。
+        if let item = player.currentItem, !item.duration.seconds.isFinite {
+            let end = seekableEnd
+            if end > 0 { clamped = min(clamped, max(0, end - 1)) }
         }
         let target = CMTime(seconds: clamped, preferredTimescale: 600)
         // 容差 0.5 秒:零容差在 HLS 上要等关键帧精确落点,拖动/快进明显卡顿;0.5 秒内误差无感
