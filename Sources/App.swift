@@ -1964,7 +1964,10 @@ struct PlayerPage: View {
             let r: ResolveResult = try await JSModuleHost(module: module).call("resolve", params: params)
             guard gen == resolveGen else { return }
             resolved = r
-            // 模块自报 kernel 生效：旧模块钉的软解档映射重封装（拆流硬解），其余照单
+            // 模块自报 kernel 生效：旧模块钉的 ffmpeg 软解档映射 auto（Aether 本就是
+            // FFmpeg 拆流+硬解，先 Aether、预探只拦 HEVC-in-TS/伪装分片、失败降重封装），
+            // 不再映射重封装——真机好多 Aether 能播的被顶进重封装又卡（2026-12-19）。
+            // 模块明钉 remux/avplayer/aether/auto 照单。
             if !kernelManuallySet, let k = r.kernel?.lowercased().trimmingCharacters(in: .whitespaces) {
                 if isLiveStream && (k == "ffmpeg" || k == "remux") {
                     // 直播模块钉的旧软解档不映射重封装：FLV 直播走重封装本地 EVENT
@@ -1972,7 +1975,7 @@ struct PlayerPage: View {
                     // 低延迟。用户仍可在内核菜单手动切重封装。
                     kernel = "aether"
                 } else if k == "avplayer" || k == "aether" || k == "remux" || k == "auto" { kernel = k }
-                else if k == "ffmpeg" { kernel = "remux" }
+                else if k == "ffmpeg" { kernel = "auto" }
             }
             // 画质优先：默认选最高档 variant（旧版固定第 0 档，点 4K 线路播 1080）
             if let variants = r.variants, variants.count > 1 {

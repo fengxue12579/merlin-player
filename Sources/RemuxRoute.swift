@@ -7,18 +7,16 @@ import RemuxKit
 
 // MARK: - 流形态预探（自动路由）
 //
-// 播放前先探 codec/封装，怪流走 RemuxKit 重封装（拆流换 fMP4 喂系统硬解），
-// 规矩流维持原内核（Aether 默认）。只路由已实锤 Aether/AVPlayer 播不了的形态，
-// 不猜、不降画质：
-//   - HEVC 装在 TS 分片里（看剧AI 海外4K 黑屏有声的实锤形态）
-//   - TS 里非 H.264/HEVC 的视频 codec（MPEG-2/MPEG-4 等，系统解码器不认）
-//   - FLV / AVI / WMV / MPEG-PS 直链（AVPlayer 不认容器，Aether 探测抽风）
+// 播放前先探 codec/封装。2026-12-19 用户真机：好多 Aether 能播的被自动跳到
+// 重封装又播得很卡。口径收窄：auto 默认先 Aether，只有实锤 Aether 播不了的
+// 才预探直达重封装（拆流换 fMP4 喂系统硬解），不猜、不降画质：
+//   - HEVC 装在 TS 里（看剧AI 海外4K 黑屏有声的实锤形态，HLS/裸 TS 同口径）
 //   - HLS 分片伪装成图片等后缀但魔数是 FLV/MKV 等怪容器（按魔数不看后缀；
 //     分片不是合法 HLS 段，Aether 的 HLS 解析救不了，维持直达）
-// MKV 直链例外（2026-12-19 用户拍板，优先于早先「MKV 不考虑（发热）」定版）：
-// 不再预探直达重封装，先 Aether 直开（其 FFmpeg 拆流本就认 Matroska），
-// 看门狗失败再降 remux（回退链已接线）。发热边界如实保留：真机若烫/卡，
-// 手动切重封装仍在，届时再议口径。
+//   - 分离音轨合流（宿主层强制重封装，Aether/原生无 split 接口，不在本预探）
+// FLV/AVI/WMV/MPEG-PS/裸 TS(H.264 等)/MKV 直链一律先 Aether（其 FFmpeg 拆流
+// 本就认这些容器），看门狗失败再降 remux（回退链已接线）。TS 内非 HEVC 的
+// 非 H.264 codec（MPEG-2 等）同理先 Aether，不再凭 codec 直达。
 // 探不到/超时/失败一律回规矩流原路，不因预探挡播放。
 
 struct StreamProbeResult {
@@ -87,26 +85,15 @@ enum StreamProbe {
             return await probeHLS(url: url, headers: headers, firstText: String(data: head, encoding: .utf8))
         }
         switch sniffContainer(head) {
-        case .flv:
-            // 直播 FLV 走原内核低延迟，重封装本地 HLS 会多几秒延迟
-            if !isLive { result.useRemux = true; result.reason = "FLV 容器" }
-        case .mkv:
-            // 2026-12-19 用户拍板：MKV 直链先 Aether，失败看门狗降 remux，不预探直达。
-            break
-        case .avi:
-            result.useRemux = true; result.reason = "AVI 容器"
-        case .asf:
-            result.useRemux = true; result.reason = "WMV/ASF 容器"
-        case .mpegPS:
-            result.useRemux = true; result.reason = "MPEG-PS 容器"
         case .ts:
-            if let codec = tsVideoCodec(head), codec != "h264" {
-                result.useRemux = true; result.reason = "TS 内 \(codec) 视频"
-            } else if ext == "ts" || ext == "m2ts" {
-                // 裸 TS 直链 AVPlayer 不认，Aether 探测不稳；H.264 也走重封装
-                result.useRemux = true; result.reason = "裸 TS 直链"
+            // 只有 HEVC-in-TS 是实锤黑屏有声形态，直达重封装；
+            // 裸 TS 其余 codec（含 H.264/MPEG-2）先 Aether，失败看门狗降 remux。
+            if tsVideoCodec(head) == "hevc" {
+                result.useRemux = true; result.reason = "HEVC-in-TS"
             }
-        case .mp4, .unknown:
+        case .flv, .mkv, .avi, .asf, .mpegPS, .mp4, .unknown:
+            // FLV/AVI/WMV/MPEG-PS/MKV 直链先 Aether（FFmpeg 拆流认容器），
+            // 不再预探直达重封装；直播 FLV 同口径走原内核低延迟。
             break
         }
         return result
@@ -162,11 +149,11 @@ enum StreamProbe {
         }
         switch sniffContainer(head) {
         case .ts:
+            // 只有 HEVC-in-TS 直达（CODECS 声明或分片 PMT 实锤任一）；
+            // TS 内其余 codec 先 Aether，失败看门狗降 remux。
             let declaredHEVC = codecs.contains("hvc1") || codecs.contains("hev1") || codecs.contains("hevc")
-            if declaredHEVC {
+            if declaredHEVC || tsVideoCodec(head) == "hevc" {
                 result.useRemux = true; result.reason = "HEVC-in-TS"
-            } else if let codec = tsVideoCodec(head), codec != "h264" {
-                result.useRemux = true; result.reason = "TS 内 \(codec) 视频"
             }
         case .flv, .mkv, .avi, .asf, .mpegPS:
             result.useRemux = true; result.reason = "HLS 分片实为 \(sniffContainer(head).label) 容器"
