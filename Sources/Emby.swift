@@ -136,8 +136,56 @@ final class EmbyClient {
         let data = try await request("/Users/\(server.userId)/Items?Filters=IsFavorite&Recursive=true&IncludeItemTypes=Movie,Series&StartIndex=\(startIndex)&Limit=\(limit)&Fields=Overview,ProductionYear")
         return try JSONDecoder().decode(EmbyItemsResponse.self, from: data).Items
     }
+    /// 播放请求头：api_key 已在 URL，头再带 X-Emby-Token 双保险（重定向/反代丢 query 时仍鉴权）
+    var playbackHeaders: [String: String] {
+        ["X-Emby-Token": server.token,
+         "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"]
+    }
+    /// 兜底直链（PlaybackInfo 失败时）：官方文档 stream 必带 MediaSourceId+PlaySessionId，
+    /// 不走 MediaSource API 时 PlaySessionId 随机生成、MediaSourceId 常用 itemId（dev.emby.media 实锤）。
+    /// 旧版两参全缺、无容器后缀，双内核都播不了（1.1.18 真机）。
     func streamURL(itemId: String) -> String {
-        "\(server.baseURL)/Videos/\(itemId)/stream?static=true&api_key=\(server.token)"
+        let ps = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        return "\(server.baseURL)/Videos/\(itemId)/stream?static=true&MediaSourceId=\(itemId)&PlaySessionId=\(ps)&api_key=\(server.token)"
+    }
+    /// 正规取流：POST PlaybackInfo 拿 MediaSources，优先 DirectStreamUrl，
+    /// 否则按官方形态拼 stream.{Container}?static=true&MediaSourceId&PlaySessionId&api_key
+    /// （容器后缀帮 Aether 探测，无后缀直链 Aether 认不出——旧结论）。
+    func playbackURL(itemId: String) async throws -> String {
+        let profile: [String: Any] = ["Name": "MerlinPlayer", "MaxStreamingBitrate": 120_000_000,
+            "DirectPlayProfiles": [["Container": "mp4,mkv,mov,ts,m2ts,avi,wmv,flv,webm", "Type": "Video"]],
+            "TranscodingProfiles": [["Container": "ts", "Type": "Video", "Protocol": "hls",
+                                     "VideoCodec": "h264,hevc", "AudioCodec": "aac,ac3,eac3,mp3"]]]
+        let body: [String: Any] = ["UserId": server.userId, "DeviceProfile": profile,
+                                   "EnableDirectPlay": true, "EnableDirectStream": true,
+                                   "EnableTranscoding": true, "AllowVideoStreamCopy": true,
+                                   "AllowAudioStreamCopy": true]
+        let data = try await request("/Items/\(itemId)/PlaybackInfo?UserId=\(server.userId)",
+                                     method: "POST", body: body)
+        guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let sources = obj["MediaSources"] as? [[String: Any]], !sources.isEmpty else {
+            throw JSError.message("Emby PlaybackInfo 无 MediaSources")
+        }
+        let playSession = (obj["PlaySessionId"] as? String) ?? UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        let src = sources.first { ($0["SupportsDirectStream"] as? Bool) == true }
+            ?? sources.first { ($0["SupportsDirectPlay"] as? Bool) == true } ?? sources[0]
+        if let direct = src["DirectStreamUrl"] as? String, !direct.isEmpty {
+            return direct.hasPrefix("http") ? direct : server.baseURL + (direct.hasPrefix("/") ? direct : "/" + direct)
+        }
+        let msId = (src["Id"] as? String) ?? itemId
+        // Container 可能是逗号列表（如 "mkv,mp4"），拼 stream.mkv,mp4 必坏，取首段
+        let container = (((src["Container"] as? String) ?? "")
+            .split(separator: ",").first.map(String.init) ?? "")
+            .lowercased().trimmingCharacters(in: .whitespaces)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        let ext = container.isEmpty ? "" : ".\(container)"
+        if (src["SupportsDirectStream"] as? Bool) == true || (src["SupportsDirectPlay"] as? Bool) == true {
+            return "\(server.baseURL)/Videos/\(itemId)/stream\(ext)?static=true&MediaSourceId=\(msId)&PlaySessionId=\(playSession)&api_key=\(server.token)"
+        }
+        if let trans = src["TranscodingUrl"] as? String, !trans.isEmpty {
+            return trans.hasPrefix("http") ? trans : server.baseURL + (trans.hasPrefix("/") ? trans : "/" + trans)
+        }
+        throw JSError.message("Emby 无可播 MediaSource（容器 \(container.isEmpty ? "未知" : container)）")
     }
 }
 

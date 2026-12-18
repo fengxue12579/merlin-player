@@ -75,6 +75,37 @@ struct PressableButtonStyle: ButtonStyle {
 }
 
 
+// 筛选折叠条（1.1.19 片C）：筛选行多时（猫源花卷 6 行）固定占上半屏挤列表，
+// 默认折叠只留一行「筛选+已选摘要」，点开才展全部行。猫源/Hamo 共用同一组件。
+struct FilterCollapseBar: View {
+    @Binding var expanded: Bool
+    let summary: String
+    var body: some View {
+        Button {
+            withAnimation(Theme.Motion.base) { expanded.toggle() }
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "line.3.horizontal.decrease.circle")
+                    .font(.subheadline.bold())
+                    .foregroundStyle(summary.isEmpty ? Color.secondary : Theme.accent)
+                Text("筛选").font(.subheadline.bold()).foregroundStyle(.primary)
+                Text(summary.isEmpty ? "全部" : summary)
+                    .font(.subheadline)
+                    .foregroundStyle(summary.isEmpty ? Color.secondary : Theme.accent)
+                    .lineLimit(1).truncationMode(.tail)
+                Spacer(minLength: 8)
+                Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                    .font(.caption.bold()).foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 16).padding(.vertical, 8)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PressableButtonStyle())
+        .accessibilityLabel(expanded ? "收起筛选" : "展开筛选")
+        .accessibilityValue(summary.isEmpty ? "全部" : summary)
+    }
+}
+
 // MARK: - 即时反馈（BUG-22）：骨架屏与阶段加载
 extension Theme {
     // 骨架灰：与 bg 有区分、与卡片同位替换不跳版
@@ -620,6 +651,16 @@ struct ModuleHomeView: View {
     @State private var items: [Item] = []
     @State private var page = 1
     @State private var filters: [String: String] = [:]
+    // 筛选默认折叠（片C）：只留折叠条一行，点开才展全部筛选行
+    @State private var filterExpanded = false
+    private var filterSummary: String {
+        effectiveFilters.compactMap { f -> String? in
+            guard let v = filters[f.key], !v.isEmpty,
+                  let opt = f.options.first(where: { $0.value == v }),
+                  !["全部", "不限", "默认"].contains(opt.name) else { return nil }
+            return "\(f.name):\(opt.name)"
+        }.joined(separator: "·")
+    }
     @State private var loading = false
     @State private var error: String?
     @State private var keyword = ""
@@ -644,6 +685,7 @@ struct ModuleHomeView: View {
                                     selected = c
                                     selectedChild = nil
                                     filters = [:]
+                                    filterExpanded = false
                                     Task { await loadCategory(reset: true) }
                                 }
                             }
@@ -658,12 +700,14 @@ struct ModuleHomeView: View {
                                 chip("全部", active: selectedChild == nil, slideId: "chip-subcat") {
                                     selectedChild = nil
                                     filters = [:]
+                                    filterExpanded = false
                                     Task { await loadCategory(reset: true) }
                                 }
                                 ForEach(kids) { c in
                                     chip(c.name, active: selectedChild?.id == c.id, slideId: "chip-subcat") {
                                         selectedChild = c
                                         filters = [:]
+                                        filterExpanded = false
                                         Task { await loadCategory(reset: true) }
                                     }
                                 }
@@ -674,6 +718,9 @@ struct ModuleHomeView: View {
                     }
                     let f = effectiveFilters
                     if !f.isEmpty {
+                        VStack(spacing: 0) {
+                            FilterCollapseBar(expanded: $filterExpanded, summary: filterSummary)
+                            if filterExpanded {
                         VStack(alignment: .leading, spacing: 6) {
                             if effectiveCategory == nil {
                                 // 协议（hamo_source §5/§6）：filters 只挂分类下、categoryId
@@ -704,6 +751,8 @@ struct ModuleHomeView: View {
                             }
                         }
                         .padding(.horizontal, 16).padding(.bottom, 10)
+                            }
+                        }
                         .background(Theme.card)
                         .overlay(alignment: .bottom) { Rectangle().fill(Theme.separator).frame(height: 1) }
                     } else {

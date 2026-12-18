@@ -501,6 +501,16 @@ struct CatSiteView: View {
     @State private var selectedChild: CatClass?
     @State private var filterDefs: [String: [CatFilter]] = [:]
     @State private var selectedFilters: [String: String] = [:]
+    // 筛选默认折叠（片C）：6 行筛选固定占上半屏，只留折叠条一行点开才展
+    @State private var filterExpanded = false
+    private var filterSummary: String {
+        activeFilterDefs.compactMap { f -> String? in
+            guard let v = selectedFilters[f.key], !v.isEmpty,
+                  let opt = f.options.first(where: { $0.v == v }),
+                  !["全部", "不限", "默认"].contains(opt.n) else { return nil }
+            return "\(f.name):\(opt.n)"
+        }.joined(separator: "·")
+    }
     private var roots: [CatClass] {
         let ids = Set(classes.map { $0.type_id })
         let r = classes.filter { c in
@@ -533,7 +543,7 @@ struct CatSiteView: View {
             if !classes.isEmpty {
                 VStack(spacing: 0) {
                     chipRow(roots.map { ($0.type_name, selected?.id == $0.id) }) { i in
-                        selected = roots[i]; selectedChild = nil; selectedFilters = [:]; page = 1
+                        selected = roots[i]; selectedChild = nil; selectedFilters = [:]; filterExpanded = false; page = 1
                         Task { await loadCategory(reset: true) }
                     }
                     if let root = selected {
@@ -541,12 +551,15 @@ struct CatSiteView: View {
                         if !kids.isEmpty {
                             chipRow([("全部", selectedChild == nil)] + kids.map { ($0.type_name, selectedChild?.id == $0.id) }) { i in
                                 selectedChild = i == 0 ? nil : kids[i - 1]
-                                selectedFilters = [:]; page = 1
+                                selectedFilters = [:]; filterExpanded = false; page = 1
                                 Task { await loadCategory(reset: true) }
                             }
                         }
                     }
                     if !activeFilterDefs.isEmpty {
+                        FilterCollapseBar(expanded: $filterExpanded, summary: filterSummary)
+                    }
+                    if filterExpanded && !activeFilterDefs.isEmpty {
                         VStack(alignment: .leading, spacing: 6) {
                             ForEach(activeFilterDefs) { f in
                                 HStack(alignment: .center, spacing: 8) {

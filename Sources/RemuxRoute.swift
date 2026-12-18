@@ -12,8 +12,13 @@ import RemuxKit
 // 不猜、不降画质：
 //   - HEVC 装在 TS 分片里（看剧AI 海外4K 黑屏有声的实锤形态）
 //   - TS 里非 H.264/HEVC 的视频 codec（MPEG-2/MPEG-4 等，系统解码器不认）
-//   - FLV / MKV / AVI / WMV / MPEG-PS 直链（AVPlayer 不认容器，Aether 探测抽风）
-//   - HLS 分片伪装成图片等后缀但魔数是 FLV/MKV（按魔数不看后缀）
+//   - FLV / AVI / WMV / MPEG-PS 直链（AVPlayer 不认容器，Aether 探测抽风）
+//   - HLS 分片伪装成图片等后缀但魔数是 FLV/MKV 等怪容器（按魔数不看后缀；
+//     分片不是合法 HLS 段，Aether 的 HLS 解析救不了，维持直达）
+// MKV 直链例外（2026-12-19 用户拍板，优先于早先「MKV 不考虑（发热）」定版）：
+// 不再预探直达重封装，先 Aether 直开（其 FFmpeg 拆流本就认 Matroska），
+// 看门狗失败再降 remux（回退链已接线）。发热边界如实保留：真机若烫/卡，
+// 手动切重封装仍在，届时再议口径。
 // 探不到/超时/失败一律回规矩流原路，不因预探挡播放。
 
 struct StreamProbeResult {
@@ -86,7 +91,8 @@ enum StreamProbe {
             // 直播 FLV 走原内核低延迟，重封装本地 HLS 会多几秒延迟
             if !isLive { result.useRemux = true; result.reason = "FLV 容器" }
         case .mkv:
-            result.useRemux = true; result.reason = "MKV 容器"
+            // 2026-12-19 用户拍板：MKV 直链先 Aether，失败看门狗降 remux，不预探直达。
+            break
         case .avi:
             result.useRemux = true; result.reason = "AVI 容器"
         case .asf:
@@ -555,6 +561,29 @@ final class RemuxByteSource {
     // 显式 seek 门控标志：仅 Range 预探 206+总长可用才置 true 并注册 seek 回调，
     // 其余（HLS/200 忽略 Range/总长未知）顺序模式不注册（片A P0）
     var rangeSeekEnabled = false
+    // 供字节 HTTP 诊断：源站 401/403/404 时读回调只能回错误码（rc=-1 一类），
+    // 状态不带出来真机截图定位不了（Emby 双内核播不了实锤缺口）
+    private var httpStatus = 0
+    private var feederError = ""
+    private var bytesServed: Int64 = 0
+    var gateDiag = ""
+    func noteHTTPStatus(_ code: Int) { cond.lock(); httpStatus = code; cond.unlock() }
+    func noteFeederError(_ msg: String) { cond.lock(); if feederError.isEmpty { feederError = msg }; cond.unlock() }
+    var lastHTTPStatus: Int { cond.lock(); defer { cond.unlock() }; return httpStatus }
+    var totalServed: Int64 { cond.lock(); defer { cond.unlock() }; return bytesServed }
+    var httpDiag: String { diagnostic }
+    // open 失败诊断：阶段由 C 侧 err 带，源站状态/已供字节/门控/供字节错误在这里拼，
+    // 真机截图一图定位（rc=-1 EPERM 旧文案什么都看不出）
+    var diagnostic: String {
+        cond.lock(); defer { cond.unlock() }
+        var parts: [String] = []
+        if httpStatus > 0 { parts.append("源站 HTTP \(httpStatus)") }
+        parts.append("已供 \(bytesServed) 字节")
+        if !gateDiag.isEmpty { parts.append(gateDiag) }
+        if !feederError.isEmpty { parts.append(feederError) }
+        if cancelled { parts.append("已取消") }
+        return "（" + parts.joined(separator: "，") + "）"
+    }
     // 供字节队列硬上限（分离音视频各一份）：append 阻塞背压，不无限囤内存（片A P0）
     static let maxBufferedBytes = 48 * 1024 * 1024
     private var queueStart: Int64 = 0   // queue[0] 的绝对文件偏移
@@ -668,24 +697,28 @@ final class RemuxByteSource {
             try? await Task.sleep(nanoseconds: 200_000_000)
         }
     }
-    // C read_fn 入口：返回字节数，0=EOF，负=错误/取消
+    // C read_fn 入口：返回字节数，0=EOF，负=AVERROR 规范码。
+    // 旧版取消/供字节失败回 -1，FFmpeg 读成 AVERROR(EPERM)，
+    // 真机只看到 open_input rc=-1（Operation not permitted），根因全被盖住。
+    // 取消=AVERROR_EXIT(-1414092869)，供字节失败=AVERROR(EIO)=-5。
     func read(into buf: UnsafeMutablePointer<UInt8>, size: Int32) -> Int32 {
         cond.lock()
         while queue.count - head == 0 && !eof && !ended && !cancelled {
             _ = cond.wait(until: Date().addingTimeInterval(0.5))
         }
-        if cancelled { cond.unlock(); return -1 }
+        if cancelled { cond.unlock(); return -1414092869 }
         let available = queue.count - head
         if available == 0 {
             let wasFailed = failed
             cond.unlock()
-            return wasFailed ? -1 : 0
+            return wasFailed ? -5 : 0
         }
         let n = min(available, Int(size))
         queue.withUnsafeBufferPointer { src in
             buf.update(from: src.baseAddress!.advanced(by: head), count: n)
         }
         head += n
+        bytesServed += Int64(n)
         if head > 1_048_576 {
             queue.removeFirst(head)
             queueStart += Int64(head)
@@ -700,7 +733,7 @@ final class RemuxByteSource {
 private func remuxReadFn(_ opaque: UnsafeMutableRawPointer?,
                          _ buf: UnsafeMutablePointer<UInt8>?,
                          _ size: Int32) -> Int32 {
-    guard let opaque, let buf else { return -1 }
+    guard let opaque, let buf else { return -22 } // AVERROR(EINVAL)，不回 -1 冒充 EPERM
     let source = Unmanaged<RemuxByteSource>.fromOpaque(opaque).takeUnretainedValue()
     return source.read(into: buf, size: size)
 }
@@ -737,8 +770,16 @@ enum RemuxFeeder {
             let gen = source.currentGeneration
             let req = StreamProbe.makeRequest(url: url, headers: headers,
                                               range: offset > 0 ? "bytes=\(offset)-" : nil)
-            let ok = await DirectStreamer.stream(request: req, source: source,
+            var ok = await DirectStreamer.stream(request: req, source: source,
                                                  generation: gen, startOffset: offset)
+            // 零字节网络失败（非 HTTP 错误码）重试一次：Emby 会话/连接瞬断不该整集死，
+            // HTTP>=400 是确定性拒绝不重试。重试前 read 仍阻塞等，不回错误码。
+            if !ok && source.currentGeneration == gen && !source.isCancelled
+                && source.totalServed == 0 && source.lastHTTPStatus < 400 {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                ok = await DirectStreamer.stream(request: req, source: source,
+                                                 generation: gen, startOffset: offset)
+            }
             if source.currentGeneration != gen {
                 offset = source.restartOffset
                 continue
@@ -930,6 +971,7 @@ private final class DirectStreamer: NSObject, URLSessionDataDelegate {
                     didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
         if let http = response as? HTTPURLResponse {
+            source.noteHTTPStatus(http.statusCode)
             if http.statusCode >= 400 {
                 sawError = true
                 completionHandler(.cancel)
@@ -977,6 +1019,7 @@ private final class DirectStreamer: NSObject, URLSessionDataDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         if let error, (error as NSError).code != NSURLErrorCancelled {
             sawError = true
+            source.noteFeederError("供字节网络错误 \((error as NSError).code) \(error.localizedDescription)")
         }
         finish(ok: error == nil)
     }
@@ -990,12 +1033,14 @@ private final class DirectStreamer: NSObject, URLSessionDataDelegate {
 final class RemuxSession {
     enum SessionError: Error, LocalizedError {
         case openFailed(String)
+        case pumpFailed(String)
         case unsupportedCodec(String)
         case timeout
         case serverFailed
         var errorDescription: String? {
             switch self {
             case .openFailed(let m): return "重封装打开失败：\(m)"
+            case .pumpFailed(let m): return "重封装泵包失败：\(m)"
             case .unsupportedCodec(let c): return "重封装不支持的视频编码：\(c)"
             case .timeout: return "重封装首帧超时"
             case .serverFailed: return "本地播放服务启动失败"
@@ -1033,6 +1078,26 @@ final class RemuxSession {
     private var stopped = false
     private var pumpDone = false
     private var pumpResult: Int32 = 0
+    private var pumpDiag = ""
+    // 泵包/中途失败完整诊断：C 侧阶段/codec/pts/dts/包数/产出 + Swift 分片数/时长
+    // + 源站供字节诊断，真机截图一图定位（旧版中途只显「重封装供流中断」）
+    var pumpFailureText: String {
+        lock.lock()
+        let diag = pumpDiag
+        let rc = pumpResult
+        let segs = segmentDurations.count
+        let produced = segmentDurations.reduce(0, +)
+        let info = infoText
+        lock.unlock()
+        var parts = ["重封装供流中断"]
+        if !diag.isEmpty { parts.append(diag) }
+        else if rc != 0 { parts.append("rc=\(rc)") }
+        if !info.isEmpty { parts.append(info) }
+        parts.append("已产出分片 \(segs) 个/\(String(format: "%.1f", produced))s")
+        if let videoSource { parts.append("视频源\(videoSource.diagnostic)") }
+        if let audioSource { parts.append("音频源\(audioSource.diagnostic)") }
+        return parts.joined(separator: "，")
+    }
 
     // 分片存储
     private let tmpDir: URL
@@ -1080,6 +1145,7 @@ final class RemuxSession {
         let aGate = await aGateTask
         let vSource = RemuxByteSource()
         vSource.rangeSeekEnabled = vGate.seekable
+        vSource.gateDiag = probe.isHLS ? "HLS 顺序供字节" : (vGate.seekable ? "Range 门控过 总长 \(vGate.totalLength)" : "Range 门控未过 顺序模式")
         if vGate.totalLength > 0 { vSource.setTotalLength(vGate.totalLength) }
         videoSource = vSource
         let feedURL = url
@@ -1116,7 +1182,7 @@ final class RemuxSession {
                                       (aSource?.rangeSeekEnabled ?? false) ? remuxSeekFn : nil,
                                       &info, &err, Int32(err.count))
                 guard let session else {
-                    box.resume(throwing: SessionError.openFailed(String(cString: err)))
+                    box.resume(throwing: SessionError.openFailed(String(cString: err) + vSource.httpDiag))
                     return
                 }
                 let vCodec = info.video_codec.map { String(cString: $0) } ?? ""
@@ -1159,10 +1225,18 @@ final class RemuxSession {
         // 泵包后台跑；write 回调切分片落盘
         let sessionPtr = opened.0
         DispatchQueue.global(qos: .userInitiated).async { [self] in
-            let rc = mr_pump(sessionPtr, Unmanaged.passUnretained(self).toOpaque(), remuxWriteFn)
+            var err = [CChar](repeating: 0, count: 512)
+            let rc = mr_pump(sessionPtr, Unmanaged.passUnretained(self).toOpaque(), remuxWriteFn,
+                             &err, Int32(err.count))
             flushRemainder()
             lock.lock()
-            pumpResult = rc
+            // segment-write 落盘失败先到者赢：writeFailed 已置位时保留其
+            // pumpDiag/pumpResult（rc=-10 根因），泵线程收尾的连锁 rc
+            // （stop 触发的取消等）不覆盖诊断
+            if !writeFailed {
+                pumpResult = rc
+                pumpDiag = String(cString: err)
+            }
             pumpDone = true
             finished = true
             if mrSession == sessionPtr { mrSession = nil }
@@ -1175,10 +1249,9 @@ final class RemuxSession {
             lock.lock()
             let ready = initData != nil && !segmentDurations.isEmpty
             let done = pumpDone
-            let rc = pumpResult
             lock.unlock()
             if ready, let playlistURL { return playlistURL }
-            if done { throw SessionError.openFailed("重封装泵包失败 rc=\(rc)") }
+            if done { throw SessionError.pumpFailed(pumpFailureText) }
             if isStopped { throw SessionError.timeout }
             try await Task.sleep(nanoseconds: 100_000_000)
         }
@@ -1296,7 +1369,9 @@ final class RemuxSession {
             try segment.write(to: file, options: .atomic)
         } catch {
             // 落盘失败不进清单（播放器 404 死循环）：停泵并上报
-            lock.lock(); pumpResult = -10; writeFailed = true; lock.unlock()
+            lock.lock(); pumpResult = -10; writeFailed = true
+            pumpDiag = "阶段=segment-write rc=-10 (分片落盘失败 \(error.localizedDescription))"
+            lock.unlock()
             stop()
             return
         }
@@ -1749,12 +1824,13 @@ struct RemuxPlayerView: View {
                 } else if produced > 0 && produced - lastPlayerTime < 2 {
                     producedStall += 1
                     if producedStall >= 10 {
+                        let diag = session.pumpFailureText
                         session.stop()
                         if autoRouted {
                             onFallback()
                         } else {
                             localURL = nil
-                            errorText = "重封装供流中断"
+                            errorText = diag + "，产出停滞 10s 播放位 \(String(format: "%.1f", lastPlayerTime))s"
                         }
                         return
                     }
@@ -1763,12 +1839,13 @@ struct RemuxPlayerView: View {
                 }
             }
             if session?.pumpFailed == true {
+                let diag = session?.pumpFailureText ?? "重封装供流中断"
                 session?.stop()
                 if autoRouted {
                     onFallback()
                 } else {
                     localURL = nil
-                    errorText = "重封装供流中断"
+                    errorText = diag
                 }
                 return
             }

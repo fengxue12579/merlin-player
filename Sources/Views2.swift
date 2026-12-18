@@ -1413,10 +1413,16 @@ struct EmbyDetailView: View {
                                                  urlString: client.streamURL(itemId: ep.Id),
                                                  episodeTitles: episodes.map { "\(item.Name) · \($0.Name)" },
                                                  episodeURLs: episodes.map { client.streamURL(itemId: $0.Id) },
-                                                 startEpisode: episodes.firstIndex(of: ep) ?? 0, startKernel: "remux", progressKey: "emby|\(server.id)|\(item.SeriesId ?? item.Id)",
+                                                 startEpisode: episodes.firstIndex(of: ep) ?? 0,
+                                                 headers: client.playbackHeaders, startKernel: "auto", progressKey: "emby|\(server.id)|\(item.SeriesId ?? item.Id)",
                                                  historyId: "emby|\(item.SeriesId ?? item.Id)", historyTitle: item.SeriesName ?? item.Name,
                                                  historyPoster: client.imageURL(item: item), historyModuleId: "emby|\(server.id)",
-                                                 historyItemId: item.SeriesId ?? item.Id, historyItemRef: .string("Series"))
+                                                 historyItemId: item.SeriesId ?? item.Id, historyItemRef: .string("Series"),
+                                                 resolveEpisodeURL: { idx in
+                                                     guard episodes.indices.contains(idx) else { return nil }
+                                                     return try? await client.playbackURL(itemId: episodes[idx].Id)
+                                                 },
+                                                 resolveInitialURL: { try await client.playbackURL(itemId: ep.Id) })
                             } label: {
                                 Text(episodeLabel(ep)).font(.subheadline).lineLimit(1)
                                     .frame(maxWidth: .infinity).padding(.vertical, 10)
@@ -1434,10 +1440,11 @@ struct EmbyDetailView: View {
                     }
                 } else {
                     NavigationLink {
-                        DirectPlayerPage(title: item.Name, urlString: client.streamURL(itemId: item.Id), startKernel: "remux", progressKey: "emby|\(server.id)|\(item.Id)",
+                        DirectPlayerPage(title: item.Name, urlString: client.streamURL(itemId: item.Id), headers: client.playbackHeaders, startKernel: "auto", progressKey: "emby|\(server.id)|\(item.Id)",
                                          historyId: "emby|\(item.Id)", historyTitle: item.Name,
                                          historyPoster: client.imageURL(item: item), historyModuleId: "emby|\(server.id)",
-                                         historyItemId: item.Id, historyItemRef: .string(item.type ?? "Movie"))
+                                         historyItemId: item.Id, historyItemRef: .string(item.type ?? "Movie"),
+                                         resolveInitialURL: { try await client.playbackURL(itemId: item.Id) })
                     } label: {
                         Label("播放", systemImage: "play.fill")
                             .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 14)
@@ -1501,6 +1508,10 @@ struct DirectPlayerPage: View {
     var historyItemId: String? = nil
     var historyItemRef: JSONValue? = nil
     var resolveEpisodeURL: ((Int) async -> String?)? = nil
+    // 初始集异步取流（Emby PlaybackInfo）：解析完才进播放器，失败显诊断并兜底 urlString
+    var resolveInitialURL: (() async throws -> String)? = nil
+    @State private var initialResolved = false
+    @State private var initialDiag = ""
     @State private var epIndex: Int? = nil
     @State private var variantIndex: Int? = nil
     @State private var currentURL: String? = nil
@@ -1511,7 +1522,7 @@ struct DirectPlayerPage: View {
     @State private var currentTitle: String? = nil
     // 切集后 variantLabels/variantURLs 仍是上一集的（resolve 只回单 url），标记失效不再展示/可选
     @State private var variantsStale = false
-    // 自动路由预探结果（按 URL 记）：怪流自动走重封装；Emby 钉重封装不探
+    // 自动路由预探结果（按 URL 记）：怪流自动走重封装；Emby 已改 auto（用户拍板先 Aether 失败降重封装），同样预探
     @State private var autoRemuxURL: String? = nil
     @State private var probeDoneURL: String? = nil
     // AV 直连失败自动降 Aether 只降一次（按 URL 记，防环）
@@ -1524,7 +1535,7 @@ struct DirectPlayerPage: View {
         kernel == "auto" || (kernel == nil && (startKernel == "aether" || startKernel == "auto"))
     }
     private var useRemux: Bool {
-        // 直播不自动路由重封装；显式 remux（手动/Emby 点播钉）保留
+        // 直播不自动路由重封装；显式 remux（手动切/回退降档）保留
         (kernel ?? startKernel) == "remux"
             || (!isLive && autoRouteEligible && autoRemuxURL != nil && autoRemuxURL == activeURL)
     }
@@ -1572,7 +1583,10 @@ struct DirectPlayerPage: View {
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
-            if let url = validURL {
+            if resolveInitialURL != nil && !initialResolved {
+                PlayerLoadingView(title: activeTitle, stage: initialDiag.isEmpty ? "向服务器取流…" : initialDiag,
+                                  timeout: 15, onCancel: { OrientationResolver.exitPlayer(); dismiss() })
+            } else if let url = validURL {
                 if probePending {
                     PlayerLoadingView(title: activeTitle, stage: "探测流形态…", timeout: 8,
                                       onCancel: { OrientationResolver.exitPlayer(); dismiss() },
@@ -1705,6 +1719,16 @@ struct DirectPlayerPage: View {
         .toolbar(.hidden, for: .tabBar)
         .toolbar(.hidden, for: .navigationBar)
         .onAppear { recordHistory(ep: curEp) }
+        .task {
+            guard let resolveInitialURL, !initialResolved else { return }
+            do {
+                currentURL = try await resolveInitialURL()
+            } catch {
+                initialDiag = "取流失败：\(error.localizedDescription)，已兜底直链"
+                try? await Task.sleep(nanoseconds: 1_200_000_000)
+            }
+            initialResolved = true
+        }
         .task(id: danmakuKey) {
             // 自带弹幕只认首集那份：切集 resolveEpisodeURL 不回弹幕，旧 URL 是上一集的，
             // 切集后 provided 置 nil 走自动匹配（旧版切集串弹幕/恒 0 条）
@@ -1823,9 +1847,14 @@ extension DirectPlayerPage {
         // 清晰度串台修复：旧集档位作废（标签/下标都不沿用），本集只有 resolve 回的单 url
         variantIndex = nil
         variantsStale = true
-        if episodeURLs.indices.contains(idx), !episodeURLs[idx].isEmpty {
+        if let resolveEpisodeURL {
+            Task { @MainActor in
+                if let u = await resolveEpisodeURL(idx), epIndex == idx { currentURL = u }
+                else if epIndex == idx, episodeURLs.indices.contains(idx) { currentURL = episodeURLs[idx] }
+            }
+        } else if episodeURLs.indices.contains(idx), !episodeURLs[idx].isEmpty {
             currentURL = episodeURLs[idx]
-        } else if let resolveEpisodeURL {
+        } else if false {
             Task { @MainActor in
                 if let u = await resolveEpisodeURL(idx), epIndex == idx { currentURL = u }
             }
@@ -2297,7 +2326,7 @@ struct MerlinPlayerView: View {
                         case "info":
                             infoPanel
                         default: // tracks
-                            TracksPanel(coordinator: coordinator)
+                            TracksPanel(coordinator: coordinator, isRemux: kernel == "remux")
                         }
                     }
                 }
@@ -2368,6 +2397,9 @@ struct MerlinPlayerView: View {
 // 字幕 / 音轨面板（AVMediaSelectionGroup）
 struct TracksPanel: View {
     @ObservedObject var coordinator: NativePlayerCoordinator
+    // FEAT-06/07 重封装边界：MRDemuxer 只取第一条过门音频、不映射字幕流，
+    // 本地清单只有单音轨无字幕轨，面板明说不假装可选（多轨请切 Aether）。
+    var isRemux: Bool = false
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("字幕").font(.subheadline.bold()).foregroundStyle(.white)
@@ -2401,6 +2433,11 @@ struct TracksPanel: View {
                     trackRow(option.displayName,
                              selected: coordinator.selectedOption(.audible)?.isEqual(option) == true)
                 }
+            }
+            if isRemux {
+                Text("重封装只合流第一条音轨、不带字幕；多音轨/字幕请切 Aether 内核。")
+                    .font(.caption).foregroundStyle(.white.opacity(0.6))
+                    .padding(.top, 8)
             }
             // 选中态刷新靠 coordinator.select 里的 objectWillChange,不用透明 Text 撑
         }

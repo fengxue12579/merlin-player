@@ -214,6 +214,17 @@ struct AetherTrialView: View {
     @State private var resumeURL: URL? = nil
     @State private var resumeTask: Task<Void, Never>? = nil
     @State private var wasPiPActive = false
+    // FEAT-06 字幕 cue 时钟：cue 是源 PTS，须对 engine.sourceTime 绘制（guide 明示），
+    // poll 500ms 更新，与进度条同粒度。
+    @State private var cueTime: Double = 0
+    // FEAT-06/07 选中态本地镜像：engine 是 @State 非 ObservedObject，其 @Published
+    // 变化不触发本视图重绘，播放中靠 pos 变化顺带刷新、暂停时勾选不刷新。
+    // 点选先写镜像立即重绘，再调 engine；镜像未设时以 engine 真值为准。
+    // 切集/切档 resetForLoad 清镜像，防旧集选中串到新集。
+    @State private var subtitleMirror: Int? = nil
+    @State private var subtitleMirrorSet = false
+    @State private var audioMirror: Int? = nil
+    @State private var audioMirrorSet = false
     init(url: URL, headers: [String: String]) {
         self.url = url
         self.headers = headers
@@ -255,6 +266,7 @@ struct AetherTrialView: View {
                             Task { try? await Task.sleep(nanoseconds: 600_000_000); seekHintText = nil }
                         })
             }
+            subtitleOverlay(width: geo.size.width, height: geo.size.height)
             if failed {
                 // 错误页压过控制层（控制层已隐藏）：按钮不被中央键/pill 压住
                 ZStack {
@@ -488,6 +500,7 @@ struct AetherTrialView: View {
                         // 节流：值没变不写 @State（暂停/缓冲时免 2fps 空转重绘）；
                         // onTime 只在整秒变化时回调（宿主弹幕/进度本就按秒用）
                         if abs(engine.currentTime - pos) > 0.01 { pos = engine.currentTime }
+                        if abs(engine.sourceTime - cueTime) > 0.01 { cueTime = engine.sourceTime }
                         if abs(engine.duration - dur) > 0.01 { dur = engine.duration }
                         if Int(pos) != lastSentSecond { lastSentSecond = Int(pos); onTime?(pos) }
                         if !reportedVideoSize,
@@ -589,7 +602,8 @@ struct AetherTrialView: View {
     // MARK: - 控制层（与 Native 页像素/行为对齐：顶栏一行、中央 56、底栏 pill 固定顺序）
     // 顶栏：叉44+标题+LIVE(直播，只此一处)+弹44+更多44；第二行菜单已取消，
     // 选集/清晰度/内核/跳过/倍速/下一集/PiP/填充全部进底栏或更多，与 Native 同位同序。
-    // Aether 无已证实字幕音轨/旋转画面 API：不加假按钮，标边界（Native 更多里有）。
+    // FEAT-06/07：AetherEngine 7.83.1 有 audioTracks/subtitleTracks/select*/clearSubtitle
+    // 公开 API（源码实锤），字幕/音轨进更多菜单 tracks 面板；旋转画面仍无 API 不加假按钮。
     private var topBar: some View {
         GeometryReader { geo in
         HStack(spacing: 10) {
@@ -628,6 +642,9 @@ struct AetherTrialView: View {
                 .accessibilityLabel("弹幕")
             }
             Menu {
+                Button { pokeControls(); openPanel("tracks") } label: {
+                    Label("字幕 / 音轨", systemImage: "captions.bubble")
+                }
                 Button { pokeControls(); openPanel("info") } label: {
                     Label("播放信息", systemImage: "info.circle")
                 }
@@ -897,6 +914,8 @@ struct AetherTrialView: View {
                                 .foregroundStyle(.white)
                             Button("重置") { onResetSkip?(); closePanel() }
                                 .foregroundStyle(.white)
+                        case "tracks":
+                            tracksPanel
                         case "danmaku":
                             Toggle("弹幕开关", isOn: Binding(get: { danmakuOn },
                                                             set: { onToggleDanmaku?($0) }))
@@ -926,6 +945,127 @@ struct AetherTrialView: View {
             .background(.ultraThinMaterial)
         }
         .transition(.move(edge: .trailing).combined(with: .opacity))
+    }
+
+
+    // FEAT-06/07 tracks 面板：与 Native TracksPanel 同规格（SidePanel 内列表+勾选）。
+    // 轨列表直读 engine 公开属性；勾选读本地镜像（暂停时也立即刷新，见镜像声明处），
+    // 选中调 select*/clearSubtitle 真生效。
+    // remoteBypass（远程 HLS 直开）音轨由 AVPlayer 持有、selectAudioTrack 被引擎忽略，
+    // 该形态音轨只列不选并明说，纯 Text 行不加假按钮；字幕在 bypass 走 media selection 照常可选。
+    @ViewBuilder
+    private var tracksPanel: some View {
+        if let engine {
+            let activeSubtitle = subtitleMirrorSet ? subtitleMirror : engine.activeSubtitleTrackIndex
+            let activeAudio = audioMirrorSet ? audioMirror : engine.activeAudioTrackIndex
+            Text("字幕").font(.subheadline.bold()).foregroundStyle(.white)
+            if engine.subtitleTracks.isEmpty {
+                Text("无字幕轨").font(.caption).foregroundStyle(.white.opacity(0.6))
+            }
+            panelRow("关闭字幕", selected: activeSubtitle == nil
+                     && (subtitleMirrorSet || !engine.isSubtitleActive)) {
+                subtitleMirror = nil
+                subtitleMirrorSet = true
+                engine.clearSubtitle()
+            }
+            ForEach(engine.subtitleTracks, id: \.id) { track in
+                panelRow(trackLabel(track), selected: activeSubtitle == track.id) {
+                    subtitleMirror = track.id
+                    subtitleMirrorSet = true
+                    engine.selectSubtitleTrack(index: track.id)
+                }
+            }
+            if engine.isLoadingSubtitles {
+                Text("字幕加载中…").font(.caption).foregroundStyle(.white.opacity(0.6))
+            }
+            Text("音轨").font(.subheadline.bold()).foregroundStyle(.white)
+                .padding(.top, 8)
+            if engine.audioTracks.isEmpty {
+                Text("无可选音轨").font(.caption).foregroundStyle(.white.opacity(0.6))
+            }
+            if engine.videoRoute == .remoteBypass {
+                ForEach(engine.audioTracks, id: \.id) { track in
+                    panelInfoRow(trackLabel(track), selected: activeAudio == track.id)
+                }
+                Text("远程 HLS 直开形态音轨由系统选择，此处仅显示。")
+                    .font(.caption).foregroundStyle(.white.opacity(0.6))
+            } else {
+                ForEach(engine.audioTracks, id: \.id) { track in
+                    panelRow(trackLabel(track), selected: activeAudio == track.id) {
+                        audioMirror = track.id
+                        audioMirrorSet = true
+                        engine.selectAudioTrack(index: track.id)
+                    }
+                }
+            }
+        } else {
+            Text("引擎未就绪").font(.caption).foregroundStyle(.white.opacity(0.6))
+        }
+    }
+
+    // 只读行（remoteBypass 音轨）：纯 Text 无 Button，不冒充可点。
+    private func panelInfoRow(_ label: String, selected: Bool) -> some View {
+        HStack {
+            Text(label).foregroundStyle(.white.opacity(0.75))
+            Spacer()
+            if selected {
+                Image(systemName: "checkmark").foregroundStyle(.white.opacity(0.75))
+            }
+        }
+        .padding(12)
+        .background(selected ? AetherTheme.accent.opacity(0.55) : Color.white.opacity(0.06),
+                    in: RoundedRectangle(cornerRadius: AetherTheme.Radius.m))
+    }
+
+    private func trackLabel(_ track: TrackInfo) -> String {
+        var parts = [track.name]
+        if let language = track.language, !language.isEmpty,
+           !track.name.localizedCaseInsensitiveContains(language) {
+            parts.append(language)
+        }
+        if !track.codec.isEmpty { parts.append(track.codec) }
+        if track.channels > 0 { parts.append("\(track.channels)ch") }
+        if track.isForced { parts.append("强制") }
+        return parts.joined(separator: " · ")
+    }
+
+    // FEAT-06 cue overlay：宿主绘制责任（Examples/README 明示 host paints）。
+    // 文本 cue 底部居中黑底白字；位图 cue 按 position 归一化坐标贴图。
+    // isNativelyRenderedSubtitle 轨由 AVPlayer 自己画，cue 不进 subtitleCues，不会双画。
+    @ViewBuilder
+    private func subtitleOverlay(width: CGFloat, height: CGFloat) -> some View {
+        if let engine, engine.isSubtitleActive {
+            let active = engine.subtitleCues.filter { cueTime >= $0.startTime && cueTime < $0.endTime }
+            ZStack {
+                ForEach(active) { cue in
+                    switch cue.body {
+                    case .text, .richText:
+                        if let text = cue.text, !text.isEmpty {
+                            VStack {
+                                Spacer()
+                                Text(text)
+                                    .font(.system(size: 17, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .multilineTextAlignment(.center)
+                                    .padding(.horizontal, 10).padding(.vertical, 4)
+                                    .background(Color.black.opacity(0.55),
+                                                in: RoundedRectangle(cornerRadius: AetherTheme.Radius.s))
+                                    .padding(.horizontal, 24)
+                                    .padding(.bottom, showControls ? 118 : 36)
+                            }
+                        }
+                    case .image(let image):
+                        Image(decorative: image.cgImage, scale: 1)
+                            .resizable()
+                            .frame(width: max(1, image.position.width * width),
+                                   height: max(1, image.position.height * height))
+                            .position(x: image.position.midX * width,
+                                      y: image.position.midY * height)
+                    }
+                }
+            }
+            .allowsHitTesting(false)
+        }
     }
 
     private func panelRow(_ label: String, selected: Bool, action: @escaping () -> Void) -> some View {
@@ -961,6 +1101,7 @@ struct AetherTrialView: View {
         case "kernel": return "内核"
         case "skip": return "跳过片头 / 片尾"
         case "danmaku": return "弹幕"
+        case "tracks": return "字幕 / 音轨"
         default: return "播放信息"
         }
     }
@@ -1089,6 +1230,10 @@ struct AetherTrialView: View {
         pollTick = 0
         closedExplicitly = false
         pipReady = false
+        subtitleMirror = nil
+        subtitleMirrorSet = false
+        audioMirror = nil
+        audioMirrorSet = false
         scheduleHide()
         return loadGeneration
     }
