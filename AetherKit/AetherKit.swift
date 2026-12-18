@@ -71,6 +71,9 @@ struct AetherTrialView: View {
     @State private var didSkipOutro = false
     @State private var hideTask: Task<Void, Never>? = nil
     @State private var rate: Float = 1
+    // 画面填充/适应：AetherEngine 7.83.1 无公开 gravity API（AetherPlayerSurface 只收 engine），
+    // 只能设 nativePlayerLayer.videoGravity——native 路径生效，软件渲染路径不保证（诚实边界）。
+    @State private var aspectFill = false
     @State private var engine: AetherEngine?
     @State private var failed = false
     @State private var failMsg = ""
@@ -86,13 +89,18 @@ struct AetherTrialView: View {
     @State private var closedExplicitly = false
     @State private var pipReady = false
     @State private var myGeneration = 0
+    // URL 代次：切集/切档复用同一视图时，旧 load 回包与旧引擎状态不得污染新 URL。
+    @State private var loadGeneration = 0
+    @State private var loadingURL: URL? = nil
+    @State private var readyURL: URL? = nil
     init(url: URL, headers: [String: String]) {
         self.url = url
         self.headers = headers
-        // 倍速不重置：优先上次手动倍速，其次设置页默认倍速（settings.defaultRate）
-        let saved = UserDefaults.standard.object(forKey: "aether.rate") as? Double
-            ?? UserDefaults.standard.object(forKey: "settings.defaultRate") as? Double ?? 1
+        // 设置页默认倍速优先（改设置即生效）；未设过才用上次手动倍速
+        let saved = UserDefaults.standard.object(forKey: "settings.defaultRate") as? Double
+            ?? UserDefaults.standard.object(forKey: "aether.rate") as? Double ?? 1
         _rate = State(initialValue: Float(saved))
+        _aspectFill = State(initialValue: UserDefaults.standard.bool(forKey: "settings.aspectFill"))
     }
     var body: some View {
         GeometryReader { geo in
@@ -115,11 +123,17 @@ struct AetherTrialView: View {
                         pokeControls()
                     })
                     .task(id: url) {
+                        let gen = resetForLoad(url)
                         do {
-                            try await engine.load(url: url, options: .init(httpHeaders: headers))
+                            let bufSec = UserDefaults.standard.object(forKey: "settings.bufferSeconds") as? Double ?? 60
+                            try await engine.load(url: url, options: .init(httpHeaders: headers, forwardBufferSegments: max(1, Int(bufSec / 4))))
+                            guard !Task.isCancelled, gen == loadGeneration, loadingURL == url else { return }
+                            readyURL = url
                             engine.setRate(rate)
                         } catch is CancellationError {
                         } catch {
+                            guard !Task.isCancelled, gen == loadGeneration, loadingURL == url else { return }
+                            playing = false
                             failed = true
                             failMsg = String(describing: error)
                         }
@@ -137,7 +151,7 @@ struct AetherTrialView: View {
             if showControls {
                 VStack {
                     HStack {
-                        Button { closedExplicitly = true; AetherPiPSession.shared.teardown(); engine?.stop(); onClose() } label: {
+                        Button { close() } label: {
                             Image(systemName: "xmark").font(.title3.bold()).foregroundStyle(.white)
                                 .padding(10).background(.ultraThinMaterial, in: Circle())
                         }
@@ -184,6 +198,11 @@ struct AetherTrialView: View {
                             }
                         }
                         Button {
+                            aspectFill.toggle()
+                            UserDefaults.standard.set(aspectFill, forKey: "settings.aspectFill")
+                            applyGravity(); pokeControls()
+                        } label: { Text(aspectFill ? "填充" : "适应").foregroundStyle(.white).fixedSize() }
+                        Button {
                             onFullscreen()
                         } label: {
                             Image(systemName: "arrow.up.left.and.arrow.down.right").foregroundStyle(.white)
@@ -228,6 +247,7 @@ struct AetherTrialView: View {
         .onAppear {
             loadStart = Date()
             if engine == nil { do { engine = try AetherEngine() } catch { failed = true; failMsg = String(describing: error) } }
+            applyGravity()
             // 切集重建的新视图出现即取消上一视图退场待启动的 PiP
             AetherPiPSession.shared.pendingStart?.cancel()
             AetherPiPSession.shared.pendingStart = nil
@@ -258,51 +278,58 @@ struct AetherTrialView: View {
                 engine?.stop()
             }
         }
-        .task {
+        .task(id: url) {
             while !Task.isCancelled {
-                if let engine, !scrubbing {
-                    pos = engine.currentTime
-                    dur = engine.duration
-                    onTime?(pos)
-                    if !didStart && dur > 0 {
-                        didStart = true
-                        if startAt > 5 && startAt < dur - 10 { await engine.seek(to: startAt) }
+                if let engine, loadingURL == url {
+                    let isReady = readyURL == url
+                    if isReady && !scrubbing {
+                        pos = engine.currentTime
+                        dur = engine.duration
+                        onTime?(pos)
+                        if !didStart && dur > 0 {
+                            didStart = true
+                            if startAt > 5 && startAt < dur - 10 { await engine.seek(to: startAt) }
+                        }
+                        if !didSkipOutro && !didEnd && skipOutro > 0 && dur > skipOutro + 30 && pos > 5 && pos >= dur - skipOutro {
+                            didSkipOutro = true
+                            didEnd = true
+                            if let onNext { onNext() } else { await engine.seek(to: dur) }
+                        }
+                        if !didEnd && dur > 0 && pos >= dur - 1 {
+                            didEnd = true
+                            onNext?()
+                        }
+                        dur = engine.duration
                     }
-                    if !didSkipOutro && !didEnd && skipOutro > 0 && dur > skipOutro + 30 && pos > 5 && pos >= dur - skipOutro {
-                        didSkipOutro = true
-                        didEnd = true
-                        if let onNext { onNext() } else { await engine.seek(to: dur) }
-                    }
-                    if !didEnd && dur > 0 && pos >= dur - 1 {
-                        didEnd = true
-                        onNext?()
-                    }
-                    dur = engine.duration
                     // 回退链（映匣式）：首帧超时/源耗尽/引擎报错自动降 FFmpeg，只降一次防环。
                     // 边界：黑屏有声时 phase=playing，本信号抓不到，靠手动切内核。
-                    if engine.playbackPhase == .playing { sawPlaying = true }
-                    // playing 以引擎 phase 为准同步（缓冲/卡顿仍算播放意图，暂停/结束/出错才 false）
-                    switch engine.playbackPhase {
-                    case .playing, .loading, .seeking, .rebuffering, .stalled:
-                        if !playing { playing = true }
-                    case .paused, .ended, .idle, .error:
-                        if playing { playing = false }
+                    // 未 ready 时只认本 URL 的零进展超时；旧 URL 的 phase/pos 不得触发新 URL 回退或下一集。
+                    if isReady {
+                        if engine.playbackPhase == .playing { sawPlaying = true }
+                        // playing 以引擎 phase 为准同步（缓冲/卡顿仍算播放意图，暂停/结束/出错才 false）
+                        switch engine.playbackPhase {
+                        case .playing, .loading, .seeking, .rebuffering, .stalled:
+                            if !playing { playing = true }
+                        case .paused, .ended, .idle, .error:
+                            if playing { playing = false }
+                        }
+                        ensurePiP(engine)
                     }
-                    ensurePiP(engine)
                     if !fellBack {
                         let phase = engine.playbackPhase
                         // 超时只认零进展（dur/pos 皆0）且非用户暂停，30秒；慢网有进展不误降
-                        let timedOut = !sawPlaying && dur == 0 && pos == 0 && phase != .paused
+                        let timedOut = playing && !sawPlaying && dur == 0 && pos == 0
                             && Date().timeIntervalSince(loadStart) > 30
-                        // stalled(false) 是引擎 reopen 自愈中，连续8秒仍如此才降
-                        if phase == .stalled(reconnecting: false) {
+                        // stalled(false) 是引擎 reopen 自愈中，连续8秒仍如此才降；只认当前 URL 已 ready 的 phase
+                        if isReady && phase == .stalled(reconnecting: false) {
                             if stalledSince == nil { stalledSince = Date() }
                         } else { stalledSince = nil }
                         let dead = stalledSince.map { Date().timeIntervalSince($0) > 8 } ?? false
                         var isError = false
-                        if case .error = phase { isError = true }
+                        if isReady, case .error = phase { isError = true }
                         if timedOut || dead || isError {
                             fellBack = true
+                            invalidateLoad()
                             closedExplicitly = true
                             AetherPiPSession.shared.teardown()
                             engine.stop()
@@ -314,14 +341,54 @@ struct AetherTrialView: View {
             }
         }
     }
+    private func applyGravity() {
+        engine?.nativePlayerLayer?.videoGravity = aspectFill ? .resizeAspectFill : .resizeAspect
+    }
     private var autoPiPEnabled: Bool {
         UserDefaults.standard.object(forKey: "settings.autoPiP") as? Bool ?? true
+    }
+    // 每个 URL 一套播放状态；倍速是用户偏好，不随 URL 重置。
+    private func resetForLoad(_ target: URL) -> Int {
+        loadGeneration += 1
+        loadingURL = target
+        readyURL = nil
+        didStart = false
+        didEnd = false
+        didSkipOutro = false
+        failed = false
+        failMsg = ""
+        playing = true
+        showControls = true
+        pos = 0
+        dur = 0
+        scrubbing = false
+        loadStart = Date()
+        sawPlaying = false
+        fellBack = false
+        stalledSince = nil
+        closedExplicitly = false
+        pipReady = false
+        scheduleHide()
+        return loadGeneration
+    }
+    private func invalidateLoad() {
+        loadGeneration += 1
+        loadingURL = nil
+        readyURL = nil
+    }
+    private func close() {
+        invalidateLoad()
+        closedExplicitly = true
+        AetherPiPSession.shared.teardown()
+        engine?.stop()
+        onClose()
     }
     private func togglePlay() {
         if playing { engine?.pause(); playing = false }
         else { engine?.play(); playing = true; scheduleHide() }
     }
     private func switchKernel(_ k: String) {
+        invalidateLoad()
         closedExplicitly = true
         AetherPiPSession.shared.teardown()
         engine?.stop()
@@ -364,6 +431,7 @@ struct AetherTrialView: View {
             }
         }
         pipReady = session.controller != nil
+        applyGravity()  // nativePlayerLayer 可能 load 后才出现，轮询 ensurePiP 时补设
     }
     private func fmt(_ s: Double) -> String {
         let t = Int(s.isFinite ? max(s, 0) : 0)
