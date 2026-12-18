@@ -599,9 +599,8 @@ final class RemuxByteSource {
     func append(_ data: Data, generation gen: Int?) {
         // 有界队列：缓冲达上限时阻塞供字节侧（delegate/feeder 线程），read 消费后
         // broadcast 唤醒；取消/seek 代次变化立即放弃。分片入队防单个大分片冲破上限。
-        let bytes = [UInt8](data)
         var offset = 0
-        while offset < bytes.count {
+        while offset < data.count {
             cond.lock()
             while !cancelled && (gen == nil || gen == generation)
                     && queue.count - head >= Self.maxBufferedBytes {
@@ -612,8 +611,8 @@ final class RemuxByteSource {
                 return
             }
             let room = Self.maxBufferedBytes - (queue.count - head)
-            let n = min(room, bytes.count - offset, 1_048_576)
-            queue.append(contentsOf: bytes[offset..<(offset + n)])
+            let n = min(room, data.count - offset, 1_048_576)
+            queue.append(contentsOf: data.dropFirst(offset).prefix(n))
             cond.broadcast()
             cond.unlock()
             offset += n
@@ -706,7 +705,9 @@ final class RemuxByteSource {
         }
         head += n
         bytesServed += Int64(n)
-        if head > 1_048_576 {
+        // 压实阈值 8MB：旧版 1MB 触发 removeFirst，队列 48MB 时每读 1MB
+        // memmove 约 47MB，泵包线程大半耗在搬字节。8MB 触发摊销降到约 5 倍。
+        if head >= 8_388_608 {
             queue.removeFirst(head)
             queueStart += Int64(head)
             head = 0
@@ -817,14 +818,39 @@ enum RemuxFeeder {
             if let floor = minSequence {
                 segments = segments.filter { $0.sequence >= floor }
             }
-            for seg in segments {
-                if source.isCancelled { return }
-                if sentSequences.contains(seg.sequence) { continue }
-                await source.waitForDrain(limit: 33_554_432)
-                if source.isCancelled { return }
-                guard var data = await fetchWithRetry(url: seg.url, headers: headers) else {
+            // 并行预下载窗口（预缓冲改造）：旧版逐片串行 fetch，RTT 全串行，
+            // 产出追不上播放贴边缘卡。现最多 4 路并发下载、严格按序 append
+            // 供字节（demuxer 顺序不变）；解密仍在按序消费侧做（keyCache 单线程）。
+            // 内存有界：窗口 4 片 + 字节队列 48MB 硬上限；队列超 24MB 不再
+            // 新开下载（已在飞的最多 3 片额外持有），append 背压兜底。
+            let pendingSegs = segments.filter { !sentSequences.contains($0.sequence) }
+            var nextLaunch = 0
+            var nextAppend = 0
+            var inFlight: [Int: Task<Data?, Never>] = [:]
+            while nextAppend < pendingSegs.count {
+                if source.isCancelled {
+                    inFlight.values.forEach { $0.cancel() }
+                    return
+                }
+                while inFlight.count < 4 && nextLaunch < pendingSegs.count
+                        && (inFlight.isEmpty || source.bufferedBytes < 25_165_824) {
+                    let seg = pendingSegs[nextLaunch]
+                    let idx = nextLaunch
+                    inFlight[idx] = Task { await fetchWithRetry(url: seg.url, headers: headers) }
+                    nextLaunch += 1
+                }
+                guard let task = inFlight[nextAppend] else {
+                    // 队列满且最早片未开下：等消费降下来再开，不空转
+                    await source.waitForDrain(limit: 16_777_216)
+                    continue
+                }
+                let seg = pendingSegs[nextAppend]
+                guard var data = await task.value else {
+                    inFlight.values.forEach { $0.cancel() }
                     source.finish(failed: true); return
                 }
+                inFlight[nextAppend] = nil
+                nextAppend += 1
                 if seg.keyMethod == "AES-128", let keyURI = seg.keyURI,
                    let keyURL = URL(string: keyURI, relativeTo: playlistURL)?.absoluteURL {
                     var key = keyCache[keyURI]
@@ -834,6 +860,7 @@ enum RemuxFeeder {
                     }
                     guard let key, key.count == 16,
                           let plain = aes128Decrypt(data, key: key, ivHex: seg.keyIV, sequence: seg.sequence) else {
+                        inFlight.values.forEach { $0.cancel() }
                         source.finish(failed: true); return
                     }
                     data = plain
@@ -992,10 +1019,10 @@ private final class DirectStreamer: NSObject, URLSessionDataDelegate {
             discardRemaining = 0
         }
         source.append(chunk, generation: generation)
-        if source.bufferedBytes > 33_554_432 {
+        if source.bufferedBytes > 41_943_040 {
             dataTask.suspend()
             DispatchQueue.global().async { [weak self] in
-                while let self, self.source.bufferedBytes > 16_777_216, !self.source.isCancelled {
+                while let self, self.source.bufferedBytes > 25_165_824, !self.source.isCancelled {
                     Thread.sleep(forTimeInterval: 0.25)
                 }
                 dataTask.resume()
@@ -1041,6 +1068,11 @@ final class RemuxSession {
     private let audioHeaders: [String: String]
     private let probe: StreamProbeResult
     private let audioProbe: StreamProbeResult?
+    private let isLive: Bool
+    // 起播预缓冲门槛（秒产出）：旧版 init+首片就交播放器，贴产出边缘零缓冲，
+    // 源一抖就卡。点播攒够再起播；直播不适用（边缘即实时，攒了只增延迟）。
+    private let prerollSeconds: Double
+    var onPrerollProgress: ((Double, Double) -> Void)? = nil
 
     private var videoSource: RemuxByteSource?
     private var audioSource: RemuxByteSource?
@@ -1101,13 +1133,16 @@ final class RemuxSession {
 
     init(url: URL, headers: [String: String], probe: StreamProbeResult,
          audioURL: URL? = nil, audioHeaders: [String: String] = [:],
-         audioProbe: StreamProbeResult? = nil) {
+         audioProbe: StreamProbeResult? = nil,
+         isLive: Bool = false, prerollSeconds: Double = 12) {
         self.url = url
         self.headers = headers
         self.probe = probe
         self.audioURL = audioURL
         self.audioHeaders = audioHeaders
         self.audioProbe = audioProbe
+        self.isLive = isLive
+        self.prerollSeconds = prerollSeconds
         self.tmpDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("merlin-remux-" + UUID().uuidString, isDirectory: true)
     }
@@ -1230,19 +1265,26 @@ final class RemuxSession {
             lock.unlock()
             mr_close(sessionPtr)
         }
-        // 等 init + 首个分片齐了再把清单交播放器，免得 AVPlayer 拿到空清单报错
+        // 起播门槛：init 齐 + 产出攒够 prerollSeconds 再交播放器（直播/短片
+        // 泵完即走，慢源 25 秒软上限到了有首片也先起播，不无限等）。
         let deadline = Date().addingTimeInterval(25)
-        while Date() < deadline {
+        while true {
             lock.lock()
-            let ready = initData != nil && !segmentDurations.isEmpty
+            let hasInit = initData != nil
+            let produced = segmentDurations.reduce(0, +)
             let done = pumpDone
             lock.unlock()
-            if ready, let playlistURL { return playlistURL }
+            let target = isLive ? 0 : prerollSeconds
+            if hasInit && produced > 0 {
+                onPrerollProgress?(min(produced, target), target)
+                if produced >= target || done, let playlistURL { return playlistURL }
+                if Date() >= deadline, let playlistURL { return playlistURL }
+            }
             if done { throw SessionError.pumpFailed(pumpFailureText) }
             if isStopped { throw SessionError.timeout }
+            if Date() >= deadline && !hasInit { throw SessionError.timeout }
             try await Task.sleep(nanoseconds: 100_000_000)
         }
-        throw SessionError.timeout
     }
 
     private var isStopped: Bool {
@@ -1371,7 +1413,7 @@ final class RemuxSession {
             let ahead = segmentDurations.count - 1 - highestServed
             lock.unlock()
             if ahead <= 40 { break }
-            Thread.sleep(forTimeInterval: 0.25)
+            Thread.sleep(forTimeInterval: 0.1)
         }
     }
 
@@ -1432,6 +1474,23 @@ final class RemuxSession {
     }
 
     static func parseSegmentDuration(_ segment: Data, timescale: Double) -> Double {
+        // 只切 moof 头部解析：旧版整片（4K 可达数 MB）拷 [UInt8] 再 childBoxes
+        // 又拷一遍，泵线程每片白搬两遍。先按 box 头定位 moof 范围再切。
+        var moofData = segment
+        var pos = segment.startIndex
+        while pos + 8 <= segment.endIndex {
+            let size = (Int(segment[pos]) << 24) | (Int(segment[pos + 1]) << 16)
+                | (Int(segment[pos + 2]) << 8) | Int(segment[pos + 3])
+            let type = String(bytes: segment[(pos + 4)..<(pos + 8)], encoding: .ascii) ?? ""
+            if type == "moof" {
+                let end = size >= 8 ? min(pos + size, segment.endIndex) : segment.endIndex
+                moofData = Data(segment[pos..<end])
+                break
+            }
+            guard size >= 8, pos + size <= segment.endIndex else { break }
+            pos += size
+        }
+        let segment = moofData
         let bytes = [UInt8](segment)
         for (type, range) in childBoxes(segment, range: 0..<segment.count) where type == "moof" {
             for (t2, r2) in childBoxes(segment, range: range) where t2 == "traf" {
@@ -1854,7 +1913,16 @@ struct RemuxPlayerView: View {
             audioProbe = await StreamProbe.probe(url: audioURL, headers: audioHeaders, isLive: isLive)
         }
         let s = RemuxSession(url: url, headers: headers, probe: probe,
-                             audioURL: audioURL, audioHeaders: audioHeaders, audioProbe: audioProbe)
+                             audioURL: audioURL, audioHeaders: audioHeaders, audioProbe: audioProbe,
+                             isLive: isLive,
+                             prerollSeconds: lastPlayerTime > 5 ? 6 : 12)
+        if !isLive {
+            s.onPrerollProgress = { produced, target in
+                Task { @MainActor in
+                    statusText = "预缓冲 \(String(format: "%.0f", produced))/\(String(format: "%.0f", target)) 秒…"
+                }
+            }
+        }
         session = s
         do {
             // 脱离主线程：建目录/起服务/等首片都在后台，主线程只收结果刷 UI
