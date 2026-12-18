@@ -5,6 +5,7 @@ import UIKit
 
 // PiP 会话持有者：退到首页后视图销毁，controller/engine 必须有人留住小窗才活。
 // 只在 PiP 活跃/待启动时持有，didStop/显式关闭时清空并停引擎。
+@MainActor
 final class AetherPiPSession: NSObject, AVPictureInPictureControllerDelegate {
     static let shared = AetherPiPSession()
     var controller: AVPictureInPictureController?
