@@ -24,8 +24,12 @@ final class HistoryStore: ObservableObject {
         }
     }
     func record(id: String, title: String, poster: String?, progressKey: String?, moduleId: String? = nil, itemId: String? = nil, itemRef: JSONValue? = nil) {
+        // 新记录 poster 为空（detail 没回图/folder 型合成条目）时保留旧图，
+        // 旧版直接覆盖，继续观看越播越没图
+        let keptPoster = (poster?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? poster : entries.first { $0.id == id }?.poster
         entries.removeAll { $0.id == id }
-        entries.insert(HistoryEntry(id: id, title: title, poster: poster,
+        entries.insert(HistoryEntry(id: id, title: title, poster: keptPoster,
                                    date: Date(), progressKey: progressKey, moduleId: moduleId, itemId: itemId, itemRef: itemRef), at: 0)
         entries = Array(entries.prefix(100))
         if let data = try? JSONEncoder().encode(entries) {
@@ -62,14 +66,14 @@ struct HistoryView: View {
     @ObservedObject var store = HistoryStore.shared
     @EnvironmentObject var modules: ModuleStore
     @EnvironmentObject var embyStore: EmbyStore
+    @AppStorage("catBase") private var catBase = ""
     var body: some View {
         List(store.entries) { e in
             if let mid = e.moduleId, mid.hasPrefix("cat|"), let iid = e.itemId {
-                // moduleId 形如 cat|<base>|<site.key>|<site.name>，与继续观看同口径
-                let parts = mid.split(separator: "|", maxSplits: 3).map(String.init)
-                if parts.count == 4 {
+                // moduleId 新格式 cat|<base>|<key>|<api>|<name>，旧格式无 api，与继续观看同口径
+                if let rec = CatSite.fromHistory(moduleId: mid, currentBase: catBase) {
                     NavigationLink {
-                        CatDetailView(base: parts[1], site: CatSite(key: parts[2], name: parts[3], type: 3, api: nil),
+                        CatDetailView(base: rec.base, site: rec.site,
                                       item: CatItem(vod_id: iid, vod_name: e.title, vod_pic: e.poster, vod_remarks: nil, vod_year: nil, vod_content: nil, vod_play_from: nil, vod_play_url: nil))
                     } label: { row(e) }
                 } else { row(e) }
@@ -95,8 +99,11 @@ struct HistoryView: View {
     }
     @ViewBuilder private func row(_ e: HistoryEntry) -> some View {
         HStack(spacing: 12) {
-            PosterImage(urlString: e.poster).frame(width: 46, height: 64)
-                .clipShape(RoundedRectangle(cornerRadius: 8))
+            PosterImage(urlString: e.poster,
+                        module: e.moduleId.flatMap { mid in modules.modules.first { $0.id == mid } },
+                        baseURL: (e.moduleId?.hasPrefix("cat|") == true) ? catBase : nil)
+                .frame(width: 46, height: 64)
+                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.s))
             VStack(alignment: .leading, spacing: 4) {
                 Text(e.title).font(.subheadline.bold()).lineLimit(2)
                 Text(e.date, style: .relative).font(.caption).foregroundStyle(.secondary)

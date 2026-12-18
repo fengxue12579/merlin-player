@@ -96,9 +96,14 @@ final class JSModuleHost {
                 }
                 self.installBridges(ctx: ctx, queue: queue)
                 ctx.evaluateScript(Self.shim)
-                let quark = UserDefaults.standard.string(forKey: "cookie.quark") ?? ""
-                let baidu = UserDefaults.standard.string(forKey: "cookie.baidu") ?? ""
-                let pan115 = UserDefaults.standard.string(forKey: "cookie.pan115") ?? ""
+                // 网盘 Cookie 全集（NetdiskProvider 同口径）：canonical 名 + 常用别名
+                var panCookies: [String: String] = [:]
+                for name in ["uc", "xunlei", "quark", "baidu", "aliyun", "pan115", "pan123", "tianyi"] {
+                    panCookies[name] = UserDefaults.standard.string(forKey: "cookie.\(name)") ?? ""
+                }
+                panCookies["ali"] = panCookies["aliyun"]
+                panCookies["123"] = panCookies["pan123"]
+                panCookies["189"] = panCookies["tianyi"]
                 var envObj: [String: Any]
                 if let paths = module.envPaths {
                     // 按声明注入：未声明不注入，无值给 null
@@ -108,7 +113,7 @@ final class JSModuleHost {
                         let parts = p.split(separator: ".", maxSplits: 1).map(String.init)
                         guard parts.count == 2 else { continue }
                         if parts[0] == "cookies" {
-                            let v: String? = ["quark": quark, "baidu": baidu, "pan115": pan115][parts[1]]
+                            let v: String? = panCookies[parts[1]]
                             cookies[parts[1]] = (v?.isEmpty == false) ? v! : NSNull()
                         } else {
                             let v = UserDefaults.standard.string(forKey: "env.custom.\(parts[1])")
@@ -117,7 +122,7 @@ final class JSModuleHost {
                     }
                     envObj = ["cookies": cookies, "custom": custom]
                 } else {
-                    envObj = ["cookies": ["quark": quark, "baidu": baidu, "pan115": pan115]]
+                    envObj = ["cookies": panCookies]
                 }
                 let envJSON = (try? JSONSerialization.data(withJSONObject: envObj)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
                 var cfgObj = UserDefaults.standard.dictionary(forKey: "moduleConfig.\(module.id)") ?? [:]
@@ -135,7 +140,9 @@ final class JSModuleHost {
                 ctx.evaluateScript("var __config = \(cfgJSON);")
                 let idJSON = (try? JSONSerialization.data(withJSONObject: module.id, options: [.fragmentsAllowed]))
                     .flatMap { String(data: $0, encoding: .utf8) } ?? "\"\"" 
-                ctx.evaluateScript("$env.module.id = \(idJSON); $env.app.version = '1.1.6'; $env.app.build = '19'; Object.assign($env, \(envJSON));")
+                let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
+                let appBuild = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
+                ctx.evaluateScript("$env.module.id = \(idJSON); $env.app.version = '\(appVersion)'; $env.app.build = '\(appBuild)'; Object.assign($env, \(envJSON));")
                 ctx.evaluateScript(module.code)
                 if let exc = ctx.exception {
                     finish(.failure(JSError.message(exc.toString() ?? "模块加载失败")))

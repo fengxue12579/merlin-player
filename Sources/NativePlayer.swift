@@ -35,6 +35,9 @@ final class NativePlayerCoordinator: NSObject, ObservableObject, AVPictureInPict
     @Published var currentTime = 0
     @Published var totalTime = 0
     @Published var isPaused = true
+    // AVPlayer 等数据（贴直播边缘/断流）与用户暂停区分：看门狗靠它判卡死，
+    // 只看 isPaused 时 waiting 状态永不触发回退，UI 像冻住。
+    @Published var isWaiting = false
     @Published var aspectFill = false {
         didSet { playerLayer?.videoGravity = aspectFill ? .resizeAspectFill : .resizeAspect }
     }
@@ -61,8 +64,23 @@ final class NativePlayerCoordinator: NSObject, ObservableObject, AVPictureInPict
     private var failureFired = false
     private var pendingStartAt: Double = 0
     private var updateTick = 0
+    // BUG-21 外界干扰续播：用户意图与系统暂停分离。play()/pause() 改意图；
+    // 系统中断/切后台只改真实状态，恢复时按意图+快照补播，不从头不报错。
+    private(set) var wantsPlayback = false
+    private var isLivePlayback = false
+    private var lastBufferSeconds: Double = 60
+    private let interruptionMonitor = PlaybackInterruptionMonitor()
+    private var resumeSnapshot: (position: Double, wasPlaying: Bool)?
+    private var resumeAttempts = 0
+    private var resumeTask: Task<Void, Never>?
+    // 断网/中断期间 item.failed 不立刻触发回退降档：等恢复先重建，
+    // 重建仍失败才走 onFailure。否则切个网就被降内核/错误页困死。
+    private var pendingFailureDuringInterruption = false
+    var isInterruptionSuppressed: Bool { interruptionMonitor.suppressesWatchdog }
 
     var pipSupported: Bool { AVPictureInPictureController.isPictureInPictureSupported() }
+    // 看门狗抑制判据：小窗活跃时进度冻结多半是小窗里暂停/系统挂起，不许误判卡死切内核
+    var isPictureInPictureActive: Bool { pipController?.isPictureInPictureActive == true }
     private weak var pipLayer: AVPlayerLayer?
 
     func attach(layer: AVPlayerLayer) {
@@ -79,7 +97,11 @@ final class NativePlayerCoordinator: NSObject, ObservableObject, AVPictureInPict
             UserDefaults.standard.object(forKey: SettingsKey.autoPiP) as? Bool ?? true
     }
 
-    func load(url: URL, headers: [String: String], startAt: Double, bufferSeconds: Double) {
+    func load(url: URL, headers: [String: String], startAt: Double, bufferSeconds: Double, isLive: Bool = false) {
+        isLivePlayback = isLive
+        lastBufferSeconds = bufferSeconds
+        wantsPlayback = true
+        startInterruptionMonitor()
         // 新页接管：先停旧 Native 小窗与旧 Aether 小窗，再开播，防跨页/跨内核双播。
         // 同 coordinator 切集 except=self 不误杀自己的小窗。
         NativePiPSession.shared.takeover(except: self)
@@ -123,14 +145,21 @@ final class NativePlayerCoordinator: NSObject, ObservableObject, AVPictureInPict
                 guard let self, self.player.currentItem === item else { return }
                 switch item.status {
                 case .readyToPlay:
+                    self.resumeAttempts = 0
+                    self.pendingFailureDuringInterruption = false
                     self.updateTimes()
                     self.applyPendingStartAt()
                 case .failed:
-                    self.errorText = item.error?.localizedDescription ?? "播放失败"
                     self.isPaused = true
-                    if !self.failureFired {
-                        self.failureFired = true
-                        self.onFailure?()
+                    if self.interruptionMonitor.suppressesWatchdog {
+                        // 干扰/断网中失败先记账，恢复时退避重建，不立刻降档/困死
+                        self.pendingFailureDuringInterruption = true
+                    } else {
+                        self.errorText = item.error?.localizedDescription ?? "播放失败"
+                        if !self.failureFired {
+                            self.failureFired = true
+                            self.onFailure?()
+                        }
                     }
                 default:
                     break
@@ -175,6 +204,12 @@ final class NativePlayerCoordinator: NSObject, ObservableObject, AVPictureInPict
         guard let item = player.currentItem else { return }
         // 节流：0.5 秒周期回调只在值真变时写 @Published，免控制层 2fps 空转重绘；
         // accessLog 较贵，降到约 4 秒查一次码率
+        let waiting = player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+        if waiting != isWaiting { isWaiting = waiting }
+        // isPaused 以播放器真实状态为准同步：小窗里系统暂停只改 timeControlStatus，
+        // 不走本类 pause()，旧版 isPaused 恒 false，看门狗把小窗暂停误判冻结切内核
+        let paused = player.timeControlStatus == .paused
+        if paused != isPaused { isPaused = paused }
         let cur = player.currentTime().seconds
         if cur.isFinite, max(0, Int(cur)) != currentTime { currentTime = max(0, Int(cur)) }
         let total = item.duration.seconds
@@ -193,13 +228,130 @@ final class NativePlayerCoordinator: NSObject, ObservableObject, AVPictureInPict
     }
 
     func play() {
+        wantsPlayback = true
         isPaused = false
         player.playImmediately(atRate: rate)
     }
 
     func pause() {
+        wantsPlayback = false
+        resumeTask?.cancel(); resumeTask = nil
         isPaused = true
+        isWaiting = false
         player.pause()
+    }
+
+    // MARK: 外界干扰恢复（BUG-21）
+
+    private func startInterruptionMonitor() {
+        interruptionMonitor.onBegan = { [weak self] reason in
+            self?.handleInterruptionBegan(reason)
+        }
+        interruptionMonitor.onResume = { [weak self] reason in
+            self?.handleInterruptionResume(reason)
+        }
+        interruptionMonitor.start()
+    }
+
+    private func handleInterruptionBegan(_ reason: PlaybackInterruptionReason) {
+        // 快照只记第一次：resign+background+中断连发不许把位置覆盖成暂停后读数
+        if resumeSnapshot == nil {
+            let pos = player.currentTime().seconds
+            resumeSnapshot = (position: pos.isFinite ? max(0, pos) : Double(currentTime),
+                              wasPlaying: wantsPlayback && player.timeControlStatus != .paused)
+        }
+        // 来电/拔耳机真暂停（系统也会停，显式停保位置）；切后台/断网不强制停：
+        // PiP/后台音频正播不能杀，断网让 AVPlayer 自己等数据，恢复时自查补播。
+        if reason == .audioInterruption || reason == .routeChange {
+            player.pause()
+            isPaused = true
+        }
+    }
+
+    private func handleInterruptionResume(_ reason: PlaybackInterruptionReason) {
+        attemptResume(reason: reason)
+    }
+
+    // scenePhase 驱动（Views2 .onChange）：与通知同口径，幂等
+    func handleScenePhaseBackground() { handleInterruptionBegan(.appBackground) }
+    func handleScenePhaseActive() { attemptResume(reason: .appBackground) }
+
+    private func attemptResume(reason: PlaybackInterruptionReason) {
+        guard wantsPlayback, let snapshot = resumeSnapshot, snapshot.wasPlaying else {
+            resumeSnapshot = nil
+            return
+        }
+        resumeSnapshot = nil
+        resumeTask?.cancel()
+        resumeTask = Task { @MainActor [weak self] in
+            // 退避重连：立刻/1s/2s/4s 共 4 轮，每轮查真实状态，
+            // 播起来就停；全失败显错误+重试按钮（真重建），不静默困死。
+            for delay in [0.0, 1.0, 2.0, 4.0] {
+                if delay > 0 { try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) }
+                guard let self, !Task.isCancelled, self.wantsPlayback else { return }
+                if self.player.timeControlStatus == .playing { return }
+                self.resumeAttempts += 1
+                self.performResume(snapshot: snapshot)
+                try? await Task.sleep(nanoseconds: 2_500_000_000)
+                guard !Task.isCancelled else { return }
+                if self.player.timeControlStatus == .playing
+                    || self.player.timeControlStatus == .waitingToPlayAtSpecifiedRate {
+                    return
+                }
+            }
+            guard let self, self.wantsPlayback else { return }
+            if self.player.timeControlStatus != .playing {
+                self.errorText = "恢复播放失败，可重试或切内核"
+                self.isPaused = true
+                if !self.failureFired {
+                    self.failureFired = true
+                    self.onFailure?()
+                }
+            }
+        }
+    }
+
+    private func performResume(snapshot: (position: Double, wasPlaying: Bool)) {
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+        try? AVAudioSession.sharedInstance().setActive(true)
+        let item = player.currentItem
+        let itemDead = item == nil || item?.status == .failed || pendingFailureDuringInterruption
+        if itemDead {
+            // 会话已死/URL 可能过期：真重建（同 URL 同头重新 load）。
+            // 现铸新 URL 需宿主 resolve 回调，现行接线没有——边界：令牌真过期
+            // 时重建仍会失败，错误页重试/切内核兜底，不假装能现铸。
+            rebuildCurrentItem(startAt: isLivePlayback ? 0 : snapshot.position)
+            return
+        }
+        if !isLivePlayback {
+            let cur = player.currentTime().seconds
+            // 位置被系统重置/倒退才 seek 回快照；正常推进中不打断
+            if !cur.isFinite || cur < snapshot.position - 2 {
+                seek(time: snapshot.position)
+            }
+        }
+        errorText = nil
+        isPaused = false
+        player.playImmediately(atRate: rate)
+    }
+
+    // 错误页「重试」真重建：同 URL 强制重载，位置取快照/当前进度，不从头
+    func retryPlayback() {
+        let pos = resumeSnapshot?.position ?? Double(currentTime)
+        resumeSnapshot = nil
+        wantsPlayback = true
+        failureFired = false
+        rebuildCurrentItem(startAt: isLivePlayback ? 0 : pos)
+    }
+
+    private func rebuildCurrentItem(startAt: Double) {
+        guard let url = loadedURL else { return }
+        let headers = loadedHeaders
+        loadedURL = nil
+        loadedHeaders = [:]
+        pendingFailureDuringInterruption = false
+        load(url: url, headers: headers, startAt: startAt,
+             bufferSeconds: lastBufferSeconds, isLive: isLivePlayback)
     }
 
     func seek(time: TimeInterval) {
@@ -228,6 +380,12 @@ final class NativePlayerCoordinator: NSObject, ObservableObject, AVPictureInPict
         if NativePiPSession.shared.coordinator === self {
             NativePiPSession.shared.coordinator = nil
             forceTeardown()
+        } else if wantsPlayback && player.timeControlStatus == .paused {
+            // 页内关小窗系统可能顺手暂停：按意图续播原位置（BUG-21 小窗进出）
+            let pos = player.currentTime().seconds
+            resumeSnapshot = (position: pos.isFinite ? max(0, pos) : Double(currentTime),
+                              wasPlaying: true)
+            attemptResume(reason: .appBackground)
         }
     }
 
@@ -275,6 +433,9 @@ final class NativePlayerCoordinator: NSObject, ObservableObject, AVPictureInPict
             NativePiPSession.shared.coordinator = nil
         }
         pause()
+        resumeTask?.cancel(); resumeTask = nil
+        resumeSnapshot = nil
+        interruptionMonitor.stop()
         pipController?.delegate = nil
         pipController = nil
         pipLayer = nil

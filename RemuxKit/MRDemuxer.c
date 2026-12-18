@@ -5,6 +5,7 @@
 #include <libavutil/avutil.h>
 #include <libavutil/common.h>
 #include <libavutil/mem.h>
+#include <libavutil/intreadwrite.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <errno.h>
@@ -13,11 +14,17 @@
 #include <string.h>
 
 struct MRSession {
+    int open_ret;              // open_input/find_stream_info 的真实 rc，报错带出
+    const char *open_stage;
     AVFormatContext *in[2];
     int stream_map[2][8];      // 输入流 -> 输出流，-1 跳过
+    int selected[2][8];        // codec 白名单门选中的流（mr_open 定，pump 只映射这些）
     AVBSFContext *bsf[2][8];   // 每路输入流的 bsf（可为 NULL）
     atomic_int cancelled;      // 0 运行 / 1 用户取消 / 2 写失败
     int64_t base[2][8];        // 公共时间基准（各流 time_base 单位），保 A/V 起始偏移
+    int64_t last_dts[16];      // 每输出流上次写出的 dts（输出 time_base），NOPTS=未写
+    int64_t last_dur[16];      // 每输出流上次包时长，单调 bump 步长
+    int64_t ts_shift[16];      // 每输出流累计平移：负 dts/时间戳重置拼接时整体后移
 };
 
 // pair 打包 [read_fn, opaque, seek_fn, &cancelled]
@@ -34,7 +41,8 @@ static int64_t seek_cb(void *opaque, int64_t offset, int whence) {
     if (atomic_load((atomic_int *)pair[3])) return AVERROR_EXIT;
     MRSeekFn fn = (MRSeekFn)pair[2];
     if (!fn) return AVERROR(ENOSYS);
-    if (whence == AVSEEK_SIZE) return AVERROR(ENOSYS);
+    // AVSEEK_SIZE 也透传：Swift 侧有 Content-Length 总长可回，
+    // MKV/MP4 demuxer 靠它定位尾部 cues/moov
     return fn(pair[1], offset, whence & ~AVSEEK_FORCE);
 }
 static int interrupt_cb(void *opaque) {
@@ -57,17 +65,25 @@ static AVFormatContext *open_one(MRSession *s, void *opaque, MRReadFn rf, MRSeek
         return NULL;
     }
     fmt->pb = avio;
-    fmt->flags |= AVFMT_FLAG_CUSTOM_IO;
+    if (sf) avio->seekable = AVIO_SEEKABLE_NORMAL;   // Swift 只给真 Range seek 才注册 sf
+    // GENPTS 补 FLV/AVI 缺失 pts；探针上限防慢源 open 阶段无限读（映匣同口径 4MB/2s）
+    fmt->flags |= AVFMT_FLAG_CUSTOM_IO | AVFMT_FLAG_GENPTS;
+    fmt->probesize = 4 * 1024 * 1024;
+    fmt->max_analyze_duration = 2 * AV_TIME_BASE;
     fmt->interrupt_callback.callback = interrupt_cb;
     fmt->interrupt_callback.opaque = &s->cancelled;
-    if (avformat_open_input(&fmt, NULL, NULL, NULL) < 0) {
+    int ret = avformat_open_input(&fmt, NULL, NULL, NULL);
+    if (ret < 0) {
+        s->open_ret = ret; s->open_stage = "open_input";
         // open_input 失败会释放 fmt 本体，自定义 pb 与 pair 归我们收
         av_freep(&avio->buffer);
         avio_context_free(&avio);
         free(pair);
         return NULL;
     }
-    if (avformat_find_stream_info(fmt, NULL) < 0) {
+    ret = avformat_find_stream_info(fmt, NULL);
+    if (ret < 0) {
+        s->open_ret = ret; s->open_stage = "find_stream_info";
         avformat_close_input(&fmt);
         av_freep(&avio->buffer);
         avio_context_free(&avio);
@@ -81,6 +97,17 @@ static void set_err(char *err, int err_size, const char *msg) {
     if (err && err_size > 0) snprintf(err, err_size, "%s", msg);
 }
 
+// codec 白名单门（片A P0）：fMP4+AVPlayer 只认 H.264/HEVC 视频与
+// AAC/AC3/EAC3/MP3/ALAC 音频。mr_open 选流时过门，不过门明确失败回退，
+// 不映射进 pump 泵到 muxer -22 才死；多音轨只选第一条过门的。
+static int video_codec_allowed(enum AVCodecID id) {
+    return id == AV_CODEC_ID_H264 || id == AV_CODEC_ID_HEVC;
+}
+static int audio_codec_allowed(enum AVCodecID id) {
+    return id == AV_CODEC_ID_AAC || id == AV_CODEC_ID_AC3 || id == AV_CODEC_ID_EAC3
+        || id == AV_CODEC_ID_MP3 || id == AV_CODEC_ID_ALAC;
+}
+
 MRSession *mr_open(void *opaque, MRReadFn rf, MRSeekFn sf,
                    void *a_opaque, MRReadFn a_rf, MRSeekFn a_sf,
                    MRInfo *info, char *err, int err_size) {
@@ -90,31 +117,106 @@ MRSession *mr_open(void *opaque, MRReadFn rf, MRSeekFn sf,
     atomic_init(&s->cancelled, 0);
     for (int k = 0; k < 2; k++)
         for (int i = 0; i < 8; i++) s->stream_map[k][i] = -1;
+    for (int i = 0; i < 16; i++) s->last_dts[i] = AV_NOPTS_VALUE;
     s->in[0] = open_one(s, opaque, rf, sf);
-    if (!s->in[0]) { set_err(err, err_size, "open_input failed"); free(s); return NULL; }
+    if (!s->in[0]) {
+        char msg[160], ebuf[96];
+        av_strerror(s->open_ret, ebuf, sizeof(ebuf));
+        snprintf(msg, sizeof(msg), "%s rc=%d (%s)",
+                 s->open_stage ? s->open_stage : "open_input", s->open_ret, ebuf);
+        set_err(err, err_size, msg); free(s); return NULL;
+    }
     if (a_opaque) {
         s->in[1] = open_one(s, a_opaque, a_rf, a_sf);
-        if (!s->in[1]) { set_err(err, err_size, "audio open failed"); mr_close(s); return NULL; }
+        if (!s->in[1]) {
+            char msg[160], ebuf[96];
+            av_strerror(s->open_ret, ebuf, sizeof(ebuf));
+            snprintf(msg, sizeof(msg), "audio %s rc=%d (%s)",
+                     s->open_stage ? s->open_stage : "open_input", s->open_ret, ebuf);
+            set_err(err, err_size, msg); mr_close(s); return NULL;
+        }
     }
     memset(info, 0, sizeof(*info));
-    for (int i = 0; i < (int)s->in[0]->nb_streams; i++) {
-        AVCodecParameters *p = s->in[0]->streams[i]->codecpar;
-        if (p->codec_type == AVMEDIA_TYPE_VIDEO && !info->video_codec) {
-            info->video_codec = avcodec_get_name(p->codec_id);
-            info->width = p->width; info->height = p->height;
+    // 选流过门：第一路选第一条过门视频；音频取分离路（有则）否则第一路，
+    // 选第一条过门音频。有视频/音频流却无一过门 -> 明确报不支持的 codec。
+    {
+        int n_in = s->in[1] ? 2 : 1;
+        int audio_k = n_in == 2 ? 1 : 0;
+        const char *bad_video = NULL, *bad_audio = NULL;
+        int have_video = 0, have_audio = 0;
+        for (int i = 0; i < (int)s->in[0]->nb_streams && i < 8; i++) {
+            AVCodecParameters *p = s->in[0]->streams[i]->codecpar;
+            if (p->codec_type != AVMEDIA_TYPE_VIDEO) continue;
+            have_video = 1;
+            if (!bad_video) bad_video = avcodec_get_name(p->codec_id);
+            if (!info->video_codec && video_codec_allowed(p->codec_id)) {
+                s->selected[0][i] = 1;
+                info->video_codec = avcodec_get_name(p->codec_id);
+                info->width = p->width; info->height = p->height;
+            }
         }
-        if (p->codec_type == AVMEDIA_TYPE_AUDIO && !info->audio_codec)
-            info->audio_codec = avcodec_get_name(p->codec_id);
+        for (int i = 0; i < (int)s->in[audio_k]->nb_streams && i < 8; i++) {
+            AVCodecParameters *p = s->in[audio_k]->streams[i]->codecpar;
+            if (p->codec_type != AVMEDIA_TYPE_AUDIO) continue;
+            have_audio = 1;
+            if (!bad_audio) bad_audio = avcodec_get_name(p->codec_id);
+            if (!info->audio_codec && audio_codec_allowed(p->codec_id)) {
+                s->selected[audio_k][i] = 1;
+                info->audio_codec = avcodec_get_name(p->codec_id);
+            }
+        }
+        if (!info->video_codec || (have_audio && !info->audio_codec)
+            || (n_in == 2 && !have_audio)) {
+            char msg[160];
+            snprintf(msg, sizeof(msg), "unsupported codec video=%s audio=%s",
+                     info->video_codec ? info->video_codec : (bad_video ? bad_video : "none"),
+                     info->audio_codec ? info->audio_codec : (bad_audio ? bad_audio : "none"));
+            (void)have_video;
+            set_err(err, err_size, msg);
+            mr_close(s);
+            return NULL;
+        }
     }
     if (s->in[0]->duration > 0) info->duration = s->in[0]->duration / (double)AV_TIME_BASE;
     else info->is_live = 1;
     return s;
 }
 
-typedef struct { void *opaque; MRWriteFn fn; int in_init; } WriteCtx;
+typedef struct {
+    void *opaque; MRWriteFn fn; int in_init;
+    int64_t box_left;      // 当前顶层 box 剩余字节（含未读完的头）
+    uint8_t hdr[16]; int hdr_have, hdr_need, cur_is_moov;
+} WriteCtx;
+// in_init 在 moov box 完整写出后翻转：delay_moov 时 moov 随首批包才吐，
+// 不能在 write_header 后就翻。按顶层 box 扫描，chunk 跨界靠状态机续上。
 static int write_cb(void *opaque, const uint8_t *buf, int size) {
     WriteCtx *w = (WriteCtx *)opaque;
     w->fn(w->opaque, buf, size, w->in_init);
+    if (!w->in_init) return size;
+    int pos = 0;
+    while (pos < size) {
+        if (w->box_left == 0) {   // 读 box 头（8 字节，size==1 时 16）
+            int want = (w->hdr_have < 8 ? 8 : w->hdr_need) - w->hdr_have;
+            int take = FFMIN(want, size - pos);
+            memcpy(w->hdr + w->hdr_have, buf + pos, take);
+            w->hdr_have += take; pos += take;
+            if (w->hdr_have < 8) break;
+            uint32_t sz32 = AV_RB32(w->hdr);
+            if (sz32 == 1 && w->hdr_have < 16) { w->hdr_need = 16; continue; }
+            int64_t box_size = sz32 == 1 ? (int64_t)AV_RB64(w->hdr + 8) : sz32;
+            w->cur_is_moov = !memcmp(w->hdr + 4, "moov", 4);
+            w->box_left = box_size - w->hdr_have;
+            w->hdr_have = 0; w->hdr_need = 8;
+            if (w->box_left <= 0) {   // 空/坏 box 不卡状态机
+                if (w->cur_is_moov) { w->in_init = 0; return size; }
+                w->box_left = 0;
+            }
+        } else {
+            int64_t take = FFMIN(w->box_left, (int64_t)(size - pos));
+            w->box_left -= take; pos += (int)take;
+            if (w->box_left == 0 && w->cur_is_moov) { w->in_init = 0; return size; }
+        }
+    }
     return size;
 }
 
@@ -162,9 +264,37 @@ static int write_packet(MRSession *s, AVFormatContext *out, int k, int i, AVPack
     if (pkt->dts != AV_NOPTS_VALUE)
         pkt->dts = av_rescale_q_rnd(pkt->dts - start, is->time_base, os->time_base,
                                     AV_ROUND_NEAR_INF | AV_ROUND_PASS_MINMAX);
-    if (pkt->dts != AV_NOPTS_VALUE && pkt->dts < 0) pkt->dts = 0;
-    if (pkt->pts != AV_NOPTS_VALUE && pkt->pts < pkt->dts) pkt->pts = pkt->dts;
     pkt->duration = av_rescale_q(pkt->duration, is->time_base, os->time_base);
+    // 单调化：NOPTS 互填（都缺则接上次 dts+时长合成）；负 dts 与时间戳重置
+    // （HLS discontinuity/拼接）不截 0，整流累计平移，后续包同移保 A/V 偏移。
+    // 截 0 会把多个负 dts 压成同一个 0，mov mux 非单调直接 EINVAL(rc=-22)。
+    int oi = os->index;
+    if (oi < 0 || oi >= 16) return AVERROR(EINVAL);
+    if (pkt->pts == AV_NOPTS_VALUE && pkt->dts != AV_NOPTS_VALUE) pkt->pts = pkt->dts;
+    if (pkt->dts == AV_NOPTS_VALUE && pkt->pts != AV_NOPTS_VALUE) pkt->dts = pkt->pts;
+    if (pkt->dts == AV_NOPTS_VALUE) {
+        pkt->dts = s->last_dts[oi] == AV_NOPTS_VALUE ? 0
+                   : s->last_dts[oi] + FFMAX(s->last_dur[oi], 1);
+        pkt->pts = pkt->dts;
+    } else {
+        pkt->pts += s->ts_shift[oi];
+        pkt->dts += s->ts_shift[oi];
+        // 单调下限：首包不低于 0；已有历史包时不低于 last+step。
+        // 负 dts 若只平移到 0，last_dts>0 时仍回退（discontinuity 重置），
+        // 必须与非负回退共用同一下限，整流累计平移才成立。
+        int64_t floor_dts = 0;
+        if (s->last_dts[oi] != AV_NOPTS_VALUE)
+            floor_dts = FFMAX(floor_dts, s->last_dts[oi] + FFMAX(s->last_dur[oi], 1));
+        int64_t delta = pkt->dts < floor_dts ? floor_dts - pkt->dts : 0;
+        if (delta > 0) {
+            s->ts_shift[oi] += delta;
+            pkt->pts += delta;
+            pkt->dts += delta;
+        }
+    }
+    if (pkt->pts < pkt->dts) pkt->pts = pkt->dts;
+    s->last_dts[oi] = pkt->dts;
+    if (pkt->duration > 0) s->last_dur[oi] = pkt->duration;
     pkt->pos = -1;
     return av_interleaved_write_frame(out, pkt);
 }
@@ -177,9 +307,11 @@ static void set_state(MRSession *s, int v) {
 
 // priming 队列：write_header 前预读的包（已过 bsf），header 后按序写出
 typedef struct { int k, i; AVPacket *pkt; } Queued;
-typedef struct { Queued *v; int n, cap; } Queue;
+typedef struct { Queued *v; int n, cap; int64_t bytes; } Queue;
+#define MR_QUEUE_MAX_BYTES (64 * 1024 * 1024)  // priming 队列字节硬上限
 
 static int queue_push(Queue *q, int k, int i, AVPacket *pkt) {
+    if (q->bytes + pkt->size > MR_QUEUE_MAX_BYTES) return AVERROR(ENOMEM);
     if (q->n == q->cap) {
         int cap = q->cap ? q->cap * 2 : 64;
         Queued *v = realloc(q->v, sizeof(Queued) * cap);
@@ -191,12 +323,13 @@ static int queue_push(Queue *q, int k, int i, AVPacket *pkt) {
     av_packet_move_ref(copy, pkt);
     q->v[q->n].k = k; q->v[q->n].i = i; q->v[q->n].pkt = copy;
     q->n++;
+    q->bytes += copy->size;
     return 0;
 }
 static void queue_free(Queue *q) {
     for (int j = 0; j < q->n; j++) av_packet_free(&q->v[j].pkt);
     free(q->v);
-    q->v = NULL; q->n = q->cap = 0;
+    q->v = NULL; q->n = q->cap = 0; q->bytes = 0;
 }
 
 // bsf 首包以 NEW_EXTRADATA side data 吐参数集/ASC，捕获进输出流 codecpar，
@@ -261,6 +394,8 @@ int mr_pump(MRSession *s, void *write_opaque, MRWriteFn write_fn) {
     AVFormatContext *out = NULL;
     AVPacket *pkt = NULL, *outpkt = NULL;
     Queue q = {0};
+    AVPacket *held[2] = { NULL, NULL };  // 分离输入时间戳调度各持一包
+    int have_held[2] = { 0, 0 };
     int ret = avformat_alloc_output_context2(&out, NULL, "mp4", NULL);
     if (ret < 0 || !out) return ret < 0 ? ret : -1;
     WriteCtx w = { write_opaque, write_fn, 1 };
@@ -271,11 +406,8 @@ int mr_pump(MRSession *s, void *write_opaque, MRWriteFn write_fn) {
     int n_in = s->in[1] ? 2 : 1;
     for (int k = 0; k < n_in; k++) {
         for (int i = 0; i < (int)s->in[k]->nb_streams && i < 8; i++) {
-            AVCodecParameters *p = s->in[k]->streams[i]->codecpar;
-            // 第二路只取音频；第一路有第二路时跳过自带音频
-            if (k == 1 && p->codec_type != AVMEDIA_TYPE_AUDIO) continue;
-            if (k == 0 && n_in == 2 && p->codec_type == AVMEDIA_TYPE_AUDIO) continue;
-            if (p->codec_type != AVMEDIA_TYPE_VIDEO && p->codec_type != AVMEDIA_TYPE_AUDIO) continue;
+            // 只映射 mr_open 白名单门选中的流（一条视频+一条音频）
+            if (!s->selected[k][i]) continue;
             AVStream *os = avformat_new_stream(out, NULL);
             if (!os) { ret = AVERROR(ENOMEM); goto done; }
             s->stream_map[k][i] = os->index;
@@ -351,48 +483,92 @@ int mr_pump(MRSession *s, void *write_opaque, MRWriteFn write_fn) {
                 }
     }
     if (atomic_load(&s->cancelled) != 0) goto done;   // 取消期不发可能坏的 init
+    // AC3/EAC3 无 extradata，empty_moov 在解析到首包前写不出 dac3/dec3，
+    // write_header 直接 EINVAL；delay_moov 让 moov 延到首包解析后写。
+    // Swift 侧按 box 类型切分（ftyp/moov 进 init），moov 晚到不影响组装。
+    int need_delay_moov = 0;
+    for (int k = 0; k < n_in; k++)
+        for (int i = 0; i < 8; i++) {
+            if (s->stream_map[k][i] < 0) continue;
+            enum AVCodecID id = s->in[k]->streams[i]->codecpar->codec_id;
+            if (id == AV_CODEC_ID_AC3 || id == AV_CODEC_ID_EAC3) need_delay_moov = 1;
+        }
     AVDictionary *opts = NULL;
-    av_dict_set(&opts, "movflags", "frag_keyframe+empty_moov+default_base_moof", 0);
+    av_dict_set(&opts, "movflags", need_delay_moov
+                ? "frag_keyframe+empty_moov+default_base_moof+delay_moov"
+                : "frag_keyframe+empty_moov+default_base_moof", 0);
     av_dict_set(&opts, "frag_duration", "2000000", 0);
     ret = avformat_write_header(out, &opts);
     av_dict_free(&opts);
     if (ret < 0) goto done;
-    avio_flush(out->pb); w.in_init = 0;
+    avio_flush(out->pb);   // in_init 由 write_cb 扫描 moov 写完后翻转
     // 先写 priming 队列，再续泵
     for (int j = 0; j < q.n && !atomic_load(&s->cancelled); j++) {
         ret = write_packet(s, out, q.v[j].k, q.v[j].i, q.v[j].pkt);
         if (ret < 0) { set_state(s, 2); break; }
     }
+    avio_flush(out->pb);
     queue_free(&q);
     if (atomic_load(&s->cancelled) == 2) goto done;
     ret = 0;
-    while (!atomic_load(&s->cancelled) && (active[0] || active[1])) {
-        for (int k = 0; k < n_in && !atomic_load(&s->cancelled); k++) {
-            if (!active[k]) continue;
-            int r = av_read_frame(s->in[k], pkt);
-            if (r < 0) {
-                active[k] = 0;
-                if (r == AVERROR_EOF) {
-                    r = flush_bsfs(s, out, k, outpkt, NULL);
-                    if (r < 0) { set_state(s, 2); ret = r; }
-                } else if (!atomic_load(&s->cancelled)) {
-                    // 读错误不是正常播完，不吞成 EOF
-                    set_state(s, 2); ret = r;
+    // 分离音视频按时间戳调度（片A P0 分离队列无界）：旧版两路各读一包轮转，
+    // 包时长不同（视频40ms/音频20ms）时一路时间戳越跑越前，
+    // av_interleaved_write_frame 内部队列整集囤包。现每路各持一包，
+    // 永远先写时间戳小的一路，两路时间差有界、交织队列有界。
+    {
+        int eof_pending[2] = { 0, 0 }, flushed[2] = { 0, 0 };
+        held[0] = av_packet_alloc();
+        held[1] = av_packet_alloc();
+        if (!held[0] || !held[1]) { ret = AVERROR(ENOMEM); set_state(s, 2); }
+        while (!atomic_load(&s->cancelled)
+               && (active[0] || active[1] || have_held[0] || have_held[1])) {
+            // 补包：每路持有一包选中流的包为止（未选流丢弃续读）
+            for (int k = 0; k < n_in && !atomic_load(&s->cancelled); k++) {
+                while (active[k] && !have_held[k] && !atomic_load(&s->cancelled)) {
+                    int r = av_read_frame(s->in[k], held[k]);
+                    if (r < 0) {
+                        active[k] = 0;
+                        if (r == AVERROR_EOF) eof_pending[k] = 1;
+                        else if (!atomic_load(&s->cancelled)) {
+                            set_state(s, 2); ret = r;  // 读错误不吞成 EOF
+                        }
+                        break;
+                    }
+                    int i = held[k]->stream_index;
+                    if (i < 8 && s->stream_map[k][i] >= 0) have_held[k] = 1;
+                    else av_packet_unref(held[k]);
                 }
-                continue;
+                if (!have_held[k] && eof_pending[k] && !flushed[k]) {
+                    flushed[k] = 1;
+                    int r = flush_bsfs(s, out, k, outpkt, NULL);
+                    if (r < 0) { set_state(s, 2); ret = r; }
+                }
             }
-            int i = pkt->stream_index;
-            if (i < 8 && s->stream_map[k][i] >= 0) {
-                r = filter_packet(s, out, k, i, pkt, outpkt, NULL);
-                if (r < 0) { set_state(s, 2); ret = r; }
-            } else {
-                av_packet_unref(pkt);
-            }
+            if (atomic_load(&s->cancelled)) break;
+            if (!have_held[0] && !have_held[1]) break;
+            int pick = 0;
+            if (n_in == 2 && have_held[0] && have_held[1]) {
+                int64_t t[2];
+                for (int k = 0; k < 2; k++) {
+                    AVPacket *hp = held[k];
+                    int64_t ts = hp->dts != AV_NOPTS_VALUE ? hp->dts : hp->pts;
+                    t[k] = ts == AV_NOPTS_VALUE ? INT64_MIN
+                        : av_rescale_q(ts, s->in[k]->streams[hp->stream_index]->time_base,
+                                       AV_TIME_BASE_Q);
+                }
+                pick = t[1] < t[0] ? 1 : 0;
+            } else if (!have_held[0]) pick = 1;
+            int i = held[pick]->stream_index;
+            int r = filter_packet(s, out, pick, i, held[pick], outpkt, NULL);
+            have_held[pick] = 0;
+            if (r < 0) { set_state(s, 2); ret = r; break; }
         }
     }
     if (atomic_load(&s->cancelled) != 2) av_write_trailer(out);
 done:
     queue_free(&q);
+    av_packet_free(&held[0]);
+    av_packet_free(&held[1]);
     av_packet_free(&pkt);
     av_packet_free(&outpkt);
     for (int k = 0; k < 2; k++)

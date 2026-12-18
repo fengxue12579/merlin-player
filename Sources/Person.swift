@@ -16,7 +16,7 @@ struct PersonView: View {
                     HStack(alignment: .top, spacing: 16) {
                         PosterImage(urlString: person.profile_path.map { "https://image.tmdb.org/t/p/w185" + $0 })
                             .frame(width: 110, height: 150)
-                            .clipShape(RoundedRectangle(cornerRadius: 14))
+                            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.l))
                         VStack(alignment: .leading, spacing: 8) {
                             Text(person.name).font(.title2.bold())
                             if let known = person.known_for_department {
@@ -44,7 +44,7 @@ struct PersonView: View {
                                 VStack(alignment: .leading, spacing: 6) {
                                     PosterImage(urlString: item.posterURL)
                                         .aspectRatio(2 / 3, contentMode: .fit)
-                                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                                        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.m))
                                     Text(item.displayTitle).font(.caption.bold())
                                         .lineLimit(1).foregroundStyle(.primary)
                                     Text(item.year).font(.caption2).foregroundStyle(.secondary)
@@ -111,6 +111,13 @@ struct PersonResult: Codable {
         id = c.flexString(.id); name = c.flexString(.name)
         avatar = c.flexString(.avatar); summary = c.flexString(.summary)
     }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(id, forKey: .id)
+        try c.encodeIfPresent(name, forKey: .name)
+        try c.encodeIfPresent(avatar, forKey: .avatar)
+        try c.encodeIfPresent(summary, forKey: .summary)
+    }
 }
 struct PersonCreditsResult: Codable {
     var items: [Item]
@@ -123,6 +130,12 @@ struct PersonCreditsResult: Codable {
         page = try? c.decodeIfPresent(Int.self, forKey: .page) ?? nil
         totalPages = try? c.decodeIfPresent(Int.self, forKey: .totalPages) ?? nil
     }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(items, forKey: .items)
+        try c.encodeIfPresent(page, forKey: .page)
+        try c.encodeIfPresent(totalPages, forKey: .totalPages)
+    }
 }
 
 struct ModulePersonView: View {
@@ -131,8 +144,11 @@ struct ModulePersonView: View {
     @State private var person: PersonResult?
     @State private var credits: [Item] = []
     @State private var page = 1
-    @State private var totalPages = 1
+    // 协议 6.3：分页结束只看空页，totalPages 非必填；
+    // 旧版默认 totalPages=1，模块不回 totalPages 就永远只拉第一页
+    @State private var hasMore = false
     @State private var loading = true
+    @State private var loadingMore = false
 
     var body: some View {
         ScrollView {
@@ -141,7 +157,7 @@ struct ModulePersonView: View {
                 HStack(alignment: .top, spacing: 16) {
                     PosterImage(urlString: person?.avatar ?? cast.avatar, module: module)
                         .frame(width: 110, height: 150)
-                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.l))
                     VStack(alignment: .leading, spacing: 8) {
                         Text(person?.name ?? cast.name).font(.title2.bold())
                         if let s = person?.summary, !s.isEmpty {
@@ -154,23 +170,28 @@ struct ModulePersonView: View {
                     LazyVGrid(columns: [GridItem(.flexible(), spacing: 12),
                                         GridItem(.flexible(), spacing: 12),
                                         GridItem(.flexible(), spacing: 12)], spacing: 16) {
-                        ForEach(credits) { item in
+                        ForEach(Array(credits.enumerated()), id: \.element.id) { idx, item in
                             NavigationLink { DetailView(module: module, item: item) } label: {
                                 VStack(alignment: .leading, spacing: 6) {
                                     PosterImage(urlString: item.poster, module: module)
                                         .aspectRatio(2 / 3, contentMode: .fit)
-                                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                                        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.m))
                                     Text(item.title).font(.caption.bold())
                                         .lineLimit(2).foregroundStyle(.primary)
                                 }
                             }
                             .buttonStyle(.plain)
                             .onAppear {
-                                if item.id == credits.last?.id, page < totalPages {
+                                if idx >= credits.count - 9, hasMore {
                                     Task { await loadCredits(page + 1) }
                                 }
                             }
                         }
+                    }
+                    if loadingMore { ProgressView().frame(maxWidth: .infinity) }
+                    else if hasMore {
+                        Button("加载更多") { Task { await loadCredits(page + 1) } }
+                            .frame(maxWidth: .infinity)
                     }
                 } else if !loading {
                     Text("没查到作品").foregroundStyle(.secondary)
@@ -198,14 +219,19 @@ struct ModulePersonView: View {
         person = await p
         if let c = await c {
             credits = c.items
-            totalPages = c.totalPages ?? 1
+            hasMore = !c.items.isEmpty && (c.totalPages.map { 1 < $0 } ?? true)
         }
     }
     private func loadCredits(_ next: Int) async {
+        guard hasMore, !loadingMore, next == page + 1 else { return }
+        loadingMore = true
+        defer { loadingMore = false }
         guard let c: PersonCreditsResult = try? await JSModuleHost(module: module)
             .call("personCredits", params: params(next)) else { return }
         page = next
-        credits += c.items
-        totalPages = c.totalPages ?? totalPages
+        let known = Set(credits.map { $0.id })
+        let fresh = c.items.filter { !known.contains($0.id) }
+        credits += fresh
+        hasMore = !fresh.isEmpty && (c.totalPages.map { next < $0 } ?? true)
     }
 }

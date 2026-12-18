@@ -83,8 +83,8 @@ targets:
       path: Sources/Info.plist
       properties:
         CFBundleDisplayName: MerlinPlayer
-        CFBundleShortVersionString: "1.1.17"
-        CFBundleVersion: "30"
+        CFBundleShortVersionString: "1.1.18"
+        CFBundleVersion: "31"
         UILaunchStoryboardName: ""
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
@@ -97,8 +97,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.merlin.player
-        MARKETING_VERSION: "1.1.17"
-        CURRENT_PROJECT_VERSION: "30"
+        MARKETING_VERSION: "1.1.18"
+        CURRENT_PROJECT_VERSION: "31"
         SWIFT_VERSION: "5.0"
         SWIFT_OBJC_BRIDGING_HEADER: Sources/BridgingHeader.h
         ENABLE_BITCODE: NO

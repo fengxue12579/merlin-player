@@ -28,9 +28,10 @@ struct RexOverlay: View {
         ZStack(alignment: .bottomTrailing) {
             VStack(spacing: 0) {
                 topBar
-                Spacer()
+                // Spacer 不吃点按：中部空白落回画面层手势，不挡单击显隐/双击暂停
+                Spacer().allowsHitTesting(false)
                 centerControls
-                Spacer()
+                Spacer().allowsHitTesting(false)
                 if !isLive { progressBar }
                 bottomBar
             }
@@ -42,7 +43,7 @@ struct RexOverlay: View {
             if showSpeed {
                 // 点外关闭层避开顶栏区：浮层开着时叉仍可点（旧版全屏层先吃掉叉的点按）
                 VStack(spacing: 0) {
-                    Color.clear.frame(height: topInset + 56).allowsHitTesting(false)
+                    Color.clear.frame(height: topInset + 64).allowsHitTesting(false)
                     Color.black.opacity(0.001)
                         .onTapGesture { setSpeed(false) }
                 }

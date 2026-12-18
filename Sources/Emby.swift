@@ -39,7 +39,8 @@ final class EmbyClient {
         var req = URLRequest(url: url)
         req.httpMethod = method
         req.timeoutInterval = 30
-        req.setValue("MediaBrowser Client=\"MerlinPlayer\", Device=\"iPhone\", DeviceId=\"merlin-player\", Version=\"1.1.0\"", forHTTPHeaderField: "X-Emby-Authorization")
+        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
+        req.setValue("MediaBrowser Client=\"MerlinPlayer\", Device=\"iPhone\", DeviceId=\"merlin-player\", Version=\"\(appVersion)\"", forHTTPHeaderField: "X-Emby-Authorization")
         if !server.token.isEmpty {
             req.setValue(server.token, forHTTPHeaderField: "X-Emby-Token")
         }
@@ -113,12 +114,13 @@ final class EmbyClient {
         return "\(server.baseURL)/Items/\(item.Id)/Images/Primary?maxWidth=\(maxWidth)&tag=\(tag)&api_key=\(server.token)"
     }
 
-    func resume() async throws -> [EmbyItem] {
-        let data = try await request("/Users/\(server.userId)/Items/Resume?Limit=20&Fields=Overview,ProductionYear")
+    func resume(startIndex: Int = 0, limit: Int = 20) async throws -> [EmbyItem] {
+        let data = try await request("/Users/\(server.userId)/Items/Resume?StartIndex=\(startIndex)&Limit=\(limit)&Fields=Overview,ProductionYear")
         return try JSONDecoder().decode(EmbyItemsResponse.self, from: data).Items
     }
-    func latest() async throws -> [EmbyItem] {
-        let data = try await request("/Users/\(server.userId)/Items/Latest?Limit=20&Fields=Overview,ProductionYear")
+    func latest(limit: Int = 20) async throws -> [EmbyItem] {
+        // Latest 接口无 StartIndex，续拉靠加大 Limit 取全量前缀再去重
+        let data = try await request("/Users/\(server.userId)/Items/Latest?Limit=\(limit)&Fields=Overview,ProductionYear")
         return try JSONDecoder().decode([EmbyItem].self, from: data)
     }
     func byTmdbId(_ tmdbId: Int) async throws -> [EmbyItem] {
@@ -130,8 +132,8 @@ final class EmbyClient {
         let data = try await request("/Users/\(server.userId)/Items?SearchTerm=\(q)&Recursive=true&IncludeItemTypes=Movie,Series&Limit=60&Fields=Overview,ProductionYear")
         return try JSONDecoder().decode(EmbyItemsResponse.self, from: data).Items
     }
-    func favorites() async throws -> [EmbyItem] {
-        let data = try await request("/Users/\(server.userId)/Items?Filters=IsFavorite&Recursive=true&IncludeItemTypes=Movie,Series&Limit=60&Fields=Overview,ProductionYear")
+    func favorites(startIndex: Int = 0, limit: Int = 60) async throws -> [EmbyItem] {
+        let data = try await request("/Users/\(server.userId)/Items?Filters=IsFavorite&Recursive=true&IncludeItemTypes=Movie,Series&StartIndex=\(startIndex)&Limit=\(limit)&Fields=Overview,ProductionYear")
         return try JSONDecoder().decode(EmbyItemsResponse.self, from: data).Items
     }
     func streamURL(itemId: String) -> String {

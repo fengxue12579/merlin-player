@@ -1,6 +1,7 @@
 import SwiftUI
 import Foundation
 import Network
+import UIKit
 import CommonCrypto
 import RemuxKit
 
@@ -350,6 +351,62 @@ enum StreamProbe {
         if let http = resp as? HTTPURLResponse, http.statusCode >= 400 { return nil }
         return data
     }
+
+    // seek 门控预探（片A P0）：Range bytes=0-0 实测，206 且 Content-Range 总长可解析
+    // 才算可 seek。200（忽略 Range）/总长 * /探不到一律顺序模式，不注册 seek 回调——
+    // 注册了 FFmpeg 就跳尾部索引，跳不动 open_input 直接失败。Accept-Ranges 头不算数。
+    struct RangeGate { var seekable = false; var totalLength: Int64 = -1 }
+    static func probeRangeGate(url: URL, headers: [String: String]) async -> RangeGate {
+        var req = makeRequest(url: url, headers: headers, range: "bytes=0-0")
+        req.timeoutInterval = 6
+        return await RangeGateFetcher.fetch(request: req)
+    }
+    // 门控判定纯函数（小样本可验）：206 + Content-Range "bytes 0-0/<total>" total>0
+    static func rangeGate(status: Int, contentRange: String?) -> RangeGate {
+        guard status == 206, let cr = contentRange,
+              let totalPart = cr.split(separator: "/").last,
+              let total = Int64(totalPart.trimmingCharacters(in: .whitespaces)),
+              total > 0 else { return RangeGate() }
+        return RangeGate(seekable: true, totalLength: total)
+    }
+}
+
+// Range 门控预探：只看响应头即取消，服务器忽略 Range 回 200 也不整文件下载
+private final class RangeGateFetcher: NSObject, URLSessionDataDelegate {
+    private var cont: CheckedContinuation<StreamProbe.RangeGate, Never>?
+    private var session: URLSession?
+    private let lock = NSLock()
+    static func fetch(request: URLRequest) async -> StreamProbe.RangeGate {
+        let fetcher = RangeGateFetcher()
+        return await withCheckedContinuation { cont in
+            fetcher.cont = cont
+            let session = URLSession(configuration: .ephemeral, delegate: fetcher, delegateQueue: nil)
+            fetcher.session = session
+            session.dataTask(with: request).resume()
+            DispatchQueue.global().asyncAfter(deadline: .now() + 7) {
+                fetcher.finish(StreamProbe.RangeGate())
+            }
+        }
+    }
+    private func finish(_ gate: StreamProbe.RangeGate) {
+        lock.lock(); let c = cont; cont = nil; lock.unlock()
+        session?.invalidateAndCancel(); session = nil
+        c?.resume(returning: gate)
+    }
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        completionHandler(.cancel)
+        if let http = response as? HTTPURLResponse {
+            finish(StreamProbe.rangeGate(status: http.statusCode,
+                                         contentRange: http.value(forHTTPHeaderField: "Content-Range")))
+        } else {
+            finish(StreamProbe.RangeGate())
+        }
+    }
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        finish(StreamProbe.RangeGate())
+    }
 }
 
 // 限量取头：delegate 分块收，够 limit 立即取消（服务器忽略 Range 也不整文件下载）
@@ -487,8 +544,22 @@ final class RemuxByteSource {
     private var queue: [UInt8] = []
     private var head = 0
     private var eof = false
+    private var ended = false   // feeder 已收尾；缓冲内回跳不清此标志防 read 挂死
     private var failed = false
     private(set) var cancelled = false
+    // 直链（Emby/猫源文件）可 seek：MKV 的 cues、MP4 的 moov 常在文件尾，
+    // avformat_open_input/find_stream_info 必须跳过去读索引。旧版 seek 恒回 -1
+    // 却注册了 seek 回调，FFmpeg 以为可 seek、跳索引被拒 -> open_input 失败
+    // （rc=-22 EINVAL 一类）。现直链走 HTTP Range 真 seek；HLS 不注册 seek
+    // 回调走顺序模式，demuxer 不会去跳 SeekHead。
+    // 显式 seek 门控标志：仅 Range 预探 206+总长可用才置 true 并注册 seek 回调，
+    // 其余（HLS/200 忽略 Range/总长未知）顺序模式不注册（片A P0）
+    var rangeSeekEnabled = false
+    // 供字节队列硬上限（分离音视频各一份）：append 阻塞背压，不无限囤内存（片A P0）
+    static let maxBufferedBytes = 48 * 1024 * 1024
+    private var queueStart: Int64 = 0   // queue[0] 的绝对文件偏移
+    private var generation = 0          // seek 重启下载的代次，旧代字节丢弃
+    private var totalLength: Int64 = -1
 
     var bufferedBytes: Int {
         cond.lock(); defer { cond.unlock() }
@@ -498,19 +569,92 @@ final class RemuxByteSource {
         cond.lock(); defer { cond.unlock() }
         return cancelled
     }
+    var currentGeneration: Int {
+        cond.lock(); defer { cond.unlock() }
+        return generation
+    }
+    // 当前代次下载应从哪个绝对偏移起（seek 后 feeder 重启 Range 用）
+    var restartOffset: Int64 {
+        cond.lock(); defer { cond.unlock() }
+        return queueStart
+    }
 
-    func append(_ data: Data) {
+    func append(_ data: Data) { append(data, generation: nil) }
+    func append(_ data: Data, generation gen: Int?) {
+        // 有界队列：缓冲达上限时阻塞供字节侧（delegate/feeder 线程），read 消费后
+        // broadcast 唤醒；取消/seek 代次变化立即放弃。分片入队防单个大分片冲破上限。
+        let bytes = [UInt8](data)
+        var offset = 0
+        while offset < bytes.count {
+            cond.lock()
+            while !cancelled && (gen == nil || gen == generation)
+                    && queue.count - head >= Self.maxBufferedBytes {
+                _ = cond.wait(until: Date().addingTimeInterval(0.5))
+            }
+            if cancelled || (gen != nil && gen != generation) {
+                cond.unlock()
+                return
+            }
+            let room = Self.maxBufferedBytes - (queue.count - head)
+            let n = min(room, bytes.count - offset, 1_048_576)
+            queue.append(contentsOf: bytes[offset..<(offset + n)])
+            cond.broadcast()
+            cond.unlock()
+            offset += n
+        }
+    }
+    func setTotalLength(_ n: Int64) {
+        guard n > 0 else { return }
+        cond.lock(); totalLength = n; cond.unlock()
+    }
+    func finish(failed: Bool = false) { finish(failed: failed, generation: nil) }
+    func finish(failed: Bool = false, generation gen: Int?) {
         cond.lock()
-        queue.append(contentsOf: data)
-        cond.broadcast()
+        if gen == nil || gen == generation {
+            eof = true
+            ended = true
+            self.failed = failed
+            cond.broadcast()
+        }
         cond.unlock()
     }
-    func finish(failed: Bool = false) {
-        cond.lock()
-        eof = true
-        self.failed = failed
+    // C seek_fn 入口：whence 0/1/2=SET/CUR/END，0x10000=AVSEEK_SIZE。
+    // 成功回新位置；不支持回 -78（ENOSYS），不许回 -1 冒充（FFmpeg 读成 EPERM）。
+    func seek(offset: Int64, whence: Int32) -> Int64 {
+        cond.lock(); defer { cond.unlock() }
+        if cancelled { return -78 }
+        if whence == 0x10000 { return totalLength > 0 ? totalLength : -78 }
+        let position = queueStart + Int64(head)
+        let target: Int64
+        switch whence {
+        case 0: target = offset
+        case 1: target = position + offset
+        case 2:
+            guard totalLength > 0 else { return -78 }
+            target = totalLength + offset
+        default: return -78
+        }
+        guard target >= 0 else { return -22 }
+        if totalLength > 0 && target > totalLength { return -22 }
+        let bufferedEnd = queueStart + Int64(queue.count)
+        if target >= queueStart && target <= bufferedEnd {
+            head = Int(target - queueStart)
+            if target < bufferedEnd { eof = false; failed = false }
+            cond.broadcast()
+            return target
+        }
+        guard rangeSeekEnabled else { return -78 }
+        // 跳出缓冲：清队列、代次+1，feeder 见代次变化取消旧下载、
+        // 以 Range: bytes=target- 重启；read 在新字节到前阻塞等待
+        queue.removeAll(keepingCapacity: true)
+        head = 0
+        queueStart = target
+        eof = false
+        ended = false
+        failed = false
+        generation += 1
         cond.broadcast()
-        cond.unlock()
+        return target
     }
     func cancel() {
         cond.lock()
@@ -527,7 +671,7 @@ final class RemuxByteSource {
     // C read_fn 入口：返回字节数，0=EOF，负=错误/取消
     func read(into buf: UnsafeMutablePointer<UInt8>, size: Int32) -> Int32 {
         cond.lock()
-        while queue.count - head == 0 && !eof && !cancelled {
+        while queue.count - head == 0 && !eof && !ended && !cancelled {
             _ = cond.wait(until: Date().addingTimeInterval(0.5))
         }
         if cancelled { cond.unlock(); return -1 }
@@ -544,8 +688,10 @@ final class RemuxByteSource {
         head += n
         if head > 1_048_576 {
             queue.removeFirst(head)
+            queueStart += Int64(head)
             head = 0
         }
+        cond.broadcast()   // 唤醒达上限阻塞中的 append（背压）
         cond.unlock()
         return Int32(n)
     }
@@ -560,8 +706,9 @@ private func remuxReadFn(_ opaque: UnsafeMutableRawPointer?,
 }
 private func remuxSeekFn(_ opaque: UnsafeMutableRawPointer?,
                          _ offset: Int64, _ whence: Int32) -> Int64 {
-    // 顺序供字节不支持 seek：TS/FLV/MKV 顺序读可开；moov 在尾的 MP4 本就不走重封装
-    return -1
+    guard let opaque else { return -78 }
+    let source = Unmanaged<RemuxByteSource>.fromOpaque(opaque).takeUnretainedValue()
+    return source.seek(offset: offset, whence: whence)
 }
 private func remuxWriteFn(_ opaque: UnsafeMutableRawPointer?,
                           _ buf: UnsafePointer<UInt8>?,
@@ -583,9 +730,22 @@ enum RemuxFeeder {
     }
 
     private static func feedDirect(source: RemuxByteSource, url: URL, headers: [String: String]) async {
-        let req = StreamProbe.makeRequest(url: url, headers: headers)
-        let ok = await DirectStreamer.stream(request: req, source: source)
-        source.finish(failed: !ok)
+        // seek 重启循环：demuxer 跳出缓冲时 source 代次+1 并记 restartOffset，
+        // 旧下载被 DirectStreamer 察觉代次变化后取消，这里以 Range 续拉
+        var offset: Int64 = 0
+        while !source.isCancelled {
+            let gen = source.currentGeneration
+            let req = StreamProbe.makeRequest(url: url, headers: headers,
+                                              range: offset > 0 ? "bytes=\(offset)-" : nil)
+            let ok = await DirectStreamer.stream(request: req, source: source,
+                                                 generation: gen, startOffset: offset)
+            if source.currentGeneration != gen {
+                offset = source.restartOffset
+                continue
+            }
+            source.finish(failed: !ok, generation: gen)
+            return
+        }
     }
 
     private static func feedHLS(source: RemuxByteSource, playlistURL: URL, headers: [String: String]) async {
@@ -714,16 +874,24 @@ enum RemuxFeeder {
 // 直链流式供字节：delegate 分块 append，缓冲超限 suspend 任务背压，取消即停
 private final class DirectStreamer: NSObject, URLSessionDataDelegate {
     private let source: RemuxByteSource
+    private let generation: Int
+    private let startOffset: Int64
+    private var discardRemaining: Int64 = 0   // 服务器忽略 Range 回 200 时丢弃前缀
     private var cont: CheckedContinuation<Bool, Never>?
     private var session: URLSession?
     private var task: URLSessionDataTask?
     private var sawError = false
     private let lock = NSLock()
 
-    private init(source: RemuxByteSource) { self.source = source }
+    private init(source: RemuxByteSource, generation: Int, startOffset: Int64) {
+        self.source = source
+        self.generation = generation
+        self.startOffset = startOffset
+    }
 
-    static func stream(request: URLRequest, source: RemuxByteSource) async -> Bool {
-        let streamer = DirectStreamer(source: source)
+    static func stream(request: URLRequest, source: RemuxByteSource,
+                       generation: Int, startOffset: Int64) async -> Bool {
+        let streamer = DirectStreamer(source: source, generation: generation, startOffset: startOffset)
         return await withCheckedContinuation { cont in
             streamer.cont = cont
             let session = URLSession(configuration: .ephemeral, delegate: streamer, delegateQueue: nil)
@@ -738,7 +906,7 @@ private final class DirectStreamer: NSObject, URLSessionDataDelegate {
     private func watchCancel() {
         DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) { [weak self] in
             guard let self else { return }
-            if self.source.isCancelled {
+            if self.source.isCancelled || self.source.currentGeneration != self.generation {
                 self.finish(ok: false)
             } else if self.cont != nil {
                 self.watchCancel()
@@ -761,17 +929,40 @@ private final class DirectStreamer: NSObject, URLSessionDataDelegate {
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
                     didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-        if let http = response as? HTTPURLResponse, http.statusCode >= 400 {
-            sawError = true
-            completionHandler(.cancel)
-            finish(ok: false)
-            return
+        if let http = response as? HTTPURLResponse {
+            if http.statusCode >= 400 {
+                sawError = true
+                completionHandler(.cancel)
+                finish(ok: false)
+                return
+            }
+            // 总长供 AVSEEK_SIZE/SEEK_END：Content-Range 尾数优先
+            if let cr = http.value(forHTTPHeaderField: "Content-Range"),
+               let total = cr.split(separator: "/").last, let n = Int64(total) {
+                source.setTotalLength(n)
+            } else if http.expectedContentLength > 0 {
+                source.setTotalLength(http.statusCode == 206
+                    ? startOffset + http.expectedContentLength
+                    : http.expectedContentLength)
+            }
+            if startOffset > 0 && http.statusCode == 200 {
+                discardRemaining = startOffset   // 服务器不支持 Range：整文件丢前缀
+            }
         }
         completionHandler(.allow)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
-        source.append(chunk)
+        var chunk = chunk
+        if discardRemaining > 0 {
+            if Int64(chunk.count) <= discardRemaining {
+                discardRemaining -= Int64(chunk.count)
+                return
+            }
+            chunk = chunk.dropFirst(Int(discardRemaining))
+            discardRemaining = 0
+        }
+        source.append(chunk, generation: generation)
         if source.bufferedBytes > 33_554_432 {
             dataTask.suspend()
             DispatchQueue.global().async { [weak self] in
@@ -871,7 +1062,25 @@ final class RemuxSession {
 
     func start() async throws -> URL {
         try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        // seek 门控（片A P0）：直链先 Range 预探，206+总长可用才注册 seek；
+        // HLS/探不过顺序模式。视频/分离音频并行探，不串行拖起播。
+        let effectiveAudioURL = audioURL ?? probe.audioPlaylistURL
+        var audioProbeResolved = audioProbe ?? StreamProbeResult()
+        if probe.audioPlaylistURL != nil && effectiveAudioURL == probe.audioPlaylistURL {
+            audioProbeResolved.isHLS = true
+            audioProbeResolved.mediaPlaylistURL = probe.audioPlaylistURL
+        }
+        async let vGateTask: StreamProbe.RangeGate = probe.isHLS
+            ? StreamProbe.RangeGate()
+            : StreamProbe.probeRangeGate(url: url, headers: headers)
+        async let aGateTask: StreamProbe.RangeGate = (effectiveAudioURL == nil || audioProbeResolved.isHLS)
+            ? StreamProbe.RangeGate()
+            : StreamProbe.probeRangeGate(url: effectiveAudioURL!, headers: audioHeaders)
+        let vGate = await vGateTask
+        let aGate = await aGateTask
         let vSource = RemuxByteSource()
+        vSource.rangeSeekEnabled = vGate.seekable
+        if vGate.totalLength > 0 { vSource.setTotalLength(vGate.totalLength) }
         videoSource = vSource
         let feedURL = url
         let feedHeaders = headers
@@ -880,15 +1089,13 @@ final class RemuxSession {
             await RemuxFeeder.feed(source: vSource, url: feedURL, headers: feedHeaders, probe: feedProbe)
         })
         var aSource: RemuxByteSource? = nil
-        let effectiveAudioURL = audioURL ?? probe.audioPlaylistURL
         if let audioURL = effectiveAudioURL {
             let s = RemuxByteSource()
             aSource = s
             audioSource = s
-            var ap = audioProbe ?? StreamProbeResult()
-            if probe.audioPlaylistURL != nil && audioURL == probe.audioPlaylistURL {
-                ap.isHLS = true; ap.mediaPlaylistURL = probe.audioPlaylistURL
-            }
+            let ap = audioProbeResolved
+            s.rangeSeekEnabled = aGate.seekable
+            if aGate.totalLength > 0 { s.setTotalLength(aGate.totalLength) }
             let aHeaders = audioHeaders
             feedTasks.append(Task.detached(priority: .userInitiated) {
                 await RemuxFeeder.feed(source: s, url: audioURL, headers: aHeaders, probe: ap)
@@ -900,11 +1107,13 @@ final class RemuxSession {
             DispatchQueue.global(qos: .userInitiated).async { [self] in
                 var info = MRInfo()
                 var err = [CChar](repeating: 0, count: 256)
+                // seek 只在门控通过（Range 206+总长）时注册；其余顺序模式不注册，
+                // FFmpeg 不会跳尾部索引被拒（片A P0）
                 let session = mr_open(Unmanaged.passUnretained(vSource).toOpaque(),
-                                      remuxReadFn, remuxSeekFn,
+                                      remuxReadFn, vSource.rangeSeekEnabled ? remuxSeekFn : nil,
                                       aSource.map { Unmanaged.passUnretained($0).toOpaque() },
                                       aSource == nil ? nil : remuxReadFn,
-                                      aSource == nil ? nil : remuxSeekFn,
+                                      (aSource?.rangeSeekEnabled ?? false) ? remuxSeekFn : nil,
                                       &info, &err, Int32(err.count))
                 guard let session else {
                     box.resume(throwing: SessionError.openFailed(String(cString: err)))
@@ -912,14 +1121,16 @@ final class RemuxSession {
                 }
                 let vCodec = info.video_codec.map { String(cString: $0) } ?? ""
                 let aCodec = info.audio_codec.map { String(cString: $0) } ?? ""
-                // fMP4+AVPlayer 只认 H.264/HEVC 硬解；其余编码重封装也播不了，明确失败回退 Aether
-                if !vCodec.isEmpty && vCodec != "h264" && vCodec != "hevc" {
+                // codec 白名单门（片A P0）：空 codec 不放行（无视频流/探不到不泵到 -22 才死）；
+                // C 侧 mr_open 同门选流，这里二次核对 info 口径
+                if vCodec != "h264" && vCodec != "hevc" {
                     mr_close(session)
                     box.resume(throwing: SessionError.unsupportedCodec(vCodec))
                     return
                 }
-                // 音频只放行 AVPlayer fMP4 认的编码，DTS/TrueHD/FLAC/Opus 明确失败降 Aether 不无声
-                if !aCodec.isEmpty && !["aac", "ac3", "eac3", "mp3", "alac"].contains(aCodec) {
+                // 音频只放行 AVPlayer fMP4 认的编码；分离音轨在场却无音频 codec 同样不过门
+                if (!aCodec.isEmpty || aSource != nil)
+                    && !["aac", "ac3", "eac3", "mp3", "alac"].contains(aCodec) {
                     mr_close(session)
                     box.resume(throwing: SessionError.unsupportedCodec(aCodec))
                     return
@@ -944,7 +1155,7 @@ final class RemuxSession {
             mr_close(opened.0)
             throw SessionError.timeout
         }
-        try startServer()
+        try await startServer()
         // 泵包后台跑；write 回调切分片落盘
         let sessionPtr = opened.0
         DispatchQueue.global(qos: .userInitiated).async { [self] in
@@ -1212,7 +1423,9 @@ final class RemuxSession {
 
     // MARK: 本地 HLS 服务
 
-    private func startServer() throws {
+    // 异步等 listener ready：旧版 DispatchSemaphore.wait 同步阻塞调用线程，
+    // start() 在视图 .task（主线程）里跑时最长冻 UI 5 秒，叉/pill 全点不动。
+    private func startServer() async throws {
         let params = NWParameters.tcp
         params.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: .any)
         let l = try NWListener(using: params)
@@ -1221,18 +1434,21 @@ final class RemuxSession {
             conn.start(queue: .global(qos: .userInitiated))
             self?.serve(conn, buffer: Data())
         }
-        let ready = DispatchSemaphore(value: 0)
-        var failed = false
-        l.stateUpdateHandler = { state in
-            switch state {
-            case .ready: ready.signal()
-            case .failed, .cancelled: failed = true; ready.signal()
-            default: break
+        let ok: Bool = (try? await withCheckedThrowingContinuation { cont in
+            let once = ResumeOnce(cont)
+            l.stateUpdateHandler = { state in
+                switch state {
+                case .ready: once.resume(returning: true)
+                case .failed, .cancelled: once.resume(returning: false)
+                default: break
+                }
             }
-        }
-        l.start(queue: .global(qos: .userInitiated))
-        _ = ready.wait(timeout: .now() + 5)
-        guard !failed, let port = l.port else { throw SessionError.serverFailed }
+            l.start(queue: .global(qos: .userInitiated))
+            DispatchQueue.global().asyncAfter(deadline: .now() + 5) {
+                once.resume(returning: false)
+            }
+        }) ?? false
+        guard ok, let port = l.port else { throw SessionError.serverFailed }
         playlistURL = URL(string: "http://127.0.0.1:\(port.rawValue)/live.m3u8")
     }
 
@@ -1334,7 +1550,10 @@ struct RemuxPlayerView: View {
     var audioURL: URL? = nil
     var audioHeaders: [String: String] = [:]
     let title: String
-    var danmakuURL: String? = nil
+    // 弹幕在宿主 controller，本页只透传入口/信息/时钟
+    var danmakuInfoText: String = "关"
+    var onOpenDanmakuPanel: (() -> Void)? = nil
+    var onTime: ((Double) -> Void)? = nil
     var autoRouted = false
     var isLive = false
     // 错误页主出口文案：分离音轨回退只能无声播，文案须说清，不许写「切 Aether」误导
@@ -1356,6 +1575,12 @@ struct RemuxPlayerView: View {
     @State private var statusText = "探测流形态…"
     @State private var errorText: String?
     @State private var attempt = 0
+    @State private var lastPlayerTime: Double = 0
+    // BUG-21：干扰/断网期间泵停产是预期（后台拉不到流），不许误判供流中断
+    // 降 Aether/错误页；网络恢复且会话已死则退避重建，位置经 resumeAt 续回。
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var interruptionMonitor = PlaybackInterruptionMonitor()
+    @State private var rebuildAttempts = 0
 
     // body 拆小：原先三分支+MerlinPlayerView 21 参数+双 task 挤在一个表达式，
     // Swift type-check 超时（1360 行报错）。子视图/闭包全部拆出并显式标注类型。
@@ -1370,7 +1595,30 @@ struct RemuxPlayerView: View {
         .task(id: pumpTaskID) {
             await watchPump()
         }
+        .onAppear {
+            interruptionMonitor.onResume = { reason in
+                // 网络恢复：会话已死/已停产且贴边缘才重建，活着不打断；
+                // 退避上限 3 次，超了走错误页重试（真重建）不无限循环
+                guard reason == .networkLost else { return }
+                let dead = session?.pumpFailed == true
+                    || (session != nil && session?.isFinished == false
+                        && (session?.producedDuration ?? 0) - lastPlayerTime < 2)
+                if dead && rebuildAttempts < 3 {
+                    rebuildAttempts += 1
+                    attempt += 1
+                }
+            }
+            interruptionMonitor.start()
+        }
+        .onChange(of: scenePhase) { phase in
+            // 回前台泵已死（后台被系统杀供流）：重建续原位置，不冻最后一帧
+            if phase == .active, session?.pumpFailed == true, rebuildAttempts < 3 {
+                rebuildAttempts += 1
+                attempt += 1
+            }
+        }
         .onDisappear {
+            interruptionMonitor.stop()
             session?.stop()
             session = nil
         }
@@ -1421,7 +1669,9 @@ struct RemuxPlayerView: View {
             url: localURL,
             headers: [:],
             title: title,
-            danmakuURL: danmakuURL,
+            danmakuInfoText: danmakuInfoText,
+            onOpenDanmakuPanel: onOpenDanmakuPanel,
+            onTime: { t in lastPlayerTime = t; onTime?(t) },
             kernel: kernelBinding,
             progressKey: progressKey,
             onPlaybackFailure: failureHandler,
@@ -1436,7 +1686,8 @@ struct RemuxPlayerView: View {
             remuxState: stateProvider,
             notice: noticeText,
             fallbackLabel: fallbackLabel,
-            onErrorFallback: errorFallback
+            onErrorFallback: errorFallback,
+            resumeAt: isLive ? 0 : lastPlayerTime
         )
         .ignoresSafeArea()
         .id(localURL.absoluteString)
@@ -1457,6 +1708,8 @@ struct RemuxPlayerView: View {
 
     private var loadingView: some View {
         VStack(spacing: 16) {
+            Text(title).font(.headline).foregroundStyle(.white)
+                .lineLimit(1).padding(.horizontal, 32)
             ProgressView().tint(.white).controlSize(.large)
             Text(statusText).font(.footnote).foregroundStyle(.white.opacity(0.85))
             capsuleButton("取消") { onClose() }
@@ -1473,8 +1726,42 @@ struct RemuxPlayerView: View {
     // 中途泵死信号：截断不当播完，自动路由降 Aether，手动显错误
     private func watchPump() async {
         guard localURL != nil else { return }
+        var lastProduced: Double = -1
+        var producedStall = 0
         while !Task.isCancelled {
             try? await Task.sleep(nanoseconds: 1_000_000_000)
+            // BUG-21 抑制：切后台/锁屏/中断/断网期间供流停滞是预期，
+            // 不判供流中断、不降档；恢复由 onResume/scenePhase 重建或自愈。
+            if interruptionMonitor.suppressesWatchdog
+                || UIApplication.shared.applicationState != .active {
+                producedStall = 0
+                lastProduced = session?.producedDuration ?? lastProduced
+                continue
+            }
+            // 产出停滞看门狗：泵没死但不出新片（供字节挂住/直播源断流），
+            // 播放贴产出边缘 10 秒走回退/错误页，不冻在最后一帧点不动。
+            // 背压暂停产出时产出领先播放远，不触发；已 finished 不触发。
+            if let session, !session.isFinished {
+                let produced = session.producedDuration
+                if produced > lastProduced + 0.1 {
+                    lastProduced = produced
+                    producedStall = 0
+                } else if produced > 0 && produced - lastPlayerTime < 2 {
+                    producedStall += 1
+                    if producedStall >= 10 {
+                        session.stop()
+                        if autoRouted {
+                            onFallback()
+                        } else {
+                            localURL = nil
+                            errorText = "重封装供流中断"
+                        }
+                        return
+                    }
+                } else {
+                    producedStall = 0
+                }
+            }
             if session?.pumpFailed == true {
                 session?.stop()
                 if autoRouted {
@@ -1506,7 +1793,8 @@ struct RemuxPlayerView: View {
                              audioURL: audioURL, audioHeaders: audioHeaders, audioProbe: audioProbe)
         session = s
         do {
-            let local = try await s.start()
+            // 脱离主线程：建目录/起服务/等首片都在后台，主线程只收结果刷 UI
+            let local = try await Task.detached(priority: .userInitiated) { try await s.start() }.value
             if Task.isCancelled {
                 s.stop()
                 return
