@@ -4,12 +4,6 @@ options:
   deploymentTarget:
     iOS: "17.4"
 packages:
-  KSPlayer:
-    url: https://github.com/kingslay/KSPlayer.git
-    revision: 08d31506c58b6e566d5648f52e9d0c7e32f6f883
-  FFmpegKit:
-    url: https://github.com/kingslay/FFmpegKit.git
-    from: 6.1.5
   AetherEngine:
     url: https://github.com/superuser404notfound/AetherEngine
     exactVersion: 7.83.1
@@ -25,10 +19,44 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.merlin.aetherkit
-        SWIFT_VERSION: "5.0"
+        SWIFT_VERSION: "6.0"
         CODE_SIGNING_ALLOWED: NO
         CODE_SIGNING_REQUIRED: NO
         GENERATE_INFOPLIST_FILE: YES
+  RemuxKit:
+    type: framework
+    platform: iOS
+    sources:
+      - path: RemuxKit/MRDemuxer.c
+      - path: RemuxKit/MRDemuxer.h
+        headerVisibility: public
+      - path: RemuxKit/RemuxKit.h
+        headerVisibility: public
+    dependencies:
+      - framework: VideoToolbox.framework
+      - framework: AudioToolbox.framework
+      - framework: CoreMedia.framework
+      - framework: CoreVideo.framework
+      - framework: CoreFoundation.framework
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.merlin.remuxkit
+        CLANG_C_LANGUAGE_STANDARD: gnu17
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        GENERATE_INFOPLIST_FILE: YES
+        DEFINES_MODULE: YES
+        HEADER_SEARCH_PATHS: $(SRCROOT)/ffmpeg-work/out-ios/include
+        LIBRARY_SEARCH_PATHS: $(SRCROOT)/ffmpeg-work/out-ios/lib
+        OTHER_LDFLAGS:
+          - -lavformat
+          - -lavcodec
+          - -lswresample
+          - -lswscale
+          - -lavutil
+          - -lz
+          - -liconv
+          - -Wl,-exported_symbols_list,$(SRCROOT)/RemuxKit/exports.txt
   MerlinPlayer:
     type: application
     platform: iOS
@@ -42,11 +70,10 @@ targets:
           base64 -D -i "$SRCROOT/Sources/icon-1024.png.b64" -o "$DIR/icon-1024.png"
           for sz in 40 58 60 80 87 120 180; do sips -z $sz $sz "$DIR/icon-1024.png" --out "$DIR/icon-$sz.png" >/dev/null; done
     dependencies:
-      - package: KSPlayer
-        product: KSPlayer
-      - package: FFmpegKit
-        product: FFmpegKit
       - target: AetherKit
+        embed: true
+        codeSign: true
+      - target: RemuxKit
         embed: true
         codeSign: true
       - framework: Vendor/NodeMobile.xcframework
@@ -56,8 +83,8 @@ targets:
       path: Sources/Info.plist
       properties:
         CFBundleDisplayName: MerlinPlayer
-        CFBundleShortVersionString: "1.1.16"
-        CFBundleVersion: "29"
+        CFBundleShortVersionString: "1.1.17"
+        CFBundleVersion: "30"
         UILaunchStoryboardName: ""
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
@@ -70,8 +97,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.merlin.player
-        MARKETING_VERSION: "1.1.0"
-        CURRENT_PROJECT_VERSION: "13"
+        MARKETING_VERSION: "1.1.17"
+        CURRENT_PROJECT_VERSION: "30"
         SWIFT_VERSION: "5.0"
         SWIFT_OBJC_BRIDGING_HEADER: Sources/BridgingHeader.h
         ENABLE_BITCODE: NO
