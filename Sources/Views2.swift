@@ -1854,10 +1854,6 @@ extension DirectPlayerPage {
             }
         } else if episodeURLs.indices.contains(idx), !episodeURLs[idx].isEmpty {
             currentURL = episodeURLs[idx]
-        } else if false {
-            Task { @MainActor in
-                if let u = await resolveEpisodeURL(idx), epIndex == idx { currentURL = u }
-            }
         }
     }
 }
