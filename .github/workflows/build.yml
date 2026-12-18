@@ -18,22 +18,34 @@ jobs:
           echo "3fa1b8fb0720768b01c2e0dae3a17e788476e8c1613a1d9a54e206793b45326e  node.zip" | shasum -a 256 -c -
           mkdir -p Vendor && unzip -q node.zip "NodeMobile.xcframework/*" -d Vendor
           du -sh Vendor/NodeMobile.xcframework
+      - name: Build remux libs
+        run: |
+          bash ffmpeg-build/build-ffmpeg-ios.sh
+          ls -lh ffmpeg-work/out-ios/lib
+          test -f ffmpeg-work/out-ios/include/libavformat/avformat.h
       - name: Install XcodeGen
         run: brew install xcodegen
       - name: Generate project
         run: xcodegen generate
       - name: Build unsigned app
         run: |
+          set +e
           xcodebuild -project MerlinPlayer.xcodeproj -scheme MerlinPlayer \
             -configuration Release -sdk iphoneos \
             -destination 'generic/platform=iOS' \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
-            -derivedDataPath build build
+            -derivedDataPath build build 2>&1 | tee build.log
+          code=${PIPESTATUS[0]}
+          if [ "$code" -ne 0 ]; then
+            grep -E "error:|fatal error|undefined symbols|ld: |Command .* failed|BUILD FAILED" build.log | head -n 60 | while IFS= read -r line; do echo "::error::$line"; done
+          fi
+          exit "$code"
       - name: Package IPA
         run: |
           APP=$(find build/Build/Products -name "MerlinPlayer.app" -maxdepth 3 | head -1)
           for fw in $(find build/Build/Products -name "AetherLib*.framework" -maxdepth 3); do cp -R "$fw" "$APP/Frameworks/"; done
           ls "$APP/Frameworks" | grep Aether
+          ls "$APP/Frameworks" | grep RemuxKit
           echo "APP=$APP"
           mkdir -p Payload
           cp -R "$APP" Payload/
@@ -51,4 +63,4 @@ jobs:
           TAG="build-${{ github.run_number }}"
           gh release create "$TAG" MerlinPlayer.ipa \
             --title "MerlinPlayer $TAG" \
-            --notes "未签名 IPA，自签安装。KSPlayer 内核 + Hamo JS 模块宿主。"
+            --notes "未签名 IPA，自签安装。Aether / 重封装内核 + Hamo JS 模块宿主。"
