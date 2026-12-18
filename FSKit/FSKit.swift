@@ -115,7 +115,7 @@ private struct FSPlayerSurface: UIViewRepresentable {
     func makeUIView(context: Context) -> UIView {
         let container = UIView()
         container.backgroundColor = .black
-        let options = FSOptions.optionsByDefault()
+        let options = FSOptions.byDefault()
         // 伪装分片（.png 等）放行：研究实锤默认不支持，必须三项全开
         options.setFormatOptionValue("ALL", forKey: "allowed_extensions")
         options.setFormatOptionValue("ALL", forKey: "allowed_segment_extensions")
@@ -137,13 +137,12 @@ private struct FSPlayerSurface: UIViewRepresentable {
         }
         let player = FSPlayer(content: url.absoluteString, options: options)
         holder.player = player
-        if let view = player?.view {
-            view.frame = container.bounds
-            view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-            container.addSubview(view)
-        }
-        player?.shouldAutoplay = true
-        player?.prepareToPlay()
+        let view = player.view
+        view.frame = container.bounds
+        view.autoresizingMask = UIView.AutoresizingMask([.flexibleWidth, .flexibleHeight])
+        container.addSubview(view)
+        player.shouldAutoplay = true
+        player.prepareToPlay()
         if startAt > 5, !isLive {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak player] in
                 player?.currentPlaybackTime = startAt
