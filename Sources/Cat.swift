@@ -262,6 +262,9 @@ struct CatSiteView: View {
     @State private var page = 1
     @State private var loading = false
     @State private var keyword = ""
+    // 分页/搜索/分类共用 items+page，必须 generation 隔离：旧回包不覆盖新列表
+    @State private var listGen = 0
+    @State private var searching = false
     var body: some View {
         VStack(spacing: 0) {
             if !classes.isEmpty {
@@ -302,7 +305,8 @@ struct CatSiteView: View {
                         }
                         .buttonStyle(.plain)
                         .onAppear {
-                            if item.id == items.last?.id { Task { await loadCategory(reset: false) } }
+                            // 搜索结果列表不触发分类分页（旧版会把分类页 append 进搜索结果）
+                            if !searching, item.id == items.last?.id { Task { await loadCategory(reset: false) } }
                         }
                     }
                 }.padding(16)
@@ -319,8 +323,10 @@ struct CatSiteView: View {
         .task { if items.isEmpty { await loadHome() } }
     }
     private func loadHome() async {
+        listGen += 1; let gen = listGen
         loading = true
         if let r = try? await CatClient(base: base).home(site: site) {
+            guard gen == listGen else { return }
             classes = r.class_ ?? []
             items = r.list ?? []
             selected = classes.first
@@ -330,27 +336,37 @@ struct CatSiteView: View {
                 return
             }
         }
-        loading = false
+        if gen == listGen { loading = false }
     }
     private func loadCategory(reset: Bool) async {
-        guard let selected, !loading else { return }
+        guard let selected else { return }
+        // reset（切分类）不被在飞请求吞掉：新 generation 作废旧回包；分页则防重入
+        if !reset && loading { return }
+        listGen += 1; let gen = listGen
+        searching = false
         loading = true
         if reset { page = 1 } else { page += 1 }
-        if let r = try? await CatClient(base: base).category(site: site, tid: selected.type_id, page: page) {
+        let reqPage = page
+        if let r = try? await CatClient(base: base).category(site: site, tid: selected.type_id, page: reqPage) {
+            guard gen == listGen else { return }
             let list = r.list ?? []
             if reset { items = list } else {
                 items += list.filter { n in !items.contains { $0.id == n.id } }
             }
         }
-        loading = false
+        if gen == listGen { loading = false }
     }
     private func search() async {
-        guard !keyword.isEmpty else { return }
+        let kw = keyword.trimmingCharacters(in: .whitespaces)
+        guard !kw.isEmpty else { return }
+        listGen += 1; let gen = listGen
+        searching = true
         loading = true
-        if let r = try? await CatClient(base: base).search(site: site, keyword: keyword, page: 1) {
+        if let r = try? await CatClient(base: base).search(site: site, keyword: kw, page: 1) {
+            guard gen == listGen else { return }
             items = r.list ?? []
         }
-        loading = false
+        if gen == listGen { loading = false }
     }
 }
 

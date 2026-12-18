@@ -41,6 +41,7 @@ enum SettingsKey {
 struct RootView: View {
     @State private var toast: String?
     @State private var toastToken = UUID()
+    @State private var toastWork: DispatchWorkItem?
     var body: some View {
         TabView {
             TMDBHomeView()
@@ -65,11 +66,15 @@ struct RootView: View {
         }
         .animation(.spring(response: 0.35, dampingFraction: 0.85), value: toast)
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("MerlinToast"))) { note in
+            // token + 取消旧 timer 双保险：连续 toast 旧计时器不误清新 toast
             let token = UUID(); toastToken = token
+            toastWork?.cancel()
             withAnimation { toast = note.object as? String }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+            let work = DispatchWorkItem {
                 if toastToken == token { withAnimation { toast = nil } }
             }
+            toastWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: work)
         }
     }
 }
@@ -111,6 +116,7 @@ struct TMDBHomeView: View {
     }
     @State private var loading = false
     @State private var error: String?
+    @State private var loadGen = 0
 
     var body: some View {
         NavigationStack {
@@ -235,7 +241,10 @@ struct TMDBHomeView: View {
             .navigationDestination(for: TMDBItem.self) { item in
                 TMDBDetailView(item: item)
             }
-            .task(id: tmdbKey) { if !tmdbKey.isEmpty { await load() } }
+            .task(id: tmdbKey) {
+                if tmdbKey.isEmpty { loadGen += 1; loading = false }
+                else { await load() }
+            }
         }
     }
 
@@ -265,10 +274,10 @@ struct TMDBHomeView: View {
         }
     }
 
-    private func fetch(_ path: String) async throws -> [TMDBItem] {
+    private func fetch(_ path: String, key: String) async throws -> [TMDBItem] {
         var comps = URLComponents(string: "https://api.themoviedb.org/3/" + path)!
         comps.queryItems = (comps.queryItems ?? []) + [
-            URLQueryItem(name: "api_key", value: tmdbKey),
+            URLQueryItem(name: "api_key", value: key),
             URLQueryItem(name: "language", value: "zh-CN")]
         guard let url = comps.url else { throw JSError.message("TMDB 地址无效") }
         let (data, resp) = try await URLSession.shared.data(from: url)
@@ -279,13 +288,15 @@ struct TMDBHomeView: View {
     }
 
     private func load() async {
+        loadGen += 1; let gen = loadGen; let key = tmdbKey
         loading = true; error = nil
         do {
-            async let movies = fetch("discover/movie?sort_by=primary_release_date.desc&primary_release_date.lte=2026-12-31&vote_count.gte=10&with_original_language=zh")
-            async let tv = fetch("discover/tv?sort_by=first_air_date.desc&first_air_date.lte=2026-12-31&vote_count.gte=10&with_original_language=zh")
-            async let anime = fetch("discover/tv?sort_by=first_air_date.desc&first_air_date.lte=2026-12-31&vote_count.gte=10&with_genres=16&with_original_language=ja")
-            async let usTv = fetch("discover/tv?sort_by=first_air_date.desc&first_air_date.lte=2026-12-31&vote_count.gte=10&with_original_language=en")
+            async let movies = fetch("discover/movie?sort_by=primary_release_date.desc&primary_release_date.lte=2026-12-31&vote_count.gte=10&with_original_language=zh", key: key)
+            async let tv = fetch("discover/tv?sort_by=first_air_date.desc&first_air_date.lte=2026-12-31&vote_count.gte=10&with_original_language=zh", key: key)
+            async let anime = fetch("discover/tv?sort_by=first_air_date.desc&first_air_date.lte=2026-12-31&vote_count.gte=10&with_genres=16&with_original_language=ja", key: key)
+            async let usTv = fetch("discover/tv?sort_by=first_air_date.desc&first_air_date.lte=2026-12-31&vote_count.gte=10&with_original_language=en", key: key)
             let m = try await movies
+            guard gen == loadGen else { return }
             var result: [(String, [TMDBItem])] = [("电影", m), ("剧集", (try? await tv) ?? []),
                         ("动漫", (try? await anime) ?? []), ("欧美剧", (try? await usTv) ?? [])]
             let extra: [(String, String)] = [
@@ -303,7 +314,7 @@ struct TMDBHomeView: View {
             ]
             await withTaskGroup(of: (String, [TMDBItem]).self) { group in
                 for (name, path) in extra {
-                    group.addTask { (name, (try? await self.fetch(path)) ?? []) }
+                    group.addTask { (name, (try? await self.fetch(path, key: key)) ?? []) }
                 }
                 var collected: [String: [TMDBItem]] = [:]
                 for await (name, items) in group { collected[name] = items }
@@ -311,9 +322,13 @@ struct TMDBHomeView: View {
                     if let items = collected[name], !items.isEmpty { result.append((name, items)) }
                 }
             }
+            guard gen == loadGen else { return }
             sections = result.filter { !$0.1.isEmpty }
-        } catch { self.error = error.localizedDescription }
-        loading = false
+        } catch {
+            guard gen == loadGen else { return }
+            self.error = error.localizedDescription
+        }
+        if gen == loadGen { loading = false }
     }
 }
 
@@ -327,6 +342,8 @@ struct TMDBGridView: View {
     @State private var loading = false
     @State private var year = 0
     @State private var genre = 0
+    @State private var loadGen = 0
+    @State private var loadingGen = -1
     private let genres: [(String, Int)] = [("全部",0),("动作",28),("喜剧",35),("爱情",10749),("科幻",878),("悬疑",9648),("恐怖",27),("剧情",18),("动画",16),("犯罪",80),("战争",10752)]
     var body: some View {
         VStack(spacing: 0) {
@@ -378,35 +395,41 @@ struct TMDBGridView: View {
         }
     }
     private func reload() async {
+        loadGen += 1; let gen = loadGen
         page = 0; items = []
-        await loadMore()
+        await loadMore(gen: gen)
     }
     private func loadMore() async {
-        guard !loading else { return }
-        loading = true; page += 1
+        await loadMore(gen: loadGen)
+    }
+    private func loadMore(gen: Int) async {
+        guard gen == loadGen, !(loading && loadingGen == gen) else { return }
+        loading = true; loadingGen = gen; page += 1
+        let reqPage = page; let reqYear = year; let reqGenre = genre; let reqKey = tmdbKey
         var fullPath = path
-        if year > 0 {
-            fullPath += path.contains("movie") ? "&primary_release_year=\(year)" : "&first_air_date_year=\(year)"
+        if reqYear > 0 {
+            fullPath += path.contains("movie") ? "&primary_release_year=\(reqYear)" : "&first_air_date_year=\(reqYear)"
         }
-        if genre > 0 {
+        if reqGenre > 0 {
             // 分区 path 里可能已有 with_genres，先剥掉再拼，避免重复参数
             if let r = fullPath.range(of: "&with_genres=") {
                 let tail = fullPath[r.upperBound...]
                 let rest = tail.firstIndex(of: "&").map { String(tail[$0...]) } ?? ""
                 fullPath = String(fullPath[..<r.lowerBound]) + rest
             }
-            fullPath += "&with_genres=\(genre)"
+            fullPath += "&with_genres=\(reqGenre)"
         }
         var comps = URLComponents(string: "https://api.themoviedb.org/3/" + fullPath)!
         comps.queryItems = (comps.queryItems ?? []) + [
-            URLQueryItem(name: "api_key", value: tmdbKey),
+            URLQueryItem(name: "api_key", value: reqKey),
             URLQueryItem(name: "language", value: "zh-CN"),
-            URLQueryItem(name: "page", value: String(page))]
+            URLQueryItem(name: "page", value: String(reqPage))]
         if let url = comps.url, let (data, _) = try? await URLSession.shared.data(from: url),
-           let decoded = try? JSONDecoder().decode(TMDBResponse.self, from: data) {
+           let decoded = try? JSONDecoder().decode(TMDBResponse.self, from: data),
+           gen == loadGen {
             items += decoded.results.filter { r in !items.contains { $0.id == r.id } }
         }
-        loading = false
+        if gen == loadGen { loading = false }
     }
 }
 
@@ -965,7 +988,7 @@ struct SettingsView: View {
     @AppStorage(SettingsKey.aspectFill) private var aspectFill = false
     @AppStorage(SettingsKey.rememberProgress) private var rememberProgress = true
     @AppStorage(SettingsKey.autoRotate) private var autoRotate = true
-    @AppStorage(SettingsKey.bufferSeconds) private var bufferSeconds = 30.0
+    @AppStorage(SettingsKey.bufferSeconds) private var bufferSeconds = 60.0
     @AppStorage(SettingsKey.autoPiP) private var autoPiP = true
     @AppStorage("danmakuOn") private var danmakuOn = true
     @AppStorage("showShortcuts") private var showShortcuts = false
@@ -1142,6 +1165,7 @@ struct EmbyHomeView: View {
     @State private var sections: [(EmbyItem, [EmbyItem])] = []
     @State private var loading = false
     @State private var error: String?
+    @State private var loadGen = 0
     private var client: EmbyClient { EmbyClient(server: server) }
 
     var body: some View {
@@ -1210,27 +1234,37 @@ struct EmbyHomeView: View {
     }
 
     private func load() async {
+        loadGen += 1; let gen = loadGen
         loading = true; error = nil
         do {
             var result: [(EmbyItem, [EmbyItem])] = []
             if let resume = try? await client.resume(), !resume.isEmpty {
                 result.append((EmbyItem(Id: "__resume", Name: "继续观看", type: "Section"), resume))
             }
+            guard gen == loadGen else { return }
             if let latest = try? await client.latest(), !latest.isEmpty {
                 result.append((EmbyItem(Id: "__latest", Name: "最新添加", type: "Section"), latest))
             }
+            guard gen == loadGen else { return }
             if let favs = try? await client.favorites(), !favs.isEmpty {
                 result.append((EmbyItem(Id: "__fav", Name: "收藏", type: "Section"), favs))
             }
+            guard gen == loadGen else { return }
             let views = try await client.views()
+            guard gen == loadGen else { return }
             for view in views {
                 let items = (try? await client.items(parentId: view.Id, limit: 30)) ?? []
+                guard gen == loadGen else { return }
                 if !items.isEmpty { result.append((view, items)) }
             }
+            guard gen == loadGen else { return }
             sections = result
             if result.isEmpty { error = "没有找到媒体" }
-        } catch { self.error = error.localizedDescription }
-        loading = false
+        } catch {
+            guard gen == loadGen else { return }
+            self.error = error.localizedDescription
+        }
+        if gen == loadGen { loading = false }
     }
 }
 
@@ -1406,15 +1440,27 @@ struct DirectPlayerPage: View {
     @State private var aetherTime: Double = 0
     @State private var danmakuItems: [DanmakuItem] = []
     @State private var currentTitle: String? = nil
+    // 切集后 variantLabels/variantURLs 仍是上一集的（resolve 只回单 url），标记失效不再展示/可选
+    @State private var variantsStale = false
     private var activeURL: String { currentURL ?? urlString }
+    private var activeVariantLabels: [String] { variantsStale ? [] : variantLabels }
+    private var activeVariantURLs: [String] { variantsStale ? [] : variantURLs }
+    // 只认 http/https 绝对地址，垃圾串不进播放器黑屏
+    private var validURL: URL? {
+        guard let u = URL(string: activeURL.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let scheme = u.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              u.host != nil else { return nil }
+        return u
+    }
     private var activeTitle: String { currentTitle ?? title }
     private var curEp: Int { epIndex ?? startEpisode }
+    private var isLive: Bool { title.contains("直播") }
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
-            if let url = URL(string: activeURL) {
+            if let url = validURL {
                 if (kernel ?? startKernel) == "aether" {
-                    makeAetherTrialView(url: url, headers: headers, onClose: { AppDelegate.orientationLock = .portrait; (UIApplication.shared.connectedScenes.first as? UIWindowScene)?.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)); dismiss() }, onFullscreen: { let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene; let isLand = (scene?.interfaceOrientation.isLandscape ?? false); AppDelegate.orientationLock = isLand ? .portrait : .landscape; scene?.requestGeometryUpdate(.iOS(interfaceOrientations: isLand ? .portrait : .landscape)) }, title: activeTitle, episodeNames: episodeTitles, currentEpisode: curEp, onSelectEpisode: episodeTitles.isEmpty ? nil : { idx in selectEpisode(idx) }, variantLabels: variantLabels, currentVariant: variantIndex ?? startVariant, onSelectVariant: variantURLs.count > 1 ? { idx in variantIndex = idx; if variantURLs.indices.contains(idx) { currentURL = variantURLs[idx] } } : nil, onNext: (curEp + 1 < episodeTitles.count) ? { selectEpisode(curEp + 1) } : nil, isLive: title.contains("直播"), onKernel: { k in kernel = k }, onTime: { t in
+                    makeAetherTrialView(url: url, headers: headers, onClose: { OrientationResolver.exitPlayer(); dismiss() }, onFullscreen: { OrientationResolver.toggleFullscreen() }, title: activeTitle, episodeNames: episodeTitles, currentEpisode: curEp, onSelectEpisode: episodeTitles.isEmpty ? nil : { idx in selectEpisode(idx) }, variantLabels: activeVariantLabels, currentVariant: variantIndex ?? startVariant, onSelectVariant: activeVariantURLs.count > 1 ? { idx in variantIndex = idx; if activeVariantURLs.indices.contains(idx) { currentURL = activeVariantURLs[idx] } } : nil, onNext: (curEp + 1 < episodeTitles.count) ? { selectEpisode(curEp + 1) } : nil, isLive: isLive, onKernel: { k in kernel = k }, onTime: { t in
                             if abs(t - aetherTime) >= 1 {
                                 aetherTime = t
                                 let key = (progressKey.isEmpty ? "direct|\(title)|\(urlString)" : progressKey) + "|\(curEp)"
@@ -1427,8 +1473,7 @@ struct DirectPlayerPage: View {
                         }, startAt: max((UserDefaults.standard.object(forKey: SettingsKey.rememberProgress) as? Bool ?? true) ? Double((UserDefaults.standard.dictionary(forKey: SettingsKey.progress) as? [String: Int] ?? [:])[(progressKey.isEmpty ? "direct|\(title)|\(urlString)" : progressKey) + "|\(curEp)"] ?? 0) : 0, Double(UserDefaults.standard.integer(forKey: "skipIntro." + (title.components(separatedBy: "·").first?.trimmingCharacters(in: .whitespaces) ?? title)))))
                         .id(activeURL + "|aether|\(curEp)")
                         .ignoresSafeArea()
-                        .onAppear { AppDelegate.orientationLock = title.contains("直播") ? .portrait : .allButUpsideDown }
-                        .onDisappear { AppDelegate.orientationLock = .portrait; (UIApplication.shared.connectedScenes.first as? UIWindowScene)?.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) }
+                        .playerOrientation(isLive: isLive)
                         .overlay { if !danmakuItems.isEmpty && (UserDefaults.standard.object(forKey: "danmakuOn") as? Bool ?? true) { DanmakuOverlay(items: danmakuItems, currentTime: Int(aetherTime)) } }
                         .task(id: danmakuURL) { if let u = danmakuURL { danmakuItems = await DanmakuLoader.load(urlString: u) } }
                 } else {
@@ -1441,15 +1486,31 @@ struct DirectPlayerPage: View {
                                  episodeNames: episodeTitles,
                                  currentEpisode: curEp,
                                  onSelectEpisode: episodeTitles.isEmpty ? nil : { idx in selectEpisode(idx) },
-                                 variantLabels: variantLabels,
+                                 variantLabels: activeVariantLabels,
                                  currentVariant: variantIndex ?? startVariant,
-                                 onSelectVariant: variantURLs.count > 1 ? { idx in
+                                 onSelectVariant: activeVariantURLs.count > 1 ? { idx in
                                      variantIndex = idx
-                                     if variantURLs.indices.contains(idx) { currentURL = variantURLs[idx] }
+                                     if activeVariantURLs.indices.contains(idx) { currentURL = activeVariantURLs[idx] }
                                  } : nil,
-                                 onNext: (curEp + 1 < episodeTitles.count) ? { selectEpisode(curEp + 1) } : nil)
+                                 onNext: (curEp + 1 < episodeTitles.count) ? { selectEpisode(curEp + 1) } : nil,
+                                 isLive: isLive)
                     .id(activeURL + (kernel ?? startKernel) + "|\(curEp)")
                     .ignoresSafeArea()
+                }
+            } else {
+                // 无效 URL 错误态：有退出路，不黑屏困死（导航栏已隐藏）
+                VStack(spacing: 16) {
+                    Image(systemName: "play.slash").font(.largeTitle).foregroundStyle(.orange)
+                    Text("播放地址无效").font(.headline).foregroundStyle(.white)
+                    Text(activeURL).font(.caption).foregroundStyle(.white.opacity(0.6))
+                        .lineLimit(3).multilineTextAlignment(.center).padding(.horizontal, 32)
+                    Button("返回") {
+                        OrientationResolver.exitPlayer()
+                        dismiss()
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 24).padding(.vertical, 10)
+                    .background(.ultraThinMaterial, in: Capsule())
                 }
             }
         }
@@ -1644,7 +1705,9 @@ extension DirectPlayerPage {
         epIndex = idx
         recordHistory(ep: idx)
         currentTitle = episodeTitles[idx]
-        variantIndex = 0
+        // 清晰度串台修复：旧集档位作废（标签/下标都不沿用），本集只有 resolve 回的单 url
+        variantIndex = nil
+        variantsStale = true
         if episodeURLs.indices.contains(idx), !episodeURLs[idx].isEmpty {
             currentURL = episodeURLs[idx]
         } else if let resolveEpisodeURL {
@@ -1674,17 +1737,19 @@ struct MerlinPlayerView: View {
     @State private var danmakuItems: [DanmakuItem] = []
     @State private var skippedIntro = false
     @State private var skippedOutro = false
+    @State private var autoNextFired = false
+    @State private var sawMidPlayback = false
     @StateObject private var ownCoordinator = KSVideoPlayer.Coordinator()
     var externalCoordinator: KSVideoPlayer.Coordinator? = nil
     var audioOnly = false
+    var isLive = false
     private var coordinator: KSVideoPlayer.Coordinator { externalCoordinator ?? ownCoordinator }
     @State private var seekHint: String?
     @State private var dragStartTime: Int?
     @State private var dragStartBrightness: CGFloat = 0.5
     @State private var dragStartVolume: Float = 0.5
-    @State private var isLandscape = false
     @State private var skipTask: Task<Void, Never>?
-    @State private var userExitedLandscape = false
+    @State private var manualOrientationOverride = false
     @State private var showControls = true
     @State private var videoRotation = 0
     @State private var hideTask: Task<Void, Never>?
@@ -1701,6 +1766,7 @@ struct MerlinPlayerView: View {
 
     var body: some View {
         playerContent
+            .playerOrientation(isLive: isLive, enabled: !audioOnly)
             // 不要灵动岛波纹：清掉 Now Playing 信息，只留画中画小窗
             .task {
                 while !Task.isCancelled {
@@ -1819,14 +1885,24 @@ struct MerlinPlayerView: View {
                         skippedOutro = true
                         coordinator.seek(time: TimeInterval(total))
                     }
+                    // KS 自动下一集（Aether 已有、KS 此前只有手动按钮）：播到片尾触发一次；
+                    // 须先真实播过中段，防续播落在片尾/时长误报一进页就跳集；直播 total=0 不触发
+                    if total > 30 && cur > 5 && cur < total - 5 { sawMidPlayback = true }
+                    if sawMidPlayback && !autoNextFired && total > 30 && cur >= total - 1,
+                       let onNext {
+                        autoNextFired = true
+                        onNext()
+                    }
                 }
             } }
-            if !audioOnly, !userExitedLandscape && (UserDefaults.standard.object(forKey: SettingsKey.autoRotate) as? Bool ?? true) {
+            if !audioOnly, !isLive, !manualOrientationOverride && (UserDefaults.standard.object(forKey: SettingsKey.autoRotate) as? Bool ?? true) {
                 Task {
-                    // 100ms 轮询、拿到尺寸立刻转，旧版先睡 500ms 才查＝先竖一会
+                    // 100ms 轮询、拿到尺寸立刻按宽高判方向，旧版先睡 500ms 才查＝先竖一会；
+                    // 用户已手动切方向则不覆盖。
                     for _ in 0..<100 {
-                        if let size = coordinator.playerLayer?.player.naturalSize, size.width > 0 {
-                            if size.width > size.height && !isLandscape { toggleOrientation() }
+                        if manualOrientationOverride { break }
+                        if let size = coordinator.playerLayer?.player.naturalSize, size.width > 0, size.height > 0 {
+                            if !manualOrientationOverride { OrientationResolver.autoRotate(videoSize: size) }
                             break
                         }
                         try? await Task.sleep(nanoseconds: 100_000_000)
@@ -1839,13 +1915,7 @@ struct MerlinPlayerView: View {
             hideTask?.cancel(); hideTask = nil
             coordinator.playerLayer?.pause()
             liftCycleBlock?(coordinator, true)
-            if !audioOnly {
-                isLandscape = false
-                AppDelegate.orientationLock = .portrait
-                if let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene {
-                    scene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait))
-                }
-            }
+            // 方向退出由 playerOrientation 代次守卫统一处理：切集旧视图消失不误转竖屏。
         }
     }
 
@@ -1875,10 +1945,10 @@ struct MerlinPlayerView: View {
 
     // 退出：先停播、转回竖屏，等旋转动画再关页，旧版同帧叠加＝跳一下
     private func closePlayer() {
-        userExitedLandscape = true
+        manualOrientationOverride = true
         coordinator.playerLayer?.pause()
-        if isLandscape {
-            toggleOrientation()
+        if OrientationResolver.isLandscape {
+            OrientationResolver.exitPlayer()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { dismiss() }
         } else {
             dismiss()
@@ -2033,11 +2103,8 @@ struct MerlinPlayerView: View {
     }
 
     private func toggleOrientation() {
-        isLandscape.toggle()
-        AppDelegate.orientationLock = isLandscape ? .landscape : .portrait
-        guard let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene else { return }
-        scene.requestGeometryUpdate(.iOS(interfaceOrientations: isLandscape ? .landscape : .portrait))
-        scene.windows.first?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+        manualOrientationOverride = true
+        OrientationResolver.toggleFullscreen()
     }
 }
 
@@ -2110,6 +2177,76 @@ struct TracksPanel: View {
         }
         .padding(12)
         .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+    }
+}
+
+// 方向单一判据：期望方向（已请求、可能还在旋转动画中）优先，未锁方向时看真实场景方向。
+// Aether/KS 共用；begin/end 带代次，切集/切内核时旧视图消失不得把新播放页转回竖屏。
+enum OrientationResolver {
+    private static var generation = 0
+    private static var currentGeneration = 0
+    private static var desiredLandscape: Bool? = nil
+    private static var scene: UIWindowScene? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        return scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
+    }
+    static var isLandscape: Bool {
+        desiredLandscape ?? scene?.interfaceOrientation.isLandscape ?? false
+    }
+    @discardableResult
+    static func beginPlayer(isLive: Bool) -> Int {
+        generation += 1
+        currentGeneration = generation
+        // 直播锁竖屏并立即请求转回；点播解锁靠转手机/全屏按钮/Aether 无尺寸 API 不猜方向。
+        apply(isLive ? .portrait : .allButUpsideDown, request: isLive)
+        return generation
+    }
+    static func endPlayer(_ token: Int) {
+        guard token != 0, token == currentGeneration else { return }
+        exitPlayer()
+    }
+    static func exitPlayer() {
+        generation += 1
+        currentGeneration = generation
+        apply(.portrait)
+    }
+    static func toggleFullscreen() {
+        apply(isLandscape ? .portrait : .landscape)
+    }
+    static func autoRotate(videoSize: CGSize) {
+        guard videoSize.width > 0, videoSize.height > 0 else { return }
+        apply(videoSize.width > videoSize.height ? .landscape : .portrait)
+    }
+    private static func apply(_ mask: UIInterfaceOrientationMask, request: Bool = true) {
+        AppDelegate.orientationLock = mask
+        desiredLandscape = mask == .landscape ? true : mask == .portrait ? false : nil
+        guard request, let scene else { return }
+        scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask))
+        scene.windows.first?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+    }
+}
+
+struct PlayerOrientationModifier: ViewModifier {
+    let isLive: Bool
+    var enabled = true
+    @State private var token = 0
+    func body(content: Content) -> some View {
+        content
+            .onAppear {
+                if enabled { token = OrientationResolver.beginPlayer(isLive: isLive) }
+            }
+            .onChange(of: isLive) { live in
+                if enabled { token = OrientationResolver.beginPlayer(isLive: live) }
+            }
+            .onDisappear {
+                if enabled { OrientationResolver.endPlayer(token) }
+            }
+    }
+}
+
+extension View {
+    func playerOrientation(isLive: Bool, enabled: Bool = true) -> some View {
+        modifier(PlayerOrientationModifier(isLive: isLive, enabled: enabled))
     }
 }
 
@@ -2196,6 +2333,7 @@ struct GlobalSearchView: View {
     @State private var embyResults: [(EmbyServer, [EmbyItem])] = []
     @State private var searching = false
     @State private var searched = 0
+    @State private var searchGen = 0
     var body: some View {
         NavigationStack {
             ZStack {
@@ -2249,15 +2387,23 @@ struct GlobalSearchView: View {
     }
     private func search() async {
         let kw = keyword.trimmingCharacters(in: .whitespaces)
-        guard !kw.isEmpty else { return }
+        searchGen += 1; let gen = searchGen
+        guard !kw.isEmpty else {
+            searching = false; results = []; embyResults = []; searched = 0
+            return
+        }
+        let servers = embyStore.servers
+        let modules = store.modules
         searching = true; results = []; embyResults = []; searched = 0
-        for server in embyStore.servers {
-            if let items = try? await EmbyClient(server: server).search(kw), !items.isEmpty {
+        for server in servers {
+            if let items = try? await EmbyClient(server: server).search(kw), !items.isEmpty,
+               gen == searchGen {
                 embyResults.append((server, items))
             }
+            guard gen == searchGen else { return }
         }
         await withTaskGroup(of: (JSModule, [Item])?.self) { group in
-            for module in store.modules {
+            for module in modules {
                 group.addTask {
                     let host = JSModuleHost(module: module)
                     guard let r: ListResult = try? await host.call(
@@ -2267,11 +2413,12 @@ struct GlobalSearchView: View {
                 }
             }
             for await result in group {
+                guard gen == searchGen else { break }
                 searched += 1
                 if let result { results.append(result) }
             }
         }
-        searching = false
+        if gen == searchGen { searching = false }
     }
 }
 

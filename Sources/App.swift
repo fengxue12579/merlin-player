@@ -584,12 +584,13 @@ struct PosterImage: View {
     }
     let urlString: String?
     var module: JSModule? = nil
-    @State private var lazyData: Data?
-    @State private var decodedImage: UIImage?
+    // 图与 URL 绑定存放：cell 复用换 URL 时旧图不串显（只靠 task 里清 nil 会先闪一帧旧图）
+    @State private var lazyData: (url: String, data: Data)?
+    @State private var decodedImage: (url: String, image: UIImage)?
     var body: some View {
         if let s = urlString, s.hasPrefix("image://"), let module {
             Group {
-                if let lazyData, let ui = UIImage(data: lazyData) {
+                if let lazyData, lazyData.url == s, let ui = UIImage(data: lazyData.data) {
                     Image(uiImage: ui).resizable().scaledToFill()
                         .frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
                         .contentShape(Rectangle())
@@ -597,9 +598,9 @@ struct PosterImage: View {
                 } else { placeholder }
             }
             .task(id: s) {
-                lazyData = nil
+                if lazyData?.url != s { lazyData = nil }
                 if let cached = Self.lazyCache.object(forKey: s as NSString) {
-                    lazyData = cached as Data
+                    lazyData = (s, cached as Data)
                     return
                 }
                 struct LazyResult: Codable { var mimeType: String?; var base64: String }
@@ -608,14 +609,15 @@ struct PosterImage: View {
                    let data = Data(base64Encoded: r.base64) {
                     Self.lazyCache.setObject(data as NSData, forKey: s as NSString)
                     // 旧任务迟到回写校验：url 已变或任务已取消不写
-                    if !Task.isCancelled, urlString == s { withAnimation(.easeIn(duration: 0.3)) { lazyData = data } }
+                    if !Task.isCancelled, urlString == s { withAnimation(.easeIn(duration: 0.3)) { lazyData = (s, data) } }
                 }
             }
         } else if let s = urlString, let parsed = Self.parse(s) {
             // 带防盗链头请求 + 内存缓存。旧版 AsyncImage 剥头直拉，防盗链封面 403，
             // 且无缓存滚动重复解码掉帧。
             Group {
-                if let ui = decodedImage {
+                if let decodedImage, decodedImage.url == s {
+                    let ui = decodedImage.image
                     Image(uiImage: ui).resizable().scaledToFill()
                         .frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
                         .contentShape(Rectangle())
@@ -623,9 +625,9 @@ struct PosterImage: View {
                 } else { placeholder }
             }
             .task(id: s) {
-                decodedImage = nil
+                if decodedImage?.url != s { decodedImage = nil }
                 if let cached = Self.imageCache.object(forKey: s as NSString) {
-                    decodedImage = cached
+                    decodedImage = (s, cached)
                     return
                 }
                 var req = URLRequest(url: parsed.url)
@@ -634,7 +636,7 @@ struct PosterImage: View {
                    (resp as? HTTPURLResponse).map({ $0.statusCode < 400 }) ?? true,
                    let ui = UIImage(data: data) {
                     Self.imageCache.setObject(ui, forKey: s as NSString)
-                    if !Task.isCancelled, urlString == s { withAnimation(.easeIn(duration: 0.3)) { decodedImage = ui } }
+                    if !Task.isCancelled, urlString == s { withAnimation(.easeIn(duration: 0.3)) { decodedImage = (s, ui) } }
                 }
             }
         } else {
@@ -1041,7 +1043,7 @@ struct PlayerPage: View {
                                     ForEach(Array(variants.enumerated()), id: \.offset) { idx, v in
                                         Button(v.label) {
                                             currentVariant = idx
-                                            currentURL = URL(string: v.url)
+                                            currentURL = Self.playURL(v.url)
                                             currentHeaders = v.headers ?? [:]
                                         }
                                         .padding(.horizontal, 14).padding(.vertical, 7)
@@ -1126,8 +1128,8 @@ struct PlayerPage: View {
                 if let url = currentURL {
                     if kernel == "aether" && resolved?.audio == nil {
                         makeAetherTrialView(url: url, headers: currentHeaders,
-                                            onClose: { AppDelegate.orientationLock = .portrait; (UIApplication.shared.connectedScenes.first as? UIWindowScene)?.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)); showFullscreen = false },
-                                            onFullscreen: { let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene; let isLand = (scene?.interfaceOrientation.isLandscape ?? false); AppDelegate.orientationLock = isLand ? .portrait : .landscape; scene?.requestGeometryUpdate(.iOS(interfaceOrientations: isLand ? .portrait : .landscape)) },
+                                            onClose: { OrientationResolver.exitPlayer(); showFullscreen = false },
+                                            onFullscreen: { OrientationResolver.toggleFullscreen() },
                                             title: "\(detail.title) · \(episode.name)",
                                             episodeNames: source.episodes.map { $0.name },
                                             currentEpisode: source.episodes.firstIndex { $0.id == episode.id } ?? 0,
@@ -1141,7 +1143,7 @@ struct PlayerPage: View {
                                             onSelectVariant: { idx in
                                                 guard let v = resolved?.variants, v.indices.contains(idx) else { return }
                                                 currentVariant = idx
-                                                currentURL = URL(string: v[idx].url)
+                                                currentURL = Self.playURL(v[idx].url)
                                                 currentHeaders = v[idx].headers ?? resolved?.headers ?? [:]
                                             },
                                             onNext: nextEpisodeAction,
@@ -1172,8 +1174,7 @@ struct PlayerPage: View {
                                             skipOutro: isLiveStream ? 0 : Double(UserDefaults.standard.integer(forKey: "skipOutro." + detail.title)))
                             .ignoresSafeArea()
                             .id("aether" + url.absoluteString + episode.id)
-                            .onAppear { AppDelegate.orientationLock = isLiveStream ? .portrait : .allButUpsideDown }
-                            .onDisappear { AppDelegate.orientationLock = .portrait; (UIApplication.shared.connectedScenes.first as? UIWindowScene)?.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) }
+                            .playerOrientation(isLive: isLiveStream)
                             .overlay { if !danmakuItems.isEmpty && (UserDefaults.standard.object(forKey: "danmakuOn") as? Bool ?? true) { DanmakuOverlay(items: danmakuItems, currentTime: Int(aetherTime)) } }
                             .task(id: resolved?.danmaku) {
                                 danmakuItems = []
@@ -1205,11 +1206,11 @@ struct PlayerPage: View {
                                       onSelectVariant: { idx in
                                           guard let v = resolved?.variants, v.indices.contains(idx) else { return }
                                           currentVariant = idx
-                                          currentURL = URL(string: v[idx].url)
+                                          currentURL = Self.playURL(v[idx].url)
                                           currentHeaders = v[idx].headers ?? resolved?.headers ?? [:]
                                       },
                                       onNext: nextEpisodeAction,
-                                      externalCoordinator: videoCoordinator)
+                                      externalCoordinator: videoCoordinator, isLive: isLiveStream)
                         .ignoresSafeArea()
                         .id("fs" + url.absoluteString + kernel + episode.id)
                     }
@@ -1261,6 +1262,13 @@ struct PlayerPage: View {
         }
     }
 
+    // 只认 http/https 绝对地址：相对串/垃圾串 URL(string:) 也非 nil，进播放器就是黑屏困死
+    static func playURL(_ s: String) -> URL? {
+        guard let u = URL(string: s.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let scheme = u.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              u.host != nil else { return nil }
+        return u
+    }
     private func resolve() async {
         resolveGen += 1; let gen = resolveGen
         loading = true; error = nil; currentURL = nil; resolved = nil; aetherTime = 0; danmakuItems = []
@@ -1291,19 +1299,23 @@ struct PlayerPage: View {
             }
             // 不预下载：整文件下载与播放抢带宽且播放器不用该缓存（PreloadCache 已下线）
             if r.type == "web" {
-                if let pageURL = URL(string: r.url),
-                   let found = await WebSniffer().sniff(url: pageURL, headers: r.headers ?? [:]),
-                   let url = URL(string: found) {
+                // 嗅探是第二个 await：期间切集/重试会 bump resolveGen，旧嗅探结果不得覆盖新一轮状态
+                let found: String?
+                if let pageURL = URL(string: r.url) {
+                    found = await WebSniffer().sniff(url: pageURL, headers: r.headers ?? [:])
+                } else { found = nil }
+                guard gen == resolveGen else { return }
+                if let found, let url = Self.playURL(found) {
                     currentURL = url
                     currentHeaders = r.headers ?? [:]
                 } else {
                     error = "网页嗅探未找到播放地址"
                 }
             } else if let variants = r.variants, variants.indices.contains(currentVariant),
-                      let url = URL(string: variants[currentVariant].url) {
+                      let url = Self.playURL(variants[currentVariant].url) {
                 currentURL = url
                 currentHeaders = variants[currentVariant].headers ?? r.headers ?? [:]
-            } else if let url = URL(string: r.url) {
+            } else if let url = Self.playURL(r.url) {
                 currentURL = url
                 currentHeaders = r.headers ?? [:]
             } else {

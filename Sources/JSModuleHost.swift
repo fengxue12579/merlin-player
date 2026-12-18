@@ -73,7 +73,10 @@ final class JSModuleHost {
         return try await withCheckedThrowingContinuation { cont in
             let queue: DispatchQueue = DispatchQueue(label: "js.host.\(module.id)")
             queue.async(execute: DispatchWorkItem {
-                let ctx = JSContext()!
+                guard let ctx = JSContext() else {
+                    cont.resume(throwing: JSError.message("JS 引擎初始化失败"))
+                    return
+                }
                 let lock = NSLock()
                 var finished = false
                 let finish: (Result<String, Error>) -> Void = { r in
@@ -83,7 +86,11 @@ final class JSModuleHost {
                     lock.unlock()
                     cont.resume(with: r)
                 }
-                ctx.exceptionHandler = { _, _ in }
+                // 记录未捕获异常：handler 吞掉后 ctx.exception 可能为空，靠它兜底报错不挂 90 秒
+                var recordedException: String?
+                ctx.exceptionHandler = { _, exc in
+                    recordedException = exc?.toString() ?? "未知 JS 异常"
+                }
                 DispatchQueue.global().asyncAfter(deadline: .now() + 90) {
                     finish(.failure(JSError.message("入口超时（90 秒）")))
                 }
@@ -112,7 +119,7 @@ final class JSModuleHost {
                 } else {
                     envObj = ["cookies": ["quark": quark, "baidu": baidu, "pan115": pan115]]
                 }
-                let envJSON = String(data: (try? JSONSerialization.data(withJSONObject: envObj)) ?? Data(), encoding: .utf8) ?? "{}"
+                let envJSON = (try? JSONSerialization.data(withJSONObject: envObj)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
                 var cfgObj = UserDefaults.standard.dictionary(forKey: "moduleConfig.\(module.id)") ?? [:]
                 // configSchema default 未打开配置页也注入（已保存值优先）
                 if let schemaJSON = module.configSchemaJSON,
@@ -124,16 +131,25 @@ final class JSModuleHost {
                         }
                     }
                 }
-                let cfgJSON = String(data: (try? JSONSerialization.data(withJSONObject: cfgObj)) ?? Data(), encoding: .utf8) ?? "{}"
+                let cfgJSON = (try? JSONSerialization.data(withJSONObject: cfgObj)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
                 ctx.evaluateScript("var __config = \(cfgJSON);")
-                ctx.evaluateScript("$env.module.id = '\\(module.id)'; $env.app.version = '1.1.6'; $env.app.build = '19'; Object.assign($env, \(envJSON));")
+                let idJSON = (try? JSONSerialization.data(withJSONObject: module.id, options: [.fragmentsAllowed]))
+                    .flatMap { String(data: $0, encoding: .utf8) } ?? "\"\"" 
+                ctx.evaluateScript("$env.module.id = \(idJSON); $env.app.version = '1.1.6'; $env.app.build = '19'; Object.assign($env, \(envJSON));")
                 ctx.evaluateScript(module.code)
                 if let exc = ctx.exception {
                     finish(.failure(JSError.message(exc.toString() ?? "模块加载失败")))
                     return
                 }
-                let paramsJSON = (try? JSONSerialization.data(withJSONObject: params))
-                    .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+                if let recordedException {
+                    finish(.failure(JSError.message(recordedException)))
+                    return
+                }
+                                guard let paramsJSON = (try? JSONSerialization.data(withJSONObject: params))
+                    .flatMap({ String(data: $0, encoding: .utf8) }) else {
+                    finish(.failure(JSError.message("params 序列化失败")))
+                    return
+                }
                 let script: String
                 if entry == "__meta" {
                     script = """
@@ -145,25 +161,49 @@ final class JSModuleHost {
                       return JSON.stringify({id:h.meta.id, name:h.meta.name, version:h.meta.version, icon:h.meta.icon||null, configSchema:h.configSchema||null, capabilities:h.capabilities||null, env:h.env||null, readme:(h.meta&&h.meta.readme)||h.readme||null, present:present});
                     })()
                     """
+                    ctx.exception = nil
+                    recordedException = nil
                     if let v = ctx.evaluateScript(script), !v.isUndefined {
                         finish(.success(v.toString() ?? "{}"))
                     } else if let exc = ctx.exception {
                         finish(.failure(JSError.message(exc.toString() ?? "meta 读取失败")))
+                    } else if let recordedException {
+                        finish(.failure(JSError.message(recordedException)))
+                    } else {
+                        finish(.failure(JSError.message("meta 执行无返回")))
                     }
                     return
                 }
+                let allowedEntries: Set<String> = ["home", "category", "search", "detail", "resolve", "lyrics", "lazyImage", "person", "personCredits", "__meta"]
+                guard allowedEntries.contains(entry) else {
+                    finish(.failure(JSError.message("入口不合法: \(entry)")))
+                    return
+                }
+                let entryJSON = (try? JSONSerialization.data(withJSONObject: entry, options: [.fragmentsAllowed]))
+                    .flatMap { String(data: $0, encoding: .utf8) } ?? "\"\""
                 script = """
                 (async function(){
                   var h = globalThis.hawk;
-                  if (!h || typeof h['\(entry)'] !== 'function') throw new Error('模块没有 \(entry) 入口');
+                  var __entry = \(entryJSON);
+                  if (!h || typeof h[__entry] !== 'function') throw new Error('模块没有 ' + __entry + ' 入口');
                   var params = \(paramsJSON);
                   var context = {config:__config, instanceId:'default', requestId:'r'+Date.now(), forceRefresh:false};
-                  var r = await h['\(entry)'](params, context);
+                  var r = await h[__entry](params, context);
                   return JSON.stringify(r === undefined ? null : r);
                 })()
                 """
+                ctx.exception = nil
+                recordedException = nil
                 guard let promise = ctx.evaluateScript(script) else {
-                    finish(.failure(JSError.message("入口执行失败")))
+                    finish(.failure(JSError.message(recordedException ?? ctx.exception?.toString() ?? "入口执行失败")))
+                    return
+                }
+                if let exc = ctx.exception {
+                    finish(.failure(JSError.message(exc.toString() ?? "入口执行失败")))
+                    return
+                }
+                if let recordedException {
+                    finish(.failure(JSError.message(recordedException)))
                     return
                 }
                 let onOK: @convention(block) (JSValue) -> Void = { v in
@@ -175,6 +215,12 @@ final class JSModuleHost {
                 }
                 promise.invokeMethod("then", withArguments: [unsafeBitCast(onOK, to: AnyObject.self),
                                                               unsafeBitCast(onErr, to: AnyObject.self)])
+                // then 调用本身抛错时立即失败，不等 90 秒超时（finish 有防重入）
+                if let exc = ctx.exception {
+                    finish(.failure(JSError.message(exc.toString() ?? "入口 then 调用失败")))
+                } else if let recordedException {
+                    finish(.failure(JSError.message(recordedException)))
+                }
             })
         }
     }
@@ -209,9 +255,12 @@ final class JSModuleHost {
             case "cacheGet":
                 done(nil, ["value": KVStore.shared.cacheGet(moduleId, obj["key"] as? String ?? "") ?? NSNull()], sync: true)
             case "cacheSet":
-                KVStore.shared.cacheSet(moduleId, obj["key"] as? String ?? "",
-                                        obj["value"], ttl: (obj["ttl"] as? NSNumber)?.doubleValue ?? 3600)
-                done(nil, ["ok": true], sync: true)
+                if KVStore.shared.cacheSet(moduleId, obj["key"] as? String ?? "",
+                                           obj["value"], ttl: (obj["ttl"] as? NSNumber)?.doubleValue ?? 3600) {
+                    done(nil, ["ok": true], sync: true)
+                } else {
+                    done("KV 写入失败：值不可 JSON 序列化", nil, sync: true)
+                }
             case "cacheDelete":
                 KVStore.shared.cacheDelete(moduleId, obj["key"] as? String ?? "")
                 done(nil, ["ok": true], sync: true)
@@ -221,8 +270,11 @@ final class JSModuleHost {
             case "storageGet":
                 done(nil, ["value": KVStore.shared.storageGet(moduleId, obj["key"] as? String ?? "") ?? NSNull()], sync: true)
             case "storageSet":
-                KVStore.shared.storageSet(moduleId, obj["key"] as? String ?? "", obj["value"])
-                done(nil, ["ok": true], sync: true)
+                if KVStore.shared.storageSet(moduleId, obj["key"] as? String ?? "", obj["value"]) {
+                    done(nil, ["ok": true], sync: true)
+                } else {
+                    done("KV 写入失败：值不可 JSON 序列化", nil, sync: true)
+                }
             case "storageDelete":
                 KVStore.shared.storageDelete(moduleId, obj["key"] as? String ?? "")
                 done(nil, ["ok": true], sync: true)
@@ -238,9 +290,13 @@ final class JSModuleHost {
                 }
                 done(nil, ["ok": true], sync: true)
             case "openURL":
-                if let u = URL(string: obj["url"] as? String ?? "") {
-                    DispatchQueue.main.async { UIApplication.shared.open(u) }
+                guard let u = URL(string: obj["url"] as? String ?? ""),
+                      let scheme = u.scheme?.lowercased(), scheme == "http" || scheme == "https",
+                      let host = u.host, !host.isEmpty, u.user == nil, u.password == nil else {
+                    done("不支持的 URL（只许带 host、无账密的 http/https）", nil, sync: true)
+                    break
                 }
+                DispatchQueue.main.async { UIApplication.shared.open(u) }
                 done(nil, ["ok": true], sync: true)
             case "httpDownload":
                 // $http.download(url, {key, ext, headers}) → {url: file://...}
@@ -580,7 +636,7 @@ final class JSModuleHost {
         cachedURL: function(key, ext){ return call('fileCachedURL', {key: String(key), ext: ext || 'mp4'}).then(function(r){ return r ? r.url : null; }); },
         read: function(key, ext){
           return call('fileRead', {key: String(key), ext: ext || 'mp4'}).then(function(r){
-            if (!r || !r.dataBase64) return null;
+            if (!r || r.dataBase64 == null) return null;
             var bin = atob(r.dataBase64), bytes = new Uint8Array(bin.length);
             for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
             return bytes;
@@ -928,20 +984,26 @@ final class KVStore {
     private func key(_ module: String, _ kind: String, _ k: String) -> String { "kv.\(module).\(kind).\(k)" }
 
     func cacheGet(_ module: String, _ k: String) -> Any? {
-        guard let raw = defaults.dictionary(forKey: key(module, "cache", k)),
-              let exp = raw["exp"] as? Double, exp > Date().timeIntervalSince1970,
-              let json = raw["json"] as? String,
+        guard let raw = defaults.dictionary(forKey: key(module, "cache", k)) else { return nil }
+        guard let exp = raw["exp"] as? Double, exp > Date().timeIntervalSince1970 else {
+            cacheDelete(module, k)
+            return nil
+        }
+        guard let json = raw["json"] as? String,
               let obj = try? JSONSerialization.jsonObject(with: Data(json.utf8), options: [.fragmentsAllowed])
         else { return nil }
         return obj
     }
-    func cacheSet(_ module: String, _ k: String, _ value: Any?, ttl: Double) {
-        if ttl <= 0 { cacheDelete(module, k); return }
-        guard let value, !(value is NSNull),
+    /// 返回 false = 值不可 JSON 序列化、未写入（调用方须回错误，不静默丢写）；nil/NSNull/ttl<=0 为删除语义，算成功
+    @discardableResult
+    func cacheSet(_ module: String, _ k: String, _ value: Any?, ttl: Double) -> Bool {
+        if ttl <= 0 || value == nil || value is NSNull { cacheDelete(module, k); return true }
+        guard let value,
               let data = try? JSONSerialization.data(withJSONObject: value, options: [.fragmentsAllowed]),
-              let json = String(data: data, encoding: .utf8) else { return }
+              let json = String(data: data, encoding: .utf8) else { return false }
         defaults.set(["exp": Date().timeIntervalSince1970 + ttl, "json": json],
                      forKey: key(module, "cache", k))
+        return true
     }
     func cacheDelete(_ module: String, _ k: String) { defaults.removeObject(forKey: key(module, "cache", k)) }
     func cacheClear(_ module: String) { clearPrefix("kv.\(module).cache.") }
@@ -951,11 +1013,15 @@ final class KVStore {
         else { return nil }
         return obj
     }
-    func storageSet(_ module: String, _ k: String, _ value: Any?) {
-        guard let value, !(value is NSNull),
+    /// 返回 false = 值不可 JSON 序列化、未写入；nil/NSNull 为删除语义，算成功
+    @discardableResult
+    func storageSet(_ module: String, _ k: String, _ value: Any?) -> Bool {
+        if value == nil || value is NSNull { storageDelete(module, k); return true }
+        guard let value,
               let data = try? JSONSerialization.data(withJSONObject: value, options: [.fragmentsAllowed]),
-              let json = String(data: data, encoding: .utf8) else { return }
+              let json = String(data: data, encoding: .utf8) else { return false }
         defaults.set(json, forKey: key(module, "storage", k))
+        return true
     }
     func storageDelete(_ module: String, _ k: String) { defaults.removeObject(forKey: key(module, "storage", k)) }
     func storageClear(_ module: String) { clearPrefix("kv.\(module).storage.") }
@@ -976,7 +1042,7 @@ enum CryptoBridge {
             case "digest":
                 let alg = o["alg"] as? String ?? "md5"
                 let data = try bytes(o["data"])
-                let out = digest(alg, data)
+                let out = try digest(alg, data)
                 return ["value": encode(out, opts["output"] as? String ?? "hex")]
             case "encode":
                 let data = try bytes(o["data"])
@@ -984,13 +1050,15 @@ enum CryptoBridge {
             case "random":
                 let count = min(max((o["count"] as? NSNumber)?.intValue ?? 16, 1), 65536)
                 var buf = [UInt8](repeating: 0, count: count)
-                _ = SecRandomCopyBytes(kSecRandomDefault, count, &buf)
+                guard SecRandomCopyBytes(kSecRandomDefault, count, &buf) == errSecSuccess else {
+                    throw JSError.message("随机数生成失败")
+                }
                 return ["value": encode(Data(buf), opts["output"] as? String ?? "hex")]
             case "hmac":
                 let alg = o["alg"] as? String ?? "sha256"
                 let data = try bytes(o["data"])
                 let key = try bytes(o["key"])
-                return ["value": encode(hmac(alg, key: key, data: data), opts["output"] as? String ?? "hex")]
+                return ["value": encode(try hmac(alg, key: key, data: data), opts["output"] as? String ?? "hex")]
             case "aesEncrypt", "aesDecrypt":
                 let data = try bytes(o["data"])
                 let out = try aes(data, opts: opts, encrypt: op == "aesEncrypt")
@@ -1034,9 +1102,12 @@ enum CryptoBridge {
         }
     }
 
-    static func digest(_ alg: String, _ data: Data) -> Data {
+    static func normAlg(_ alg: String) -> String {
+        alg.lowercased().replacingOccurrences(of: "-", with: "").replacingOccurrences(of: "_", with: "")
+    }
+    static func digest(_ alg: String, _ data: Data) throws -> Data {
         var out: [UInt8]
-        switch alg {
+        switch normAlg(alg) {
         case "sha1":
             out = [UInt8](repeating: 0, count: Int(CC_SHA1_DIGEST_LENGTH))
             data.withUnsafeBytes { _ = CC_SHA1($0.baseAddress, CC_LONG(data.count), &out) }
@@ -1046,21 +1117,24 @@ enum CryptoBridge {
         case "sha512":
             out = [UInt8](repeating: 0, count: Int(CC_SHA512_DIGEST_LENGTH))
             data.withUnsafeBytes { _ = CC_SHA512($0.baseAddress, CC_LONG(data.count), &out) }
-        default:
+        case "md5":
             out = [UInt8](repeating: 0, count: Int(CC_MD5_DIGEST_LENGTH))
             data.withUnsafeBytes { _ = CC_MD5($0.baseAddress, CC_LONG(data.count), &out) }
+        default:
+            throw JSError.message("不支持的 digest 算法: \(alg)")
         }
         return Data(out)
     }
 
-    static func hmac(_ alg: String, key: Data, data: Data) -> Data {
+    static func hmac(_ alg: String, key: Data, data: Data) throws -> Data {
         let algo: CCHmacAlgorithm
         let len: Int
-        switch alg {
+        switch normAlg(alg) {
         case "sha1": algo = CCHmacAlgorithm(kCCHmacAlgSHA1); len = Int(CC_SHA1_DIGEST_LENGTH)
+        case "sha256": algo = CCHmacAlgorithm(kCCHmacAlgSHA256); len = Int(CC_SHA256_DIGEST_LENGTH)
         case "sha512": algo = CCHmacAlgorithm(kCCHmacAlgSHA512); len = Int(CC_SHA512_DIGEST_LENGTH)
         case "md5": algo = CCHmacAlgorithm(kCCHmacAlgMD5); len = Int(CC_MD5_DIGEST_LENGTH)
-        default: algo = CCHmacAlgorithm(kCCHmacAlgSHA256); len = Int(CC_SHA256_DIGEST_LENGTH)
+        default: throw JSError.message("不支持的 hmac 算法: \(alg)")
         }
         var out = [UInt8](repeating: 0, count: len)
         key.withUnsafeBytes { k in
@@ -1080,9 +1154,25 @@ enum CryptoBridge {
         if iv.count < 16 { iv += Data(count: 16 - iv.count) }
         iv = iv.prefix(16)
         let mode = (opts["mode"] as? String ?? "CBC").uppercased()
-        let padding = (opts["padding"] as? String ?? "PKCS7").uppercased()
+        guard ["CBC", "ECB", "CTR"].contains(mode) else {
+            throw JSError.message("不支持的 AES mode: \(mode)（只许 CBC/ECB/CTR）")
+        }
+        let paddingRaw = opts["padding"] as? String ?? "PKCS7"
+        let padding = paddingRaw.uppercased()
+            .replacingOccurrences(of: "-", with: "")
+            .replacingOccurrences(of: "_", with: "")
+            .replacingOccurrences(of: " ", with: "")
+        let usePKCS7: Bool
+        switch padding {
+        case "PKCS7", "PKCS5", "PKCS7PADDING", "PKCS5PADDING":
+            usePKCS7 = true
+        case "NONE", "NOPADDING", "NO":
+            usePKCS7 = false
+        default:
+            throw JSError.message("不支持的 AES padding: \(paddingRaw)（只许 PKCS7/PKCS5/NONE）")
+        }
         var options: CCOptions = 0
-        if padding != "NONE" && mode != "CTR" { options |= CCOptions(kCCOptionPKCS7Padding) }
+        if usePKCS7 && mode != "CTR" { options |= CCOptions(kCCOptionPKCS7Padding) }
         if mode == "ECB" { options |= CCOptions(kCCOptionECBMode) }
         let outCap = data.count + kCCBlockSizeAES128
         var out = Data(count: outCap)

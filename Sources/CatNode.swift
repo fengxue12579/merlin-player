@@ -53,13 +53,13 @@ final class CatNode: ObservableObject {
                 status = "脚本已更新，重启 App 后生效（当前服务运行中）"
                 return
             }
-            if started && nodeThreadFinished { started = false }
             guard !started else {
                 status = "服务启动中，保活监测中…"
                 ensureWatchdog()
                 return
             }
             status = "脚本已下载，启动中…（更新脚本后须重启 App 生效）"
+            restartAttempts = 0
             startNode()
         } catch {
             status = "下载失败：\(error.localizedDescription)"
@@ -68,16 +68,23 @@ final class CatNode: ObservableObject {
 
     func startIfDownloaded() {
         if running { ensureWatchdog(); return }
-        if started && nodeThreadFinished { started = false }
         guard !started,
               FileManager.default.fileExists(atPath: dataDir.appendingPathComponent("index.js").path)
         else { if started { ensureWatchdog() }; return }
         status = "启动中…"
+        restartAttempts = 0
         startNode()
     }
 
     private func startNode() {
         guard !started else { return }
+        // 同进程双开 node_start 不安全：旧线程没退出前只提示、不重建；
+        // 线程退出后由 nodeThreadDidFinish 接手自动重启
+        guard nodeThreadFinished else {
+            status = "Node 旧线程仍在运行，等待退出后自动重启"
+            ensureWatchdog()
+            return
+        }
         started = true
         generation += 1
         let gen = generation
@@ -89,7 +96,19 @@ final class CatNode: ObservableObject {
         process.env.NODE_PATH = \(jsString(dir));
         try { process.chdir(\(jsString(dir))); } catch (e) {}
         globalThis.catDartServerPort = function(){ return 9989; };
-        globalThis.catServerFactory = function(handler){ return require('http').createServer(handler); };
+        var catTries = 0;
+        var catBooting = false;
+        var catBootAt = 0;
+        var catRestartTimer = null;
+        var catGiveUpUntil = 0;
+        globalThis.catServerFactory = function(handler){
+          var srv = require('http').createServer(handler);
+          srv.on('error', function(e){ console.log('cat server error', e); scheduleCatRestart(); });
+          srv.on('close', function(){ console.log('cat server close'); scheduleCatRestart(); });
+          return srv;
+        };
+        process.on('uncaughtException', function(e) { console.log('cat uncaught', e); scheduleCatRestart(); });
+        process.on('unhandledRejection', function(e) { console.log('cat rejection', e); scheduleCatRestart(); });
         var m = require(\(jsString(dir + "/index.js")));
         var profile;
         try { profile = \(profile); } catch (e) { profile = undefined; }
@@ -103,10 +122,6 @@ final class CatNode: ObservableObject {
             for (var k2 in defs) { if (profile.config[k2] === undefined) profile.config[k2] = defs[k2]; }
           }
         } catch (e) {}
-        var catTries = 0;
-        var catBooting = false;
-        var catBootAt = 0;
-        var catRestartTimer = null;
         function bootCat() {
           // 去重：start 进行中不双开；超过 30 秒未 settle 视为挂死，允许重试
           if (catBooting && Date.now() - catBootAt < 30000) return;
@@ -119,7 +134,12 @@ final class CatNode: ObservableObject {
         function scheduleCatRestart() {
           // 去重：已有待执行的重启定时器时，异常风暴只排一次
           if (catRestartTimer !== null) return;
-          if (catTries >= 10) { console.log('cat restart gave up'); return; }
+          if (catTries >= 10) {
+            // 不永久放弃：冷却 60s 后重开计数
+            if (catGiveUpUntil === 0) catGiveUpUntil = Date.now() + 60000;
+            if (Date.now() < catGiveUpUntil) { console.log('cat restart cooling'); return; }
+            catGiveUpUntil = 0; catTries = 0;
+          }
           catTries++;
           catRestartTimer = setTimeout(function() {
             catRestartTimer = null;
@@ -128,7 +148,7 @@ final class CatNode: ObservableObject {
             function probeResult(alive) {
               if (probeDone) return;
               probeDone = true;
-              if (alive) catTries = 0; else bootCat();
+              if (alive) { catTries = 0; catGiveUpUntil = 0; } else bootCat();
             }
             var req = require('http').get('http://127.0.0.1:9988/check', function(res) {
               var body = '';
@@ -139,8 +159,32 @@ final class CatNode: ObservableObject {
             req.setTimeout(3000, function() { req.destroy(); probeResult(false); });
           }, 3000);
         }
-        process.on('uncaughtException', function(e) { console.log('cat uncaught', e); scheduleCatRestart(); });
-        process.on('unhandledRejection', function(e) { console.log('cat rejection', e); scheduleCatRestart(); });
+        // 周期保活心跳：服务静默死掉也能发现；连续失败先进程内重启，再退出交 Swift 重建
+        var catHbFails = 0;
+        setInterval(function () {
+          if (catBooting && Date.now() - catBootAt < 30000) return;
+          if (catBooting) { catBooting = false; scheduleCatRestart(); return; }
+          var done = false;
+          function hb(ok) {
+            if (done) return;
+            done = true;
+            if (ok) { catHbFails = 0; return; }
+            catHbFails++;
+            console.log('cat heartbeat fail', catHbFails);
+            if (catHbFails >= 3) { catTries = 0; scheduleCatRestart(); }
+            if (catHbFails >= 6) {
+              console.log('cat heartbeat dead, exit for native restart');
+              process.exit(1);
+            }
+          }
+          var r = require('http').get('http://127.0.0.1:9988/check', function (res) {
+            var b = '';
+            res.on('data', function (c) { b += c; });
+            res.on('end', function () { hb(b.indexOf('true') >= 0); });
+          });
+          r.on('error', function () { hb(false); });
+          r.setTimeout(4000, function () { r.destroy(); hb(false); });
+        }, 10000);
         bootCat();
         """
         let bootURL = dataDir.appendingPathComponent("boot.js")
@@ -150,7 +194,8 @@ final class CatNode: ObservableObject {
             var args: [UnsafeMutablePointer<CChar>?] = [
                 strdup("node"), strdup(bootURL.path), nil
             ]
-            _ = node_start(2, &args)
+            let rc = node_start(2, &args)
+            NSLog("[CatNode] node_start returned rc=%d", rc)
             Task { @MainActor in CatNode.shared.nodeThreadDidFinish(gen: gen) }
         }
         thread.stackSize = 2 * 1024 * 1024
@@ -182,12 +227,13 @@ final class CatNode: ObservableObject {
         // 旧代 poll 超时迟到：新一代已在跑，不许复位它的 started/running
         guard gen == generation else { return }
         running = false
+        // 无论 Node 线程是否退出都复位 started，不锁死 UI/重试入口；
+        // 线程仍活着时靠 startNode 的 nodeThreadFinished 守卫防双开
+        started = false
         if nodeThreadFinished {
-            // 超时且线程已死：复位状态机，允许重新导入/启动，不再锁死
-            started = false
-            status = "启动超时，可重新导入重试"
+            status = "启动超时（Node 已退出），可重新导入重试"
         } else {
-            status = "启动超时，保活监测中…"
+            status = "启动超时（Node 线程仍在但未监听），保活监测中…持久无响应请重启 App"
             ensureWatchdog()
         }
     }
@@ -197,14 +243,18 @@ final class CatNode: ObservableObject {
         guard gen == generation else { return }
         nodeThreadFinished = true
         running = false
-        guard started else { return }
         started = false
-        if restartAttempts < 5 {
-            restartAttempts += 1
-            status = "服务已退出，自动重启中（第 \(restartAttempts) 次）…"
-            startNode()
-        } else {
-            status = "服务反复退出，自动重启已停止，请重启 App"
+        guard restartAttempts < 5 else {
+            status = "服务反复退出，自动重启已停止，请点「重新导入」或重启 App"
+            return
+        }
+        restartAttempts += 1
+        status = "服务已退出，自动重启中（第 \(restartAttempts) 次）…"
+        let delay = UInt64(restartAttempts) * 1_000_000_000
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: delay)
+            guard gen == self.generation, self.nodeThreadFinished, !self.started else { return }
+            self.startNode()
         }
     }
 
@@ -216,22 +266,26 @@ final class CatNode: ObservableObject {
             var failStreak = 0
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 15_000_000_000)
-                guard let self, self.started else { continue }
+                guard let self, self.started || !self.nodeThreadFinished else { continue }
                 let gen = self.generation
                 let alive = await self.checkAlive()
                 // 探活期间已重启换代：本轮结论作废，下一轮按新代探
-                guard gen == self.generation, self.started else { continue }
+                guard gen == self.generation,
+                      self.started || !self.nodeThreadFinished else { continue }
                 if alive {
                     failStreak = 0
-                    if !self.running { self.running = true; self.restartAttempts = 0 }
+                    self.running = true
+                    self.restartAttempts = 0
                     if self.status != "运行中" { self.status = "运行中" }
                 } else {
                     failStreak += 1
                     self.running = false
                     if self.nodeThreadFinished {
                         self.nodeThreadDidFinish(gen: gen)
-                    } else if failStreak >= 3 {
-                        self.status = "服务无响应，自愈重启中…"
+                    } else {
+                        // 线程还活着不能再 node_start；由 JS 心跳连续失败后
+                        // process.exit(1)，线程返回后 nodeThreadDidFinish 自然重启
+                        self.status = "服务无响应（连续 \(failStreak) 次探活失败），等待 Node 自愈重启…"
                     }
                 }
             }
@@ -272,6 +326,17 @@ final class CatNode: ObservableObject {
                 }
             }
             recv(Data())
+        }
+        l?.stateUpdateHandler = { [weak self] state in
+            if case .failed = state {
+                Task { @MainActor [weak self] in
+                    guard let self, self.listener != nil else { return }
+                    self.listener?.cancel()
+                    self.listener = nil
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    self.startMsgServer()
+                }
+            }
         }
         l?.start(queue: .global())
     }
