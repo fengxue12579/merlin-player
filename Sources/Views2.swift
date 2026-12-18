@@ -1965,7 +1965,7 @@ struct MerlinPlayerView: View {
                             if dragStartTime == nil { dragStartTime = coordinator.currentTime }
                             let delta = Int(dx / 10)
                             let target = max(0, (dragStartTime ?? 0) + delta)
-                            seekHint = "\(delta >= 0 ? "+" : "")\(delta)s  \(fmt(target)) / \(fmt(coordinator.totalTime))"
+                            seekHint = "\(delta >= 0 ? "+" : "")\(delta)s  \(fmt(target)) / \(coordinator.totalTime > 0 ? fmt(coordinator.totalTime) : "--:--")"
                         } else if value.startLocation.x < UIScreen.main.bounds.width / 2 {
                             if dragStartTime == nil { dragStartBrightness = UIScreen.main.brightness; dragStartTime = -1 }
                             UIScreen.main.brightness = min(1, max(0, dragStartBrightness - dy / 300))
@@ -2109,7 +2109,8 @@ struct MerlinPlayerView: View {
             }()
             coordinator.load(url: url, headers: headers, startAt: startAt,
                              bufferSeconds: UserDefaults.standard.object(forKey: SettingsKey.bufferSeconds) as? Double ?? 60,
-                             isLive: isLive)
+                             isLive: isLive,
+                             knownDuration: remuxState?().duration ?? 0)
             skipTask?.cancel()
             skipTask = Task {
                 while !Task.isCancelled {
@@ -2123,6 +2124,11 @@ struct MerlinPlayerView: View {
                         UserDefaults.standard.set(dict, forKey: SettingsKey.progress)
                     }
                     let remux = remuxState?()
+                    // demuxer 时长晚到/重建后变化：同步给 coordinator 刷总时长显示
+                    if let remuxDuration = remux?.duration, remuxDuration > 0,
+                       coordinator.knownDuration != remuxDuration {
+                        coordinator.knownDuration = remuxDuration
+                    }
                     let remuxUnfinished = remux != nil && !(remux?.finished ?? true)
                     let effectiveTotal = max(total, Int(remux?.duration ?? 0))
                     // 只按本剧标记自动跳，不用全局默认秒数（用户定版）

@@ -238,7 +238,23 @@ MRSession *mr_open(void *opaque, MRReadFn rf, MRSeekFn sf,
         }
     }
     if (s->in[0]->duration > 0) info->duration = s->in[0]->duration / (double)AV_TIME_BASE;
-    else info->is_live = 1;
+    else {
+        // HLS/TS 输入 format duration 常为 AV_NOPTS，但流级 duration 可能有
+        // （清单分片时长求和/TS 时间戳推算）；逐流取最大兜底，
+        // 否则宿主总时长恒 0、进度条拉满（真机云初令 0:13/0:00 实锤）
+        double best = 0;
+        for (int k = 0; k < n_in; k++) {
+            for (int i = 0; i < (int)s->in[k]->nb_streams; i++) {
+                AVStream *st = s->in[k]->streams[i];
+                if (st->duration > 0) {
+                    double d = st->duration * av_q2d(st->time_base);
+                    if (d > best) best = d;
+                }
+            }
+        }
+        info->duration = best;
+        if (best <= 0) info->is_live = 1;
+    }
     return s;
 }
 

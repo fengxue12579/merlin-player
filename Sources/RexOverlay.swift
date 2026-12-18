@@ -162,8 +162,13 @@ struct RexOverlay: View {
             Text(fmt(Int(scrubTime ?? Double(coordinator.currentTime))))
                 .font(.caption.monospacedDigit()).foregroundStyle(.white)
             GeometryReader { geo in
-                let total = max(1, Double(coordinator.totalTime))
-                let frac = min(1, max(0, (scrubTime ?? Double(coordinator.currentTime)) / total))
+                // 总时长未知（demuxer 也没探到）不许拉满冒充播完：比例 0、
+                // 右侧显 --:-- 明说拿不到；已知时按真实总时长算比例
+                let knownTotal = Double(coordinator.totalTime)
+                let total = max(1, knownTotal)
+                let frac = knownTotal > 0
+                    ? min(1, max(0, (scrubTime ?? Double(coordinator.currentTime)) / total))
+                    : 0
                 let knobX = min(max(geo.size.width * frac, 6), max(6, geo.size.width - 6))
                 ZStack(alignment: .leading) {
                     Capsule().fill(.white.opacity(0.35)).frame(height: 3)
@@ -176,6 +181,7 @@ struct RexOverlay: View {
                 .gesture(DragGesture(minimumDistance: 0)
                     .onChanged { v in
                         onInteract()
+                        guard knownTotal > 0 else { return }
                         scrubTime = min(total, max(0, Double(v.location.x / max(geo.size.width, 1)) * total))
                     }
                     .onEnded { _ in
@@ -186,7 +192,7 @@ struct RexOverlay: View {
                     })
                 .overlay(alignment: .topLeading) {
                     if let s = scrubTime {
-                        Text("\(fmt(Int(s))) / \(fmt(coordinator.totalTime))")
+                        Text("\(fmt(Int(s))) / \(coordinator.totalTime > 0 ? fmt(coordinator.totalTime) : "--:--")")
                             .font(.caption.bold().monospacedDigit())
                             .foregroundStyle(.white).lineLimit(1).minimumScaleFactor(0.8)
                             .padding(.horizontal, 10).padding(.vertical, 6)
@@ -197,7 +203,7 @@ struct RexOverlay: View {
                 }
             }
             .frame(height: 44)
-            Text(fmt(coordinator.totalTime))
+            Text(coordinator.totalTime > 0 ? fmt(coordinator.totalTime) : "--:--")
                 .font(.caption.monospacedDigit()).foregroundStyle(.white)
         }
         .padding(.horizontal, 16)
