@@ -33,19 +33,19 @@ enum DanmakuLoader {
     }
 
     static func parse(_ data: Data) -> [DanmakuItem] {
-        let text = String(data: data, encoding:.utf8)?? ""
+        let text = String(data: data, encoding:.utf8) ?? ""
         var items: [DanmakuItem] = []
         // Bilibili/danmu_api XML: <d p="time,mode,size,color,...">text</d>
         let pattern = #"<d p="([\d.]+),(\d+),([\d.]+),(\d+)[^"]*">([^<]*)</d>"#
         if let regex = try? NSRegularExpression(pattern: pattern) {
             let ns = text as NSString
             for m in regex.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
-                let t = Double(ns.substring(with: m.range(at: 1)))?? 0
-                let mode = Int(ns.substring(with: m.range(at: 2)))?? 1
-                let size = Double(ns.substring(with: m.range(at: 3)))?? 25
-                let c = Int(ns.substring(with: m.range(at: 4)))?? 16777215
+                let t = Double(ns.substring(with: m.range(at: 1))) ?? 0
+                let mode = Int(ns.substring(with: m.range(at: 2))) ?? 1
+                let size = Double(ns.substring(with: m.range(at: 3))) ?? 25
+                let c = Int(ns.substring(with: m.range(at: 4))) ?? 16777215
                 let txt = decodeEntities(ns.substring(with: m.range(at: 5)))
-                guard!txt.isEmpty else { continue}
+                guard !txt.isEmpty else { continue}
                 items.append(DanmakuItem(time: t, text: txt, color: color(c), mode: mode, size: size))
             }
         }
@@ -60,18 +60,18 @@ enum DanmakuLoader {
             for row in rows {
                 if let a = row as? [Any], a.count >= 4 {
                     // 标准 5 元组 text 在 [4]；个别源 4 元组 [time,mode,color,text]
-                    let txt = (a.count >= 5? a[4] as? String: nil)?? (a.last as? String)
-                    guard let t = number(a[0]), let txt,!txt.isEmpty else { continue}
-                    let mode = Int(number(a[1])?? 1)
+                    let txt = (a.count >= 5 ? a[4] as? String : nil) ?? (a.last as? String)
+                    guard let t = number(a[0]), let txt, !txt.isEmpty else { continue}
+                    let mode = Int(number(a[1]) ?? 1)
                     let c = colorValue(a[2])
                     items.append(DanmakuItem(time: t, text: decodeEntities(txt),
                     color: color(c), mode: mode, size: 25))
                 } else if let o = row as? [String: Any] {
-                    let t = number(o["time"])?? number(o["p"])
-                    let txt = (o["text"] as? String)?? (o["m"] as? String)?? (o["content"] as? String)
-                    if let t, let txt,!txt.isEmpty {
+                    let t = number(o["time"]) ?? number(o["p"])
+                    let txt = (o["text"] as? String) ?? (o["m"] as? String) ?? (o["content"] as? String)
+                    if let t, let txt, !txt.isEmpty {
                         items.append(DanmakuItem(time: t, text: decodeEntities(txt), color:.white,
-                        mode: Int(number(o["mode"])?? 1), size: 25))
+                        mode: Int(number(o["mode"]) ?? 1), size: 25))
                     }
                 }
             }
@@ -110,7 +110,7 @@ enum DanmakuLoader {
             for m in regex.matches(in: out, range: NSRange(location: 0, length: ns.length)) {
                 result += ns.substring(with: NSRange(location: last, length: m.range.location - last))
                 let body = ns.substring(with: m.range(at: 1))
-                let code = body.hasPrefix("x")? UInt32(body.dropFirst(), radix: 16): UInt32(body)
+                let code = body.hasPrefix("x") ? UInt32(body.dropFirst(), radix: 16) : UInt32(body)
                 if let code, let scalar = Unicode.Scalar(code) { result += String(scalar)}
                 last = m.range.location + m.range.length
             }
@@ -141,7 +141,7 @@ enum DanmakuSearch {
             (resp as? HTTPURLResponse)?.statusCode == 200,
             let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue}
             let video = obj["video"] as? [String: Any]
-            var s = ((video?["danmuSearchUrl"] as? String)?? (obj["danmuSearchUrl"] as? String))?
+            var s = ((video?["danmuSearchUrl"] as? String) ?? (obj["danmuSearchUrl"] as? String))?
             .trimmingCharacters(in:.whitespacesAndNewlines)
             while s?.hasSuffix("/") == true { s?.removeLast()}
             if let s, s.hasPrefix("http") { return s}
@@ -179,11 +179,11 @@ enum DanmakuSearch {
         (resp as? HTTPURLResponse)?.statusCode == 200,
         let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
         let bangumi = obj["bangumi"] as? [String: Any],
-        let eps = bangumi["episodes"] as? [[String: Any]],!eps.isEmpty else { return nil}
+        let eps = bangumi["episodes"] as? [[String: Any]], !eps.isEmpty else { return nil}
         var pick: [String: Any]? = nil
         if episode > 1 || eps.count > 1 {
             pick = eps.first { ep in
-                let name = (ep["episodeTitle"] as? String)?? ""
+                let name = (ep["episodeTitle"] as? String) ?? ""
                 return DanmakuTitle.episodeNumber(in: name) == episode
             }
         }
@@ -203,8 +203,8 @@ enum DanmakuTitle {
 
     /// 搜索关键词：去「· 集名」后缀、括号注、清晰度/语种词、集数尾巴；保留季标记。
     static func searchKeyword(_ raw: String) -> String {
-        var s = raw.components(separatedBy: "·").first?? raw
-        s = s.components(separatedBy: " - ").first?? s
+        var s = raw.components(separatedBy: "·").first ?? raw
+        s = s.components(separatedBy: " - ").first ?? s
         // 显式 [(String, String)]：首项曾写成单个 String 的异构数组，Swift 类型推断必挂（片A P0）
         let bracketPairs: [(String, String)] = [("【", "】"), ("[", "]"), ("(", ")"), ("（", "）")]
         for pair in bracketPairs {
@@ -253,7 +253,7 @@ enum DanmakuTitle {
         if let m = firstMatch(#"(?i)\bS\d{1,2}E0*(\d{1,4})\b"#, in: s) { return Int(m) }
         if let m = firstMatch(#"(?i)\bEP?\s*0*(\d{1,4})\b"#, in: s) { return Int(m)}
         let t = s.trimmingCharacters(in:.whitespaces)
-        if!t.isEmpty, t.allSatisfy({ $0.isNumber}) { return Int(t)}
+        if !t.isEmpty, t.allSatisfy({ $0.isNumber}) { return Int(t)}
         return nil
     }
 
@@ -340,14 +340,14 @@ final class DanmakuController: ObservableObject {
 
     init() {
         let d = UserDefaults.standard
-        isOn = d.object(forKey: "danmakuOn") as? Bool?? true
-        fontSize = d.object(forKey: "danmakuSize") as? Double?? 15
-        opacity = d.object(forKey: "danmakuOpacity") as? Double?? 1
-        filter = d.string(forKey: "danmakuFilter")?? ""
-        density = d.object(forKey: "danmakuDensity") as? Int?? 1
-        speed = d.object(forKey: "danmakuSpeed") as? Double?? 1
-        area = d.object(forKey: "danmakuArea") as? Int?? 1
-        fixedOn = d.object(forKey: "danmakuFixed") as? Bool?? true
+        isOn = d.object(forKey: "danmakuOn") as? Bool ?? true
+        fontSize = d.object(forKey: "danmakuSize") as? Double ?? 15
+        opacity = d.object(forKey: "danmakuOpacity") as? Double ?? 1
+        filter = d.string(forKey: "danmakuFilter") ?? ""
+        density = d.object(forKey: "danmakuDensity") as? Int ?? 1
+        speed = d.object(forKey: "danmakuSpeed") as? Double ?? 1
+        area = d.object(forKey: "danmakuArea") as? Int ?? 1
+        fixedOn = d.object(forKey: "danmakuFixed") as? Bool ?? true
     }
 
     var episodeNumber: Int { episodeIndex + 1}
@@ -358,7 +358,7 @@ final class DanmakuController: ObservableObject {
     func prepare(title: String, episodeIndex: Int, isLive: Bool, providedURL: String?,
                  identity: String = "") {
         // identity 带模块/剧/线路/集唯一键：同名同集号的不同剧不得共用 lastKey 串弹幕
-        let key = "\(identity)|\(title)|\(episodeIndex)|\(isLive)|\(providedURL?? "")"
+        let key = "\(identity)|\(title)|\(episodeIndex)|\(isLive)|\(providedURL ?? "")"
         guard key!= lastKey else { return}
         lastKey = key
         queryTitle = title
@@ -378,7 +378,7 @@ final class DanmakuController: ObservableObject {
 
     func importURL(_ s: String) {
         let u = s.trimmingCharacters(in:.whitespacesAndNewlines)
-        guard!u.isEmpty else { return}
+        guard !u.isEmpty else { return}
         generation += 1
         invalidateSearch(clearResults: false) // 导入后旧搜索不得覆盖导入状态
         let gen = generation
@@ -413,7 +413,7 @@ final class DanmakuController: ObservableObject {
 
     func search(keyword: String) {
         let kw = keyword.trimmingCharacters(in:.whitespaces)
-        guard!kw.isEmpty else { return}
+        guard !kw.isEmpty else { return}
         searchGeneration += 1
         let gen = searchGeneration
         searching = true
@@ -447,7 +447,7 @@ final class DanmakuController: ObservableObject {
             let ok = await loadFromAnime(anime, gen: gen, manual: true)
             if gen == generation {
                 isLoading = false
-                if!ok { panelMessage = "《\(anime.title)》第 \(episodeNumber) 集弹幕取不到（集数越界或为空）"}
+                if !ok { panelMessage = "《\(anime.title)》第 \(episodeNumber) 集弹幕取不到（集数越界或为空）"}
             }
         }
     }
@@ -479,10 +479,10 @@ final class DanmakuController: ObservableObject {
     private func loadChain(gen: Int, skipProvided: Bool) async {
         defer { if gen == generation { isLoading = false}}
         // 1) 源自带最高优先；自带为空不死等，落自动匹配（旧版恒 0 条主因之一）
-        if!skipProvided, let u = providedURL,!u.isEmpty {
+        if !skipProvided, let u = providedURL, !u.isEmpty {
             let loaded = await DanmakuLoader.load(urlString: u)
             guard gen == generation else { return}
-            if!loaded.isEmpty {
+            if !loaded.isEmpty {
                 items = loaded
                 sourceText = "模块自带"
                 statusText = "自带弹幕 \(loaded.count) 条"
@@ -501,7 +501,7 @@ final class DanmakuController: ObservableObject {
         }
         // 3) 搜索：规范化精确相等才自动选；模糊多候选列面板等点选，不上错番
         let keyword = DanmakuTitle.searchKeyword(queryTitle)
-        guard!keyword.isEmpty else {
+        guard !keyword.isEmpty else {
             statusText = "剧名为空，无法匹配"
             sourceText = "无"
             return
@@ -538,7 +538,7 @@ final class DanmakuController: ObservableObject {
             return n.contains(target) || target.contains(n)
         }
         if contains.count == 1,
-        (contains[0].episodeCount?? Int.max) >= episodeNumber {
+        (contains[0].episodeCount ?? Int.max) >= episodeNumber {
             if await loadFromAnime(contains[0], gen: gen, manual: false) {
                 UserDefaults.standard.set(contains[0].id, forKey: memoryKey)
             }
@@ -560,7 +560,7 @@ final class DanmakuController: ObservableObject {
         }
         let loaded = await DanmakuLoader.load(urlString: hit.url)
         guard gen == generation else { return false}
-        guard!loaded.isEmpty else {
+        guard !loaded.isEmpty else {
             statusText = "《\(anime.title)》第 \(episodeNumber) 集弹幕为空"
             sourceText = "无"
             return false
@@ -609,7 +609,7 @@ struct DanmakuOverlay: View {
 
     private func layout(width: CGFloat, height: CGFloat) -> [Placed] {
         let items = controller.items
-        guard controller.isOn,!items.isEmpty, width > 0, height > 0 else { return []}
+        guard controller.isOn, !items.isEmpty, width > 0, height > 0 else { return []}
         let scrollDur = 8.0 / max(controller.speed, 0.1)
         let fixedDur = 4.0
         let areaH = height * controller.areaFraction
@@ -772,7 +772,7 @@ struct DanmakuPanel: View {
     private var speedBinding: Binding<Int> {
         let steps = [0.5, 0.75, 1.0, 1.25, 1.5]
         return Binding(
-        get: { steps.firstIndex(of: controller.speed)?? 2},
+        get: { steps.firstIndex(of: controller.speed) ?? 2},
         set: { controller.speed = steps[min(max($0, 0), steps.count - 1)]})
     }
 
@@ -802,7 +802,7 @@ struct DanmakuPanel: View {
                     let sub = [anime.typeDescription,
                     anime.episodeCount.map { "\($0) 集"}]
                     .compactMap { $0}.joined(separator: " · ")
-                    if!sub.isEmpty {
+                    if !sub.isEmpty {
                         Text(sub).font(.caption).foregroundStyle(.white.opacity(0.6))
                     }
                 }
