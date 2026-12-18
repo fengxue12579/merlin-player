@@ -15,13 +15,11 @@ CC=$(xcrun --sdk iphoneos -f clang)
   --disable-autodetect --enable-pthreads --enable-zlib --enable-videotoolbox --enable-audiotoolbox \
   --disable-everything --disable-avdevice --disable-network \
   --enable-protocol=file \
-  --enable-demuxer=hls,mpegts,mov,flv,matroska,mp3,aac,avi,mpegvideo \
+  --enable-demuxer=hls,mpegts,mov,flv,matroska,mp3,aac,avi,mpegvideo,asf,mpegps,wav,ogg \
   --enable-muxer=mp4 \
   --enable-decoder=h264,hevc,aac,mp3,ac3,eac3,flac,opus,vorbis,pcm_s16le \
-  --enable-encoder=aac,aac_at,h264_videotoolbox,hevc_videotoolbox \
   --enable-parser=h264,hevc,aac,mpegaudio,ac3 \
-  --enable-bsf=aac_adtstoasc,h264_mp4toannexb,hevc_mp4toannexb,extract_extradata \
-  --enable-hwaccel=h264_videotoolbox,hevc_videotoolbox
+  --enable-bsf=aac_adtstoasc,h264_mp4toannexb,hevc_mp4toannexb,extract_extradata
 make -j"$(sysctl -n hw.ncpu)"
 make install
 echo "BUILD_OK $WORK/out-ios"
