@@ -44,11 +44,14 @@ jobs:
         run: |
           APP=$(find build/Build/Products -name "MerlinPlayer.app" -maxdepth 3 | head -1)
           for fw in $(find build/Build/Products -name "AetherLib*.framework" -maxdepth 3); do cp -R "$fw" "$APP/Frameworks/"; done
+          chmod -R u+w "$APP"
+          for fw in "$APP"/Frameworks/*.framework; do chmod 755 "$fw/$(basename "$fw" .framework)"; done
           ls "$APP/Frameworks" | grep Aether
           ls "$APP/Frameworks" | grep RemuxKit
           echo "APP=$APP"
           mkdir -p Payload
           cp -R "$APP" Payload/
+          if find Payload -type f ! -perm -u+w | grep -q .; then echo "::error::IPA contains read-only files; signing tools cannot rewrite them"; find Payload -type f ! -perm -u+w; exit 1; fi
           zip -qry MerlinPlayer.ipa Payload
           ls -lh MerlinPlayer.ipa
       - name: Upload artifact
