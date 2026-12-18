@@ -6,7 +6,7 @@ import UIKit
 // PiP 会话持有者：退到首页后视图销毁，controller/engine 必须有人留住小窗才活。
 // 只在 PiP 活跃/待启动时持有，didStop/显式关闭时清空并停引擎。
 @MainActor
-final class AetherPiPSession: NSObject, AVPictureInPictureControllerDelegate {
+final class AetherPiPSession: NSObject, @preconcurrency AVPictureInPictureControllerDelegate {
     static let shared = AetherPiPSession()
     var controller: AVPictureInPictureController?
     var engine: AetherEngine?
@@ -269,9 +269,12 @@ struct AetherTrialView: View {
             } else if pipReady && playing && autoPiPEnabled {
                 // 退到首页自动小窗；延迟 0.8s，切集/切档新视图出现会取消
                 let work = DispatchWorkItem {
-                    guard session.generation == gen, !session.viewAlive, let c = session.controller,
-                          !c.isPictureInPictureActive else { return }
-                    c.startPictureInPicture()
+                    // 只被派到 DispatchQueue.main（下行），assumeIsolated 保留同步与取消语义
+                    MainActor.assumeIsolated {
+                        guard session.generation == gen, !session.viewAlive, let c = session.controller,
+                              !c.isPictureInPictureActive else { return }
+                        c.startPictureInPicture()
+                    }
                 }
                 session.pendingStart = work
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: work)
