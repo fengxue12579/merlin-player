@@ -2,18 +2,62 @@ import SwiftUI
 import UIKit
 import AetherKit
 import UniformTypeIdentifiers
-import KSPlayer
 import WebKit
 
 // MARK: - 主题
 enum Theme {
     static let bg = Color(red: 0.96, green: 0.96, blue: 0.98)
     static let card = Color.white
+    static let separator = Color.black.opacity(0.08)
     static let accent = Color(red: 0.45, green: 0.35, blue: 0.95)
+    static let accentSoft = Color(red: 0.45, green: 0.35, blue: 0.95).opacity(0.12)
+    static let live = Color(red: 1, green: 0.23, blue: 0.19)
+    // chip 未选描边：与 bg 边界对比 ≥3:1（旧未选白底对 bg 仅约 1.09:1）
+    static let chipBorder = Color.black.opacity(0.45)
+    // 圆角四档：8 小标签 / 12 按钮·海报 / 16 面板·浮层 / 20 大卡片（胶囊只给 chip/pill/LIVE）
+    enum Radius { static let s: CGFloat = 8; static let m: CGFloat = 12; static let l: CGFloat = 16; static let xl: CGFloat = 20 }
+    // 间距档：4/8/12/16/24，页面边距 16，分区间距 24
+    enum Space { static let xs: CGFloat = 4; static let s: CGFloat = 8; static let m: CGFloat = 12; static let l: CGFloat = 16; static let xl: CGFloat = 24 }
+    // 动效三档：fast 0.16（hint/气泡）/ base spring（控制层/chip/按压）/ drawer 0.28（面板）
+    enum Motion {
+        static let fast = Animation.easeOut(duration: 0.16)
+        static let base = Animation.spring(response: 0.34, dampingFraction: 0.86)
+        static let drawer = Animation.easeOut(duration: 0.28)
+    }
+    // Emby 来源卡图标渐变（渐变只许来源卡图标容器）
+    static let embyGradient = LinearGradient(
+        colors: [Color(red: 0.2, green: 0.75, blue: 0.45),
+                 Color(red: 0.1, green: 0.5, blue: 0.85)],
+        startPoint: .topLeading, endPoint: .bottomTrailing)
+    // 渐变只留来源卡图标容器一处品牌识别，选中态/按钮/控制层一律纯色（impeccable 收敛）
     static let gradient = LinearGradient(
         colors: [Color(red: 0.55, green: 0.35, blue: 0.98),
                  Color(red: 0.25, green: 0.55, blue: 0.98)],
         startPoint: .topLeading, endPoint: .bottomTrailing)
+}
+
+// 来源大卡片统一规格：全宽行卡，图标56+标题+副标题+chevron，模块/猫源/Emby 共用
+struct SourceRowCard<Icon: View>: View {
+    let title: String
+    let subtitle: String
+    @ViewBuilder var icon: Icon
+    var body: some View {
+        HStack(spacing: 14) {
+            icon.frame(width: 56, height: 56)
+                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.l))
+            VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                Text(title).font(.headline).foregroundStyle(.primary).lineLimit(1)
+                Text(subtitle).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer(minLength: Theme.Space.s)
+            Image(systemName: "chevron.right")
+                .font(.subheadline.bold()).foregroundStyle(.tertiary)
+        }
+        .padding(Theme.Space.l)
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.Radius.xl))
+        .overlay(RoundedRectangle(cornerRadius: Theme.Radius.xl).stroke(Theme.separator, lineWidth: 1))
+        .contentShape(Rectangle())
+    }
 }
 
 // 按压反馈：缩放 + 轻触觉。卡片/chip/播放按钮/控制层共用，替代 .plain 无反馈。
@@ -23,7 +67,7 @@ struct PressableButtonStyle: ButtonStyle {
         configuration.label
             .scaleEffect(configuration.isPressed ? scale : 1)
             .opacity(configuration.isPressed ? 0.85 : 1)
-            .animation(.spring(response: 0.25, dampingFraction: 0.7), value: configuration.isPressed)
+            .animation(Theme.Motion.base, value: configuration.isPressed)
             .onChange(of: configuration.isPressed) { pressed in
                 if pressed { UIImpactFeedbackGenerator(style: .light).impactOccurred() }
             }
@@ -41,7 +85,7 @@ struct ExpandableText: View {
                 .lineLimit(expanded ? nil : 3)
             if text.count > 90 {
                 Button(expanded ? "收起" : "展开") {
-                    withAnimation(.easeInOut(duration: 0.25)) { expanded.toggle() }
+                    withAnimation(Theme.Motion.base) { expanded.toggle() }
                 }
                 .font(.subheadline.bold())
                 .buttonStyle(PressableButtonStyle())
@@ -55,10 +99,6 @@ struct MerlinPlayerApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     @StateObject private var store = ModuleStore()
     @StateObject private var embyStore = EmbyStore()
-    init() {
-        KSOptions.firstPlayerType = KSMEPlayer.self
-        KSOptions.secondPlayerType = KSAVPlayer.self
-    }
     var body: some Scene {
         WindowGroup {
             RootView()
@@ -88,54 +128,53 @@ struct LibraryView: View {
                     emptyState
                 } else {
                     ScrollView {
-                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 14),
-                                            GridItem(.flexible(), spacing: 14)],
-                                  spacing: 14) {
-                            ForEach(store.modules) { m in
-                                NavigationLink(value: m) { ModuleCard(module: m) }
-                                    .buttonStyle(PressableButtonStyle())
-                                    .contextMenu {
-                                        if m.configSchemaJSON != nil {
-                                            Button { configModule = m } label: {
-                                                Label("模块配置", systemImage: "slider.horizontal.3")
+                        VStack(alignment: .leading, spacing: 24) {
+                            if !store.modules.isEmpty {
+                                sectionHeader("Hamo 模块", count: store.modules.count)
+                                ForEach(store.modules) { m in
+                                    NavigationLink(value: m) { ModuleCard(module: m) }
+                                        .buttonStyle(PressableButtonStyle())
+                                        .contextMenu {
+                                            if m.configSchemaJSON != nil {
+                                                Button { configModule = m } label: {
+                                                    Label("模块配置", systemImage: "slider.horizontal.3")
+                                                }
+                                            }
+                                            Button(role: .destructive) { store.remove(m) } label: {
+                                                Label("删除模块", systemImage: "trash")
                                             }
                                         }
-                                        Button(role: .destructive) { store.remove(m) } label: {
-                                            Label("删除模块", systemImage: "trash")
-                                        }
-                                    }
+                                }
                             }
                             if !catBase.isEmpty {
+                                sectionHeader("猫源", count: 1)
                                 NavigationLink { CatHomeView(base: catBase) } label: {
-                                    VStack(alignment: .leading, spacing: 10) {
+                                    SourceRowCard(title: "猫源", subtitle: catBase) {
                                         ZStack {
-                                            RoundedRectangle(cornerRadius: 14)
-                                                .fill(Theme.gradient.opacity(0.85))
-                                                .frame(height: 72)
+                                            RoundedRectangle(cornerRadius: Theme.Radius.l).fill(Theme.gradient)
                                             Image(systemName: "cat.fill")
-                                                .font(.title).foregroundStyle(.white.opacity(0.9))
+                                                .font(.title2).foregroundStyle(.white)
                                         }
-                                        Text("猫源").font(.headline).lineLimit(1)
-                                        Text(catBase).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                                     }
-                                    .padding(12)
-                                    .background(Theme.card, in: RoundedRectangle(cornerRadius: 18))
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(PressableButtonStyle())
                                 .contextMenu {
                                     Button(role: .destructive) { catBase = "" } label: {
                                         Label("删除猫源", systemImage: "trash")
                                     }
                                 }
                             }
-                            ForEach(embyStore.servers) { server in
-                                NavigationLink(value: server) { EmbyCard(server: server) }
-                                    .buttonStyle(PressableButtonStyle())
-                                    .contextMenu {
-                                        Button(role: .destructive) { embyStore.remove(server) } label: {
-                                            Label("删除服务器", systemImage: "trash")
+                            if !embyStore.servers.isEmpty {
+                                sectionHeader("Emby", count: embyStore.servers.count)
+                                ForEach(embyStore.servers) { server in
+                                    NavigationLink(value: server) { EmbyCard(server: server) }
+                                        .buttonStyle(PressableButtonStyle())
+                                        .contextMenu {
+                                            Button(role: .destructive) { embyStore.remove(server) } label: {
+                                                Label("删除服务器", systemImage: "trash")
+                                            }
                                         }
-                                    }
+                                }
                             }
                         }
                         .padding(16)
@@ -153,7 +192,7 @@ struct LibraryView: View {
                     } label: {
                         Image(systemName: "plus.circle.fill")
                             .font(.title3)
-                            .foregroundStyle(Theme.gradient)
+                            .foregroundStyle(Theme.accent)
                     }
                 }
             }
@@ -171,13 +210,22 @@ struct LibraryView: View {
         }
     }
 
+    private func sectionHeader(_ title: String, count: Int) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(title).font(.title3.bold())
+            Text("\(count)").font(.subheadline).foregroundStyle(.secondary)
+            Spacer()
+        }
+        .padding(.top, 4)
+    }
+
     private var emptyState: some View {
         VStack(spacing: 16) {
             Image(systemName: "play.rectangle.on.rectangle.fill")
                 .font(.system(size: 56))
-                .foregroundStyle(Theme.gradient)
+                .foregroundStyle(Theme.accent)
             Text("媒体库是空的").font(.title3.bold())
-            Text("添加 Hamo 协议 JS 模块或 Emby 服务器，\n用 KSPlayer 内核播放")
+            Text("添加 Hamo 协议 JS 模块或 Emby 服务器，\n用 Aether / 重封装内核播放")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -185,7 +233,7 @@ struct LibraryView: View {
                 Text("导入模块")
                     .font(.headline)
                     .padding(.horizontal, 28).padding(.vertical, 12)
-                    .background(Theme.gradient, in: Capsule())
+                    .background(Theme.accent, in: RoundedRectangle(cornerRadius: Theme.Radius.m))
                     .foregroundStyle(.white)
             }
         }
@@ -196,31 +244,24 @@ struct LibraryView: View {
 struct ModuleCard: View {
     let module: JSModule
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        SourceRowCard(title: module.name, subtitle: "Hamo 模块 · v\(module.version)") {
             ZStack {
-                RoundedRectangle(cornerRadius: 14)
-                    .fill(Theme.gradient.opacity(0.85))
-                    .frame(height: 72)
+                RoundedRectangle(cornerRadius: Theme.Radius.l).fill(Theme.gradient)
                 if let icon = module.icon, let url = URL(string: icon) {
-                    AsyncImage(url: url, transaction: Transaction(animation: .easeIn(duration: 0.3))) { phase in
+                    AsyncImage(url: url, transaction: Transaction(animation: Theme.Motion.fast)) { phase in
                         if let img = phase.image {
                             img.resizable().scaledToFill().transition(.opacity)
                         } else { Color.clear }
                     }
-                    .frame(height: 72)
-                    .clipShape(RoundedRectangle(cornerRadius: 14))
+                    .frame(width: 56, height: 56)
+                    .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.l))
                 } else {
                     Image(systemName: "film.fill")
-                        .font(.title)
-                        .foregroundStyle(.white.opacity(0.9))
+                        .font(.title2)
+                        .foregroundStyle(.white)
                 }
             }
-            Text(module.name).font(.headline).lineLimit(1)
-            Text("v\(module.version)").font(.caption).foregroundStyle(.secondary)
         }
-        .padding(12)
-        .background(Theme.card, in: RoundedRectangle(cornerRadius: 18))
-        .overlay(RoundedRectangle(cornerRadius: 18).stroke(.white.opacity(0.08)))
     }
 }
 
@@ -243,7 +284,7 @@ struct ImportView: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .padding(14)
-                        .background(Theme.card, in: RoundedRectangle(cornerRadius: 12))
+                        .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.Radius.m))
                     Button {
                         Task { await importURL() }
                     } label: {
@@ -254,7 +295,7 @@ struct ImportView: View {
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 14)
-                        .background(Theme.gradient, in: RoundedRectangle(cornerRadius: 14))
+                        .background(Theme.accent, in: RoundedRectangle(cornerRadius: Theme.Radius.l))
                         .foregroundStyle(.white)
                     }
                     .disabled(busy || urlText.isEmpty)
@@ -262,13 +303,13 @@ struct ImportView: View {
                         Label("从文件导入", systemImage: "doc.badge.plus")
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 14)
-                            .background(Theme.card, in: RoundedRectangle(cornerRadius: 14))
+                            .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.Radius.l))
                     }
                     Text("粘贴代码导入").font(.headline)
                     TextEditor(text: $pasteText)
                         .frame(height: 90)
                         .padding(8)
-                        .background(Theme.card, in: RoundedRectangle(cornerRadius: 12))
+                        .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.Radius.m))
                         .scrollContentBackground(.hidden)
                     Button {
                         Task { await importPaste() }
@@ -276,7 +317,7 @@ struct ImportView: View {
                         Text("导入粘贴的代码").font(.headline)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 14)
-                            .background(Theme.card, in: RoundedRectangle(cornerRadius: 14))
+                            .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.Radius.l))
                     }
                     .disabled(busy || pasteText.isEmpty)
                     if let error {
@@ -367,6 +408,7 @@ struct ModuleHomeView: View {
                         }
                         .padding(.horizontal, 16).padding(.vertical, 10)
                     }
+                    .background(Theme.card)
                     if let f = selected?.filters, !f.isEmpty {
                         VStack(alignment: .leading, spacing: 6) {
                             ForEach(f) { filter in
@@ -388,6 +430,10 @@ struct ModuleHomeView: View {
                             }
                         }
                         .padding(.horizontal, 16).padding(.bottom, 10)
+                        .background(Theme.card)
+                        .overlay(alignment: .bottom) { Rectangle().fill(Theme.separator).frame(height: 1) }
+                    } else {
+                        Rectangle().fill(Theme.separator).frame(height: 1)
                     }
                 }
                 if loading && items.isEmpty {
@@ -405,6 +451,15 @@ struct ModuleHomeView: View {
                     ScrollViewReader { proxy in
                     ScrollView {
                         Color.clear.frame(height: 1).id("top")
+                        if !items.isEmpty {
+                            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                Text(searching ? "搜索结果" : (homeMode ? "推荐" : (selected?.name ?? "推荐")))
+                                    .font(.title3.bold())
+                                Text("\(items.count)").font(.subheadline).foregroundStyle(.secondary)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 16).padding(.top, 12)
+                        }
                         LazyVGrid(columns: [GridItem(.flexible(), spacing: 12),
                                             GridItem(.flexible(), spacing: 12),
                                             GridItem(.flexible(), spacing: 12)],
@@ -424,13 +479,13 @@ struct ModuleHomeView: View {
                     }
                     .refreshable { await loadHome() }
                     .onChange(of: selected?.id) { _ in
-                        withAnimation { proxy.scrollTo("top", anchor: .top) }
+                        withAnimation(Theme.Motion.base) { proxy.scrollTo("top", anchor: .top) }
                     }
                     }
                 }
             }
         }
-        .animation(.spring(response: 0.35, dampingFraction: 0.85), value: items.count)
+        .animation(Theme.Motion.base, value: items.count)
         .navigationTitle(module.name)
         .navigationBarTitleDisplayMode(.inline)
         .searchable(text: $keyword, prompt: "搜索")
@@ -460,7 +515,7 @@ struct ModuleHomeView: View {
 
     private func chip(_ title: String, active: Bool, slideId: String, action: @escaping () -> Void) -> some View {
         Button {
-            withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) { action() }
+            withAnimation(Theme.Motion.base) { action() }
         } label: {
             Text(title)
                 .font(.subheadline.weight(active ? .bold : .regular))
@@ -468,10 +523,11 @@ struct ModuleHomeView: View {
                 .background {
                     // 选中高亮在 chip 间滑动（matchedGeometry），同行共用 slideId、行间隔离防串
                     if active {
-                        Capsule().fill(Theme.gradient)
+                        Capsule().fill(Theme.accent)
                             .matchedGeometryEffect(id: slideId, in: chipNS)
                     } else {
-                        Capsule().fill(Color.white.opacity(0.15))
+                        Capsule().fill(Theme.accentSoft)
+                            .overlay(Capsule().stroke(Theme.chipBorder, lineWidth: 1))
                     }
                 }
                 .foregroundStyle(active ? .white : .primary)
@@ -556,7 +612,7 @@ struct ItemCard: View {
                 Color.clear
                     .aspectRatio(min(max(item.aspectRatio ?? 0.72, 0.3), 3.0), contentMode: .fit)
                     .overlay { PosterImage(urlString: item.poster, module: module) }
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                    .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.m))
                     .shadow(color: .black.opacity(0.35), radius: 6, y: 3)
                 if let status = item.status, !status.isEmpty {
                     Text(status)
@@ -609,7 +665,7 @@ struct PosterImage: View {
                    let data = Data(base64Encoded: r.base64) {
                     Self.lazyCache.setObject(data as NSData, forKey: s as NSString)
                     // 旧任务迟到回写校验：url 已变或任务已取消不写
-                    if !Task.isCancelled, urlString == s { withAnimation(.easeIn(duration: 0.3)) { lazyData = (s, data) } }
+                    if !Task.isCancelled, urlString == s { withAnimation(Theme.Motion.fast) { lazyData = (s, data) } }
                 }
             }
         } else if let s = urlString, let parsed = Self.parse(s) {
@@ -636,7 +692,7 @@ struct PosterImage: View {
                    (resp as? HTTPURLResponse).map({ $0.statusCode < 400 }) ?? true,
                    let ui = UIImage(data: data) {
                     Self.imageCache.setObject(ui, forKey: s as NSString)
-                    if !Task.isCancelled, urlString == s { withAnimation(.easeIn(duration: 0.3)) { decodedImage = (s, ui) } }
+                    if !Task.isCancelled, urlString == s { withAnimation(Theme.Motion.fast) { decodedImage = (s, ui) } }
                 }
             }
         } else {
@@ -704,9 +760,9 @@ struct DetailView: View {
             if loading {
                 VStack(alignment: .leading, spacing: 16) {
                     Color.gray.opacity(0.18).aspectRatio(16 / 9, contentMode: .fit)
-                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.l))
                     ForEach(0..<4, id: \.self) { i in
-                        RoundedRectangle(cornerRadius: 6)
+                        RoundedRectangle(cornerRadius: Theme.Radius.s)
                             .fill(Color.gray.opacity(0.18))
                             .frame(width: i == 0 ? 180 : nil, height: 16)
                     }
@@ -797,7 +853,7 @@ struct DetailView: View {
                           systemImage: "play.fill")
                         .font(.headline)
                         .frame(maxWidth: .infinity).padding(.vertical, 16)
-                        .background(Color.black, in: RoundedRectangle(cornerRadius: 18))
+                        .background(Color.black, in: RoundedRectangle(cornerRadius: Theme.Radius.xl))
                         .foregroundStyle(.white)
                 }
             }
@@ -805,7 +861,7 @@ struct DetailView: View {
                 Image(systemName: watchlist.containsModule(moduleId: module.id, item: item) || watchlist.contains(d.title) ? "bookmark.fill" : "bookmark")
                     .font(.title3)
                     .frame(width: 58, height: 54)
-                    .background(Theme.card, in: RoundedRectangle(cornerRadius: 18))
+                    .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.Radius.xl))
                     .shadow(color: .black.opacity(0.08), radius: 6, y: 2)
             }
             .buttonStyle(.plain)
@@ -833,8 +889,8 @@ struct DetailView: View {
                                         .overlay {
                                             PosterImage(urlString: d.poster ?? item.poster, module: module)
                                         }
-                                        .clipShape(RoundedRectangle(cornerRadius: 14))
-                                        .overlay(RoundedRectangle(cornerRadius: 14)
+                                        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.l))
+                                        .overlay(RoundedRectangle(cornerRadius: Theme.Radius.l)
                                             .stroke(i == episodeIndex ? Theme.accent : .clear, lineWidth: 3))
                                     Text(name).font(.subheadline.weight(.medium)).lineLimit(1)
                                         .foregroundStyle(i == episodeIndex ? Theme.accent : .primary)
@@ -859,7 +915,7 @@ struct DetailView: View {
                                     Image(systemName: "play.circle.fill").foregroundStyle(Theme.accent)
                                 }
                                 .padding(.horizontal, 16).padding(.vertical, 14)
-                                .background(Theme.card, in: RoundedRectangle(cornerRadius: 14))
+                                .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.Radius.l))
                             }
                             .buttonStyle(.plain)
                         }
@@ -968,21 +1024,53 @@ struct PlayerPage: View {
     @State private var currentURL: URL?
     @State private var currentHeaders: [String: String] = [:]
     @State private var kernel: String = "aether"
+    // 用户手动切过（含自动回退降档）后，resolve 的模块自报 kernel 不得再覆盖
+    @State private var kernelManuallySet = false
+    // 自动路由预探结果（按 URL 记，切集/切档重新探）：怪流自动走重封装
+    @State private var autoRemuxURL: String? = nil
+    @State private var probeDoneURL: String? = nil
+    // AV 直连失败自动降档只降一次（按 URL 记，防环）
+    @State private var nativeFallbackURL: String? = nil
+    // 重封装失败回退状态位（按 URL 记）：压过分离音轨强制重封装条件，
+    // 否则失败只改 kernel、useRemux 仍 true，停在 spinner 假出口。手动再选重封装时清除重试
+    @State private var remuxFailedURL: String? = nil
     @State private var resolveGen = 0
     @State private var showFullscreen = false
     @State private var didAutoFullscreen = false
     @State private var currentVariant = 0
     @Environment(\.dismiss) private var dismissPage
-    @StateObject private var videoCoordinator = KSVideoPlayer.Coordinator()
-    @StateObject private var audioCoordinator = KSVideoPlayer.Coordinator()
-    @State private var syncTask: Task<Void, Never>?
     @State private var aetherTime: Double = 0
     @State private var danmakuItems: [DanmakuItem] = []
+    @AppStorage("danmakuOn") private var danmakuOn = true
 
-    // 与 KS 路径同一进度 key / 同一按剧标记 key，两内核互通续播与片头片尾
+    // 各内核同一进度 key / 同一按剧标记 key，互通续播与片头片尾
     private var progressKey: String { "\(module.id)|\(detail.id)|\(source.id)|\(episode.id)|\(episode.name)" }
+    // 自动路由资格：选了「自动」，或没手动切、模块没钉内核且默认 Aether 时预探怪流
+    private var autoRouteEligible: Bool {
+        kernel == "auto" || (!kernelManuallySet && resolved?.kernel == nil && kernel == "aether")
+    }
+    // 仅预探判定怪流才算自动路由：失败可静默降 Aether。手动选/分离音轨强制
+    // 进重封装不算自动路由，失败必须落显性错误态，不许静默回退成假出口
+    private var probeRoutedRemux: Bool {
+        autoRouteEligible && autoRemuxURL != nil && autoRemuxURL == currentURL?.absoluteString
+    }
+    private var useRemux: Bool {
+        // 重封装已失败回退的 URL 不再进重封装（压过下面分离音轨强制条件）
+        if remuxFailedURL != nil && remuxFailedURL == currentURL?.absoluteString { return false }
+        // 分离音轨只能靠重封装合流（Aether/原生都无 split 接口）：除手动 AVPlayer（显性无声提示）
+        // 外一律强制重封装，手动选 Aether/自动也不落无声假出口，菜单 pill 显实际路由「重封装」
+        return kernel == "remux" || (resolved?.audio != nil && kernel != "avplayer")
+            || probeRoutedRemux
+    }
+    private var probePending: Bool {
+        // 直播不挡预探（FLV 直播本就不路由重封装）；分离音轨已强制重封装也不探
+        !isLiveStream && resolved?.audio == nil && autoRouteEligible
+            && currentURL != nil && probeDoneURL != currentURL?.absoluteString
+    }
     private var isLiveStream: Bool {
-        resolved?.type == "live" || detail.title.contains("直播") || episode.name.contains("直播")
+        // 单一口径：模块自报 type 权威；没报才用标题兜底猜，报了非 live 不再猜
+        if let type = resolved?.type { return type == "live" }
+        return detail.title.contains("直播") || episode.name.contains("直播")
     }
     private var aetherStartAt: Double {
         guard !isLiveStream else { return 0 }
@@ -1047,9 +1135,11 @@ struct PlayerPage: View {
                                         }
                                         .padding(.horizontal, 14).padding(.vertical, 7)
                                         .background(currentURL?.absoluteString == v.url
-                                                    ? AnyShapeStyle(Theme.gradient)
-                                                    : AnyShapeStyle(Theme.card), in: Capsule())
+                                                    ? AnyShapeStyle(Theme.accent)
+                                                    : AnyShapeStyle(Theme.accentSoft), in: Capsule())
+                                        .overlay(Capsule().stroke(currentURL?.absoluteString == v.url ? Color.clear : Theme.chipBorder, lineWidth: 1))
                                         .foregroundStyle(currentURL?.absoluteString == v.url ? .white : .primary)
+                                        .buttonStyle(PressableButtonStyle())
                                     }
                                 }
                             }
@@ -1066,9 +1156,9 @@ struct PlayerPage: View {
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 10)
                                 .background(ep.id == episode.id
-                                            ? AnyShapeStyle(Theme.gradient)
+                                            ? AnyShapeStyle(Theme.accent)
                                              : AnyShapeStyle(Theme.card),
-                                            in: RoundedRectangle(cornerRadius: 10))
+                                            in: RoundedRectangle(cornerRadius: Theme.Radius.m))
                                 .foregroundStyle(ep.id == episode.id ? .white : .primary)
                             }
                         }
@@ -1089,25 +1179,6 @@ struct PlayerPage: View {
             await resolve()
         }
         .onAppear {
-            syncTask?.cancel()
-            syncTask = Task { @MainActor in
-                // split 分离音轨同步：音轨跟随视频的播放/暂停/倍速，偏差 >0.35s 拉回
-                while !Task.isCancelled {
-                    try? await Task.sleep(nanoseconds: 500_000_000)
-                    guard resolved?.audio != nil else { continue }
-                    let v = videoCoordinator, a = audioCoordinator
-                    if v.state == .paused {
-                        if a.state != .paused { a.playerLayer?.pause() }
-                    } else if a.state == .paused || a.state == .readyToPlay {
-                        a.playerLayer?.play()
-                    }
-                    a.playbackRate = v.playbackRate
-                    let diff = Double(a.timemodel.currentTime - v.timemodel.currentTime)
-                    if v.timemodel.currentTime > 0, abs(diff) > 0.35 {
-                        a.seek(time: TimeInterval(v.timemodel.currentTime))
-                    }
-                }
-            }
             if !didAutoFullscreen {
                 didAutoFullscreen = true
                 // 无动画呈现全屏，避免 push＋cover 两段过渡叠着
@@ -1115,7 +1186,6 @@ struct PlayerPage: View {
                 withTransaction(t) { showFullscreen = true }
             }
         }
-        .onDisappear { syncTask?.cancel() }
         .onChange(of: showFullscreen) { shown in
             // 退出全屏直接回详情，不落回海报选集页
             if !shown && didAutoFullscreen { dismissPage() }
@@ -1125,7 +1195,61 @@ struct PlayerPage: View {
             ZStack {
                 Color.black.ignoresSafeArea()
                 if let url = currentURL {
-                    if kernel == "aether" && resolved?.audio == nil {
+                    if probePending {
+                        VStack(spacing: 16) {
+                            ProgressView().tint(.white).controlSize(.large)
+                            Text("探测流形态…").font(.footnote).foregroundStyle(.white.opacity(0.85))
+                            Button("跳过探测直接播") { probeDoneURL = url.absoluteString }
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 20).padding(.vertical, 10)
+                                .background(.ultraThinMaterial, in: Capsule())
+                            Button("取消") { showFullscreen = false }
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 20).padding(.vertical, 10)
+                                .background(.ultraThinMaterial, in: Capsule())
+                        }
+                    } else if useRemux {
+                        RemuxPlayerView(url: url, headers: currentHeaders,
+                                        audioURL: resolved?.audio.flatMap { URL(string: $0.url) },
+                                        audioHeaders: resolved?.audio?.headers ?? [:],
+                                        title: "\(detail.title) · \(episode.name)",
+                                        danmakuURL: resolved?.danmaku,
+                                        autoRouted: probeRoutedRemux, isLive: isLiveStream,
+                                        fallbackLabel: resolved?.audio != nil
+                                            ? "无声播放（分离音轨未合流）" : "切 Aether 播放",
+                                        onClose: { OrientationResolver.exitPlayer(); showFullscreen = false },
+                                        onKernelChange: { k in
+                                            kernelManuallySet = true
+                                            if k == "remux" { remuxFailedURL = nil }
+                                            kernel = k
+                                        },
+                                        onFallback: {
+                                            // 记失败状态位压过分离音轨强制重封装；分离音轨降 AV 无声
+                                            // （显性 notice），其余降 Aether。不记位会停 spinner 假出口
+                                            remuxFailedURL = url.absoluteString
+                                            kernelManuallySet = true
+                                            kernel = resolved?.audio != nil ? "avplayer" : "aether"
+                                        },
+                                        progressKey: progressKey,
+                                        episodeNames: source.episodes.map { $0.name },
+                                        currentEpisode: source.episodes.firstIndex { $0.id == episode.id } ?? 0,
+                                        onSelectEpisode: { idx in
+                                            guard source.episodes.indices.contains(idx) else { return }
+                                            episode = source.episodes[idx]
+                                            Task { await resolve() }
+                                        },
+                                        variantLabels: (resolved?.variants ?? []).map { $0.label },
+                                        currentVariant: currentVariant,
+                                        onSelectVariant: { idx in
+                                            guard let v = resolved?.variants, v.indices.contains(idx) else { return }
+                                            currentVariant = idx
+                                            currentURL = Self.playURL(v[idx].url)
+                                            currentHeaders = v[idx].headers ?? resolved?.headers ?? [:]
+                                        },
+                                        onNext: nextEpisodeAction)
+                            .ignoresSafeArea()
+                            .id("remux" + url.absoluteString + episode.id)
+                    } else if (kernel == "aether" || kernel == "auto") && resolved?.audio == nil {
                         makeAetherTrialView(url: url, headers: currentHeaders,
                                             onClose: { OrientationResolver.exitPlayer(); showFullscreen = false },
                                             onFullscreen: { OrientationResolver.toggleFullscreen() },
@@ -1147,7 +1271,15 @@ struct PlayerPage: View {
                                             },
                                             onNext: nextEpisodeAction,
                                             isLive: isLiveStream,
-                                            onKernel: { k in kernel = k },
+                                            currentKernel: kernel,
+                                            danmakuOn: danmakuOn,
+                                            danmakuCount: danmakuItems.count,
+                                            onToggleDanmaku: { danmakuOn = $0 },
+                                            onKernel: { k in
+                                                kernelManuallySet = true
+                                                if k == "remux" { remuxFailedURL = nil }
+                                                kernel = k
+                                            },
                                             onTime: { [key = progressKey, live = isLiveStream] t in
                                                 if abs(t - aetherTime) >= 1 {
                                                     aetherTime = t
@@ -1158,6 +1290,9 @@ struct PlayerPage: View {
                                                         UserDefaults.standard.set(dict, forKey: SettingsKey.progress)
                                                     }
                                                 }
+                                            },
+                                            onVideoSize: { size in
+                                                OrientationResolver.autoRotateIfEnabled(videoSize: size, isLive: isLiveStream)
                                             },
                                             startAt: aetherStartAt,
                                             onMarkIntro: { [show = detail.title] t in
@@ -1172,26 +1307,35 @@ struct PlayerPage: View {
                                             },
                                             skipOutro: isLiveStream ? 0 : Double(UserDefaults.standard.integer(forKey: "skipOutro." + detail.title)))
                             .ignoresSafeArea()
-                            .id("aether" + url.absoluteString + episode.id)
+                            .id("aether" + url.absoluteString + kernel + episode.id)
+                            // Aether 页接管：停旧 Native 小窗，防跨内核双播
+                            .onAppear { NativePiPSession.shared.takeover(except: nil) }
                             .playerOrientation(isLive: isLiveStream)
-                            .overlay { if !danmakuItems.isEmpty && (UserDefaults.standard.object(forKey: "danmakuOn") as? Bool ?? true) { DanmakuOverlay(items: danmakuItems, currentTime: Int(aetherTime)) } }
+                            .overlay { if !danmakuItems.isEmpty && danmakuOn { DanmakuOverlay(items: danmakuItems, currentTime: Int(aetherTime)) } }
                             .task(id: resolved?.danmaku) {
                                 danmakuItems = []
-                                if let u = resolved?.danmaku { danmakuItems = await DanmakuLoader.load(urlString: u) }
+                                if let u = resolved?.danmaku {
+                                    let loaded = await DanmakuLoader.load(urlString: u)
+                                    // 切集/换源后旧 task 被取消，旧弹幕不回写新集
+                                    if !Task.isCancelled { danmakuItems = loaded }
+                                }
                             }
                     } else {
-                    MerlinPlayerView(url: url,
-                                      options: PlayerOptions.make(kernel: kernel, headers: currentHeaders,
-                                                                  resolvedKernel: resolved?.kernel,
-                                                                  urlString: url.absoluteString),
+                    MerlinPlayerView(url: url, headers: currentHeaders,
                                       title: "\(detail.title) · \(episode.name)",
                                       danmakuURL: resolved?.danmaku,
-                                      kernel: $kernel,
-                                      liftCycleBlock: { [key = "\(module.id)|\(detail.id)|\(source.id)|\(episode.id)|\(episode.name)"] coordinator, isDisappear in
-                                          // key 按值捕获：切集后旧视图消失保存不能写进新集 key
-                                          PlayerSettings.apply(coordinator: coordinator,
-                                                               progressKey: key,
-                                                               isDisappear: isDisappear)
+                                      kernel: Binding(get: { kernel }, set: {
+                                          kernelManuallySet = true
+                                          if $0 == "remux" { remuxFailedURL = nil }
+                                          kernel = $0
+                                      }),
+                                      progressKey: progressKey,
+                                      onPlaybackFailure: {
+                                          // AV 直连失败自动降档一次：分离音轨降重封装合流，其余降 Aether
+                                          guard nativeFallbackURL != url.absoluteString else { return }
+                                          nativeFallbackURL = url.absoluteString
+                                          kernelManuallySet = true
+                                          kernel = resolved?.audio != nil ? "remux" : "aether"
                                       },
                                       episodeNames: source.episodes.map { $0.name },
                                       currentEpisode: source.episodes.firstIndex { $0.id == episode.id } ?? 0,
@@ -1208,18 +1352,25 @@ struct PlayerPage: View {
                                           currentURL = Self.playURL(v[idx].url)
                                           currentHeaders = v[idx].headers ?? resolved?.headers ?? [:]
                                       },
-                                      onNext: nextEpisodeAction,
-                                      externalCoordinator: videoCoordinator, isLive: isLiveStream)
+                                      onNext: nextEpisodeAction, isLive: isLiveStream,
+                                      notice: (resolved?.audio != nil && kernel == "avplayer")
+                                          ? "分离音轨未合流（无声）· 切重封装可合流" : nil,
+                                      // 错误页手动出口与自动降档同路：分离音轨切重封装合流
+                                      // （切 Aether 会被强制路由顶回重封装，是假出口），其余切 Aether；
+                                      // 手动点击不走 nativeFallbackURL 一次守卫，自动降过也能再选
+                                      fallbackLabel: resolved?.audio != nil
+                                          ? "切重封装合流播放" : "切 Aether 播放",
+                                      onErrorFallback: {
+                                          kernelManuallySet = true
+                                          if resolved?.audio != nil {
+                                              remuxFailedURL = nil
+                                              kernel = "remux"
+                                          } else {
+                                              kernel = "aether"
+                                          }
+                                      })
                         .ignoresSafeArea()
                         .id("fs" + url.absoluteString + kernel + episode.id)
-                    }
-                    if let audio = resolved?.audio, let audioURL = URL(string: audio.url) {
-                        MerlinPlayerView(url: audioURL,
-                                          options: PlayerOptions.make(kernel: "ffmpeg", headers: audio.headers ?? [:]),
-                                          title: "音轨", kernel: .constant("ffmpeg"),
-                                          externalCoordinator: audioCoordinator, audioOnly: true)
-                            .frame(width: 1, height: 1).opacity(0.01)
-                            .id("audio" + audio.url)
                     }
                 } else if let error {
                     VStack(spacing: 16) {
@@ -1248,6 +1399,17 @@ struct PlayerPage: View {
                 }
             }
             .statusBarHidden(true)
+            .task(id: (currentURL?.absoluteString ?? "") + (autoRouteEligible ? "|probe" : "")) {
+                guard !isLiveStream, resolved?.audio == nil, autoRouteEligible, let url = currentURL else { return }
+                let r = await StreamProbe.probe(url: url, headers: currentHeaders, isLive: isLiveStream)
+                // 期间切集/切档或用户已点「跳过探测直接播」：结果作废，不中途换内核
+                guard currentURL == url, probeDoneURL != url.absoluteString else { return }
+                if let size = r.videoSize {
+                    OrientationResolver.autoRotateIfEnabled(videoSize: size, isLive: isLiveStream)
+                }
+                if r.useRemux { autoRemuxURL = url.absoluteString }
+                probeDoneURL = url.absoluteString
+            }
         }
     }
 
@@ -1279,6 +1441,11 @@ struct PlayerPage: View {
             let r: ResolveResult = try await JSModuleHost(module: module).call("resolve", params: params)
             guard gen == resolveGen else { return }
             resolved = r
+            // 模块自报 kernel 生效：旧模块钉的软解档映射重封装（拆流硬解），其余照单
+            if !kernelManuallySet, let k = r.kernel?.lowercased().trimmingCharacters(in: .whitespaces) {
+                if k == "avplayer" || k == "aether" || k == "remux" || k == "auto" { kernel = k }
+                else if k == "ffmpeg" { kernel = "remux" }
+            }
             // 画质优先：默认选最高档 variant（旧版固定第 0 档，点 4K 线路播 1080）
             if let variants = r.variants, variants.count > 1 {
                 func score(_ label: String) -> Int {

@@ -1,5 +1,4 @@
 import SwiftUI
-import KSPlayer
 import AetherKit
 import WebKit
 import MediaPlayer
@@ -64,14 +63,14 @@ struct RootView: View {
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
-        .animation(.spring(response: 0.35, dampingFraction: 0.85), value: toast)
+        .animation(Theme.Motion.base, value: toast)
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("MerlinToast"))) { note in
             // token + 取消旧 timer 双保险：连续 toast 旧计时器不误清新 toast
             let token = UUID(); toastToken = token
             toastWork?.cancel()
-            withAnimation { toast = note.object as? String }
+            withAnimation(Theme.Motion.base) { toast = note.object as? String }
             let work = DispatchWorkItem {
-                if toastToken == token { withAnimation { toast = nil } }
+                if toastToken == token { withAnimation(Theme.Motion.base) { toast = nil } }
             }
             toastWork = work
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: work)
@@ -125,7 +124,7 @@ struct TMDBHomeView: View {
                 if tmdbKey.isEmpty {
                     VStack(spacing: 14) {
                         Image(systemName: "film.stack").font(.system(size: 52))
-                            .foregroundStyle(Theme.gradient)
+                            .foregroundStyle(Theme.accent)
                         Text("首页需要 TMDB API Key").font(.title3.bold())
                         Text("到「设置」里填入你的 TMDB API Key，\n首页会按电影 / 剧集 / 动漫分区展示热门")
                             .font(.subheadline).foregroundStyle(.secondary)
@@ -158,8 +157,12 @@ struct TMDBHomeView: View {
                                                     if let mid = e.moduleId, mid.hasPrefix("cat|"), let iid = e.itemId {
                                                         let parts = mid.split(separator: "|", maxSplits: 3).map(String.init)
                                                         if parts.count == 4 {
-                                                            CatDetailView(base: parts[1], site: CatSite(key: parts[2], name: parts[3], type: 3, api: nil),
-                                                                          item: CatItem(vod_id: iid, vod_name: e.title, vod_pic: e.poster, vod_remarks: nil, vod_year: nil, vod_content: nil, vod_play_from: nil, vod_play_url: nil))
+                                                            CatDetailView(
+                                                                base: parts[1],
+                                                                site: CatSite(key: parts[2], name: parts[3], type: 3, api: nil),
+                                                                item: CatItem(vod_id: iid, vod_name: e.title, vod_pic: e.poster,
+                                                                              vod_remarks: nil, vod_year: nil, vod_content: nil,
+                                                                              vod_play_from: nil, vod_play_url: nil))
                                                         } else {
                                                             Text("旧记录无来源，重新播放一次即可续播").foregroundStyle(.secondary)
                                                         }
@@ -179,7 +182,7 @@ struct TMDBHomeView: View {
                                                     Color.clear.aspectRatio(0.72, contentMode: .fit)
                                                         .frame(width: 118)
                                                         .overlay { PosterImage(urlString: e.poster) }
-                                                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                                                        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.m))
                                                     Text(e.title).font(.footnote.weight(.medium))
                                                         .lineLimit(2).frame(width: 118, alignment: .leading)
                                                     if let s = historyStore.progressSeconds(e), s > 0 {
@@ -215,7 +218,7 @@ struct TMDBHomeView: View {
                                                             .aspectRatio(0.72, contentMode: .fit)
                                                             .frame(width: 118)
                                                             .overlay { PosterImage(urlString: item.posterURL) }
-                                                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                                                            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.m))
                                                         Text(item.displayTitle).font(.footnote.weight(.medium))
                                                             .lineLimit(2).frame(width: 118, alignment: .leading)
                                                         if let v = item.vote_average, v > 0 {
@@ -353,8 +356,10 @@ struct TMDBGridView: View {
                         Button(y == 0 ? "全部年份" : "\(y)") { year = y; Task { await reload() } }
                             .font(.subheadline.bold())
                             .padding(.horizontal, 14).padding(.vertical, 7)
-                            .background(year == y ? Theme.accent : Theme.card, in: Capsule())
+                            .background(year == y ? Theme.accent : Theme.accentSoft, in: Capsule())
+                            .overlay(Capsule().stroke(year == y ? Color.clear : Theme.chipBorder, lineWidth: 1))
                             .foregroundStyle(year == y ? .white : .primary)
+                            .buttonStyle(PressableButtonStyle())
                     }
                 }.padding(.horizontal, 16).padding(.vertical, 8)
             }
@@ -364,8 +369,10 @@ struct TMDBGridView: View {
                         Button(g.0) { genre = g.1; Task { await reload() } }
                             .font(.subheadline.bold())
                             .padding(.horizontal, 14).padding(.vertical, 7)
-                            .background(genre == g.1 ? Theme.accent : Theme.card, in: Capsule())
+                            .background(genre == g.1 ? Theme.accent : Theme.accentSoft, in: Capsule())
+                            .overlay(Capsule().stroke(genre == g.1 ? Color.clear : Theme.chipBorder, lineWidth: 1))
                             .foregroundStyle(genre == g.1 ? .white : .primary)
+                            .buttonStyle(PressableButtonStyle())
                     }
                 }.padding(.horizontal, 16).padding(.bottom, 8)
             }
@@ -378,11 +385,11 @@ struct TMDBGridView: View {
                         VStack(alignment: .leading, spacing: 6) {
                             PosterImage(urlString: item.posterURL)
                                 .aspectRatio(0.72, contentMode: .fit)
-                                .clipShape(RoundedRectangle(cornerRadius: 12))
+                                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.m))
                             Text(item.displayTitle).font(.footnote.weight(.medium)).lineLimit(2)
                             Text(item.year).font(.caption2).foregroundStyle(.secondary)
                         }
-                    }.buttonStyle(.plain)
+                    }.buttonStyle(PressableButtonStyle())
                     .onAppear { if item.id == items.last?.id { Task { await loadMore() } } }
                 }
             }.padding(16)
@@ -503,7 +510,7 @@ struct TMDBDetailView: View {
                                 Label("播放", systemImage: "play.fill")
                                     .font(.headline)
                                     .frame(maxWidth: .infinity).padding(.vertical, 16)
-                                    .background(Color.black, in: RoundedRectangle(cornerRadius: 18))
+                                    .background(Color.black, in: RoundedRectangle(cornerRadius: Theme.Radius.xl))
                                     .foregroundStyle(.white)
                             }
                         } else if let em = embyMatches.first {
@@ -513,21 +520,21 @@ struct TMDBDetailView: View {
                                 Label("播放（Emby）", systemImage: "play.fill")
                                     .font(.headline)
                                     .frame(maxWidth: .infinity).padding(.vertical, 16)
-                                    .background(Color.black, in: RoundedRectangle(cornerRadius: 18))
+                                    .background(Color.black, in: RoundedRectangle(cornerRadius: Theme.Radius.xl))
                                     .foregroundStyle(.white)
                             }
                         } else {
                             Label(matching ? "匹配资源中…" : "暂无资源", systemImage: "play.fill")
                                 .font(.headline)
                                 .frame(maxWidth: .infinity).padding(.vertical, 16)
-                                .background(Color.gray.opacity(0.35), in: RoundedRectangle(cornerRadius: 18))
+                                .background(Color.gray.opacity(0.35), in: RoundedRectangle(cornerRadius: Theme.Radius.xl))
                                 .foregroundStyle(.white)
                         }
                         Button { watchlist.toggleItem(item) } label: {
                             Image(systemName: watchlist.contains(item.displayTitle) ? "bookmark.fill" : "bookmark")
                                 .font(.title3)
                                 .frame(width: 58, height: 54)
-                                .background(Theme.card, in: RoundedRectangle(cornerRadius: 18))
+                                .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.Radius.xl))
                                 .shadow(color: .black.opacity(0.08), radius: 6, y: 2)
                         }
                         .buttonStyle(.plain)
@@ -571,7 +578,7 @@ struct TMDBDetailView: View {
                                 HStack(spacing: 12) {
                                     PosterImage(urlString: ep.still_path.map { "https://image.tmdb.org/t/p/w300" + $0 })
                                         .frame(width: 96, height: 54)
-                                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                                        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.s))
                                     VStack(alignment: .leading, spacing: 4) {
                                         Text("\(ep.episode_number). \(ep.name ?? "")")
                                             .font(.subheadline.bold()).lineLimit(1)
@@ -586,7 +593,7 @@ struct TMDBDetailView: View {
                                     }
                                 }
                                 .padding(10)
-                                .background(Theme.card, in: RoundedRectangle(cornerRadius: 14))
+                                .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.Radius.l))
                             }
                             .buttonStyle(.plain)
                         }
@@ -619,7 +626,7 @@ struct TMDBDetailView: View {
                                 Image(systemName: "chevron.right").foregroundStyle(.secondary)
                             }
                             .padding(16)
-                            .background(Theme.card, in: RoundedRectangle(cornerRadius: 18))
+                            .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.Radius.xl))
                         }
                         .buttonStyle(.plain)
                     }
@@ -652,7 +659,7 @@ struct TMDBDetailView: View {
                                             } label: {
                                                 Text(ep.name).font(.subheadline).lineLimit(1)
                                                     .frame(maxWidth: .infinity).padding(.vertical, 10)
-                                                    .background(Theme.card, in: RoundedRectangle(cornerRadius: 10))
+                                                    .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.Radius.m))
                                                     .shadow(color: .black.opacity(0.05), radius: 4, y: 2)
                                             }
                                             .buttonStyle(.plain)
@@ -662,7 +669,7 @@ struct TMDBDetailView: View {
                             }
                         }
                         .padding(16)
-                        .background(Theme.card, in: RoundedRectangle(cornerRadius: 18))
+                        .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.Radius.xl))
                         .shadow(color: .black.opacity(0.05), radius: 6, y: 2)
                     }
                 }
@@ -886,7 +893,7 @@ struct WatchlistView: View {
                 if watchlist.titles.isEmpty && watchlist.items.isEmpty && watchlist.moduleEntries.isEmpty {
                     VStack(spacing: 12) {
                         Image(systemName: "bookmark").font(.system(size: 44))
-                            .foregroundStyle(Theme.gradient)
+                            .foregroundStyle(Theme.accent)
                         Text("待看是空的").font(.title3.bold())
                         Text("在首页详情里点「加入待看」").font(.subheadline).foregroundStyle(.secondary)
                     }
@@ -897,7 +904,7 @@ struct WatchlistView: View {
                                 HStack(spacing: 12) {
                                     PosterImage(urlString: item.posterURL)
                                         .frame(width: 44, height: 62)
-                                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                                        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.s))
                                     VStack(alignment: .leading, spacing: 4) {
                                         Text(item.displayTitle).font(.headline).lineLimit(2)
                                         Text(item.year).font(.caption).foregroundStyle(.secondary)
@@ -913,7 +920,7 @@ struct WatchlistView: View {
                                     HStack(spacing: 12) {
                                         PosterImage(urlString: entry.item.poster, module: module)
                                             .frame(width: 44, height: 62)
-                                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                                            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.s))
                                         VStack(alignment: .leading, spacing: 4) {
                                             Text(entry.item.title).font(.headline).lineLimit(2)
                                             Text(module.name).font(.caption).foregroundStyle(.secondary)
@@ -1062,12 +1069,11 @@ struct SettingsView: View {
                 }
                 Section("关于") {
                     HStack { Text("版本"); Spacer(); Text(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "").foregroundStyle(.secondary) }
-                    HStack { Text("内核"); Spacer(); Text("Aether 默认 / KSPlayer 回退").foregroundStyle(.secondary) }
+                    HStack { Text("内核"); Spacer(); Text("Aether 默认 / 重封装回退").foregroundStyle(.secondary) }
                 }
                 Section("鸣谢") {
-                    creditRow("KSPlayer", "播放内核（GPLv3 分支）", "github.com/kingslay/KSPlayer")
-                    creditRow("FFmpegKit", "FFmpeg 解码库", "github.com/kingslay/FFmpegKit")
-                    creditRow("FFmpeg", "音视频编解码", "ffmpeg.org")
+                    creditRow("AetherEngine", "播放内核", "github.com/superuser404notfound/AetherEngine")
+                    creditRow("RemuxKit", "自编译重封装（拆流换 fMP4 硬解）", nil)
                     creditRow("Hamo", "JS 模块协议参考（apiVersion 3）", nil)
                     creditRow("TMDB", "影视元数据", "themoviedb.org")
                     creditRow("Emby", "媒体服务器接口", "emby.media")
@@ -1086,21 +1092,13 @@ struct SettingsView: View {
 struct EmbyCard: View {
     let server: EmbyServer
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        SourceRowCard(title: server.name, subtitle: "Emby · \(server.username)") {
             ZStack {
-                RoundedRectangle(cornerRadius: 14)
-                    .fill(LinearGradient(colors: [Color(red: 0.2, green: 0.75, blue: 0.45),
-                                                  Color(red: 0.1, green: 0.5, blue: 0.85)],
-                                         startPoint: .topLeading, endPoint: .bottomTrailing))
-                    .frame(height: 72)
-                Image(systemName: "server.rack").font(.title).foregroundStyle(.white.opacity(0.95))
+                RoundedRectangle(cornerRadius: Theme.Radius.l)
+                    .fill(Theme.embyGradient)
+                Image(systemName: "server.rack").font(.title2).foregroundStyle(.white)
             }
-            Text(server.name).font(.headline).lineLimit(1)
-            Text("Emby · \(server.username)").font(.caption).foregroundStyle(.secondary)
         }
-        .padding(12)
-        .background(Theme.card, in: RoundedRectangle(cornerRadius: 18))
-        .overlay(RoundedRectangle(cornerRadius: 18).stroke(.white.opacity(0.08)))
     }
 }
 
@@ -1204,7 +1202,7 @@ struct EmbyHomeView: View {
                                                     Color.clear.aspectRatio(0.72, contentMode: .fit)
                                                         .frame(width: 118)
                                                         .overlay { PosterImage(urlString: client.imageURL(item: item)) }
-                                                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                                                        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.m))
                                                     Text(item.Name).font(.footnote.weight(.medium))
                                                         .lineLimit(2).frame(width: 118, alignment: .leading)
                                                     if let y = item.ProductionYear {
@@ -1286,7 +1284,7 @@ struct EmbyGridView: View {
                         VStack(alignment: .leading, spacing: 6) {
                             PosterImage(urlString: client.imageURL(item: item))
                                 .aspectRatio(0.72, contentMode: .fit)
-                                .clipShape(RoundedRectangle(cornerRadius: 12))
+                                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.m))
                             Text(item.Name).font(.footnote.weight(.medium)).lineLimit(2)
                             if let y = item.ProductionYear {
                                 Text(String(y)).font(.caption2).foregroundStyle(.secondary)
@@ -1330,7 +1328,7 @@ struct EmbyDetailView: View {
             VStack(alignment: .leading, spacing: 16) {
                 Color.clear.aspectRatio(16 / 9, contentMode: .fit)
                     .overlay { PosterImage(urlString: client.imageURL(item: item, type: "Backdrop") ?? client.imageURL(item: item)) }
-                    .clipShape(RoundedRectangle(cornerRadius: 14))
+                    .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.l))
                 Text(item.Name).font(.title2.bold())
                 if let y = item.ProductionYear {
                     Text(String(y)).foregroundStyle(.secondary)
@@ -1347,18 +1345,18 @@ struct EmbyDetailView: View {
                                                  urlString: client.streamURL(itemId: ep.Id),
                                                  episodeTitles: episodes.map { "\(item.Name) · \($0.Name)" },
                                                  episodeURLs: episodes.map { client.streamURL(itemId: $0.Id) },
-                                                 startEpisode: episodes.firstIndex(of: ep) ?? 0, startKernel: "ffmpeg", progressKey: "emby|\(server.id)|\(item.SeriesId ?? item.Id)",
+                                                 startEpisode: episodes.firstIndex(of: ep) ?? 0, startKernel: "remux", progressKey: "emby|\(server.id)|\(item.SeriesId ?? item.Id)",
                                                  historyId: "emby|\(item.SeriesId ?? item.Id)", historyTitle: item.SeriesName ?? item.Name,
                                                  historyPoster: client.imageURL(item: item), historyModuleId: "emby|\(server.id)",
                                                  historyItemId: item.SeriesId ?? item.Id, historyItemRef: .string("Series"))
                             } label: {
                                 Text(episodeLabel(ep)).font(.subheadline).lineLimit(1)
                                     .frame(maxWidth: .infinity).padding(.vertical, 10)
-                                    .background(Theme.card, in: RoundedRectangle(cornerRadius: 10))
+                                    .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.Radius.m))
                                     .overlay {
                                         if ep.ParentIndexNumber == focusSeason,
                                            ep.IndexNumber == focusEpisode {
-                                            RoundedRectangle(cornerRadius: 10)
+                                            RoundedRectangle(cornerRadius: Theme.Radius.m)
                                                 .stroke(Theme.accent, lineWidth: 2)
                                         }
                                     }
@@ -1368,14 +1366,14 @@ struct EmbyDetailView: View {
                     }
                 } else {
                     NavigationLink {
-                        DirectPlayerPage(title: item.Name, urlString: client.streamURL(itemId: item.Id), startKernel: "ffmpeg", progressKey: "emby|\(server.id)|\(item.Id)",
+                        DirectPlayerPage(title: item.Name, urlString: client.streamURL(itemId: item.Id), startKernel: "remux", progressKey: "emby|\(server.id)|\(item.Id)",
                                          historyId: "emby|\(item.Id)", historyTitle: item.Name,
                                          historyPoster: client.imageURL(item: item), historyModuleId: "emby|\(server.id)",
                                          historyItemId: item.Id, historyItemRef: .string(item.type ?? "Movie"))
                     } label: {
                         Label("播放", systemImage: "play.fill")
                             .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 14)
-                            .background(Theme.gradient, in: RoundedRectangle(cornerRadius: 14))
+                            .background(Theme.accent, in: RoundedRectangle(cornerRadius: Theme.Radius.l))
                             .foregroundStyle(.white)
                     }
                 }
@@ -1439,9 +1437,30 @@ struct DirectPlayerPage: View {
     @State private var currentURL: String? = nil
     @State private var aetherTime: Double = 0
     @State private var danmakuItems: [DanmakuItem] = []
+    @AppStorage("danmakuOn") private var danmakuOn = true
     @State private var currentTitle: String? = nil
     // 切集后 variantLabels/variantURLs 仍是上一集的（resolve 只回单 url），标记失效不再展示/可选
     @State private var variantsStale = false
+    // 自动路由预探结果（按 URL 记）：怪流自动走重封装；Emby 钉重封装不探
+    @State private var autoRemuxURL: String? = nil
+    @State private var probeDoneURL: String? = nil
+    // AV 直连失败自动降 Aether 只降一次（按 URL 记，防环）
+    @State private var nativeFallbackURL: String? = nil
+    // 直连页只有 Emby/猫源点播，isLive 不靠标题猜（含「直播」二字的片名会误判）。
+    // isLiveInput 目前无调用方传 true（Emby/猫源三处均默认 false），保留入参供将来直播直连，
+    // 下方 onTime/startAt 已按 !isLive 守卫与 App 路一致，接线时不需再改进度逻辑。
+    var isLiveInput = false
+    private var autoRouteEligible: Bool {
+        kernel == "auto" || (kernel == nil && (startKernel == "aether" || startKernel == "auto"))
+    }
+    private var useRemux: Bool {
+        (kernel ?? startKernel) == "remux"
+            || (autoRouteEligible && autoRemuxURL != nil && autoRemuxURL == activeURL)
+    }
+    private var probePending: Bool {
+        // 直播不挡预探（FLV 直播本就不路由重封装）
+        !isLive && autoRouteEligible && validURL != nil && probeDoneURL != activeURL
+    }
     private var activeURL: String { currentURL ?? urlString }
     private var activeVariantLabels: [String] { variantsStale ? [] : variantLabels }
     private var activeVariantURLs: [String] { variantsStale ? [] : variantURLs }
@@ -1454,34 +1473,118 @@ struct DirectPlayerPage: View {
     }
     private var activeTitle: String { currentTitle ?? title }
     private var curEp: Int { epIndex ?? startEpisode }
-    private var isLive: Bool { title.contains("直播") }
+    private var isLive: Bool { isLiveInput }
+    // 剧名（去「· 集名」后缀）：片头/片尾标记 key 口径与 App 路一致
+    private var showName: String {
+        title.components(separatedBy: "·").first?.trimmingCharacters(in: .whitespaces) ?? title
+    }
+    // Aether 续播起点：直播不续播；点播取 max(记住进度, 本剧片头标记)
+    private var aetherStartAt: Double {
+        guard !isLive else { return 0 }
+        let remember = UserDefaults.standard.object(forKey: SettingsKey.rememberProgress) as? Bool ?? true
+        let key = (progressKey.isEmpty ? "direct|\(title)|\(urlString)" : progressKey) + "|\(curEp)"
+        let dict = UserDefaults.standard.dictionary(forKey: SettingsKey.progress) as? [String: Int] ?? [:]
+        let saved = remember ? Double(dict[key] ?? 0) : 0
+        return max(saved, Double(UserDefaults.standard.integer(forKey: "skipIntro." + showName)))
+    }
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
             if let url = validURL {
-                if (kernel ?? startKernel) == "aether" {
-                    makeAetherTrialView(url: url, headers: headers, onClose: { OrientationResolver.exitPlayer(); dismiss() }, onFullscreen: { OrientationResolver.toggleFullscreen() }, title: activeTitle, episodeNames: episodeTitles, currentEpisode: curEp, onSelectEpisode: episodeTitles.isEmpty ? nil : { idx in selectEpisode(idx) }, variantLabels: activeVariantLabels, currentVariant: variantIndex ?? startVariant, onSelectVariant: activeVariantURLs.count > 1 ? { idx in variantIndex = idx; if activeVariantURLs.indices.contains(idx) { currentURL = activeVariantURLs[idx] } } : nil, onNext: (curEp + 1 < episodeTitles.count) ? { selectEpisode(curEp + 1) } : nil, isLive: isLive, onKernel: { k in kernel = k }, onTime: { t in
+                if probePending {
+                    VStack(spacing: 16) {
+                        ProgressView().tint(.white).controlSize(.large)
+                        Text("探测流形态…").font(.footnote).foregroundStyle(.white.opacity(0.85))
+                        Button("跳过探测直接播") { probeDoneURL = activeURL }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 24).padding(.vertical, 10)
+                            .background(.ultraThinMaterial, in: Capsule())
+                        Button("返回") {
+                            OrientationResolver.exitPlayer()
+                            dismiss()
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 24).padding(.vertical, 10)
+                        .background(.ultraThinMaterial, in: Capsule())
+                    }
+                } else if useRemux {
+                    RemuxPlayerView(url: url, headers: headers, title: activeTitle,
+                                    danmakuURL: danmakuURL,
+                                    autoRouted: (kernel ?? startKernel) != "remux", isLive: isLive,
+                                    onClose: { OrientationResolver.exitPlayer(); dismiss() },
+                                    onKernelChange: { k in kernel = k },
+                                    onFallback: { kernel = "aether" },
+                                    progressKey: (progressKey.isEmpty ? "direct|\(title)|\(urlString)" : progressKey) + "|\(curEp)",
+                                    episodeNames: episodeTitles, currentEpisode: curEp,
+                                    onSelectEpisode: episodeTitles.isEmpty ? nil : { idx in selectEpisode(idx) },
+                                    variantLabels: activeVariantLabels,
+                                    currentVariant: variantIndex ?? startVariant,
+                                    onSelectVariant: activeVariantURLs.count > 1 ? { idx in
+                                        variantIndex = idx
+                                        if activeVariantURLs.indices.contains(idx) { currentURL = activeVariantURLs[idx] }
+                                    } : nil,
+                                    onNext: (curEp + 1 < episodeTitles.count) ? { selectEpisode(curEp + 1) } : nil)
+                        .id(activeURL + "|remux|\(curEp)")
+                        .ignoresSafeArea()
+                } else if (kernel ?? startKernel) == "aether" || (kernel ?? startKernel) == "auto" {
+                    makeAetherTrialView(
+                        url: url, headers: headers,
+                        onClose: { OrientationResolver.exitPlayer(); dismiss() },
+                        onFullscreen: { OrientationResolver.toggleFullscreen() },
+                        title: activeTitle, episodeNames: episodeTitles, currentEpisode: curEp,
+                        onSelectEpisode: episodeTitles.isEmpty ? nil : { idx in selectEpisode(idx) },
+                        variantLabels: activeVariantLabels, currentVariant: variantIndex ?? startVariant,
+                        onSelectVariant: activeVariantURLs.count > 1 ? { idx in
+                            variantIndex = idx
+                            if activeVariantURLs.indices.contains(idx) { currentURL = activeVariantURLs[idx] }
+                        } : nil,
+                        onNext: (curEp + 1 < episodeTitles.count) ? { selectEpisode(curEp + 1) } : nil,
+                        isLive: isLive, currentKernel: kernel ?? startKernel,
+                        danmakuOn: danmakuOn, danmakuCount: danmakuItems.count,
+                        onToggleDanmaku: { danmakuOn = $0 }, onKernel: { k in kernel = k },
+                        onTime: { t in
                             if abs(t - aetherTime) >= 1 {
                                 aetherTime = t
                                 let key = (progressKey.isEmpty ? "direct|\(title)|\(urlString)" : progressKey) + "|\(curEp)"
-                                if t > 5 && (UserDefaults.standard.object(forKey: SettingsKey.rememberProgress) as? Bool ?? true) {
+                                if !isLive && t > 5 && (UserDefaults.standard.object(forKey: SettingsKey.rememberProgress) as? Bool ?? true) {
                                     var dict = UserDefaults.standard.dictionary(forKey: SettingsKey.progress) as? [String: Int] ?? [:]
                                     dict[key] = Int(t)
                                     UserDefaults.standard.set(dict, forKey: SettingsKey.progress)
                                 }
                             }
-                        }, startAt: max((UserDefaults.standard.object(forKey: SettingsKey.rememberProgress) as? Bool ?? true) ? Double((UserDefaults.standard.dictionary(forKey: SettingsKey.progress) as? [String: Int] ?? [:])[(progressKey.isEmpty ? "direct|\(title)|\(urlString)" : progressKey) + "|\(curEp)"] ?? 0) : 0, Double(UserDefaults.standard.integer(forKey: "skipIntro." + (title.components(separatedBy: "·").first?.trimmingCharacters(in: .whitespaces) ?? title)))))
-                        .id(activeURL + "|aether|\(curEp)")
+                        }, onVideoSize: { size in
+                            OrientationResolver.autoRotateIfEnabled(videoSize: size, isLive: isLive)
+                        }, startAt: aetherStartAt,
+                        onMarkIntro: { [show = showName] t in
+                            UserDefaults.standard.set(Int(t), forKey: "skipIntro." + show)
+                        }, onMarkOutro: { [show = showName] remain in
+                            UserDefaults.standard.set(Int(remain), forKey: "skipOutro." + show)
+                        }, onResetSkip: { [show = showName] in
+                            UserDefaults.standard.removeObject(forKey: "skipIntro." + show)
+                            UserDefaults.standard.removeObject(forKey: "skipOutro." + show)
+                        }, skipOutro: isLive ? 0 : Double(UserDefaults.standard.integer(forKey: "skipOutro." + showName)))
+                        .id(activeURL + "|aether|" + (kernel ?? startKernel) + "|\(curEp)")
+                        // Aether 页接管：停旧 Native 小窗，防跨内核双播
+                        .onAppear { NativePiPSession.shared.takeover(except: nil) }
                         .ignoresSafeArea()
                         .playerOrientation(isLive: isLive)
-                        .overlay { if !danmakuItems.isEmpty && (UserDefaults.standard.object(forKey: "danmakuOn") as? Bool ?? true) { DanmakuOverlay(items: danmakuItems, currentTime: Int(aetherTime)) } }
-                        .task(id: danmakuURL) { if let u = danmakuURL { danmakuItems = await DanmakuLoader.load(urlString: u) } }
+                        .overlay { if !danmakuItems.isEmpty && danmakuOn { DanmakuOverlay(items: danmakuItems, currentTime: Int(aetherTime)) } }
+                        .task(id: danmakuURL) {
+                            danmakuItems = []
+                            if let u = danmakuURL {
+                                let loaded = await DanmakuLoader.load(urlString: u)
+                                if !Task.isCancelled { danmakuItems = loaded }
+                            }
+                        }
                 } else {
-                MerlinPlayerView(url: url,
-                                 options: PlayerOptions.make(kernel: kernel ?? startKernel, headers: headers, urlString: activeURL),
+                MerlinPlayerView(url: url, headers: headers,
                                  title: activeTitle, danmakuURL: danmakuURL, kernel: Binding(get: { kernel ?? startKernel }, set: { kernel = $0 }),
-                                 liftCycleBlock: { [key = (progressKey.isEmpty ? "direct|\(title)|\(urlString)" : progressKey) + "|\(curEp)"] coordinator, isDisappear in
-                                     PlayerSettings.apply(coordinator: coordinator, progressKey: key, isDisappear: isDisappear)
+                                 progressKey: (progressKey.isEmpty ? "direct|\(title)|\(urlString)" : progressKey) + "|\(curEp)",
+                                 onPlaybackFailure: {
+                                     // AV 直连失败自动降 Aether 一次，不只剩错误文字困死
+                                     guard nativeFallbackURL != activeURL else { return }
+                                     nativeFallbackURL = activeURL
+                                     kernel = "aether"
                                  },
                                  episodeNames: episodeTitles,
                                  currentEpisode: curEp,
@@ -1493,7 +1596,10 @@ struct DirectPlayerPage: View {
                                      if activeVariantURLs.indices.contains(idx) { currentURL = activeVariantURLs[idx] }
                                  } : nil,
                                  onNext: (curEp + 1 < episodeTitles.count) ? { selectEpisode(curEp + 1) } : nil,
-                                 isLive: isLive)
+                                 isLive: isLive,
+                                 // 直连页无分离音轨，AV 失败手动出口与自动降档同路：切 Aether
+                                 fallbackLabel: "切 Aether 播放",
+                                 onErrorFallback: { kernel = "aether" })
                     .id(activeURL + (kernel ?? startKernel) + "|\(curEp)")
                     .ignoresSafeArea()
                 }
@@ -1519,6 +1625,20 @@ struct DirectPlayerPage: View {
         .toolbar(.hidden, for: .tabBar)
         .toolbar(.hidden, for: .navigationBar)
         .onAppear { recordHistory(ep: curEp) }
+        .task(id: activeURL + (autoRouteEligible ? "|probe" : "")) {
+            guard !isLive, autoRouteEligible, let url = validURL else { return }
+            // 按进入时的原始串记账：activeURL 与 url.absoluteString 编码形态可能不同，
+            // 旧版拿两者互比会把结果丢掉、probePending 永不解除
+            let target = activeURL
+            let r = await StreamProbe.probe(url: url, headers: headers, isLive: isLive)
+            // 期间切集/切档或用户已点「跳过探测直接播」：结果作废，不中途换内核
+            guard activeURL == target, probeDoneURL != target else { return }
+            if let size = r.videoSize {
+                OrientationResolver.autoRotateIfEnabled(videoSize: size, isLive: isLive)
+            }
+            if r.useRemux { autoRemuxURL = target }
+            probeDoneURL = target
+        }
     }
     // 与进度保存同 key：progressKey|集序，继续观看「看到 mm:ss」才查得到
     func recordHistory(ep: Int) {
@@ -1526,66 +1646,6 @@ struct DirectPlayerPage: View {
         HistoryStore.shared.record(id: historyId, title: historyTitle ?? title,
                                    poster: historyPoster, progressKey: "\(progressKey)|\(ep)",
                                    moduleId: historyModuleId, itemId: historyItemId, itemRef: historyItemRef)
-    }
-}
-
-enum PlayerOptions {
-    // 杜比标记识别：地址/模块自报里带杜比视界/全景声标记才切 AVPlayer 原生解，
-    // 其余默认 FFmpeg 优先（用户定版）。识别不到标记时不猜。
-    static func looksDolby(_ s: String?) -> Bool {
-        guard let s = s?.lowercased() else { return false }
-        return ["dolby", "dovi", "dvhe", "dvh1", "atmos", "eac3", "ec-3", "杜比"]
-            .contains { s.contains($0) }
-    }
-
-    static func make(kernel: String, headers: [String: String],
-                     resolvedKernel: String? = nil, urlString: String? = nil) -> KSOptions {
-        let options = KSOptions()
-        // isSecondOpen=秒开：音频轨够 2 帧就出声、视频没跟上＝首帧冻住有声，关掉。
-        options.isSecondOpen = false
-        let buffer = UserDefaults.standard.object(forKey: SettingsKey.bufferSeconds) as? Double ?? 60
-        options.maxBufferDuration = buffer
-        options.preferredForwardBufferDuration = 10
-        options.isAccurateSeek = true
-        options.isSeekedAutoPlay = true
-        options.hardwareDecode = true
-        options.asynchronousDecompression = true
-        // nobuffer/codecLowDelay 只适合直播，点播开着伤缓冲与 seek
-        let lower = urlString?.lowercased() ?? ""
-        let isLive = lower.contains(".flv") || lower.contains("/live/") || lower.contains("live=1")
-        options.nobuffer = isLive
-        options.codecLowDelay = isLive
-        // 探测太小会读错音视频起始时间戳（音画不同步嫌疑）：点播放大，直播保持小
-        options.probesize = isLive ? 1_000_000 : 5_000_000
-        options.maxAnalyzeDuration = isLive ? 2_000_000 : 5_000_000
-        options.formatContextOptions["probesize"] = isLive ? "1000000" : "5000000"
-        options.formatContextOptions["analyzeduration"] = isLive ? "2000000" : "5000000"
-        options.decoderOptions["threads"] = "auto"
-        options.formatContextOptions["reconnect"] = "1"
-        options.formatContextOptions["reconnect_streamed"] = "1"
-        options.formatContextOptions["reconnect_delay_max"] = "5"
-        options.canStartPictureInPictureAutomaticallyFromInline =
-            UserDefaults.standard.object(forKey: SettingsKey.autoPiP) as? Bool ?? true
-        if !headers.isEmpty { options.appendHeader(headers) }
-        let effective: String
-        if kernel != "auto" {
-            effective = kernel
-        } else if looksDolby(urlString) || looksDolby(resolvedKernel) {
-            effective = "avplayer"
-        } else if let resolvedKernel, resolvedKernel == "ffmpeg" || resolvedKernel == "avplayer" {
-            effective = resolvedKernel
-        } else {
-            // 用户定版：默认全走 FFmpeg（猫源多线程代理靠它），AVPlayer 只回退+杜比
-            effective = "ffmpeg"
-        }
-        if effective == "ffmpeg" {
-            KSOptions.firstPlayerType = KSMEPlayer.self
-            KSOptions.secondPlayerType = KSAVPlayer.self
-        } else {
-            KSOptions.firstPlayerType = KSAVPlayer.self
-            KSOptions.secondPlayerType = KSMEPlayer.self
-        }
-        return options
     }
 }
 
@@ -1664,41 +1724,6 @@ final class WebSniffer: NSObject, WKNavigationDelegate {
 }
 
 
-@MainActor enum PlayerSettings {
-    private static var restoredKeys = Set<String>()
-    static func apply(coordinator: KSVideoPlayer.Coordinator, progressKey: String, isDisappear: Bool) {
-        let defaults = UserDefaults.standard
-        if isDisappear {
-            if defaults.object(forKey: SettingsKey.rememberProgress) as? Bool ?? true {
-                let t = coordinator.timemodel.currentTime
-                let total = coordinator.timemodel.totalTime
-                if total > 0 && t >= total - 10 {
-                    var dict = defaults.dictionary(forKey: SettingsKey.progress) as? [String: Int] ?? [:]
-                    dict.removeValue(forKey: progressKey)
-                    defaults.set(dict, forKey: SettingsKey.progress)
-                } else if t > 5 {
-                    var dict = defaults.dictionary(forKey: SettingsKey.progress) as? [String: Int] ?? [:]
-                    dict[progressKey] = t
-                    defaults.set(dict, forKey: SettingsKey.progress)
-                }
-            }
-            restoredKeys.remove(progressKey)
-            return
-        }
-        let rate = defaults.object(forKey: SettingsKey.defaultRate) as? Double ?? 1.0
-        coordinator.playbackRate = Float(rate)
-        coordinator.isScaleAspectFill = defaults.bool(forKey: SettingsKey.aspectFill)
-        if defaults.object(forKey: SettingsKey.rememberProgress) as? Bool ?? true,
-           !restoredKeys.contains(progressKey),
-           let dict = defaults.dictionary(forKey: SettingsKey.progress) as? [String: Int],
-           let t = dict[progressKey], t > 5 {
-            restoredKeys.insert(progressKey)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                coordinator.seek(time: TimeInterval(t))
-            }
-        }
-    }
-}
 extension DirectPlayerPage {
     func selectEpisode(_ idx: Int) {
         guard episodeTitles.indices.contains(idx) else { return }
@@ -1718,14 +1743,15 @@ extension DirectPlayerPage {
     }
 }
 
-// MARK: - 播放器（KSPlayer GPLv3 源码分支，含官方 KSVideoPlayerView）
+// MARK: - 播放器（原生 AVPlayer：规矩流直开 / 重封装本地 HLS 呈现）
 struct MerlinPlayerView: View {
     let url: URL
-    let options: KSOptions
+    var headers: [String: String] = [:]
     let title: String
     var danmakuURL: String? = nil
     @Binding var kernel: String
-    var liftCycleBlock: ((KSVideoPlayer.Coordinator, Bool) -> Void)? = nil
+    var progressKey: String = ""
+    var onPlaybackFailure: (() -> Void)? = nil
     // Rex 面板数据（选集/清晰度/下一集），无数据时对应按钮不出现
     var episodeNames: [String] = []
     var currentEpisode: Int = 0
@@ -1734,16 +1760,26 @@ struct MerlinPlayerView: View {
     var currentVariant: Int = 0
     var onSelectVariant: ((Int) -> Void)? = nil
     var onNext: (() -> Void)? = nil
+    var isLive = false
+    // 重封装真实时长/产出完成态：EVENT 清单时长是产出量，不能拿它判播完/清进度
+    var remuxState: (() -> (duration: Double, finished: Bool))? = nil
+    // 显性提示（如分离音轨未合流无声），不许静默
+    var notice: String? = nil
+    // 错误页主出口文案+动作由宿主按实际回退路由下传，不许写死「切 Aether」：
+    // 分离音轨切 Aether 会被强制重封装路由顶回（假出口），须切重封装合流；
+    // 重封装内层失败须走宿主 onFallback（无声 AV/Aether），文案与动作必须一致。
+    // fallbackLabel 传 nil 则只剩「关闭」出口；onErrorFallback 为 nil 时默认切 Aether
+    var fallbackLabel: String? = "切 Aether 播放"
+    var onErrorFallback: (() -> Void)? = nil
     @State private var danmakuItems: [DanmakuItem] = []
     @State private var skippedIntro = false
     @State private var skippedOutro = false
     @State private var autoNextFired = false
     @State private var sawMidPlayback = false
-    @StateObject private var ownCoordinator = KSVideoPlayer.Coordinator()
-    var externalCoordinator: KSVideoPlayer.Coordinator? = nil
-    var audioOnly = false
-    var isLive = false
-    private var coordinator: KSVideoPlayer.Coordinator { externalCoordinator ?? ownCoordinator }
+    @State private var stallSeconds = 0
+    @State private var lastStallCheckTime = -1
+    @State private var stallFired = false
+    @StateObject private var coordinator = NativePlayerCoordinator()
     @State private var seekHint: String?
     @State private var dragStartTime: Int?
     @State private var dragStartBrightness: CGFloat = 0.5
@@ -1754,6 +1790,7 @@ struct MerlinPlayerView: View {
     @State private var videoRotation = 0
     @State private var hideTask: Task<Void, Never>?
     @State private var panel: String?
+    @State private var speedOpen = false
     @State private var danmakuImportText = ""
     @State private var danmakuKeyword = ""
     @State private var danmakuResults: [DanmakuAnime] = []
@@ -1766,12 +1803,14 @@ struct MerlinPlayerView: View {
 
     var body: some View {
         playerContent
-            .playerOrientation(isLive: isLive, enabled: !audioOnly)
+            .playerOrientation(isLive: isLive)
             // 不要灵动岛波纹：清掉 Now Playing 信息，只留画中画小窗
             .task {
                 while !Task.isCancelled {
-                    MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
-                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    if MPNowPlayingInfoCenter.default().nowPlayingInfo != nil {
+                        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+                    }
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
                 }
             }
     }
@@ -1779,72 +1818,142 @@ struct MerlinPlayerView: View {
     private var playerContent: some View {
         ZStack {
             GeometryReader { geo in
-                KSVideoPlayer(coordinator: coordinator, url: url, options: options)
+                NativePlayerLayerView(coordinator: coordinator)
                     .id(url.absoluteString)
                     .frame(width: videoRotation % 180 == 0 ? geo.size.width : geo.size.height,
                            height: videoRotation % 180 == 0 ? geo.size.height : geo.size.width)
                     .rotationEffect(.degrees(Double(videoRotation)))
                     .position(x: geo.size.width / 2, y: geo.size.height / 2)
             }
-            if !audioOnly, !danmakuItems.isEmpty && danmakuOn {
-                DanmakuLive(items: filteredDanmaku, timemodel: coordinator.timemodel,
+            if !danmakuItems.isEmpty && danmakuOn {
+                DanmakuLive(items: filteredDanmaku, coordinator: coordinator,
                             fontSize: danmakuSize, opacity: danmakuOpacity)
             }
-            if showControls && !audioOnly {
-                RexOverlay(coordinator: coordinator, timemodel: coordinator.timemodel,
+            if coordinator.errorText == nil && coordinator.totalTime == 0 && coordinator.currentTime == 0 {
+                // 加载态与 Aether 同文案：直播「直播加载中」、点播菊花
+                VStack(spacing: 10) {
+                    ProgressView().tint(.white)
+                    if isLive {
+                        Text("直播加载中").font(.footnote).foregroundStyle(.white.opacity(0.9))
+                    }
+                }
+                .allowsHitTesting(false)
+                .transition(.opacity)
+            }
+            if let err = coordinator.errorText {
+                VStack(spacing: 10) {
+                    Image(systemName: "play.slash").font(.largeTitle).foregroundStyle(.orange)
+                    Text("播放失败").font(.headline).foregroundStyle(.white)
+                    Text(err).font(.footnote).foregroundStyle(.white.opacity(0.85))
+                        .multilineTextAlignment(.center).padding(.horizontal, 32)
+                    HStack(spacing: 14) {
+                        if let fallbackLabel {
+                            Button(fallbackLabel) {
+                                if let onErrorFallback { onErrorFallback() }
+                                else { kernel = "aether" }
+                            }
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 20).padding(.vertical, 10)
+                                .background(.ultraThinMaterial, in: Capsule())
+                        }
+                        Button("关闭") { closePlayer() }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 20).padding(.vertical, 10)
+                            .background(.ultraThinMaterial, in: Capsule())
+                    }
+                }
+            }
+            if let notice {
+                VStack {
+                    Text(notice).font(.caption.bold()).foregroundStyle(.white)
+                        .padding(.horizontal, 14).padding(.vertical, 8)
+                        .background(.ultraThinMaterial, in: Capsule())
+                    Spacer()
+                }
+                .padding(.top, 64)
+                .allowsHitTesting(false)
+            }
+            if showControls {
+                RexOverlay(coordinator: coordinator,
                            title: title, kernel: $kernel,
                            onClose: { closePlayer() },
                            onFullscreen: { toggleOrientation() },
                            onRotate: { videoRotation = (videoRotation + 90) % 360 },
                            onInteract: { scheduleHide() },
-                           onPanel: { panel = $0 },
+                           onPanel: { kind in withAnimation(Theme.Motion.drawer) { panel = kind } },
                            hasEpisodes: !episodeNames.isEmpty,
                            hasVariants: variantLabels.count > 1,
                            variantLabel: variantLabels.indices.contains(currentVariant)
                                ? variantLabels[currentVariant] : "清晰度",
-                           onNext: onNext)
+                           onNext: onNext,
+                           isLive: isLive,
+                           onSpeedChange: { speedOpen = $0; if !$0 { scheduleHide() } })
                     .buttonStyle(PressableButtonStyle())
-                    .transition(.asymmetric(insertion: .move(edge: .bottom).combined(with: .opacity),
-                                            removal: .opacity))
             }
             if let panel {
                 panelView(panel)
             }
             if let seekHint {
-                Text(seekHint)
-                    .font(.headline.monospacedDigit())
-                    .padding(.horizontal, 16).padding(.vertical, 8)
-                    .background(.black.opacity(0.6), in: Capsule())
-                    .foregroundStyle(.white)
+                VStack(spacing: 6) {
+                    HStack(spacing: 8) {
+                        Image(systemName: seekHint.hasPrefix("亮度") ? "sun.max.fill"
+                              : seekHint.hasPrefix("音量") ? "speaker.wave.2.fill" : "forward.fill")
+                        Text(seekHint).font(.headline.monospacedDigit())
+                    }
+                    if let pct = hintPercent(seekHint) {
+                        Capsule().fill(.white.opacity(0.3))
+                            .frame(width: 120, height: 4)
+                            .overlay(alignment: .leading) {
+                                Capsule().fill(.white).frame(width: 120 * pct, height: 4)
+                            }
+                    }
+                }
+                .padding(.horizontal, 18).padding(.vertical, 10)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: Theme.Radius.l))
+                .foregroundStyle(.white)
+                .offset(y: -110)
+                .transition(.opacity)
             }
         }
-        .animation(.easeInOut(duration: 0.25), value: showControls)
-        .onTapGesture {
+        .animation(Theme.Motion.base, value: showControls)
+        .animation(Theme.Motion.drawer, value: panel)
+        .animation(Theme.Motion.fast, value: seekHint)
+        .gesture(TapGesture(count: 2).onEnded {
+            if coordinator.isPaused { coordinator.play() } else { coordinator.pause() }
+            scheduleHide()
+        }.exclusively(before: TapGesture().onEnded {
             if panel != nil { closePanel(); return }
-            withAnimation { showControls.toggle() }
+            if showControls { speedOpen = false }
+            withAnimation(Theme.Motion.base) { showControls.toggle() }
             if showControls { scheduleHide() } else { hideTask?.cancel() }
-        }
+        }))
         .simultaneousGesture(
             DragGesture(minimumDistance: 24)
                 .onChanged { value in
+                    // 进度条/底栏区域让行：外层横滑不在底部 150pt 内抢 seek（双 seek/底栏误 seek）
+                    if value.startLocation.y > UIScreen.main.bounds.height - 150 { return }
                     let dx = value.translation.width
                     let dy = value.translation.height
                     if abs(dx) > abs(dy) {
-                        if dragStartTime == nil { dragStartTime = coordinator.timemodel.currentTime }
+                        if dragStartTime == nil { dragStartTime = coordinator.currentTime }
                         let delta = Int(dx / 10)
                         let target = max(0, (dragStartTime ?? 0) + delta)
-                        seekHint = "\(delta >= 0 ? "+" : "")\(delta)s  \(fmt(target)) / \(fmt(coordinator.timemodel.totalTime))"
+                        seekHint = "\(delta >= 0 ? "+" : "")\(delta)s  \(fmt(target)) / \(fmt(coordinator.totalTime))"
                     } else if value.startLocation.x < UIScreen.main.bounds.width / 2 {
                         if dragStartTime == nil { dragStartBrightness = UIScreen.main.brightness; dragStartTime = -1 }
                         UIScreen.main.brightness = min(1, max(0, dragStartBrightness - dy / 300))
                         seekHint = "亮度 \(Int(UIScreen.main.brightness * 100))%"
                     } else {
-                        if dragStartTime == nil { dragStartVolume = coordinator.playbackVolume; dragStartTime = -1 }
-                        coordinator.playbackVolume = min(1, max(0, dragStartVolume - Float(dy) / 300))
-                        seekHint = "音量 \(Int(coordinator.playbackVolume * 100))%"
+                        if dragStartTime == nil { dragStartVolume = coordinator.volume; dragStartTime = -1 }
+                        coordinator.volume = min(1, max(0, dragStartVolume - Float(dy) / 300))
+                        seekHint = "音量 \(Int(coordinator.volume * 100))%"
                     }
                 }
                 .onEnded { value in
+                    if value.startLocation.y > UIScreen.main.bounds.height - 150 {
+                        dragStartTime = nil
+                        return
+                    }
                     if abs(value.translation.width) > abs(value.translation.height),
                        let start = dragStartTime, start >= 0 {
                         coordinator.seek(time: TimeInterval(max(0, start + Int(value.translation.width / 10))))
@@ -1853,26 +1962,42 @@ struct MerlinPlayerView: View {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { seekHint = nil }
                 }
         )
+        .task(id: danmakuURL) {
+            // danmakuURL 变 nil/换集先清空旧弹幕,取消的旧加载不回写(与 App 路同口径)
+            danmakuItems = []
+            guard let danmakuURL else { return }
+            let loaded = await DanmakuLoader.load(urlString: danmakuURL)
+            if !Task.isCancelled { danmakuItems = loaded }
+        }
         .onAppear {
             scheduleHide()
-            liftCycleBlock?(coordinator, false)
-            Task {
-                for _ in 0..<10 {
-                    try? await Task.sleep(nanoseconds: 500_000_000)
-                    if coordinator.state == .paused || coordinator.state == .readyToPlay {
-                        coordinator.playerLayer?.play()
-                    } else { break }
-                }
-            }
-            if let danmakuURL {
-                Task { danmakuItems = await DanmakuLoader.load(urlString: danmakuURL) }
-            }
+            coordinator.rate = Float(UserDefaults.standard.object(forKey: SettingsKey.defaultRate) as? Double ?? 1.0)
+            coordinator.aspectFill = UserDefaults.standard.bool(forKey: SettingsKey.aspectFill)
+            coordinator.onFailure = onPlaybackFailure
+            let startAt: Double = {
+                guard !isLive, !progressKey.isEmpty,
+                      UserDefaults.standard.object(forKey: SettingsKey.rememberProgress) as? Bool ?? true,
+                      let dict = UserDefaults.standard.dictionary(forKey: SettingsKey.progress) as? [String: Int],
+                      let t = dict[progressKey], t > 5 else { return 0 }
+                return Double(t)
+            }()
+            coordinator.load(url: url, headers: headers, startAt: startAt,
+                             bufferSeconds: UserDefaults.standard.object(forKey: SettingsKey.bufferSeconds) as? Double ?? 60)
             skipTask?.cancel()
-            if !audioOnly { skipTask = Task {
+            skipTask = Task {
                 while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds: 1_000_000_000)
-                    let cur = coordinator.timemodel.currentTime
-                    let total = coordinator.timemodel.totalTime
+                    let cur = coordinator.currentTime
+                    let total = coordinator.totalTime
+                    if !isLive, !progressKey.isEmpty, cur > 5, cur % 5 == 0,
+                       UserDefaults.standard.object(forKey: SettingsKey.rememberProgress) as? Bool ?? true {
+                        var dict = UserDefaults.standard.dictionary(forKey: SettingsKey.progress) as? [String: Int] ?? [:]
+                        dict[progressKey] = cur
+                        UserDefaults.standard.set(dict, forKey: SettingsKey.progress)
+                    }
+                    let remux = remuxState?()
+                    let remuxUnfinished = remux != nil && !(remux?.finished ?? true)
+                    let effectiveTotal = max(total, Int(remux?.duration ?? 0))
                     // 只按本剧标记自动跳，不用全局默认秒数（用户定版）
                     let showKey = title.components(separatedBy: "·").first?.trimmingCharacters(in: .whitespaces) ?? title
                     let skipIntro = UserDefaults.standard.integer(forKey: "skipIntro." + showKey)
@@ -1881,40 +2006,60 @@ struct MerlinPlayerView: View {
                         skippedIntro = true
                         coordinator.seek(time: TimeInterval(skipIntro))
                     }
-                    if skipOutro > 0 && !skippedOutro && total > 0 && cur >= total - skipOutro {
+                    if skipOutro > 0 && !skippedOutro && effectiveTotal > 0
+                        && !remuxUnfinished && cur >= effectiveTotal - skipOutro {
                         skippedOutro = true
-                        coordinator.seek(time: TimeInterval(total))
+                        coordinator.seek(time: TimeInterval(effectiveTotal))
                     }
-                    // KS 自动下一集（Aether 已有、KS 此前只有手动按钮）：播到片尾触发一次；
+                    // 自动下一集：播到片尾触发一次；
                     // 须先真实播过中段，防续播落在片尾/时长误报一进页就跳集；直播 total=0 不触发
                     if total > 30 && cur > 5 && cur < total - 5 { sawMidPlayback = true }
-                    if sawMidPlayback && !autoNextFired && total > 30 && cur >= total - 1,
+                    // 卡死看门狗：播放中进度不推进触发失败回退（原生档此前只有 item.failed）；
+                    // 起播卡在 0 给 30 秒（慢网探测），已起播冻结 15 秒
+                    if !coordinator.isPaused {
+                        if cur == lastStallCheckTime { stallSeconds += 1 } else { stallSeconds = 0 }
+                        lastStallCheckTime = cur
+                        if stallSeconds >= (cur == 0 ? 30 : 15) && !stallFired {
+                            stallFired = true
+                            coordinator.errorText = "播放卡住"
+                            onPlaybackFailure?()
+                        }
+                    } else {
+                        stallSeconds = 0
+                        lastStallCheckTime = cur
+                    }
+                    if sawMidPlayback && !autoNextFired && !remuxUnfinished
+                        && effectiveTotal > 30 && cur >= effectiveTotal - 1,
                        let onNext {
                         autoNextFired = true
                         onNext()
                     }
                 }
-            } }
-            if !audioOnly, !isLive, !manualOrientationOverride && (UserDefaults.standard.object(forKey: SettingsKey.autoRotate) as? Bool ?? true) {
-                Task {
-                    // 100ms 轮询、拿到尺寸立刻按宽高判方向，旧版先睡 500ms 才查＝先竖一会；
-                    // 用户已手动切方向则不覆盖。
-                    for _ in 0..<100 {
-                        if manualOrientationOverride { break }
-                        if let size = coordinator.playerLayer?.player.naturalSize, size.width > 0, size.height > 0 {
-                            if !manualOrientationOverride { OrientationResolver.autoRotate(videoSize: size) }
-                            break
-                        }
-                        try? await Task.sleep(nanoseconds: 100_000_000)
-                    }
-                }
+            }
+            // 尺寸已就绪（续播/重封装本地流）立刻判方向；未就绪等 onChange，不再 100ms 轮询，
+            // 慢源超过旧版 10 秒轮询上限也能转。手动切过不覆盖。
+            if !manualOrientationOverride {
+                OrientationResolver.autoRotateIfEnabled(videoSize: coordinator.naturalSize, isLive: isLive)
+            }
+        }
+        .onChange(of: coordinator.naturalSize) { size in
+            if !manualOrientationOverride {
+                OrientationResolver.autoRotateIfEnabled(videoSize: size, isLive: isLive)
             }
         }
         .onDisappear {
             skipTask?.cancel(); skipTask = nil
             hideTask?.cancel(); hideTask = nil
-            coordinator.playerLayer?.pause()
-            liftCycleBlock?(coordinator, true)
+            if !isLive, !progressKey.isEmpty,
+               UserDefaults.standard.object(forKey: SettingsKey.rememberProgress) as? Bool ?? true {
+                var dict = UserDefaults.standard.dictionary(forKey: SettingsKey.progress) as? [String: Int] ?? [:]
+                let cur = coordinator.currentTime, total = coordinator.totalTime
+                let remuxDone = remuxState.map { $0().finished } ?? true
+                if remuxDone && total > 0 && cur >= total - 10 { dict.removeValue(forKey: progressKey) }
+                else if cur > 5 { dict[progressKey] = cur }
+                UserDefaults.standard.set(dict, forKey: SettingsKey.progress)
+            }
+            coordinator.teardown()
             // 方向退出由 playerOrientation 代次守卫统一处理：切集旧视图消失不误转竖屏。
         }
     }
@@ -1927,7 +2072,7 @@ struct MerlinPlayerView: View {
     }
 
     private func closePanel() {
-        panel = nil
+        withAnimation(Theme.Motion.drawer) { panel = nil }
         scheduleHide()
     }
 
@@ -1937,8 +2082,8 @@ struct MerlinPlayerView: View {
         let seconds = UserDefaults.standard.object(forKey: "controlHide") as? Int ?? 5
         hideTask = Task {
             try? await Task.sleep(nanoseconds: UInt64(max(2, seconds)) * 1_000_000_000)
-            if !Task.isCancelled && panel == nil {
-                withAnimation { showControls = false }
+            if !Task.isCancelled && panel == nil && !speedOpen {
+                withAnimation(Theme.Motion.base) { showControls = false }
             }
         }
     }
@@ -1946,7 +2091,7 @@ struct MerlinPlayerView: View {
     // 退出：先停播、转回竖屏，等旋转动画再关页，旧版同帧叠加＝跳一下
     private func closePlayer() {
         manualOrientationOverride = true
-        coordinator.playerLayer?.pause()
+        coordinator.pause()
         if OrientationResolver.isLandscape {
             OrientationResolver.exitPlayer()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { dismiss() }
@@ -1981,9 +2126,9 @@ struct MerlinPlayerView: View {
                                     .font(.subheadline).lineLimit(1)
                                     .frame(maxWidth: .infinity).padding(.vertical, 10)
                                     .background(idx == currentEpisode
-                                                ? AnyShapeStyle(Theme.gradient)
+                                                ? AnyShapeStyle(Theme.accent)
                                                 : AnyShapeStyle(Color.white.opacity(0.15)),
-                                                in: RoundedRectangle(cornerRadius: 10))
+                                                in: RoundedRectangle(cornerRadius: Theme.Radius.m))
                                     .foregroundStyle(.white)
                                 }
                             }
@@ -2001,8 +2146,8 @@ struct MerlinPlayerView: View {
                                         }
                                     }
                                     .padding(12)
-                                    .background(Color.white.opacity(0.12),
-                                                in: RoundedRectangle(cornerRadius: 12))
+                                    .background(idx == currentVariant ? Theme.accent : Color.white.opacity(0.12),
+                                                in: RoundedRectangle(cornerRadius: Theme.Radius.m))
                                 }
                             }
                         case "danmaku":
@@ -2074,6 +2219,42 @@ struct MerlinPlayerView: View {
                                 Text("没搜到时检查猫源配置里的弹幕源；也可用导入地址。")
                                     .font(.caption).foregroundStyle(.white.opacity(0.6))
                             }
+                        case "kernel":
+                            ForEach([("auto", "自动"), ("aether", "Aether"), ("remux", "重封装"), ("avplayer", "AVPlayer")], id: \.0) { value, label in
+                                Button {
+                                    closePanel()
+                                    kernel = value
+                                } label: {
+                                    HStack {
+                                        Text(label).foregroundStyle(.white)
+                                        Spacer()
+                                        if kernel == value {
+                                            Image(systemName: "checkmark").foregroundStyle(.white)
+                                        }
+                                    }
+                                    .padding(12)
+                                    .background(kernel == value ? Theme.accent : Color.white.opacity(0.12),
+                                                in: RoundedRectangle(cornerRadius: Theme.Radius.m))
+                                }
+                            }
+                        case "skip":
+                            let showKey = title.components(separatedBy: "·").first?.trimmingCharacters(in: .whitespaces) ?? title
+                            Button("片头（记当前帧）") {
+                                UserDefaults.standard.set(coordinator.currentTime, forKey: "skipIntro." + showKey)
+                                closePanel()
+                            }.foregroundStyle(.white)
+                            Button("片尾（记当前帧）") {
+                                let remain = max(0, coordinator.totalTime - coordinator.currentTime)
+                                UserDefaults.standard.set(remain, forKey: "skipOutro." + showKey)
+                                closePanel()
+                            }.foregroundStyle(.white)
+                            Button("重置") {
+                                UserDefaults.standard.removeObject(forKey: "skipIntro." + showKey)
+                                UserDefaults.standard.removeObject(forKey: "skipOutro." + showKey)
+                                closePanel()
+                            }.foregroundStyle(.white)
+                        case "info":
+                            infoPanel
                         default: // tracks
                             TracksPanel(coordinator: coordinator)
                         }
@@ -2081,11 +2262,43 @@ struct MerlinPlayerView: View {
                 }
             }
             .padding(18)
-            .frame(width: 320)
+            .frame(width: min(320, UIScreen.main.bounds.width - 48))
             .frame(maxHeight: .infinity)
             .background(.ultraThinMaterial)
         }
         .transition(.move(edge: .trailing).combined(with: .opacity))
+    }
+
+    private func hintPercent(_ hint: String) -> CGFloat? {
+        guard hint.hasSuffix("%"),
+              let n = Int(hint.filter { $0.isNumber }) else { return nil }
+        return min(1, max(0, CGFloat(n) / 100))
+    }
+
+    private var infoPanel: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            infoRow("标题", title)
+            infoRow("内核", kernel == "auto" ? "自动" : kernel == "aether" ? "Aether" : kernel == "remux" ? "重封装" : kernel == "avplayer" ? "AVPlayer" : (kernel.isEmpty ? "内核" : kernel))
+            if variantLabels.count > 1 {
+                infoRow("清晰度", variantLabels.indices.contains(currentVariant) ? variantLabels[currentVariant] : "-")
+            }
+            if !episodeNames.isEmpty {
+                infoRow("选集", "\(currentEpisode + 1) / \(episodeNames.count)")
+            }
+            infoRow("弹幕", danmakuOn ? "开（\(danmakuItems.count) 条）" : "关")
+            infoRow("形态", isLive ? "直播" : "点播")
+        }
+    }
+
+    private func infoRow(_ name: String, _ value: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Text(name).font(.subheadline).foregroundStyle(.white.opacity(0.65))
+                .frame(width: 56, alignment: .leading)
+            Text(value).font(.subheadline).foregroundStyle(.white)
+            Spacer()
+        }
+        .padding(12)
+        .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: Theme.Radius.m))
     }
 
     private func panelTitle(_ kind: String) -> String {
@@ -2093,6 +2306,9 @@ struct MerlinPlayerView: View {
         case "episodes": return "选集"
         case "variants": return "清晰度"
         case "danmaku": return "弹幕"
+        case "info": return "播放信息"
+        case "kernel": return "内核"
+        case "skip": return "跳过片头 / 片尾"
         default: return "字幕 / 音轨"
         }
     }
@@ -2108,65 +2324,56 @@ struct MerlinPlayerView: View {
     }
 }
 
-// 弹幕层单独观察 timemodel，否则时间不刷新弹幕不动
+// 弹幕层单独观察协调器时间，否则时间不刷新弹幕不动
 struct DanmakuLive: View {
     let items: [DanmakuItem]
-    @ObservedObject var timemodel: ControllerTimeModel
+    @ObservedObject var coordinator: NativePlayerCoordinator
     var fontSize: Double = 15
     var opacity: Double = 1
     var body: some View {
-        DanmakuOverlay(items: items, currentTime: timemodel.currentTime,
+        DanmakuOverlay(items: items, currentTime: coordinator.currentTime,
                        fontSize: fontSize, opacity: opacity)
     }
 }
 
-// 字幕 / 音轨面板（KSPlayer subtitleModel + tracks 接口）
+// 字幕 / 音轨面板（AVMediaSelectionGroup）
 struct TracksPanel: View {
-    @ObservedObject var coordinator: KSVideoPlayer.Coordinator
-    @ObservedObject var subtitleModel: SubtitleModel
-    @State private var refresh = 0
-    init(coordinator: KSVideoPlayer.Coordinator) {
-        self.coordinator = coordinator
-        self.subtitleModel = coordinator.subtitleModel
-    }
+    @ObservedObject var coordinator: NativePlayerCoordinator
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("字幕").font(.subheadline.bold()).foregroundStyle(.white)
-            let infos = subtitleModel.subtitleInfos
-            if infos.isEmpty {
+            let legible = coordinator.selectionGroup(.legible)?.options ?? []
+            if legible.isEmpty {
                 Text("无字幕轨").font(.caption).foregroundStyle(.white.opacity(0.6))
             }
             Button {
-                subtitleModel.selectedSubtitleInfo = nil
-                refresh += 1
+                coordinator.select(option: nil, characteristic: .legible)
             } label: {
-                trackRow("关闭字幕", selected: subtitleModel.selectedSubtitleInfo == nil)
+                trackRow("关闭字幕", selected: coordinator.selectedOption(.legible) == nil)
             }
-            ForEach(Array(infos.enumerated()), id: \.offset) { _, info in
+            ForEach(Array(legible.enumerated()), id: \.offset) { _, option in
                 Button {
-                    subtitleModel.selectedSubtitleInfo = info
-                    refresh += 1
+                    coordinator.select(option: option, characteristic: .legible)
                 } label: {
-                    trackRow(info.name,
-                             selected: subtitleModel.selectedSubtitleInfo?.subtitleID == info.subtitleID)
+                    trackRow(option.displayName,
+                             selected: coordinator.selectedOption(.legible)?.isEqual(option) == true)
                 }
             }
             Text("音轨").font(.subheadline.bold()).foregroundStyle(.white)
                 .padding(.top, 8)
-            let audios = coordinator.playerLayer?.player.tracks(mediaType: .audio) ?? []
+            let audios = coordinator.selectionGroup(.audible)?.options ?? []
             if audios.isEmpty {
                 Text("无可选音轨").font(.caption).foregroundStyle(.white.opacity(0.6))
             }
-            ForEach(Array(audios.enumerated()), id: \.offset) { _, track in
+            ForEach(Array(audios.enumerated()), id: \.offset) { _, option in
                 Button {
-                    coordinator.playerLayer?.player.select(track: track)
-                    refresh += 1
+                    coordinator.select(option: option, characteristic: .audible)
                 } label: {
-                    trackRow(track.name.isEmpty ? "音轨 \(track.trackID)" : track.name,
-                             selected: track.isEnabled)
+                    trackRow(option.displayName,
+                             selected: coordinator.selectedOption(.audible)?.isEqual(option) == true)
                 }
             }
-            Text("刷新标记 \(refresh)").font(.caption2).foregroundStyle(.clear)
+            // 选中态刷新靠 coordinator.select 里的 objectWillChange,不用透明 Text 撑
         }
     }
     private func trackRow(_ name: String, selected: Bool) -> some View {
@@ -2176,16 +2383,19 @@ struct TracksPanel: View {
             if selected { Image(systemName: "checkmark").foregroundStyle(.white) }
         }
         .padding(12)
-        .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+        .background(selected ? Theme.accent : Color.white.opacity(0.12),
+                    in: RoundedRectangle(cornerRadius: Theme.Radius.m))
     }
 }
 
 // 方向单一判据：期望方向（已请求、可能还在旋转动画中）优先，未锁方向时看真实场景方向。
-// Aether/KS 共用；begin/end 带代次，切集/切内核时旧视图消失不得把新播放页转回竖屏。
+// Aether/原生共用；begin/end 带代次，切集/切内核时旧视图消失不得把新播放页转回竖屏。
 enum OrientationResolver {
     private static var generation = 0
     private static var currentGeneration = 0
     private static var desiredLandscape: Bool? = nil
+    // 用户手动切过方向后自动旋转不再覆盖（进新播放页重置）
+    private(set) static var manualOverride = false
     private static var scene: UIWindowScene? {
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
         return scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
@@ -2197,6 +2407,7 @@ enum OrientationResolver {
     static func beginPlayer(isLive: Bool) -> Int {
         generation += 1
         currentGeneration = generation
+        manualOverride = false
         // 直播锁竖屏并立即请求转回；点播解锁靠转手机/全屏按钮/Aether 无尺寸 API 不猜方向。
         apply(isLive ? .portrait : .allButUpsideDown, request: isLive)
         return generation
@@ -2208,14 +2419,23 @@ enum OrientationResolver {
     static func exitPlayer() {
         generation += 1
         currentGeneration = generation
+        manualOverride = false
         apply(.portrait)
     }
     static func toggleFullscreen() {
+        manualOverride = true
         apply(isLandscape ? .portrait : .landscape)
     }
     static func autoRotate(videoSize: CGSize) {
-        guard videoSize.width > 0, videoSize.height > 0 else { return }
+        guard !manualOverride, videoSize.width > 0, videoSize.height > 0 else { return }
         apply(videoSize.width > videoSize.height ? .landscape : .portrait)
+    }
+    // 三路共用入口：直播不转、设置关不转、手动切过不覆盖
+    static func autoRotateIfEnabled(videoSize: CGSize, isLive: Bool) {
+        guard !isLive,
+              UserDefaults.standard.object(forKey: SettingsKey.autoRotate) as? Bool ?? true
+        else { return }
+        autoRotate(videoSize: videoSize)
     }
     private static func apply(_ mask: UIInterfaceOrientationMask, request: Bool = true) {
         AppDelegate.orientationLock = mask

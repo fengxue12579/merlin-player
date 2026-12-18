@@ -1,141 +1,223 @@
 import SwiftUI
-import KSPlayer
 
 struct RexOverlay: View {
-    @ObservedObject var coordinator: KSVideoPlayer.Coordinator
-    // timemodel 是 Coordinator 里的嵌套 ObservableObject，非 @Published，
-    // 只观察 coordinator 时时间变化不触发刷新（进度条不动的根因），必须单独观察。
-    @ObservedObject var timemodel: ControllerTimeModel
+    @ObservedObject var coordinator: NativePlayerCoordinator
     let title: String
     @Binding var kernel: String
     var onClose: () -> Void
     var onFullscreen: () -> Void
     var onRotate: () -> Void = {}
     var onInteract: () -> Void = {}
-    // Rex 式面板入口：episodes / variants / danmaku / tracks
+    // 面板入口：episodes / variants / danmaku / tracks / info / kernel / skip
     var onPanel: (String) -> Void = { _ in }
     var hasEpisodes = false
     var hasVariants = false
     var variantLabel = "清晰度"
     var onNext: (() -> Void)? = nil
-    @State private var rate: Float = 1.0
+    // isLive 单一口径：宿主判定传入，不再用 totalTime==0 自判（点播加载期也为 0 会误判直播）
+    var isLive = false
+    // 倍速浮层开合上报宿主：自动隐藏守卫纳入 showSpeed，浮层开时不关控制层
+    var onSpeedChange: (Bool) -> Void = { _ in }
+    @State private var showSpeed = false
     // 拖动进度条时只更新本地预览值，松手才 seek 一次。
-    // 旧写法 Binding.set 里直接 seek，拖动中每变一次就触发一次
-    // avformat_seek_file+flush+重新拉分片，长跳时反复重拉、转很久。
     @State private var scrubTime: Double? = nil
-    // 直播判定：总时长为 0（直播流无总时长）即专门直播界面
-    private var isLive: Bool { timemodel.totalTime == 0 }
     @AppStorage("showShortcuts") private var showShortcuts = false
     @AppStorage("seekSeconds") private var seekSeconds = 15
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 14) {
+        ZStack(alignment: .bottomTrailing) {
+            VStack(spacing: 0) {
+                topBar
+                Spacer()
+                centerControls
+                Spacer()
+                if !isLive { progressBar }
+                bottomBar
+            }
+            .background(
+                LinearGradient(colors: [.black.opacity(0.45), .clear, .clear, .black.opacity(0.45)],
+                               startPoint: .top, endPoint: .bottom)
+                    .allowsHitTesting(false)
+            )
+            if showSpeed {
+                // 点外关闭层避开顶栏区：浮层开着时叉仍可点（旧版全屏层先吃掉叉的点按）
+                VStack(spacing: 0) {
+                    Color.clear.frame(height: topInset + 56).allowsHitTesting(false)
+                    Color.black.opacity(0.001)
+                        .onTapGesture { setSpeed(false) }
+                }
+                .ignoresSafeArea()
+                speedPopover
+                    .padding(.trailing, 16)
+                    .padding(.bottom, 96)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(Theme.Motion.base, value: showSpeed)
+        .onChange(of: showSpeed) { onSpeedChange($0) }
+    }
+
+    // 顶栏一行：叉44+标题+LIVE+弹44+更多44，与 Aether 页同位同序。
+    // 信息胶囊/时钟仅宽≥700 显示，旋转/字幕音轨/信息/PiP 收进更多菜单。
+    private var topBar: some View {
+        GeometryReader { geo in
+            HStack(spacing: 10) {
                 glassButton("xmark") { onClose() }
-                Text(title).font(.headline).foregroundStyle(.white).lineLimit(1).truncationMode(.tail).layoutPriority(-1)
+                    .accessibilityLabel("关闭")
+                Text(title).font(.headline).foregroundStyle(.white)
+                    .lineLimit(1).truncationMode(.tail)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .layoutPriority(-1)
                 if isLive {
                     Text("LIVE").font(.caption.bold()).foregroundStyle(.white).lineLimit(1).fixedSize()
                         .padding(.horizontal, 8).padding(.vertical, 3)
-                        .background(Color.red, in: Capsule())
+                        .background(Theme.live, in: Capsule())
                 }
-                Spacer()
-                if let info = infoText {
-                    Text(info).font(.caption2.monospacedDigit()).lineLimit(1).fixedSize()
-                        .padding(.horizontal, 10).padding(.vertical, 5)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .foregroundStyle(.white)
+                if geo.size.width >= 700 {
+                    if let info = infoText {
+                        Text(info).font(.caption2.monospacedDigit()).lineLimit(1).fixedSize()
+                            .padding(.horizontal, 10).padding(.vertical, 5)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .foregroundStyle(.white)
+                    }
+                    Text(clockText).font(.subheadline.monospacedDigit())
+                        .foregroundStyle(.white).lineLimit(1).fixedSize()
                 }
                 Button { onInteract(); onPanel("danmaku") } label: {
                     Text("弹").font(.headline.bold()).foregroundStyle(.white)
-                        .frame(width: 40, height: 40)
+                        .frame(width: 44, height: 44)
                         .background(.ultraThinMaterial, in: Circle())
                         .overlay(Circle().stroke(.white.opacity(0.25), lineWidth: 0.5))
+                        .contentShape(Rectangle())
                 }
-                glassButton("rotate.right") { onInteract(); onRotate() }
-                glassButton("captions.bubble") { onInteract(); onPanel("tracks") }
-                Text(clockText).font(.subheadline.monospacedDigit()).foregroundStyle(.white).lineLimit(1).fixedSize()
-            }
-            .padding(.horizontal, 16).padding(.top, topInset)
-            Spacer()
-            HStack(spacing: 36) {
-                if showShortcuts && !isLive {
-                    glassButton("gobackward") {
-                        onInteract()
-                        coordinator.seek(time: TimeInterval(max(0, timemodel.currentTime - seekSeconds)))
+                .accessibilityLabel("弹幕")
+                Menu {
+                    Button { onInteract(); onRotate() } label: {
+                        Label("旋转画面", systemImage: "rotate.right")
                     }
-                }
-                Button {
-                    onInteract()
-                    if coordinator.state == .paused { coordinator.playerLayer?.play() }
-                    else { coordinator.playerLayer?.pause() }
+                    Button { onInteract(); onPanel("tracks") } label: {
+                        Label("字幕 / 音轨", systemImage: "captions.bubble")
+                    }
+                    Button { onInteract(); onPanel("info") } label: {
+                        Label("播放信息", systemImage: "info.circle")
+                    }
+                    if coordinator.pipSupported {
+                        Button { onInteract(); coordinator.startPictureInPicture() } label: {
+                            Label("画中画", systemImage: "pip.enter")
+                        }
+                    }
                 } label: {
-                    Image(systemName: coordinator.state == .paused ? "play.fill" : "pause.fill")
-                        .font(.title).foregroundStyle(.white)
-                        .frame(width: 56, height: 56)
+                    Image(systemName: "ellipsis").font(.headline.bold()).foregroundStyle(.white)
+                        .frame(width: 44, height: 44)
                         .background(.ultraThinMaterial, in: Circle())
+                        .overlay(Circle().stroke(.white.opacity(0.25), lineWidth: 0.5))
+                        .contentShape(Rectangle())
                 }
-                if showShortcuts && !isLive {
-                    glassButton("goforward") {
-                        onInteract()
-                        coordinator.seek(time: TimeInterval(timemodel.currentTime + seekSeconds))
-                    }
+                .accessibilityLabel("更多")
+            }
+        }
+        .frame(height: 44)
+        // 横向安全区与 Aether 页同公式 max(12, safeArea+4)，横屏刘海侧不贴边
+        .padding(.leading, max(12, windowSafeArea.left + 4))
+        .padding(.trailing, max(12, windowSafeArea.right + 4))
+        .padding(.top, topInset)
+        .transition(.asymmetric(insertion: .move(edge: .top).combined(with: .opacity),
+                                removal: .move(edge: .top).combined(with: .opacity)))
+    }
+
+    private var centerControls: some View {
+        HStack(spacing: 36) {
+            if showShortcuts && !isLive {
+                glassButton("gobackward") {
+                    onInteract()
+                    coordinator.seek(time: TimeInterval(max(0, coordinator.currentTime - seekSeconds)))
                 }
             }
-            Spacer()
-            if !isLive {
-            HStack(spacing: 10) {
-                Text(fmt(Int(scrubTime ?? Double(timemodel.currentTime))))
-                    .font(.caption.monospacedDigit()).foregroundStyle(.white)
-                GeometryReader { geo in
-                    let total = max(1, Double(timemodel.totalTime))
-                    let frac = min(1, max(0, (scrubTime ?? Double(timemodel.currentTime)) / total))
-                    ZStack(alignment: .leading) {
-                        Capsule().fill(.white.opacity(0.35)).frame(height: 3)
-                        Capsule().fill(.white).frame(width: geo.size.width * frac, height: 3)
-                        Circle().fill(.white).frame(width: 12, height: 12)
-                            .offset(x: geo.size.width * frac - 6)
-                    }
-                    .frame(height: 24)
+            Button {
+                onInteract()
+                if coordinator.isPaused { coordinator.play() }
+                else { coordinator.pause() }
+            } label: {
+                Image(systemName: coordinator.isPaused ? "play.fill" : "pause.fill")
+                    .font(.title).foregroundStyle(.white)
+                    .frame(width: 56, height: 56)
+                    .background(.ultraThinMaterial, in: Circle())
                     .contentShape(Rectangle())
-                    .gesture(DragGesture(minimumDistance: 0)
-                        .onChanged { v in
-                            onInteract()
-                            scrubTime = min(total, max(0, Double(v.location.x / geo.size.width) * total))
-                        }
-                        .onEnded { _ in
-                            if let target = scrubTime {
-                                coordinator.seek(time: target)
-                                scrubTime = nil
-                            }
-                        })
+            }
+            .accessibilityLabel(coordinator.isPaused ? "播放" : "暂停")
+            if showShortcuts && !isLive {
+                glassButton("goforward") {
+                    onInteract()
+                    coordinator.seek(time: TimeInterval(coordinator.currentTime + seekSeconds))
                 }
-                .frame(height: 24)
-                Text(fmt(timemodel.totalTime))
-                    .font(.caption.monospacedDigit()).foregroundStyle(.white)
             }
-            .padding(.horizontal, 16)
-            }
-            ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 10) {
-                Menu {
-                    Button("自动") { onInteract(); kernel = "auto" }
-                    Button("Aether") { onInteract(); kernel = "aether" }
-                    Button("AVPlayer") { onInteract(); kernel = "avplayer" }
-                    Button("FFmpeg") { onInteract(); kernel = "ffmpeg" }
-                } label: { pill(kernel == "auto" ? "自动" : kernel == "avplayer" ? "AV" : "FF") }
-                if !isLive {
-                Menu {
-                    ForEach([0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0], id: \.self) { r in
-                        Button("\(r == 1.0 ? "1" : String(r))×") {
-                            onInteract()
-                            rate = Float(r)
-                            coordinator.playbackRate = Float(r)
-                        }
+        }
+        .transition(.opacity)
+    }
+
+    // 进度条：44 热区，拖动气泡定宽 140 跟随圆点并按实测宽钳制不出界，松手才 seek
+    private var progressBar: some View {
+        HStack(spacing: 10) {
+            Text(fmt(Int(scrubTime ?? Double(coordinator.currentTime))))
+                .font(.caption.monospacedDigit()).foregroundStyle(.white)
+            GeometryReader { geo in
+                let total = max(1, Double(coordinator.totalTime))
+                let frac = min(1, max(0, (scrubTime ?? Double(coordinator.currentTime)) / total))
+                let knobX = min(max(geo.size.width * frac, 6), max(6, geo.size.width - 6))
+                ZStack(alignment: .leading) {
+                    Capsule().fill(.white.opacity(0.35)).frame(height: 3)
+                    Capsule().fill(.white).frame(width: geo.size.width * frac, height: 3)
+                    Circle().fill(.white).frame(width: 12, height: 12)
+                        .offset(x: knobX - 6)
+                }
+                .frame(height: 44)
+                .contentShape(Rectangle())
+                .gesture(DragGesture(minimumDistance: 0)
+                    .onChanged { v in
+                        onInteract()
+                        scrubTime = min(total, max(0, Double(v.location.x / max(geo.size.width, 1)) * total))
                     }
-                } label: { pill(rate == 1 ? "倍速" : "\(rate)×") }
+                    .onEnded { _ in
+                        if let target = scrubTime {
+                            coordinator.seek(time: target)
+                            scrubTime = nil
+                        }
+                    })
+                .overlay(alignment: .topLeading) {
+                    if let s = scrubTime {
+                        Text("\(fmt(Int(s))) / \(fmt(coordinator.totalTime))")
+                            .font(.caption.bold().monospacedDigit())
+                            .foregroundStyle(.white).lineLimit(1).minimumScaleFactor(0.8)
+                            .padding(.horizontal, 10).padding(.vertical, 6)
+                            .frame(width: 140)
+                            .background(.regularMaterial, in: Capsule())
+                            .offset(x: min(max(knobX - 70, 0), max(0, geo.size.width - 140)), y: -30)
+                    }
                 }
-                Button { onInteract(); coordinator.isScaleAspectFill.toggle(); UserDefaults.standard.set(coordinator.isScaleAspectFill, forKey: SettingsKey.aspectFill) } label: {
-                    pill(coordinator.isScaleAspectFill ? "填充" : "适应")
+            }
+            .frame(height: 44)
+            Text(fmt(coordinator.totalTime))
+                .font(.caption.monospacedDigit()).foregroundStyle(.white)
+        }
+        .padding(.horizontal, 16)
+        .transition(.asymmetric(insertion: .move(edge: .bottom).combined(with: .opacity),
+                                removal: .move(edge: .bottom).combined(with: .opacity)))
+    }
+
+    // 底栏 pill 固定顺序：内核/倍速/填充/清晰度/选集/下一集/跳过/全屏，与 Aether 页一致
+    private var bottomBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 10) {
+                Button { onInteract(); onPanel("kernel") } label: {
+                    pill(kernel == "auto" ? "自动" : kernel == "aether" ? "Aether" : kernel == "remux" ? "重封装" : kernel == "avplayer" ? "AV" : (kernel.isEmpty ? "内核" : kernel))
+                }
+                if !isLive {
+                    Button { onInteract(); setSpeed(!showSpeed) } label: {
+                        pill(coordinator.rate == 1 ? "倍速" : String(format: "%.2gx", coordinator.rate))
+                    }
+                }
+                Button { onInteract(); coordinator.aspectFill.toggle(); UserDefaults.standard.set(coordinator.aspectFill, forKey: SettingsKey.aspectFill) } label: {
+                    pill(coordinator.aspectFill ? "填充" : "适应")
                 }
                 if hasVariants {
                     Button { onInteract(); onPanel("variants") } label: { pill(variantLabel) }
@@ -147,60 +229,78 @@ struct RexOverlay: View {
                     Button { onInteract(); onNext() } label: { pill("下一集") }
                 }
                 if !isLive {
-                    Menu {
-                        Button("片头（记当前帧）") {
-                            onInteract()
-                            UserDefaults.standard.set(Int(timemodel.currentTime), forKey: "skipIntro." + showKey)
-                        }
-                        Button("片尾（记当前帧）") {
-                            onInteract()
-                            let remain = max(0, Int(timemodel.totalTime - timemodel.currentTime))
-                            UserDefaults.standard.set(remain, forKey: "skipOutro." + showKey)
-                        }
-                        Button("重置") {
-                            onInteract()
-                            UserDefaults.standard.removeObject(forKey: "skipIntro." + showKey)
-                            UserDefaults.standard.removeObject(forKey: "skipOutro." + showKey)
-                        }
-                    } label: { pill("跳过") }
+                    Button { onInteract(); onPanel("skip") } label: { pill("跳过") }
                 }
                 glassButton("arrow.up.left.and.arrow.down.right") { onInteract(); onFullscreen() }
+                    .accessibilityLabel("全屏")
             }
             .padding(.horizontal, 16)
-            }
-            .padding(.bottom, 14)
         }
-        .background(
-            LinearGradient(colors: [.black.opacity(0.45), .clear, .clear, .black.opacity(0.45)],
-                           startPoint: .top, endPoint: .bottom)
-                .allowsHitTesting(false)
-        )
+        .padding(.bottom, 14)
+        .transition(.asymmetric(insertion: .move(edge: .bottom).combined(with: .opacity),
+                                removal: .move(edge: .bottom).combined(with: .opacity)))
     }
 
-    private var topInset: CGFloat {
-        let inset = UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }.first?.windows.first?.safeAreaInsets.top ?? 0
-        return max(12, inset + 4)
+    // 倍速浮层：3×3 网格防横屏溢出（旧版 9 行竖列高约 400pt，横屏裁档位）；
+    // 选中纯 accent，点外关闭。倍速读写 coordinator 真实值，无本地副本脱节。
+    private var speedPopover: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("倍速").font(.footnote.bold()).foregroundStyle(.secondary)
+            LazyVGrid(columns: [GridItem(.fixed(72)), GridItem(.fixed(72)), GridItem(.fixed(72))], spacing: 8) {
+                ForEach([Float(0.5), 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3], id: \.self) { r in
+                    Button {
+                        onInteract()
+                        coordinator.rate = r
+                        UserDefaults.standard.set(Double(r), forKey: "aether.rate")
+                        setSpeed(false)
+                    } label: {
+                        HStack(spacing: 2) {
+                            Text(String(format: "%.2gx", r)).monospacedDigit()
+                            if coordinator.rate == r {
+                                Image(systemName: "checkmark").font(.caption.bold())
+                            }
+                        }
+                        .font(.subheadline)
+                        .foregroundStyle(coordinator.rate == r ? .white : .primary)
+                        .frame(width: 72, height: 40)
+                        .background(coordinator.rate == r ? Theme.accent : Theme.accentSoft,
+                                    in: RoundedRectangle(cornerRadius: Theme.Radius.m))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(PressableButtonStyle())
+                }
+            }
+        }
+        .padding(12)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: Theme.Radius.l))
+        .shadow(color: .black.opacity(0.25), radius: 16, y: 6)
     }
-    private var showKey: String {
-        title.components(separatedBy: "·").first?.trimmingCharacters(in: .whitespaces) ?? title
+
+    private func setSpeed(_ open: Bool) {
+        withAnimation(Theme.Motion.base) { showSpeed = open }
     }
+
+    private var windowSafeArea: UIEdgeInsets {
+        UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }.first?.windows.first?.safeAreaInsets ?? .zero
+    }
+    private var topInset: CGFloat { max(12, windowSafeArea.top + 4) }
     private var clockText: String {
         let f = DateFormatter(); f.dateFormat = "HH:mm"
         return f.string(from: Date())
     }
-    // Rex 信息胶囊：分辨率档位 + 实时视频码率（拿不到就不显示，不编）
+    // 信息胶囊：分辨率档位 + 实时视频码率（拿不到就不显示，不编）
     private var infoText: String? {
-        guard let player = coordinator.playerLayer?.player else { return nil }
+        let size = coordinator.naturalSize
+        guard size.width > 0 else { return nil }
         var parts: [String] = []
-        let size = player.naturalSize
         // 按宽判档：4K 宽银幕 3840×1608 高只有 1608，按高会误标 1080P
         if size.width >= 3500 || size.height >= 2000 { parts.append("4K") }
         else if size.width >= 1900 || size.height >= 1000 { parts.append("1080P") }
         else if size.width >= 1200 || size.height >= 700 { parts.append("720P") }
-        else if size.height > 0 { parts.append("\(Int(size.width))×\(Int(size.height))") }
-        if let br = player.dynamicInfo?.videoBitrate, br > 0 {
-            parts.append(String(format: "%.1f Mbps", Double(br) / 1_000_000))
+        else { parts.append("\(Int(size.width))×\(Int(size.height))") }
+        if coordinator.videoBitrate > 0 {
+            parts.append(String(format: "%.1f Mbps", coordinator.videoBitrate / 1_000_000))
         }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
@@ -212,16 +312,19 @@ struct RexOverlay: View {
     private func pill(_ text: String) -> some View {
         Text(text).font(.subheadline.bold()).foregroundStyle(.white).lineLimit(1).fixedSize()
             .padding(.horizontal, 13).padding(.vertical, 7)
+            .frame(minHeight: 44)
             .background(.ultraThinMaterial, in: Capsule())
             .overlay(Capsule().stroke(.white.opacity(0.25), lineWidth: 0.5))
+            .contentShape(Rectangle())
     }
 
     private func glassButton(_ icon: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: icon).font(.headline).foregroundStyle(.white)
-                .frame(width: 40, height: 40)
+                .frame(width: 44, height: 44)
                 .background(.ultraThinMaterial, in: Circle())
                 .overlay(Circle().stroke(.white.opacity(0.25), lineWidth: 0.5))
+                .contentShape(Rectangle())
         }
     }
 }

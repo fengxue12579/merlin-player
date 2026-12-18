@@ -1,0 +1,1479 @@
+import SwiftUI
+import Foundation
+import Network
+import CommonCrypto
+import RemuxKit
+
+// MARK: - 流形态预探（自动路由）
+//
+// 播放前先探 codec/封装，怪流走 RemuxKit 重封装（拆流换 fMP4 喂系统硬解），
+// 规矩流维持原内核（Aether 默认）。只路由已实锤 Aether/AVPlayer 播不了的形态，
+// 不猜、不降画质：
+//   - HEVC 装在 TS 分片里（看剧AI 海外4K 黑屏有声的实锤形态）
+//   - TS 里非 H.264/HEVC 的视频 codec（MPEG-2/MPEG-4 等，系统解码器不认）
+//   - FLV / MKV / AVI / WMV / MPEG-PS 直链（AVPlayer 不认容器，Aether 探测抽风）
+//   - HLS 分片伪装成图片等后缀但魔数是 FLV/MKV（按魔数不看后缀）
+// 探不到/超时/失败一律回规矩流原路，不因预探挡播放。
+
+struct StreamProbeResult {
+    var useRemux = false
+    var reason = ""
+    var isHLS = false
+    // HLS 已解析到的媒体清单（master 已选最高码率档），重封装供字节直接用，免二次解析
+    var mediaPlaylistURL: URL? = nil
+    // master 独立音频 rendition 清单（EXT-X-MEDIA TYPE=AUDIO），重封装双路供字节合流
+    var audioPlaylistURL: URL? = nil
+    // master RESOLUTION 探到的画面尺寸（自动旋转用；无 master/未声明为 nil）
+    var videoSize: CGSize? = nil
+}
+
+enum StreamProbe {
+    private static var cache: [String: (Date, StreamProbeResult)] = [:]
+    private static let cacheLock = NSLock()
+
+    static func probe(url: URL, headers: [String: String], isLive: Bool) async -> StreamProbeResult {
+        let headerSig = headers.keys.sorted().map { "\($0)=\(headers[$0] ?? "")" }.joined(separator: "&")
+        let key = url.absoluteString + "|" + headerSig + "|" + (isLive ? "live" : "vod")
+        cacheLock.lock()
+        // 阳性缓存 10 分钟；阴性只缓存 60 秒节流（免每次进页重复探 8 秒，
+        // 又不把瞬时失败的怪流长时间钉死在原内核）
+        if let hit = cache[key],
+           Date().timeIntervalSince(hit.0) < (hit.1.useRemux ? 600 : 60) {
+            cacheLock.unlock()
+            return hit.1
+        }
+        cacheLock.unlock()
+        // 总预算 8 秒封顶：超时放行原内核，不让预探挡播放。
+        // 不用 withTaskGroup：它等全部子任务结束，取头 continuation 不响应取消，
+        // 慢源会把「切自动」卡在探测页远超 8 秒。竞速先到先回，慢任务后台自生自灭。
+        let result: StreamProbeResult = (try? await withCheckedThrowingContinuation { cont in
+            let once = ResumeOnce<StreamProbeResult>(cont)
+            Task { once.resume(returning: await probeUncached(url: url, headers: headers, isLive: isLive)) }
+            Task {
+                try? await Task.sleep(nanoseconds: 8_000_000_000)
+                once.resume(returning: StreamProbeResult())
+            }
+        }) ?? StreamProbeResult()
+        cacheLock.lock()
+        if cache.count > 64 { cache.removeAll() }
+        cache[key] = (Date(), result)
+        cacheLock.unlock()
+        return result
+    }
+
+    private static func probeUncached(url: URL, headers: [String: String], isLive: Bool) async -> StreamProbeResult {
+        var result = StreamProbeResult()
+        let ext = url.pathExtension.lowercased()
+        // DASH 不归重封装（供字节层不解析 mpd），维持原内核
+        if ext == "mpd" { return result }
+        // 直链容器后缀明确是怪容器：仍取魔数核对，避免把改名 mp4 误路由
+        let head = await fetchHead(url: url, headers: headers, limit: 65536)
+        guard let head, !head.isEmpty else {
+            // Range 取头失败（CDN 416/签名失效）但后缀是 m3u8：退回整清单文本探
+            if ext == "m3u8" {
+                result.isHLS = true
+                return await probeHLS(url: url, headers: headers, firstText: nil)
+            }
+            return result
+        }
+        if isPlaylist(head) || ext == "m3u8" {
+            result.isHLS = true
+            return await probeHLS(url: url, headers: headers, firstText: String(data: head, encoding: .utf8))
+        }
+        switch sniffContainer(head) {
+        case .flv:
+            // 直播 FLV 走原内核低延迟，重封装本地 HLS 会多几秒延迟
+            if !isLive { result.useRemux = true; result.reason = "FLV 容器" }
+        case .mkv:
+            result.useRemux = true; result.reason = "MKV 容器"
+        case .avi:
+            result.useRemux = true; result.reason = "AVI 容器"
+        case .asf:
+            result.useRemux = true; result.reason = "WMV/ASF 容器"
+        case .mpegPS:
+            result.useRemux = true; result.reason = "MPEG-PS 容器"
+        case .ts:
+            if let codec = tsVideoCodec(head), codec != "h264" {
+                result.useRemux = true; result.reason = "TS 内 \(codec) 视频"
+            } else if ext == "ts" || ext == "m2ts" {
+                // 裸 TS 直链 AVPlayer 不认，Aether 探测不稳；H.264 也走重封装
+                result.useRemux = true; result.reason = "裸 TS 直链"
+            }
+        case .mp4, .unknown:
+            break
+        }
+        return result
+    }
+
+    // MARK: HLS 预探
+
+    private static func probeHLS(url: URL, headers: [String: String], firstText: String?) async -> StreamProbeResult {
+        var result = StreamProbeResult()
+        result.isHLS = true
+        var playlistURL = url
+        var text = firstText
+        if text == nil || !(text?.contains("#EXTM3U") ?? false) {
+            text = await fetchText(url: url, headers: headers)
+        }
+        guard let text, text.contains("#EXTM3U") else { return result }
+        var codecs = ""
+        if text.contains("#EXT-X-STREAM-INF") {
+            // master：画质优先选最高码率档（与选档口径一致），记它的 CODECS
+            let variants = parseMaster(text, base: url)
+            guard let best = variants.max(by: { $0.bandwidth < $1.bandwidth }) else { return result }
+            codecs = best.codecs.lowercased()
+            playlistURL = best.url
+            result.audioPlaylistURL = parseAudioRendition(text, base: url)
+            guard let media = await fetchText(url: playlistURL, headers: headers) else { return result }
+            var probed = await probeMediaPlaylist(media, playlistURL: playlistURL, headers: headers, codecs: codecs)
+            probed.audioPlaylistURL = result.audioPlaylistURL
+            if best.width > 0, best.height > 0 {
+                probed.videoSize = CGSize(width: best.width, height: best.height)
+            }
+            return probed
+        }
+        return await probeMediaPlaylist(text, playlistURL: playlistURL, headers: headers, codecs: codecs)
+    }
+
+    private static func probeMediaPlaylist(_ text: String, playlistURL: URL,
+                                           headers: [String: String], codecs: String) async -> StreamProbeResult {
+        var result = StreamProbeResult()
+        result.isHLS = true
+        result.mediaPlaylistURL = playlistURL
+        let parsed = HLSPlaylist.parse(text, base: playlistURL)
+        // BYTERANGE 分片供字节层不支持 Range 切片，不路由（整文件重复喂必坏）
+        if parsed.hasByteRange { return result }
+        // SAMPLE-AES/DRM 解不了，重封装也救不了，维持原内核
+        if let method = parsed.keyMethod, method != "NONE", method != "AES-128" {
+            return result
+        }
+        // fMP4 HLS（EXT-X-MAP + ftyp 分片）是规矩流，HEVC 也能硬解，不路由
+        let sniffURL = parsed.mapURL ?? parsed.segments.first?.url
+        guard let sniffURL, let head = await fetchHead(url: sniffURL, headers: headers, limit: 65536) else {
+            // 分片探不到：只凭 CODECS 声明判 HEVC 也不够（fMP4 的 HEVC 是规矩的），维持原路
+            return result
+        }
+        switch sniffContainer(head) {
+        case .ts:
+            let declaredHEVC = codecs.contains("hvc1") || codecs.contains("hev1") || codecs.contains("hevc")
+            if declaredHEVC {
+                result.useRemux = true; result.reason = "HEVC-in-TS"
+            } else if let codec = tsVideoCodec(head), codec != "h264" {
+                result.useRemux = true; result.reason = "TS 内 \(codec) 视频"
+            }
+        case .flv, .mkv, .avi, .asf, .mpegPS:
+            result.useRemux = true; result.reason = "HLS 分片实为 \(sniffContainer(head).label) 容器"
+        case .mp4, .unknown:
+            break
+        }
+        return result
+    }
+
+    struct MasterVariant { var url: URL; var bandwidth: Int; var codecs: String; var width = 0; var height = 0 }
+    static func parseMaster(_ text: String, base: URL) -> [MasterVariant] {
+        var out: [MasterVariant] = []
+        var pending: (Int, String, Int, Int)? = nil
+        for rawLine in text.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("#EXT-X-STREAM-INF") {
+                let attrs = parseAttrs(String(line.dropFirst("#EXT-X-STREAM-INF:".count)))
+                let res = (attrs["RESOLUTION"] ?? "").lowercased().split(separator: "x")
+                pending = (Int(attrs["BANDWIDTH"] ?? "") ?? 0, attrs["CODECS"] ?? "",
+                           res.count == 2 ? Int(res[0]) ?? 0 : 0,
+                           res.count == 2 ? Int(res[1]) ?? 0 : 0)
+            } else if !line.isEmpty, !line.hasPrefix("#"), let p = pending,
+                      let u = URL(string: line, relativeTo: base)?.absoluteURL {
+                out.append(MasterVariant(url: u, bandwidth: p.0, codecs: p.1, width: p.2, height: p.3))
+                pending = nil
+            }
+        }
+        return out
+    }
+
+    static func parseAudioRendition(_ text: String, base: URL) -> URL? {
+        for rawLine in text.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard line.hasPrefix("#EXT-X-MEDIA:") else { continue }
+            let attrs = parseAttrs(String(line.dropFirst("#EXT-X-MEDIA:".count)))
+            if attrs["TYPE"] == "AUDIO", let uri = attrs["URI"], !uri.isEmpty {
+                return URL(string: uri, relativeTo: base)?.absoluteURL
+            }
+        }
+        return nil
+    }
+
+    static func parseAttrs(_ s: String) -> [String: String] {
+        var out: [String: String] = [:]
+        var key = ""
+        var value = ""
+        var inQuotes = false
+        var readingKey = true
+        func flush() {
+            let k = key.trimmingCharacters(in: .whitespaces)
+            if !k.isEmpty { out[k] = value.trimmingCharacters(in: .whitespaces) }
+            key = ""; value = ""; readingKey = true
+        }
+        for ch in s {
+            if ch == "\"" { inQuotes.toggle(); continue }
+            if ch == "," && !inQuotes { flush(); continue }
+            if ch == "=" && readingKey { readingKey = false; continue }
+            if readingKey { key.append(ch) } else { value.append(ch) }
+        }
+        flush()
+        return out
+    }
+
+    // MARK: 魔数 / TS PMT
+
+    enum Container {
+        case ts, flv, mkv, avi, asf, mpegPS, mp4, unknown
+        var label: String {
+            switch self {
+            case .ts: return "TS"
+            case .flv: return "FLV"
+            case .mkv: return "MKV"
+            case .avi: return "AVI"
+            case .asf: return "ASF"
+            case .mpegPS: return "MPEG-PS"
+            case .mp4: return "MP4"
+            case .unknown: return "未知"
+            }
+        }
+    }
+
+    static func sniffContainer(_ d: Data) -> Container {
+        let b = [UInt8](d.prefix(16))
+        guard b.count >= 4 else { return .unknown }
+        if b.count >= 12, b[4] == 0x66, b[5] == 0x74, b[6] == 0x79, b[7] == 0x70 { return .mp4 } // ftyp
+        if b[0] == 0x46, b[1] == 0x4C, b[2] == 0x56 { return .flv }                              // FLV
+        if b[0] == 0x1A, b[1] == 0x45, b[2] == 0xDF, b[3] == 0xA3 { return .mkv }                  // EBML
+        if b.count >= 12, b[0] == 0x52, b[1] == 0x49, b[2] == 0x46, b[3] == 0x46,
+           b[8] == 0x41, b[9] == 0x56, b[10] == 0x49 { return .avi }                              // RIFF....AVI
+        if b.count >= 16, b[0] == 0x30, b[1] == 0x26, b[2] == 0xB2, b[3] == 0x75 { return .asf }   // ASF GUID
+        if b[0] == 0x00, b[1] == 0x00, b[2] == 0x01, b[3] == 0xBA { return .mpegPS }              // pack header
+        if isTS(d) { return .ts }
+        return .unknown
+    }
+
+    static func isTS(_ d: Data) -> Bool {
+        // 同步字节 0x47 每 188 字节重复；容忍前面少量伪装头时不认（防误判图片）
+        guard d.count >= 189, d[d.startIndex] == 0x47 else { return false }
+        let second = d.index(d.startIndex, offsetBy: 188)
+        return d[second] == 0x47
+    }
+
+    // 解析 PAT→PMT 拿视频 stream_type：0x24=HEVC 0x1B=H.264 0x02=MPEG-2 0x10=MPEG-4 0x42=AVS
+    static func tsVideoCodec(_ d: Data) -> String? {
+        let bytes = [UInt8](d)
+        var pmtPID: Int? = nil
+        var i = 0
+        while i + 188 <= bytes.count {
+            defer { i += 188 }
+            guard bytes[i] == 0x47 else { continue }
+            let pusi = bytes[i + 1] & 0x40 != 0
+            let pid = (Int(bytes[i + 1] & 0x1F) << 8) | Int(bytes[i + 2])
+            let adaptation = (bytes[i + 3] >> 4) & 0x3
+            var off = i + 4
+            if adaptation == 2 || adaptation == 3 {
+                off += 1 + Int(bytes[off])
+            }
+            guard off < i + 188, pusi else { continue }
+            off += 1 + Int(bytes[off]) // pointer_field
+            guard off + 3 <= i + 188 else { continue }
+            let tableID = bytes[off]
+            let sectionLen = (Int(bytes[off + 1] & 0x0F) << 8) | Int(bytes[off + 2])
+            let sectionEnd = min(off + 3 + sectionLen, i + 188)
+            if pid == 0, tableID == 0x00 {
+                // PAT：节目表每项 4 字节，program_number!=0 的是 PMT PID
+                var p = off + 8
+                while p + 4 <= sectionEnd - 4 {
+                    let program = (Int(bytes[p]) << 8) | Int(bytes[p + 1])
+                    let ppid = (Int(bytes[p + 2] & 0x1F) << 8) | Int(bytes[p + 3])
+                    if program != 0 { pmtPID = ppid }
+                    p += 4
+                }
+            } else if let pmt = pmtPID, pid == pmt, tableID == 0x02 {
+                guard off + 12 <= sectionEnd else { continue }
+                let programInfoLen = (Int(bytes[off + 10] & 0x0F) << 8) | Int(bytes[off + 11])
+                var p = off + 12 + programInfoLen
+                while p + 5 <= sectionEnd - 4 {
+                    let streamType = bytes[p]
+                    let esInfoLen = (Int(bytes[p + 3] & 0x0F) << 8) | Int(bytes[p + 4])
+                    switch streamType {
+                    case 0x24: return "hevc"
+                    case 0x1B: return "h264"
+                    case 0x02, 0x01: return "mpeg2"
+                    case 0x10: return "mpeg4"
+                    case 0x42: return "avs"
+                    case 0xD1: return "avs2"
+                    default: break
+                    }
+                    p += 5 + esInfoLen
+                }
+                return nil
+            }
+        }
+        return nil
+    }
+
+    static func isPlaylist(_ d: Data) -> Bool {
+        guard let s = String(data: d.prefix(64), encoding: .utf8) else { return false }
+        return s.contains("#EXTM3U")
+    }
+
+    // MARK: 网络（带头、限量、短超时）
+
+    static func makeRequest(url: URL, headers: [String: String], range: String? = nil) -> URLRequest {
+        var req = URLRequest(url: url, timeoutInterval: 10)
+        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+        if req.value(forHTTPHeaderField: "User-Agent") == nil {
+            req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
+                         forHTTPHeaderField: "User-Agent")
+        }
+        if let range { req.setValue(range, forHTTPHeaderField: "Range") }
+        return req
+    }
+
+    static func fetchHead(url: URL, headers: [String: String], limit: Int) async -> Data? {
+        let req = makeRequest(url: url, headers: headers, range: "bytes=0-\(limit - 1)")
+        return await HeadFetcher.fetch(request: req, limit: limit)
+    }
+
+    static func fetchText(url: URL, headers: [String: String]) async -> String? {
+        guard let data = await fetchHead(url: url, headers: headers, limit: 1_048_576) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    static func fetchData(url: URL, headers: [String: String]) async -> Data? {
+        let req = makeRequest(url: url, headers: headers)
+        guard let (data, resp) = try? await URLSession.shared.data(for: req) else { return nil }
+        if let http = resp as? HTTPURLResponse, http.statusCode >= 400 { return nil }
+        return data
+    }
+}
+
+// 限量取头：delegate 分块收，够 limit 立即取消（服务器忽略 Range 也不整文件下载）
+private final class HeadFetcher: NSObject, URLSessionDataDelegate {
+    private var data = Data()
+    private let limit: Int
+    private var cont: CheckedContinuation<Data?, Never>?
+    private var session: URLSession?
+    private let lock = NSLock()
+
+    private init(limit: Int) { self.limit = limit }
+
+    static func fetch(request: URLRequest, limit: Int) async -> Data? {
+        let fetcher = HeadFetcher(limit: limit)
+        return await withCheckedContinuation { cont in
+            fetcher.cont = cont
+            let session = URLSession(configuration: .ephemeral, delegate: fetcher, delegateQueue: nil)
+            fetcher.session = session
+            session.dataTask(with: request).resume()
+            DispatchQueue.global().asyncAfter(deadline: .now() + 12) {
+                fetcher.finish()
+            }
+        }
+    }
+
+    private func finish() {
+        lock.lock()
+        let c = cont
+        cont = nil
+        let result = data.isEmpty ? nil : Data(data.prefix(limit))
+        lock.unlock()
+        session?.invalidateAndCancel()
+        session = nil
+        c?.resume(returning: result)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        if let http = response as? HTTPURLResponse, http.statusCode >= 400 {
+            completionHandler(.cancel)
+            finish()
+            return
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
+        lock.lock()
+        data.append(chunk)
+        let enough = data.count >= limit
+        lock.unlock()
+        if enough { finish() }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        finish()
+    }
+}
+
+// MARK: - HLS 清单解析（预探与供字节共用）
+
+struct HLSPlaylist {
+    struct Segment {
+        var url: URL; var duration: Double; var sequence: Int
+        var keyMethod: String? = nil; var keyURI: String? = nil; var keyIV: String? = nil
+        var discontinuity = false
+    }
+    var segments: [Segment] = []
+    var mapURL: URL? = nil
+    var keyMethod: String? = nil
+    var keyURI: String? = nil
+    var keyIV: String? = nil
+    var mediaSequence = 0
+    var hasByteRange = false
+    var isEndList = false
+    var targetDuration = 6.0
+
+    static func parse(_ text: String, base: URL) -> HLSPlaylist {
+        var pl = HLSPlaylist()
+        var pendingDuration = 0.0
+        var sequence: Int? = nil
+        var curKeyMethod: String? = nil
+        var curKeyURI: String? = nil
+        var curKeyIV: String? = nil
+        var pendingDiscontinuity = false
+        for rawLine in text.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("#EXT-X-MEDIA-SEQUENCE:") {
+                pl.mediaSequence = Int(line.dropFirst("#EXT-X-MEDIA-SEQUENCE:".count)) ?? 0
+                sequence = pl.mediaSequence
+            } else if line.hasPrefix("#EXT-X-TARGETDURATION:") {
+                pl.targetDuration = Double(line.dropFirst("#EXT-X-TARGETDURATION:".count)) ?? 6
+            } else if line.hasPrefix("#EXT-X-MAP:") {
+                let attrs = StreamProbe.parseAttrs(String(line.dropFirst("#EXT-X-MAP:".count)))
+                if let uri = attrs["URI"] { pl.mapURL = URL(string: uri, relativeTo: base)?.absoluteURL }
+            } else if line.hasPrefix("#EXT-X-KEY:") {
+                let attrs = StreamProbe.parseAttrs(String(line.dropFirst("#EXT-X-KEY:".count)))
+                pl.keyMethod = attrs["METHOD"]
+                pl.keyURI = attrs["URI"]
+                pl.keyIV = attrs["IV"]
+                curKeyMethod = attrs["METHOD"]; curKeyURI = attrs["URI"]; curKeyIV = attrs["IV"]
+            } else if line.hasPrefix("#EXT-X-BYTERANGE:") {
+                pl.hasByteRange = true
+            } else if line.hasPrefix("#EXT-X-DISCONTINUITY") {
+                pendingDiscontinuity = true
+            } else if line.hasPrefix("#EXTINF:") {
+                let rest = line.dropFirst("#EXTINF:".count)
+                pendingDuration = Double(rest.split(separator: ",").first ?? "") ?? 0
+            } else if line.hasPrefix("#EXT-X-ENDLIST") {
+                pl.isEndList = true
+            } else if !line.isEmpty, !line.hasPrefix("#") {
+                if let u = URL(string: line, relativeTo: base)?.absoluteURL {
+                    let seq = sequence ?? pl.mediaSequence + pl.segments.count
+                    pl.segments.append(Segment(url: u, duration: pendingDuration, sequence: seq,
+                                               keyMethod: curKeyMethod, keyURI: curKeyURI, keyIV: curKeyIV,
+                                               discontinuity: pendingDiscontinuity))
+                    pendingDiscontinuity = false
+                    sequence = seq + 1
+                }
+                pendingDuration = 0
+            }
+        }
+        return pl
+    }
+}
+
+// MARK: - 供字节层（Swift 拉流，C 桥阻塞读）
+//
+// read_fn 契约：分片等待 ≤500ms 并查取消标志（头文件约定）。
+// 供字节侧带背压：缓冲超上限暂停下载，不整集囤内存。
+
+final class RemuxByteSource {
+    private let cond = NSCondition()
+    private var queue: [UInt8] = []
+    private var head = 0
+    private var eof = false
+    private var failed = false
+    private(set) var cancelled = false
+
+    var bufferedBytes: Int {
+        cond.lock(); defer { cond.unlock() }
+        return queue.count - head
+    }
+    var isCancelled: Bool {
+        cond.lock(); defer { cond.unlock() }
+        return cancelled
+    }
+
+    func append(_ data: Data) {
+        cond.lock()
+        queue.append(contentsOf: data)
+        cond.broadcast()
+        cond.unlock()
+    }
+    func finish(failed: Bool = false) {
+        cond.lock()
+        eof = true
+        self.failed = failed
+        cond.broadcast()
+        cond.unlock()
+    }
+    func cancel() {
+        cond.lock()
+        cancelled = true
+        cond.broadcast()
+        cond.unlock()
+    }
+    // 供字节侧背压等待：缓冲降到上限以下或取消才继续下载
+    func waitForDrain(limit: Int) async {
+        while bufferedBytes > limit && !isCancelled {
+            try? await Task.sleep(nanoseconds: 200_000_000)
+        }
+    }
+    // C read_fn 入口：返回字节数，0=EOF，负=错误/取消
+    func read(into buf: UnsafeMutablePointer<UInt8>, size: Int32) -> Int32 {
+        cond.lock()
+        while queue.count - head == 0 && !eof && !cancelled {
+            _ = cond.wait(until: Date().addingTimeInterval(0.5))
+        }
+        if cancelled { cond.unlock(); return -1 }
+        let available = queue.count - head
+        if available == 0 {
+            let wasFailed = failed
+            cond.unlock()
+            return wasFailed ? -1 : 0
+        }
+        let n = min(available, Int(size))
+        queue.withUnsafeBufferPointer { src in
+            buf.update(from: src.baseAddress!.advanced(by: head), count: n)
+        }
+        head += n
+        if head > 1_048_576 {
+            queue.removeFirst(head)
+            head = 0
+        }
+        cond.unlock()
+        return Int32(n)
+    }
+}
+
+private func remuxReadFn(_ opaque: UnsafeMutableRawPointer?,
+                         _ buf: UnsafeMutablePointer<UInt8>?,
+                         _ size: Int32) -> Int32 {
+    guard let opaque, let buf else { return -1 }
+    let source = Unmanaged<RemuxByteSource>.fromOpaque(opaque).takeUnretainedValue()
+    return source.read(into: buf, size: size)
+}
+private func remuxSeekFn(_ opaque: UnsafeMutableRawPointer?,
+                         _ offset: Int64, _ whence: Int32) -> Int64 {
+    // 顺序供字节不支持 seek：TS/FLV/MKV 顺序读可开；moov 在尾的 MP4 本就不走重封装
+    return -1
+}
+private func remuxWriteFn(_ opaque: UnsafeMutableRawPointer?,
+                          _ buf: UnsafePointer<UInt8>?,
+                          _ size: Int32, _ isInit: Int32) {
+    guard let opaque, let buf, size > 0 else { return }
+    let session = Unmanaged<RemuxSession>.fromOpaque(opaque).takeUnretainedValue()
+    session.ingest(Data(bytes: buf, count: Int(size)), isInit: isInit != 0)
+}
+
+// HLS / 直链供字节任务
+enum RemuxFeeder {
+    static func feed(source: RemuxByteSource, url: URL, headers: [String: String],
+                     probe: StreamProbeResult) async {
+        if probe.isHLS {
+            await feedHLS(source: source, playlistURL: probe.mediaPlaylistURL ?? url, headers: headers)
+        } else {
+            await feedDirect(source: source, url: url, headers: headers)
+        }
+    }
+
+    private static func feedDirect(source: RemuxByteSource, url: URL, headers: [String: String]) async {
+        let req = StreamProbe.makeRequest(url: url, headers: headers)
+        let ok = await DirectStreamer.stream(request: req, source: source)
+        source.finish(failed: !ok)
+    }
+
+    private static func feedHLS(source: RemuxByteSource, playlistURL: URL, headers: [String: String]) async {
+        var sentSequences = Set<Int>()
+        var minSequence: Int? = nil
+        var sentMap = false
+        var keyCache: [String: Data] = [:]
+        var firstLoad = true
+        while !source.isCancelled {
+            guard let text = await StreamProbe.fetchText(url: playlistURL, headers: headers) else {
+                source.finish(failed: true); return
+            }
+            // 供字节途中清单变 master（重定向档位）：解析最高档再拉
+            if text.contains("#EXT-X-STREAM-INF") {
+                let variants = StreamProbe.parseMaster(text, base: playlistURL)
+                if let best = variants.max(by: { $0.bandwidth < $1.bandwidth }) {
+                    await feedHLS(source: source, playlistURL: best.url, headers: headers)
+                    return
+                }
+                source.finish(failed: true); return
+            }
+            let pl = HLSPlaylist.parse(text, base: playlistURL)
+            if pl.hasByteRange { source.finish(failed: true); return }
+            if let method = pl.keyMethod, method != "NONE", method != "AES-128" {
+                source.finish(failed: true); return
+            }
+            if !sentMap, let mapURL = pl.mapURL {
+                guard let data = await fetchWithRetry(url: mapURL, headers: headers) else {
+                    source.finish(failed: true); return
+                }
+                source.append(data)
+                sentMap = true
+            }
+            var segments = pl.segments
+            if firstLoad && !pl.isEndList && segments.count > 3 {
+                // 直播从近直播边缘起；记下限防旧片下一轮补发到新片后倒序
+                segments = Array(segments.suffix(3))
+                minSequence = segments.first?.sequence
+            }
+            firstLoad = false
+            if let floor = minSequence {
+                segments = segments.filter { $0.sequence >= floor }
+            }
+            for seg in segments {
+                if source.isCancelled { return }
+                if sentSequences.contains(seg.sequence) { continue }
+                await source.waitForDrain(limit: 33_554_432)
+                if source.isCancelled { return }
+                guard var data = await fetchWithRetry(url: seg.url, headers: headers) else {
+                    source.finish(failed: true); return
+                }
+                if seg.keyMethod == "AES-128", let keyURI = seg.keyURI,
+                   let keyURL = URL(string: keyURI, relativeTo: playlistURL)?.absoluteURL {
+                    var key = keyCache[keyURI]
+                    if key == nil {
+                        key = await StreamProbe.fetchData(url: keyURL, headers: headers)
+                        if let key { keyCache[keyURI] = key }
+                    }
+                    guard let key, key.count == 16,
+                          let plain = aes128Decrypt(data, key: key, ivHex: seg.keyIV, sequence: seg.sequence) else {
+                        source.finish(failed: true); return
+                    }
+                    data = plain
+                }
+                source.append(data)
+                sentSequences.insert(seg.sequence)
+            }
+            if pl.isEndList {
+                source.finish()
+                return
+            }
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+        }
+    }
+
+    private static func fetchWithRetry(url: URL, headers: [String: String]) async -> Data? {
+        for attempt in 0..<3 {
+            if let data = await StreamProbe.fetchData(url: url, headers: headers) { return data }
+            if attempt < 2 { try? await Task.sleep(nanoseconds: 500_000_000) }
+        }
+        return nil
+    }
+
+    private static func aes128Decrypt(_ data: Data, key: Data, ivHex: String?, sequence: Int) -> Data? {
+        var iv = Data(count: 16)
+        if let ivHex {
+            let hex = ivHex.hasPrefix("0x") || ivHex.hasPrefix("0X") ? String(ivHex.dropFirst(2)) : ivHex
+            var bytes: [UInt8] = []
+            var idx = hex.startIndex
+            while idx < hex.endIndex {
+                let next = hex.index(idx, offsetBy: 2, limitedBy: hex.endIndex) ?? hex.endIndex
+                bytes.append(UInt8(hex[idx..<next], radix: 16) ?? 0)
+                idx = next
+            }
+            if bytes.count == 16 { iv = Data(bytes) }
+        } else {
+            // 无 IV 属性：媒体序列号大端填 16 字节（HLS 规范）
+            var seq = UInt64(sequence)
+            for i in (0..<8).reversed() {
+                iv[8 + i] = UInt8(seq & 0xFF)
+                seq >>= 8
+            }
+        }
+        var out = Data(count: data.count + kCCBlockSizeAES128)
+        var moved = 0
+        let status = out.withUnsafeMutableBytes { outBuf in
+            data.withUnsafeBytes { inBuf in
+                key.withUnsafeBytes { keyBuf in
+                    iv.withUnsafeBytes { ivBuf in
+                        CCCrypt(CCOperation(kCCDecrypt), CCAlgorithm(kCCAlgorithmAES),
+                                CCOptions(kCCOptionPKCS7Padding),
+                                keyBuf.baseAddress, key.count,
+                                ivBuf.baseAddress,
+                                inBuf.baseAddress, data.count,
+                                outBuf.baseAddress, outBuf.count, &moved)
+                    }
+                }
+            }
+        }
+        guard status == kCCSuccess else { return nil }
+        out.count = moved
+        return out
+    }
+}
+
+// 直链流式供字节：delegate 分块 append，缓冲超限 suspend 任务背压，取消即停
+private final class DirectStreamer: NSObject, URLSessionDataDelegate {
+    private let source: RemuxByteSource
+    private var cont: CheckedContinuation<Bool, Never>?
+    private var session: URLSession?
+    private var task: URLSessionDataTask?
+    private var sawError = false
+    private let lock = NSLock()
+
+    private init(source: RemuxByteSource) { self.source = source }
+
+    static func stream(request: URLRequest, source: RemuxByteSource) async -> Bool {
+        let streamer = DirectStreamer(source: source)
+        return await withCheckedContinuation { cont in
+            streamer.cont = cont
+            let session = URLSession(configuration: .ephemeral, delegate: streamer, delegateQueue: nil)
+            streamer.session = session
+            let task = session.dataTask(with: request)
+            streamer.task = task
+            task.resume()
+            streamer.watchCancel()
+        }
+    }
+
+    private func watchCancel() {
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard let self else { return }
+            if self.source.isCancelled {
+                self.finish(ok: false)
+            } else if self.cont != nil {
+                self.watchCancel()
+            }
+        }
+    }
+
+    private func finish(ok: Bool) {
+        lock.lock()
+        let c = cont
+        cont = nil
+        lock.unlock()
+        task?.cancel()
+        session?.invalidateAndCancel()
+        session = nil
+        task = nil
+        c?.resume(returning: ok && !sawError)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        if let http = response as? HTTPURLResponse, http.statusCode >= 400 {
+            sawError = true
+            completionHandler(.cancel)
+            finish(ok: false)
+            return
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
+        source.append(chunk)
+        if source.bufferedBytes > 33_554_432 {
+            dataTask.suspend()
+            DispatchQueue.global().async { [weak self] in
+                while let self, self.source.bufferedBytes > 16_777_216, !self.source.isCancelled {
+                    Thread.sleep(forTimeInterval: 0.25)
+                }
+                dataTask.resume()
+            }
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let error, (error as NSError).code != NSURLErrorCancelled {
+            sawError = true
+        }
+        finish(ok: error == nil)
+    }
+}
+
+// MARK: - 重封装会话（mr_open/mr_pump + 本地 HLS 服务）
+//
+// fMP4 分片落临时文件（整集不囤内存），本地 HTTP 服务出 EVENT 清单喂 AVPlayer：
+// init.mp4（ftyp+moov）+ segN.m4s（moof+mdat），分片时长从 moof 的 trun 实算。
+
+final class RemuxSession {
+    enum SessionError: Error, LocalizedError {
+        case openFailed(String)
+        case unsupportedCodec(String)
+        case timeout
+        case serverFailed
+        var errorDescription: String? {
+            switch self {
+            case .openFailed(let m): return "重封装打开失败：\(m)"
+            case .unsupportedCodec(let c): return "重封装不支持的视频编码：\(c)"
+            case .timeout: return "重封装首帧超时"
+            case .serverFailed: return "本地播放服务启动失败"
+            }
+        }
+    }
+
+    private let url: URL
+    private let headers: [String: String]
+    private let audioURL: URL?
+    private let audioHeaders: [String: String]
+    private let probe: StreamProbeResult
+    private let audioProbe: StreamProbeResult?
+
+    private var videoSource: RemuxByteSource?
+    private var audioSource: RemuxByteSource?
+    private var feedTasks: [Task<Void, Never>] = []
+    private var listener: NWListener?
+    private(set) var playlistURL: URL?
+    private(set) var infoText = ""
+    private(set) var duration: Double = 0
+    var isFinished: Bool { lock.lock(); defer { lock.unlock() }; return finished }
+    private var writeFailed = false
+    var pumpFailed: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return writeFailed || (pumpDone && pumpResult < 0 && !stopped)
+    }
+    var producedDuration: Double {
+        lock.lock(); defer { lock.unlock() }
+        return segmentDurations.reduce(0, +)
+    }
+
+    private let lock = NSLock()
+    private var mrSession: OpaquePointer?
+    private var stopped = false
+    private var pumpDone = false
+    private var pumpResult: Int32 = 0
+
+    // 分片存储
+    private let tmpDir: URL
+    private var initData: Data?
+    private var segmentDurations: [Double] = []
+    private var finished = false
+    private var highestServed = -1
+    private var timescale: Double = 90000
+
+    // fMP4 box 切分状态
+    private var pending = Data()
+    private var currentSegment = Data()
+    private var currentHasMoof = false
+
+    init(url: URL, headers: [String: String], probe: StreamProbeResult,
+         audioURL: URL? = nil, audioHeaders: [String: String] = [:],
+         audioProbe: StreamProbeResult? = nil) {
+        self.url = url
+        self.headers = headers
+        self.probe = probe
+        self.audioURL = audioURL
+        self.audioHeaders = audioHeaders
+        self.audioProbe = audioProbe
+        self.tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("merlin-remux-" + UUID().uuidString, isDirectory: true)
+    }
+
+    func start() async throws -> URL {
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        let vSource = RemuxByteSource()
+        videoSource = vSource
+        let feedURL = url
+        let feedHeaders = headers
+        let feedProbe = probe
+        feedTasks.append(Task.detached(priority: .userInitiated) {
+            await RemuxFeeder.feed(source: vSource, url: feedURL, headers: feedHeaders, probe: feedProbe)
+        })
+        var aSource: RemuxByteSource? = nil
+        let effectiveAudioURL = audioURL ?? probe.audioPlaylistURL
+        if let audioURL = effectiveAudioURL {
+            let s = RemuxByteSource()
+            aSource = s
+            audioSource = s
+            var ap = audioProbe ?? StreamProbeResult()
+            if probe.audioPlaylistURL != nil && audioURL == probe.audioPlaylistURL {
+                ap.isHLS = true; ap.mediaPlaylistURL = probe.audioPlaylistURL
+            }
+            let aHeaders = audioHeaders
+            feedTasks.append(Task.detached(priority: .userInitiated) {
+                await RemuxFeeder.feed(source: s, url: audioURL, headers: aHeaders, probe: ap)
+            })
+        }
+        // mr_open 阻塞读（find_stream_info），放后台线程；带超时防慢源挂死
+        let opened: (OpaquePointer, String, Double) = try await withCheckedThrowingContinuation { cont in
+            let box = ResumeOnce(cont)
+            DispatchQueue.global(qos: .userInitiated).async { [self] in
+                var info = MRInfo()
+                var err = [CChar](repeating: 0, count: 256)
+                let session = mr_open(Unmanaged.passUnretained(vSource).toOpaque(),
+                                      remuxReadFn, remuxSeekFn,
+                                      aSource.map { Unmanaged.passUnretained($0).toOpaque() },
+                                      aSource == nil ? nil : remuxReadFn,
+                                      aSource == nil ? nil : remuxSeekFn,
+                                      &info, &err, Int32(err.count))
+                guard let session else {
+                    box.resume(throwing: SessionError.openFailed(String(cString: err)))
+                    return
+                }
+                let vCodec = info.video_codec.map { String(cString: $0) } ?? ""
+                let aCodec = info.audio_codec.map { String(cString: $0) } ?? ""
+                // fMP4+AVPlayer 只认 H.264/HEVC 硬解；其余编码重封装也播不了，明确失败回退 Aether
+                if !vCodec.isEmpty && vCodec != "h264" && vCodec != "hevc" {
+                    mr_close(session)
+                    box.resume(throwing: SessionError.unsupportedCodec(vCodec))
+                    return
+                }
+                // 音频只放行 AVPlayer fMP4 认的编码，DTS/TrueHD/FLAC/Opus 明确失败降 Aether 不无声
+                if !aCodec.isEmpty && !["aac", "ac3", "eac3", "mp3", "alac"].contains(aCodec) {
+                    mr_close(session)
+                    box.resume(throwing: SessionError.unsupportedCodec(aCodec))
+                    return
+                }
+                let text = "\(vCodec) \(info.width)x\(info.height) / \(aCodec)"
+                if !box.resume(returning: (session, text, info.duration)) {
+                    mr_close(session) // 已超时放弃，关掉免泄漏
+                }
+            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 20) {
+                box.resume(throwing: SessionError.timeout)
+            }
+        }
+        lock.lock()
+        mrSession = opened.0
+        infoText = opened.1
+        duration = opened.2
+        let wasStopped = stopped
+        lock.unlock()
+        if wasStopped {
+            mr_cancel(opened.0)
+            mr_close(opened.0)
+            throw SessionError.timeout
+        }
+        try startServer()
+        // 泵包后台跑；write 回调切分片落盘
+        let sessionPtr = opened.0
+        DispatchQueue.global(qos: .userInitiated).async { [self] in
+            let rc = mr_pump(sessionPtr, Unmanaged.passUnretained(self).toOpaque(), remuxWriteFn)
+            flushRemainder()
+            lock.lock()
+            pumpResult = rc
+            pumpDone = true
+            finished = true
+            if mrSession == sessionPtr { mrSession = nil }
+            lock.unlock()
+            mr_close(sessionPtr)
+        }
+        // 等 init + 首个分片齐了再把清单交播放器，免得 AVPlayer 拿到空清单报错
+        let deadline = Date().addingTimeInterval(25)
+        while Date() < deadline {
+            lock.lock()
+            let ready = initData != nil && !segmentDurations.isEmpty
+            let done = pumpDone
+            let rc = pumpResult
+            lock.unlock()
+            if ready, let playlistURL { return playlistURL }
+            if done { throw SessionError.openFailed("重封装泵包失败 rc=\(rc)") }
+            if isStopped { throw SessionError.timeout }
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        throw SessionError.timeout
+    }
+
+    private var isStopped: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return stopped
+    }
+
+    func stop() {
+        lock.lock()
+        if stopped { lock.unlock(); return }
+        stopped = true
+        let session = pumpDone ? nil : mrSession
+        mrSession = nil
+        lock.unlock()
+        videoSource?.cancel()
+        audioSource?.cancel()
+        feedTasks.forEach { $0.cancel() }
+        if let session { mr_cancel(session) }
+        listener?.cancel()
+        listener = nil
+        // 临时分片延迟删：播放器可能还在读最后一片
+        let dir = tmpDir
+        DispatchQueue.global().asyncAfter(deadline: .now() + 5) {
+            try? FileManager.default.removeItem(at: dir)
+        }
+    }
+
+    // MARK: write 回调切分
+
+    func ingest(_ data: Data, isInit: Bool) {
+        lock.lock()
+        pending.append(data)
+        lock.unlock()
+        drainBoxes()
+    }
+
+    private func drainBoxes() {
+        while true {
+            lock.lock()
+            guard pending.count >= 8 else { lock.unlock(); return }
+            let size32 = pending.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).bigEndian }
+            let type = String(bytes: pending[4..<8], encoding: .ascii) ?? ""
+            var headerLen = 8
+            var boxSize = Int(size32)
+            if size32 == 1 {
+                guard pending.count >= 16 else { lock.unlock(); return }
+                let large = pending.withUnsafeBytes {
+                    $0.loadUnaligned(fromByteOffset: 8, as: UInt64.self).bigEndian
+                }
+                boxSize = Int(large)
+                headerLen = 16
+            } else if size32 == 0 {
+                // size=0 表示到文件尾，流式下等 pump 结束 flushRemainder 处理
+                lock.unlock(); return
+            }
+            guard boxSize >= headerLen else { lock.unlock(); return }
+            guard pending.count >= boxSize else { lock.unlock(); return }
+            let box = Data(pending.prefix(boxSize))
+            pending.removeFirst(boxSize)
+            pending = Data(pending) // 重置 startIndex，后续 pending[4..<8] 下标才对
+            lock.unlock()
+            handleBox(type: type, data: box)
+        }
+    }
+
+    private func handleBox(type: String, data: Data) {
+        switch type {
+        case "ftyp", "moov":
+            lock.lock()
+            var initD = initData ?? Data()
+            initD.append(data)
+            initData = initD
+            if type == "moov", let ts = Self.parseTimescale(moov: data) { timescale = ts }
+            lock.unlock()
+        case "styp", "moof":
+            flushSegment()
+            lock.lock()
+            currentSegment.append(data)
+            if type == "moof" { currentHasMoof = true }
+            lock.unlock()
+        case "mdat":
+            lock.lock()
+            currentSegment.append(data)
+            lock.unlock()
+            flushSegment()
+        case "mfra", "free", "sidx":
+            break // 索引/填充不进分片
+        default:
+            lock.lock()
+            if currentHasMoof { currentSegment.append(data) }
+            lock.unlock()
+        }
+    }
+
+    private func flushSegment() {
+        lock.lock()
+        guard currentHasMoof, !currentSegment.isEmpty else {
+            if !currentHasMoof { currentSegment.removeAll() }
+            lock.unlock()
+            return
+        }
+        let segment = currentSegment
+        currentSegment.removeAll()
+        currentHasMoof = false
+        let index = segmentDurations.count
+        let duration = Self.parseSegmentDuration(segment, timescale: timescale)
+        lock.unlock()
+        // 先落盘再进清单，防播放器按清单请求到还没写完的分片 404
+        let file = tmpDir.appendingPathComponent("seg\(index).m4s")
+        do {
+            try segment.write(to: file, options: .atomic)
+        } catch {
+            // 落盘失败不进清单（播放器 404 死循环）：停泵并上报
+            lock.lock(); pumpResult = -10; writeFailed = true; lock.unlock()
+            stop()
+            return
+        }
+        lock.lock()
+        segmentDurations.append(duration)
+        lock.unlock()
+        // 背压：产出领先播放器请求太多就停泵，防整集先下完占磁盘/带宽
+        while !isStopped {
+            lock.lock()
+            let ahead = segmentDurations.count - 1 - highestServed
+            lock.unlock()
+            if ahead <= 40 { break }
+            Thread.sleep(forTimeInterval: 0.25)
+        }
+    }
+
+    private func flushRemainder() {
+        drainBoxes()
+        lock.lock()
+        if !pending.isEmpty {
+            currentSegment.append(pending)
+            pending.removeAll()
+        }
+        lock.unlock()
+        flushSegment()
+    }
+
+    // MARK: moov/moof 解析（timescale + 分片时长）
+
+    static func childBoxes(_ data: Data, range: Range<Int>) -> [(String, Range<Int>)] {
+        var out: [(String, Range<Int>)] = []
+        var pos = range.lowerBound
+        let bytes = [UInt8](data)
+        while pos + 8 <= range.upperBound, pos + 8 <= bytes.count {
+            var size = (Int(bytes[pos]) << 24) | (Int(bytes[pos + 1]) << 16)
+                | (Int(bytes[pos + 2]) << 8) | Int(bytes[pos + 3])
+            let type = String(bytes: bytes[(pos + 4)..<(pos + 8)], encoding: .ascii) ?? ""
+            var header = 8
+            if size == 1, pos + 16 <= bytes.count {
+                var large: UInt64 = 0
+                for i in 0..<8 { large = (large << 8) | UInt64(bytes[pos + 8 + i]) }
+                size = Int(large)
+                header = 16
+            } else if size == 0 {
+                size = range.upperBound - pos
+            }
+            guard size >= header, pos + size <= bytes.count else { break }
+            out.append((type, (pos + header)..<(pos + size)))
+            pos += size
+        }
+        return out
+    }
+
+    static func parseTimescale(moov: Data) -> Double? {
+        // moov/trak/mdia/mdhd：取第一条轨（视频轨在前，与 mr_pump 建流顺序一致）
+        for (type, range) in childBoxes(moov, range: 8..<moov.count) where type == "trak" {
+            for (t2, r2) in childBoxes(moov, range: range) where t2 == "mdia" {
+                for (t3, r3) in childBoxes(moov, range: r2) where t3 == "mdhd" {
+                    let bytes = [UInt8](moov)
+                    guard r3.lowerBound + 4 <= bytes.count else { return nil }
+                    let version = bytes[r3.lowerBound]
+                    let off = r3.lowerBound + (version == 1 ? 20 : 12)
+                    guard off + 4 <= bytes.count else { return nil }
+                    let ts = (UInt32(bytes[off]) << 24) | (UInt32(bytes[off + 1]) << 16)
+                        | (UInt32(bytes[off + 2]) << 8) | UInt32(bytes[off + 3])
+                    return ts > 0 ? Double(ts) : nil
+                }
+            }
+        }
+        return nil
+    }
+
+    static func parseSegmentDuration(_ segment: Data, timescale: Double) -> Double {
+        let bytes = [UInt8](segment)
+        for (type, range) in childBoxes(segment, range: 0..<segment.count) where type == "moof" {
+            for (t2, r2) in childBoxes(segment, range: range) where t2 == "traf" {
+                var defaultDuration: UInt32 = 0
+                var total: UInt64 = 0
+                var sampleCount: UInt32 = 0
+                for (t3, r3) in childBoxes(segment, range: r2) {
+                    if t3 == "tfhd", r3.lowerBound + 8 <= bytes.count {
+                        let flags = (UInt32(bytes[r3.lowerBound + 1]) << 16)
+                            | (UInt32(bytes[r3.lowerBound + 2]) << 8) | UInt32(bytes[r3.lowerBound + 3])
+                        var off = r3.lowerBound + 8 // version/flags + track_ID
+                        if flags & 0x1 != 0 { off += 8 }
+                        if flags & 0x2 != 0 { off += 4 }
+                        if flags & 0x8 != 0, off + 4 <= bytes.count {
+                            defaultDuration = (UInt32(bytes[off]) << 24) | (UInt32(bytes[off + 1]) << 16)
+                                | (UInt32(bytes[off + 2]) << 8) | UInt32(bytes[off + 3])
+                        }
+                    } else if t3 == "trun", r3.lowerBound + 8 <= bytes.count {
+                        let flags = (UInt32(bytes[r3.lowerBound + 1]) << 16)
+                            | (UInt32(bytes[r3.lowerBound + 2]) << 8) | UInt32(bytes[r3.lowerBound + 3])
+                        sampleCount = (UInt32(bytes[r3.lowerBound + 4]) << 24)
+                            | (UInt32(bytes[r3.lowerBound + 5]) << 16)
+                            | (UInt32(bytes[r3.lowerBound + 6]) << 8) | UInt32(bytes[r3.lowerBound + 7])
+                        var off = r3.lowerBound + 8
+                        if flags & 0x1 != 0 { off += 4 }
+                        if flags & 0x4 != 0 { off += 4 }
+                        let hasDuration = flags & 0x100 != 0
+                        let fieldSize = (hasDuration ? 4 : 0) + (flags & 0x200 != 0 ? 4 : 0)
+                            + (flags & 0x400 != 0 ? 4 : 0) + (flags & 0x800 != 0 ? 4 : 0)
+                        if hasDuration {
+                            for _ in 0..<sampleCount {
+                                guard off + 4 <= bytes.count else { break }
+                                total += UInt64((UInt32(bytes[off]) << 24) | (UInt32(bytes[off + 1]) << 16)
+                                    | (UInt32(bytes[off + 2]) << 8) | UInt32(bytes[off + 3]))
+                                off += fieldSize
+                            }
+                        }
+                    }
+                }
+                if total == 0, defaultDuration > 0 {
+                    total = UInt64(defaultDuration) * UInt64(sampleCount)
+                }
+                if total > 0, timescale > 0 {
+                    return min(max(Double(total) / timescale, 0.5), 15)
+                }
+                return 2.0
+            }
+        }
+        return 2.0
+    }
+
+    // MARK: 本地 HLS 服务
+
+    private func startServer() throws {
+        let params = NWParameters.tcp
+        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: .any)
+        let l = try NWListener(using: params)
+        listener = l
+        l.newConnectionHandler = { [weak self] conn in
+            conn.start(queue: .global(qos: .userInitiated))
+            self?.serve(conn, buffer: Data())
+        }
+        let ready = DispatchSemaphore(value: 0)
+        var failed = false
+        l.stateUpdateHandler = { state in
+            switch state {
+            case .ready: ready.signal()
+            case .failed, .cancelled: failed = true; ready.signal()
+            default: break
+            }
+        }
+        l.start(queue: .global(qos: .userInitiated))
+        _ = ready.wait(timeout: .now() + 5)
+        guard !failed, let port = l.port else { throw SessionError.serverFailed }
+        playlistURL = URL(string: "http://127.0.0.1:\(port.rawValue)/live.m3u8")
+    }
+
+    private func serve(_ conn: NWConnection, buffer: Data) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, _ in
+            guard let self else { conn.cancel(); return }
+            var buf = buffer
+            if let data { buf.append(data) }
+            let text = String(data: buf, encoding: .utf8) ?? ""
+            if !text.contains("\r\n\r\n") && !isComplete && buf.count < 65536 {
+                self.serve(conn, buffer: buf)
+                return
+            }
+            let firstLine = text.components(separatedBy: "\r\n").first ?? ""
+            let parts = firstLine.split(separator: " ")
+            let path = parts.count >= 2 ? String(parts[1]) : "/"
+            let (status, contentType, body) = self.response(for: path)
+            var head = "HTTP/1.1 \(status)\r\n"
+            head += "Content-Type: \(contentType)\r\n"
+            head += "Content-Length: \(body.count)\r\n"
+            head += "Cache-Control: no-cache\r\nConnection: close\r\n\r\n"
+            var payload = Data(head.utf8)
+            payload.append(body)
+            conn.send(content: payload, completion: .contentProcessed { _ in conn.cancel() })
+        }
+    }
+
+    private func response(for path: String) -> (String, String, Data) {
+        let clean = path.split(separator: "?").first.map(String.init) ?? path
+        if clean.hasSuffix("live.m3u8") {
+            lock.lock()
+            let durations = segmentDurations
+            let done = finished
+            lock.unlock()
+            let target = max(4, Int((durations.max() ?? 2).rounded(.up)))
+            var text = "#EXTM3U\n#EXT-X-VERSION:7\n"
+            text += "#EXT-X-TARGETDURATION:\(target)\n"
+            text += "#EXT-X-MEDIA-SEQUENCE:0\n"
+            if !done { text += "#EXT-X-PLAYLIST-TYPE:EVENT\n" }
+            text += "#EXT-X-MAP:URI=\"init.mp4\"\n"
+            for (i, d) in durations.enumerated() {
+                text += String(format: "#EXTINF:%.3f,\nseg%d.m4s\n", d, i)
+            }
+            if done { text += "#EXT-X-ENDLIST\n" }
+            return ("200 OK", "application/vnd.apple.mpegurl", Data(text.utf8))
+        }
+        if clean.hasSuffix("init.mp4") {
+            lock.lock()
+            let data = initData
+            lock.unlock()
+            if let data { return ("200 OK", "video/mp4", data) }
+            return ("404 Not Found", "text/plain", Data())
+        }
+        if clean.hasSuffix(".m4s") {
+            let name = (clean as NSString).lastPathComponent
+            if let idx = Int(name.dropFirst(3).dropLast(4)) {
+                lock.lock()
+                if idx > highestServed { highestServed = idx }
+                lock.unlock()
+            }
+            let file = tmpDir.appendingPathComponent(name)
+            if let data = try? Data(contentsOf: file) {
+                return ("200 OK", "video/iso.segment", data)
+            }
+            return ("404 Not Found", "text/plain", Data())
+        }
+        return ("404 Not Found", "text/plain", Data())
+    }
+}
+
+// continuation 只 resume 一次（打开超时与打开成功竞态）
+private final class ResumeOnce<T> {
+    private let lock = NSLock()
+    private var cont: CheckedContinuation<T, Error>?
+    init(_ cont: CheckedContinuation<T, Error>) { self.cont = cont }
+    @discardableResult
+    func resume(returning value: T) -> Bool {
+        lock.lock(); let c = cont; cont = nil; lock.unlock()
+        c?.resume(returning: value)
+        return c != nil
+    }
+    @discardableResult
+    func resume(throwing error: Error) -> Bool {
+        lock.lock(); let c = cont; cont = nil; lock.unlock()
+        c?.resume(throwing: error)
+        return c != nil
+    }
+}
+
+// MARK: - 重封装播放视图
+//
+// 本地 HLS 交原生 AVPlayer 控制层（选集/清晰度/弹幕/进度/方向全复用），
+// 内核菜单可选回 Aether/AVPlayer。自动路由进来的重封装失败自动降 Aether，
+// 手动选的重封装失败显错误+按钮，不循环。
+
+struct RemuxPlayerView: View {
+    let url: URL
+    var headers: [String: String] = [:]
+    var audioURL: URL? = nil
+    var audioHeaders: [String: String] = [:]
+    let title: String
+    var danmakuURL: String? = nil
+    var autoRouted = false
+    var isLive = false
+    // 错误页主出口文案：分离音轨回退只能无声播，文案须说清，不许写「切 Aether」误导
+    var fallbackLabel = "切 Aether 播放"
+    var onClose: () -> Void = {}
+    var onKernelChange: (String) -> Void = { _ in }
+    var onFallback: () -> Void = {}
+    var progressKey: String = ""
+    var episodeNames: [String] = []
+    var currentEpisode: Int = 0
+    var onSelectEpisode: ((Int) -> Void)? = nil
+    var variantLabels: [String] = []
+    var currentVariant: Int = 0
+    var onSelectVariant: ((Int) -> Void)? = nil
+    var onNext: (() -> Void)? = nil
+
+    @State private var session: RemuxSession?
+    @State private var localURL: URL?
+    @State private var statusText = "探测流形态…"
+    @State private var errorText: String?
+    @State private var attempt = 0
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            if let localURL {
+                let remuxSession = session
+                MerlinPlayerView(url: localURL, headers: [:],
+                                 title: title, danmakuURL: danmakuURL,
+                                 kernel: Binding(get: { "remux" }, set: { onKernelChange($0) }),
+                                 progressKey: progressKey,
+                                 onPlaybackFailure: autoRouted ? { onFallback() } : nil,
+                                 episodeNames: episodeNames, currentEpisode: currentEpisode,
+                                 onSelectEpisode: onSelectEpisode,
+                                 variantLabels: variantLabels, currentVariant: currentVariant,
+                                 onSelectVariant: onSelectVariant, onNext: onNext,
+                                 isLive: isLive,
+                                 remuxState: {
+                                     (duration: remuxSession?.duration ?? 0,
+                                      finished: remuxSession?.isFinished ?? false)
+                                 },
+                                 notice: audioURL != nil ? "分离音轨合流 · 重封装" : nil,
+                                 // 内层原生错误页与本视图错误页同文案同动作：走宿主 onFallback
+                                 // （分离音轨无声 AV、其余 Aether，并记回退状态位），
+                                 // 不许内层写死切 Aether 被强制路由顶回
+                                 fallbackLabel: fallbackLabel,
+                                 onErrorFallback: { onFallback() })
+                    .ignoresSafeArea()
+                    .id(localURL.absoluteString)
+            } else if let errorText {
+                VStack(spacing: 16) {
+                    Image(systemName: "play.slash").font(.largeTitle).foregroundStyle(.orange)
+                    Text(errorText).font(.footnote).foregroundStyle(.white.opacity(0.85))
+                        .multilineTextAlignment(.center).padding(.horizontal, 32)
+                    HStack(spacing: 14) {
+                        Button(fallbackLabel) { onFallback() }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 20).padding(.vertical, 10)
+                            .background(.ultraThinMaterial, in: Capsule())
+                        Button("重试") { errorText = nil; attempt += 1 }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 20).padding(.vertical, 10)
+                            .background(.ultraThinMaterial, in: Capsule())
+                        Button("关闭") { onClose() }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 20).padding(.vertical, 10)
+                            .background(.ultraThinMaterial, in: Capsule())
+                    }
+                }
+            } else {
+                VStack(spacing: 16) {
+                    ProgressView().tint(.white).controlSize(.large)
+                    Text(statusText).font(.footnote).foregroundStyle(.white.opacity(0.85))
+                    Button("取消") { onClose() }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 20).padding(.vertical, 10)
+                        .background(.ultraThinMaterial, in: Capsule())
+                }
+            }
+        }
+        .task(id: url.absoluteString + "|" + (audioURL?.absoluteString ?? "") + "|\(attempt)") {
+            await start()
+        }
+        .task(id: localURL?.absoluteString ?? "") {
+            // 中途泵死信号：截断不当播完，自动路由降 Aether，手动显错误
+            guard localURL != nil else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                if session?.pumpFailed == true {
+                    session?.stop()
+                    if autoRouted {
+                        onFallback()
+                    } else {
+                        localURL = nil
+                        errorText = "重封装供流中断"
+                    }
+                    return
+                }
+                if session?.isFinished == true { return }
+            }
+        }
+        .onDisappear {
+            session?.stop()
+            session = nil
+        }
+    }
+
+    private func start() async {
+        session?.stop()
+        session = nil
+        localURL = nil
+        errorText = nil
+        statusText = "探测流形态…"
+        let probe = await StreamProbe.probe(url: url, headers: headers, isLive: isLive)
+        if Task.isCancelled { return }
+        statusText = probe.reason.isEmpty ? "重封装中…" : "重封装中（\(probe.reason)）…"
+        var audioProbe: StreamProbeResult? = nil
+        if let audioURL {
+            audioProbe = await StreamProbe.probe(url: audioURL, headers: audioHeaders, isLive: isLive)
+        }
+        let s = RemuxSession(url: url, headers: headers, probe: probe,
+                             audioURL: audioURL, audioHeaders: audioHeaders, audioProbe: audioProbe)
+        session = s
+        do {
+            let local = try await s.start()
+            if Task.isCancelled {
+                s.stop()
+                return
+            }
+            localURL = local
+        } catch {
+            s.stop()
+            if Task.isCancelled { return }
+            if autoRouted {
+                // 自动路由失败不困死：降 Aether（能播优先），手动选才显错误
+                onFallback()
+            } else {
+                errorText = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            }
+        }
+    }
+}
