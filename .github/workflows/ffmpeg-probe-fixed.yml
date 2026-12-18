@@ -1,0 +1,22 @@
+name: ffmpeg-probe
+on:
+  workflow_dispatch:
+jobs:
+  ffmpeg:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build FFmpeg for iOS
+        run: bash ffmpeg-build/build-ffmpeg-ios.sh
+      - name: Show built libs
+        if: always()
+        run: |
+          ls -lh ffmpeg-work/out-ios/lib || true
+          du -sh ffmpeg-work/out-ios || true
+      - name: Upload FFmpeg libs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ffmpeg-ios
+          path: ffmpeg-work/out-ios/**
+          if-no-files-found: warn
