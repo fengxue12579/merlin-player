@@ -19,19 +19,27 @@ final class AetherPiPSession: NSObject, @preconcurrency AVPictureInPictureContro
     // @MainActor 类满足非隔离协议要求且不跨隔离访问状态的写法。
     // delegate 只认当前 owner 的 controller：旧小窗被新页接管停掉后 didStop/failed
     // 迟到回调若不核身份，会误停新页 engine 或误清新会话。
+    // 身份核对只带 ObjectIdentifier（Sendable）进 assumeIsolated 闭包，不捕获
+    // 非 Sendable 的 controller 本体——Swift 6 判 sending 'c' risks data races。
+    // 回调期间 c 被参数持有、session 的 controller 若已换新也强持有，地址不会复用误判。
     nonisolated func pictureInPictureControllerWillStartPictureInPicture(_ c: AVPictureInPictureController) {
-        MainActor.assumeIsolated { if c === controller { engine?.pictureInPictureActive = true } }
+        let cid = ObjectIdentifier(c)
+        MainActor.assumeIsolated {
+            if let controller, ObjectIdentifier(controller) == cid { engine?.pictureInPictureActive = true }
+        }
     }
     nonisolated func pictureInPictureControllerDidStopPictureInPicture(_ c: AVPictureInPictureController) {
+        let cid = ObjectIdentifier(c)
         MainActor.assumeIsolated {
-            guard c === controller else { return }
+            guard let controller, ObjectIdentifier(controller) == cid else { return }
             engine?.pictureInPictureActive = false
             if !viewAlive { engine?.stop(); controller = nil; engine = nil; sourceID = nil }
         }
     }
     nonisolated func pictureInPictureController(_ c: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {
+        let cid = ObjectIdentifier(c)
         MainActor.assumeIsolated {
-            guard c === controller else { return }
+            guard let controller, ObjectIdentifier(controller) == cid else { return }
             engine?.pictureInPictureActive = false
             // 退页后自动小窗启动失败：没人看的 engine 不能留后台播，必须停并清 owner；
             // 页内手动启动失败 viewAlive=true，只清标志，页内播放照常。
