@@ -345,14 +345,14 @@ struct AetherTrialView: View {
             }
         }
     }
-    private func applyGravity() {
+    @MainActor private func applyGravity() {
         engine?.nativePlayerLayer?.videoGravity = aspectFill ? .resizeAspectFill : .resizeAspect
     }
     private var autoPiPEnabled: Bool {
         UserDefaults.standard.object(forKey: "settings.autoPiP") as? Bool ?? true
     }
     // 每个 URL 一套播放状态；倍速是用户偏好，不随 URL 重置。
-    private func resetForLoad(_ target: URL) -> Int {
+    @MainActor private func resetForLoad(_ target: URL) -> Int {
         loadGeneration += 1
         loadingURL = target
         readyURL = nil
@@ -375,33 +375,33 @@ struct AetherTrialView: View {
         scheduleHide()
         return loadGeneration
     }
-    private func invalidateLoad() {
+    @MainActor private func invalidateLoad() {
         loadGeneration += 1
         loadingURL = nil
         readyURL = nil
     }
-    private func close() {
+    @MainActor private func close() {
         invalidateLoad()
         closedExplicitly = true
         AetherPiPSession.shared.teardown()
         engine?.stop()
         onClose()
     }
-    private func togglePlay() {
+    @MainActor private func togglePlay() {
         if playing { engine?.pause(); playing = false }
         else { engine?.play(); playing = true; scheduleHide() }
     }
-    private func switchKernel(_ k: String) {
+    @MainActor private func switchKernel(_ k: String) {
         invalidateLoad()
         closedExplicitly = true
         AetherPiPSession.shared.teardown()
         engine?.stop()
         onKernel?(k)
     }
-    private func pokeControls() {
+    @MainActor private func pokeControls() {
         if showControls { scheduleHide() }
     }
-    private func scheduleHide() {
+    @MainActor private func scheduleHide() {
         hideTask?.cancel()
         hideTask = Task {
             try? await Task.sleep(nanoseconds: 4_000_000_000)
@@ -411,7 +411,7 @@ struct AetherTrialView: View {
     }
     // PiP 双路：软件路径用 softwarePiPSource 造 controller，native 路径用 nativePlayerLayer。
     // source/layer 换了（切集重载）就重建；canStartAutomatically 覆盖切后台自动小窗。
-    private func ensurePiP(_ engine: AetherEngine) {
+    @MainActor private func ensurePiP(_ engine: AetherEngine) {
         guard AVPictureInPictureController.isPictureInPictureSupported() else { pipReady = false; return }
         let session = AetherPiPSession.shared
         if session.controller?.isPictureInPictureActive == true { pipReady = true; return }
