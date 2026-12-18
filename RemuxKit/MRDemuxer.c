@@ -1,0 +1,425 @@
+// RemuxKit C 桥实现（自写）：自定义 AVIO + 拆流 + fMP4 重封装
+#include "MRDemuxer.h"
+#include <libavformat/avformat.h>
+#include <libavcodec/avcodec.h>
+#include <libavutil/avutil.h>
+#include <libavutil/common.h>
+#include <libavutil/mem.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <errno.h>
+#include <libavcodec/bsf.h>
+#include <stdatomic.h>
+#include <string.h>
+
+struct MRSession {
+    AVFormatContext *in[2];
+    int stream_map[2][8];      // 输入流 -> 输出流，-1 跳过
+    AVBSFContext *bsf[2][8];   // 每路输入流的 bsf（可为 NULL）
+    atomic_int cancelled;      // 0 运行 / 1 用户取消 / 2 写失败
+    int64_t base[2][8];        // 公共时间基准（各流 time_base 单位），保 A/V 起始偏移
+};
+
+// pair 打包 [read_fn, opaque, seek_fn, &cancelled]
+static int read_cb(void *opaque, uint8_t *buf, int size) {
+    void **pair = (void **)opaque;
+    if (atomic_load((atomic_int *)pair[3])) return AVERROR_EXIT;
+    MRReadFn fn = (MRReadFn)pair[0];
+    int n = fn(pair[1], buf, size);
+    if (atomic_load((atomic_int *)pair[3])) return AVERROR_EXIT;
+    return n == 0 ? AVERROR_EOF : n;
+}
+static int64_t seek_cb(void *opaque, int64_t offset, int whence) {
+    void **pair = (void **)opaque;
+    if (atomic_load((atomic_int *)pair[3])) return AVERROR_EXIT;
+    MRSeekFn fn = (MRSeekFn)pair[2];
+    if (!fn) return AVERROR(ENOSYS);
+    if (whence == AVSEEK_SIZE) return AVERROR(ENOSYS);
+    return fn(pair[1], offset, whence & ~AVSEEK_FORCE);
+}
+static int interrupt_cb(void *opaque) {
+    return atomic_load((atomic_int *)opaque) != 0;
+}
+
+static AVFormatContext *open_one(MRSession *s, void *opaque, MRReadFn rf, MRSeekFn sf) {
+    void **pair = malloc(sizeof(void *) * 4);
+    if (!pair) return NULL;
+    pair[0] = (void *)rf; pair[1] = opaque; pair[2] = (void *)sf;
+    pair[3] = (void *)&s->cancelled;
+    uint8_t *buf = av_malloc(65536);
+    AVIOContext *avio = buf ? avio_alloc_context(buf, 65536, 0, pair, read_cb, NULL, sf ? seek_cb : NULL) : NULL;
+    AVFormatContext *fmt = avformat_alloc_context();
+    if (!avio || !fmt) {
+        if (avio) { av_freep(&avio->buffer); avio_context_free(&avio); }
+        else av_free(buf);
+        avformat_free_context(fmt);
+        free(pair);
+        return NULL;
+    }
+    fmt->pb = avio;
+    fmt->flags |= AVFMT_FLAG_CUSTOM_IO;
+    fmt->interrupt_callback.callback = interrupt_cb;
+    fmt->interrupt_callback.opaque = &s->cancelled;
+    if (avformat_open_input(&fmt, NULL, NULL, NULL) < 0) {
+        // open_input 失败会释放 fmt 本体，自定义 pb 与 pair 归我们收
+        av_freep(&avio->buffer);
+        avio_context_free(&avio);
+        free(pair);
+        return NULL;
+    }
+    if (avformat_find_stream_info(fmt, NULL) < 0) {
+        avformat_close_input(&fmt);
+        av_freep(&avio->buffer);
+        avio_context_free(&avio);
+        free(pair);
+        return NULL;
+    }
+    return fmt;
+}
+
+static void set_err(char *err, int err_size, const char *msg) {
+    if (err && err_size > 0) snprintf(err, err_size, "%s", msg);
+}
+
+MRSession *mr_open(void *opaque, MRReadFn rf, MRSeekFn sf,
+                   void *a_opaque, MRReadFn a_rf, MRSeekFn a_sf,
+                   MRInfo *info, char *err, int err_size) {
+    if (!opaque || !rf || !info || (a_opaque && !a_rf)) { set_err(err, err_size, "bad args"); return NULL; }
+    MRSession *s = calloc(1, sizeof(*s));
+    if (!s) { set_err(err, err_size, "oom"); return NULL; }
+    atomic_init(&s->cancelled, 0);
+    for (int k = 0; k < 2; k++)
+        for (int i = 0; i < 8; i++) s->stream_map[k][i] = -1;
+    s->in[0] = open_one(s, opaque, rf, sf);
+    if (!s->in[0]) { set_err(err, err_size, "open_input failed"); free(s); return NULL; }
+    if (a_opaque) {
+        s->in[1] = open_one(s, a_opaque, a_rf, a_sf);
+        if (!s->in[1]) { set_err(err, err_size, "audio open failed"); mr_close(s); return NULL; }
+    }
+    memset(info, 0, sizeof(*info));
+    for (int i = 0; i < (int)s->in[0]->nb_streams; i++) {
+        AVCodecParameters *p = s->in[0]->streams[i]->codecpar;
+        if (p->codec_type == AVMEDIA_TYPE_VIDEO && !info->video_codec) {
+            info->video_codec = avcodec_get_name(p->codec_id);
+            info->width = p->width; info->height = p->height;
+        }
+        if (p->codec_type == AVMEDIA_TYPE_AUDIO && !info->audio_codec)
+            info->audio_codec = avcodec_get_name(p->codec_id);
+    }
+    if (s->in[0]->duration > 0) info->duration = s->in[0]->duration / (double)AV_TIME_BASE;
+    else info->is_live = 1;
+    return s;
+}
+
+typedef struct { void *opaque; MRWriteFn fn; int in_init; } WriteCtx;
+static int write_cb(void *opaque, const uint8_t *buf, int size) {
+    WriteCtx *w = (WriteCtx *)opaque;
+    w->fn(w->opaque, buf, size, w->in_init);
+    return size;
+}
+
+// 按源形态挂 bsf：TS 的 ADTS AAC 无 extradata -> aac_adtstoasc 补 AudioSpecificConfig；
+// H.264/HEVC 无 extradata（参数集在带内）-> extract_extradata。已有 extradata 的直拷。
+static int setup_stream(MRSession *s, int k, int i, AVStream *is, AVStream *os) {
+    AVCodecParameters *p = is->codecpar;
+    const char *name = NULL;
+    if (p->extradata_size == 0) {
+        if (p->codec_id == AV_CODEC_ID_AAC) name = "aac_adtstoasc";
+        else if (p->codec_id == AV_CODEC_ID_H264 || p->codec_id == AV_CODEC_ID_HEVC)
+            name = "extract_extradata";
+    }
+    if (!name) {
+        int ret = avcodec_parameters_copy(os->codecpar, p);
+        if (ret < 0) return ret;
+    } else {
+        const AVBitStreamFilter *f = av_bsf_get_by_name(name);
+        if (!f) return AVERROR_BSF_NOT_FOUND;
+        AVBSFContext *bsf = NULL;
+        int ret = av_bsf_alloc(f, &bsf);
+        if (ret < 0) return ret;
+        ret = avcodec_parameters_copy(bsf->par_in, p);
+        if (ret >= 0) {
+            bsf->time_base_in = is->time_base;
+            ret = av_bsf_init(bsf);
+        }
+        if (ret >= 0) ret = avcodec_parameters_copy(os->codecpar, bsf->par_out);
+        if (ret < 0) { av_bsf_free(&bsf); return ret; }
+        s->bsf[k][i] = bsf;
+    }
+    os->codecpar->codec_tag = (p->codec_id == AV_CODEC_ID_HEVC) ? MKTAG('h','v','c','1') : 0;
+    return 0;
+}
+
+// 时间戳归一后写一包；pkt 内容被 muxer 消费后由调用方 unref
+static int write_packet(MRSession *s, AVFormatContext *out, int k, int i, AVPacket *pkt) {
+    AVStream *is = s->in[k]->streams[i];
+    AVStream *os = out->streams[s->stream_map[k][i]];
+    pkt->stream_index = os->index;
+    int64_t start = s->base[k][i];
+    if (pkt->pts != AV_NOPTS_VALUE)
+        pkt->pts = av_rescale_q_rnd(pkt->pts - start, is->time_base, os->time_base,
+                                    AV_ROUND_NEAR_INF | AV_ROUND_PASS_MINMAX);
+    if (pkt->dts != AV_NOPTS_VALUE)
+        pkt->dts = av_rescale_q_rnd(pkt->dts - start, is->time_base, os->time_base,
+                                    AV_ROUND_NEAR_INF | AV_ROUND_PASS_MINMAX);
+    if (pkt->dts != AV_NOPTS_VALUE && pkt->dts < 0) pkt->dts = 0;
+    if (pkt->pts != AV_NOPTS_VALUE && pkt->pts < pkt->dts) pkt->pts = pkt->dts;
+    pkt->duration = av_rescale_q(pkt->duration, is->time_base, os->time_base);
+    pkt->pos = -1;
+    return av_interleaved_write_frame(out, pkt);
+}
+
+// 状态只允许 0->1（取消）或 0->2（写/读失败），先到者赢
+static void set_state(MRSession *s, int v) {
+    int expected = 0;
+    atomic_compare_exchange_strong(&s->cancelled, &expected, v);
+}
+
+// priming 队列：write_header 前预读的包（已过 bsf），header 后按序写出
+typedef struct { int k, i; AVPacket *pkt; } Queued;
+typedef struct { Queued *v; int n, cap; } Queue;
+
+static int queue_push(Queue *q, int k, int i, AVPacket *pkt) {
+    if (q->n == q->cap) {
+        int cap = q->cap ? q->cap * 2 : 64;
+        Queued *v = realloc(q->v, sizeof(Queued) * cap);
+        if (!v) return AVERROR(ENOMEM);
+        q->v = v; q->cap = cap;
+    }
+    AVPacket *copy = av_packet_alloc();
+    if (!copy) return AVERROR(ENOMEM);
+    av_packet_move_ref(copy, pkt);
+    q->v[q->n].k = k; q->v[q->n].i = i; q->v[q->n].pkt = copy;
+    q->n++;
+    return 0;
+}
+static void queue_free(Queue *q) {
+    for (int j = 0; j < q->n; j++) av_packet_free(&q->v[j].pkt);
+    free(q->v);
+    q->v = NULL; q->n = q->cap = 0;
+}
+
+// bsf 首包以 NEW_EXTRADATA side data 吐参数集/ASC，捕获进输出流 codecpar，
+// 否则 empty_moov 的 init 段里 avcC/hvcC/esds 是空的，AVPlayer 建不了 format description
+static int capture_extradata(AVStream *os, AVPacket *pkt) {
+    size_t size = 0;
+    uint8_t *data = av_packet_get_side_data(pkt, AV_PKT_DATA_NEW_EXTRADATA, &size);
+    if (!data || size == 0) return 0;
+    uint8_t *copy = av_mallocz(size + AV_INPUT_BUFFER_PADDING_SIZE);
+    if (!copy) return AVERROR(ENOMEM);
+    memcpy(copy, data, size);
+    av_freep(&os->codecpar->extradata);
+    os->codecpar->extradata = copy;
+    os->codecpar->extradata_size = (int)size;
+    return 1;
+}
+
+// 把一包过 bsf（或直通）；pkt 所有权被消费。q 非空=入队（priming），空=直接写
+static int filter_packet(MRSession *s, AVFormatContext *out, int k, int i,
+                         AVPacket *pkt, AVPacket *outpkt, Queue *q) {
+    AVBSFContext *bsf = s->bsf[k][i];
+    if (!bsf) {
+        int ret = q ? queue_push(q, k, i, pkt) : write_packet(s, out, k, i, pkt);
+        av_packet_unref(pkt);
+        return ret;
+    }
+    int ret = av_bsf_send_packet(bsf, pkt);   // 成功则 pkt 已被 bsf 消费
+    if (ret < 0) { av_packet_unref(pkt); return ret; }
+    while ((ret = av_bsf_receive_packet(bsf, outpkt)) == 0) {
+        AVStream *os = out->streams[s->stream_map[k][i]];
+        if (os->codecpar->extradata_size == 0) {
+            int c = capture_extradata(os, outpkt);
+            if (c < 0) { av_packet_unref(outpkt); return c; }
+        }
+        ret = q ? queue_push(q, k, i, outpkt) : write_packet(s, out, k, i, outpkt);
+        av_packet_unref(outpkt);
+        if (ret < 0) return ret;
+    }
+    return ret == AVERROR(EAGAIN) || ret == AVERROR_EOF ? 0 : ret;
+}
+
+// 输入 EOF 时冲刷该路全部 bsf 的尾包
+static int flush_bsfs(MRSession *s, AVFormatContext *out, int k, AVPacket *outpkt, Queue *q) {
+    for (int i = 0; i < 8; i++) {
+        if (!s->bsf[k][i] || s->stream_map[k][i] < 0) continue;
+        int ret = av_bsf_send_packet(s->bsf[k][i], NULL);
+        if (ret < 0 && ret != AVERROR_EOF) return ret;
+        while ((ret = av_bsf_receive_packet(s->bsf[k][i], outpkt)) == 0) {
+            AVStream *os = out->streams[s->stream_map[k][i]];
+            if (os->codecpar->extradata_size == 0) capture_extradata(os, outpkt);
+            ret = q ? queue_push(q, k, i, outpkt) : write_packet(s, out, k, i, outpkt);
+            av_packet_unref(outpkt);
+            if (ret < 0) return ret;
+        }
+        if (ret != AVERROR_EOF && ret != AVERROR(EAGAIN)) return ret;
+    }
+    return 0;
+}
+
+int mr_pump(MRSession *s, void *write_opaque, MRWriteFn write_fn) {
+    if (!s || !write_fn) return -1;
+    AVFormatContext *out = NULL;
+    AVPacket *pkt = NULL, *outpkt = NULL;
+    Queue q = {0};
+    int ret = avformat_alloc_output_context2(&out, NULL, "mp4", NULL);
+    if (ret < 0 || !out) return ret < 0 ? ret : -1;
+    WriteCtx w = { write_opaque, write_fn, 1 };
+    uint8_t *buf = av_malloc(65536);
+    out->pb = buf ? avio_alloc_context(buf, 65536, 1, &w, NULL, write_cb, NULL) : NULL;
+    if (!out->pb) { av_free(buf); ret = AVERROR(ENOMEM); goto done; }
+    out->flags |= AVFMT_FLAG_CUSTOM_IO;
+    int n_in = s->in[1] ? 2 : 1;
+    for (int k = 0; k < n_in; k++) {
+        for (int i = 0; i < (int)s->in[k]->nb_streams && i < 8; i++) {
+            AVCodecParameters *p = s->in[k]->streams[i]->codecpar;
+            // 第二路只取音频；第一路有第二路时跳过自带音频
+            if (k == 1 && p->codec_type != AVMEDIA_TYPE_AUDIO) continue;
+            if (k == 0 && n_in == 2 && p->codec_type == AVMEDIA_TYPE_AUDIO) continue;
+            if (p->codec_type != AVMEDIA_TYPE_VIDEO && p->codec_type != AVMEDIA_TYPE_AUDIO) continue;
+            AVStream *os = avformat_new_stream(out, NULL);
+            if (!os) { ret = AVERROR(ENOMEM); goto done; }
+            s->stream_map[k][i] = os->index;
+            ret = setup_stream(s, k, i, s->in[k]->streams[i], os);
+            if (ret < 0) goto done;
+        }
+    }
+    // 公共基准：各映射流 start_time 的最小值（统一到 AV_TIME_BASE 比较），
+    // 每流减同一基准而非各自 start_time，音视频起始偏移/分离音轨延迟不被抹掉
+    {
+        int64_t min_base = INT64_MAX;
+        for (int k = 0; k < n_in; k++)
+            for (int i = 0; i < (int)s->in[k]->nb_streams && i < 8; i++) {
+                if (s->stream_map[k][i] < 0) continue;
+                AVStream *is = s->in[k]->streams[i];
+                if (is->start_time == AV_NOPTS_VALUE) continue;
+                int64_t v = av_rescale_q(is->start_time, is->time_base, AV_TIME_BASE_Q);
+                if (v < min_base) min_base = v;
+            }
+        if (min_base == INT64_MAX) min_base = 0;
+        for (int k = 0; k < n_in; k++)
+            for (int i = 0; i < (int)s->in[k]->nb_streams && i < 8; i++)
+                s->base[k][i] = av_rescale_q(min_base, AV_TIME_BASE_Q,
+                                             s->in[k]->streams[i]->time_base);
+    }
+    pkt = av_packet_alloc();
+    outpkt = av_packet_alloc();
+    if (!pkt || !outpkt) { ret = AVERROR(ENOMEM); goto done; }
+    int active[2] = {1, n_in == 2};
+    // priming：挂了 bsf 且 extradata 仍空的流，先预读到捕获参数集/ASC 再写 header；
+    // 预读包入队不丢。捕获不到（EOF/超上限）就 fail-fast，不发坏 init
+    ret = 0;
+    int priming_reads = 0;
+    while (!atomic_load(&s->cancelled) && (active[0] || active[1]) &&
+           q.n < 512 && priming_reads < 4096) {
+        int need = 0;
+        for (int k = 0; k < n_in; k++)
+            for (int i = 0; i < 8; i++)
+                if (s->bsf[k][i] && s->stream_map[k][i] >= 0 &&
+                    out->streams[s->stream_map[k][i]]->codecpar->extradata_size == 0)
+                    need = 1;
+        if (!need) break;
+        for (int k = 0; k < n_in && !atomic_load(&s->cancelled); k++) {
+            if (!active[k]) continue;
+            priming_reads++;
+            int r = av_read_frame(s->in[k], pkt);
+            if (r < 0) {
+                active[k] = 0;
+                if (r == AVERROR_EOF) {
+                    r = flush_bsfs(s, out, k, outpkt, &q);
+                    if (r < 0) { set_state(s, 2); ret = r; }
+                } else if (!atomic_load(&s->cancelled)) {
+                    set_state(s, 2); ret = r;
+                }
+                continue;
+            }
+            int i = pkt->stream_index;
+            if (i < 8 && s->stream_map[k][i] >= 0) {
+                r = filter_packet(s, out, k, i, pkt, outpkt, &q);
+                if (r < 0) { set_state(s, 2); ret = r; }
+            } else {
+                av_packet_unref(pkt);
+            }
+        }
+    }
+    if (!atomic_load(&s->cancelled)) {
+        for (int k = 0; k < n_in; k++)
+            for (int i = 0; i < 8; i++)
+                if (s->bsf[k][i] && s->stream_map[k][i] >= 0 &&
+                    out->streams[s->stream_map[k][i]]->codecpar->extradata_size == 0) {
+                    set_state(s, 2);
+                    ret = AVERROR_INVALIDDATA;
+                }
+    }
+    if (atomic_load(&s->cancelled) != 0) goto done;   // 取消期不发可能坏的 init
+    AVDictionary *opts = NULL;
+    av_dict_set(&opts, "movflags", "frag_keyframe+empty_moov+default_base_moof", 0);
+    av_dict_set(&opts, "frag_duration", "2000000", 0);
+    ret = avformat_write_header(out, &opts);
+    av_dict_free(&opts);
+    if (ret < 0) goto done;
+    avio_flush(out->pb); w.in_init = 0;
+    // 先写 priming 队列，再续泵
+    for (int j = 0; j < q.n && !atomic_load(&s->cancelled); j++) {
+        ret = write_packet(s, out, q.v[j].k, q.v[j].i, q.v[j].pkt);
+        if (ret < 0) { set_state(s, 2); break; }
+    }
+    queue_free(&q);
+    if (atomic_load(&s->cancelled) == 2) goto done;
+    ret = 0;
+    while (!atomic_load(&s->cancelled) && (active[0] || active[1])) {
+        for (int k = 0; k < n_in && !atomic_load(&s->cancelled); k++) {
+            if (!active[k]) continue;
+            int r = av_read_frame(s->in[k], pkt);
+            if (r < 0) {
+                active[k] = 0;
+                if (r == AVERROR_EOF) {
+                    r = flush_bsfs(s, out, k, outpkt, NULL);
+                    if (r < 0) { set_state(s, 2); ret = r; }
+                } else if (!atomic_load(&s->cancelled)) {
+                    // 读错误不是正常播完，不吞成 EOF
+                    set_state(s, 2); ret = r;
+                }
+                continue;
+            }
+            int i = pkt->stream_index;
+            if (i < 8 && s->stream_map[k][i] >= 0) {
+                r = filter_packet(s, out, k, i, pkt, outpkt, NULL);
+                if (r < 0) { set_state(s, 2); ret = r; }
+            } else {
+                av_packet_unref(pkt);
+            }
+        }
+    }
+    if (atomic_load(&s->cancelled) != 2) av_write_trailer(out);
+done:
+    queue_free(&q);
+    av_packet_free(&pkt);
+    av_packet_free(&outpkt);
+    for (int k = 0; k < 2; k++)
+        for (int i = 0; i < 8; i++) av_bsf_free(&s->bsf[k][i]);
+    if (out) {
+        if (out->pb) { av_freep(&out->pb->buffer); avio_context_free(&out->pb); }
+        avformat_free_context(out);
+    }
+    if (atomic_load(&s->cancelled) == 2) return ret < 0 ? ret : -3;
+    if (atomic_load(&s->cancelled) == 1) return -2;
+    return ret;
+}
+
+void mr_cancel(MRSession *s) {
+    if (s) set_state(s, 1);
+}
+void mr_close(MRSession *s) {
+    if (!s) return;
+    for (int k = 0; k < 2; k++) {
+        for (int i = 0; i < 8; i++) av_bsf_free(&s->bsf[k][i]);
+        if (s->in[k]) {
+            AVIOContext *pb = s->in[k]->pb;
+            void *pair = pb ? pb->opaque : NULL;
+            avformat_close_input(&s->in[k]);   // 先关 demuxer，再收 pb/pair
+            if (pb) { av_freep(&pb->buffer); avio_context_free(&pb); }
+            free(pair);
+        }
+    }
+    free(s);
+}
