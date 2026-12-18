@@ -31,7 +31,8 @@ final class AetherPiPSession: NSObject, @preconcurrency AVPictureInPictureContro
     nonisolated func pictureInPictureControllerDidStopPictureInPicture(_ c: AVPictureInPictureController) {
         let cid = ObjectIdentifier(c)
         MainActor.assumeIsolated {
-            guard let controller, ObjectIdentifier(controller) == cid else { return }
+            // 绑定名不用 controller：同名 let 会遮蔽属性，令下方 controller = nil 赋给 let 常量编译不过
+            guard let current = controller, ObjectIdentifier(current) == cid else { return }
             engine?.pictureInPictureActive = false
             if !viewAlive { engine?.stop(); controller = nil; engine = nil; sourceID = nil }
         }
@@ -39,7 +40,8 @@ final class AetherPiPSession: NSObject, @preconcurrency AVPictureInPictureContro
     nonisolated func pictureInPictureController(_ c: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {
         let cid = ObjectIdentifier(c)
         MainActor.assumeIsolated {
-            guard let controller, ObjectIdentifier(controller) == cid else { return }
+            // 绑定名不用 controller：同名 let 会遮蔽属性，令下方 controller = nil 赋给 let 常量编译不过
+            guard let current = controller, ObjectIdentifier(current) == cid else { return }
             engine?.pictureInPictureActive = false
             // 退页后自动小窗启动失败：没人看的 engine 不能留后台播，必须停并清 owner；
             // 页内手动启动失败 viewAlive=true，只清标志，页内播放照常。
