@@ -47,6 +47,7 @@ jobs:
           ls "$APP/Frameworks" | grep Aether
           ls "$APP/Frameworks" | grep RemuxKit
           echo "APP=$APP"
+          chmod -R u+w "$APP"
           mkdir -p Payload
           cp -R "$APP" Payload/
           zip -qry MerlinPlayer.ipa Payload
