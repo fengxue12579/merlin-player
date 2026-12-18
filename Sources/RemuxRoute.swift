@@ -489,6 +489,53 @@ private final class RangeGateFetcher: NSObject, URLSessionDataDelegate {
     }
 }
 
+// 分片限量下载：Content-Length 或实收字节超 cap 立即取消报 oversize，
+// 调用方改串行直取；HTTP>=400/网络错报 failed 走重试。
+private final class SegmentFetcher: NSObject, URLSessionDataDelegate {
+    enum Result { case ok(Data), oversize, failed }
+    private var data = Data()
+    private let cap: Int
+    private var cont: CheckedContinuation<Result, Never>?
+    private var session: URLSession?
+    private let lock = NSLock()
+    private init(cap: Int) { self.cap = cap }
+    static func fetch(url: URL, headers: [String: String], cap: Int) async -> Result {
+        let fetcher = SegmentFetcher(cap: cap)
+        return await withCheckedContinuation { cont in
+            fetcher.cont = cont
+            let session = URLSession(configuration: .ephemeral, delegate: fetcher, delegateQueue: nil)
+            fetcher.session = session
+            var req = StreamProbe.makeRequest(url: url, headers: headers)
+            req.timeoutInterval = 30
+            session.dataTask(with: req).resume()
+        }
+    }
+    private func finish(_ result: Result) {
+        lock.lock(); let c = cont; cont = nil; lock.unlock()
+        session?.invalidateAndCancel(); session = nil
+        c?.resume(returning: result)
+    }
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        if let http = response as? HTTPURLResponse, http.statusCode >= 400 {
+            completionHandler(.cancel); finish(.failed); return
+        }
+        if response.expectedContentLength > Int64(cap) {
+            completionHandler(.cancel); finish(.oversize); return
+        }
+        completionHandler(.allow)
+    }
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
+        lock.lock(); data.append(chunk); let over = data.count > cap; lock.unlock()
+        if over { dataTask.cancel(); finish(.oversize) }
+    }
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        lock.lock(); let result = data; lock.unlock()
+        if error != nil || result.isEmpty { finish(.failed) } else { finish(.ok(result)) }
+    }
+}
+
 // 限量取头：delegate 分块收，够 limit 立即取消（服务器忽略 Range 也不整文件下载）
 private final class HeadFetcher: NSObject, URLSessionDataDelegate {
     private var data = Data()
@@ -963,9 +1010,20 @@ enum RemuxFeeder {
         }
     }
 
+    // 单片字节上限：4 路并发整片入内存，单片无界则字节层面无界
+    // （异常大分片/伪装整文件可冲爆内存）。超限取消并发下载、改串行
+    // 单片直取（同一时刻只持有一片），仍失败才报供字节失败。
+    static let maxSegmentBytes = 64 * 1024 * 1024
+
     private static func fetchWithRetry(url: URL, headers: [String: String]) async -> Data? {
         for attempt in 0..<3 {
-            if let data = await StreamProbe.fetchData(url: url, headers: headers) { return data }
+            switch await SegmentFetcher.fetch(url: url, headers: headers, cap: maxSegmentBytes) {
+            case .ok(let data): return data
+            case .oversize:
+                // 超限不重试并发路：串行整片取一次，内存只多这一片
+                return await StreamProbe.fetchData(url: url, headers: headers)
+            case .failed: break
+            }
             if attempt < 2 { try? await Task.sleep(nanoseconds: 500_000_000) }
         }
         return nil
@@ -1369,7 +1427,13 @@ final class RemuxSession {
             }
             if done { throw SessionError.pumpFailed(pumpFailureText) }
             if isStopped { throw SessionError.timeout }
-            if Date() >= deadline && !hasInit { throw SessionError.timeout }
+            if Date() >= deadline {
+                // init 已到但首片未产出（produced==0）也必须有出口：
+                // 旧版三出口全不命中 while 空转无限等待、watchPump 未启动
+                // 无兜底。有 init 先交播放器等首片（清单已生成），无 init 报错。
+                if hasInit, let playlistURL { return playlistURL }
+                throw SessionError.timeout
+            }
             try await Task.sleep(nanoseconds: 100_000_000)
         }
     }

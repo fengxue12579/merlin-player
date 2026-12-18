@@ -197,8 +197,8 @@ MRSession *mr_open(void *opaque, MRReadFn rf, MRSeekFn sf,
     memset(info, 0, sizeof(*info));
     // 选流过门：第一路选第一条过门视频；音频取分离路（有则）否则第一路，
     // 选第一条过门音频。有视频/音频流却无一过门 -> 明确报不支持的 codec。
+    int n_in = s->in[1] ? 2 : 1;
     {
-        int n_in = s->in[1] ? 2 : 1;
         int audio_k = n_in == 2 ? 1 : 0;
         const char *bad_video = NULL, *bad_audio = NULL;
         int have_video = 0, have_audio = 0;

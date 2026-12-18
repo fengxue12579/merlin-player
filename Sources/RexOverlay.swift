@@ -182,7 +182,11 @@ struct RexOverlay: View {
                     .onChanged { v in
                         onInteract()
                         guard knownTotal > 0 else { return }
-                        scrubTime = min(total, max(0, Double(v.location.x / max(geo.size.width, 1)) * total))
+                        // 预览与松手落点同钳已产出范围：旧版预览可拖到
+                        // totalTime、松手被 seek 钳回已产出边缘，预览骗人
+                        let end = coordinator.seekableEnd
+                        let cap = end > 0 ? min(total, max(0, end - 1)) : total
+                        scrubTime = min(cap, max(0, Double(v.location.x / max(geo.size.width, 1)) * total))
                     }
                     .onEnded { _ in
                         if let target = scrubTime {

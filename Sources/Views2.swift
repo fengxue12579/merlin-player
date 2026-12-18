@@ -1964,7 +1964,10 @@ struct MerlinPlayerView: View {
                             if isLive { return }
                             if dragStartTime == nil { dragStartTime = coordinator.currentTime }
                             let delta = Int(dx / 10)
-                            let target = max(0, (dragStartTime ?? 0) + delta)
+                            // 提示落点与 seek 钳制同口径（已产出范围），不提示假落点
+                            var target = max(0, (dragStartTime ?? 0) + delta)
+                            let end = coordinator.seekableEnd
+                            if end > 0 { target = min(target, max(0, Int(end) - 1)) }
                             seekHint = "\(delta >= 0 ? "+" : "")\(delta)s  \(fmt(target)) / \(coordinator.totalTime > 0 ? fmt(coordinator.totalTime) : "--:--")"
                         } else if value.startLocation.x < UIScreen.main.bounds.width / 2 {
                             if dragStartTime == nil { dragStartBrightness = UIScreen.main.brightness; dragStartTime = -1 }
@@ -1989,7 +1992,10 @@ struct MerlinPlayerView: View {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { seekHint = nil }
                     }
             )
-            if coordinator.errorText == nil && coordinator.totalTime == 0 && coordinator.currentTime == 0 {
+            // 首帧前加载提示：knownDuration 使 totalTime 起播前就非 0，
+            // 旧条件 totalTime==0 致提示消失、黑屏无反馈；改看首帧信号
+            if coordinator.errorText == nil && coordinator.currentTime == 0
+                && coordinator.naturalSize == .zero {
                 // 加载态与 Aether 同文案：直播「直播加载中」、点播菊花
                 VStack(spacing: 10) {
                     ProgressView().tint(.white)
@@ -2135,7 +2141,10 @@ struct MerlinPlayerView: View {
                     let showKey = title.components(separatedBy: "·").first?.trimmingCharacters(in: .whitespaces) ?? title
                     let skipIntro = UserDefaults.standard.integer(forKey: "skipIntro." + showKey)
                     let skipOutro = UserDefaults.standard.integer(forKey: "skipOutro." + showKey)
-                    if skipIntro > 0 && !skippedIntro && cur > 0 && cur < skipIntro {
+                    // 跳片头目标未产出时不消费标记：等产出追上再跳，
+                    // 旧版 seek 钳边缘+标记已清，片头永远跳不过去
+                    if skipIntro > 0 && !skippedIntro && cur > 0 && cur < skipIntro
+                        && coordinator.canSeek(to: TimeInterval(skipIntro)) {
                         skippedIntro = true
                         coordinator.seek(time: TimeInterval(skipIntro))
                     }
