@@ -1357,88 +1357,135 @@ struct RemuxPlayerView: View {
     @State private var errorText: String?
     @State private var attempt = 0
 
+    // body 拆小：原先三分支+MerlinPlayerView 21 参数+双 task 挤在一个表达式，
+    // Swift type-check 超时（1360 行报错）。子视图/闭包全部拆出并显式标注类型。
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
-            if let localURL {
-                let remuxSession = session
-                MerlinPlayerView(url: localURL, headers: [:],
-                                 title: title, danmakuURL: danmakuURL,
-                                 kernel: Binding(get: { "remux" }, set: { onKernelChange($0) }),
-                                 progressKey: progressKey,
-                                 onPlaybackFailure: autoRouted ? { onFallback() } : nil,
-                                 episodeNames: episodeNames, currentEpisode: currentEpisode,
-                                 onSelectEpisode: onSelectEpisode,
-                                 variantLabels: variantLabels, currentVariant: currentVariant,
-                                 onSelectVariant: onSelectVariant, onNext: onNext,
-                                 isLive: isLive,
-                                 remuxState: {
-                                     (duration: remuxSession?.duration ?? 0,
-                                      finished: remuxSession?.isFinished ?? false)
-                                 },
-                                 notice: audioURL != nil ? "分离音轨合流 · 重封装" : nil,
-                                 // 内层原生错误页与本视图错误页同文案同动作：走宿主 onFallback
-                                 // （分离音轨无声 AV、其余 Aether，并记回退状态位），
-                                 // 不许内层写死切 Aether 被强制路由顶回
-                                 fallbackLabel: fallbackLabel,
-                                 onErrorFallback: { onFallback() })
-                    .ignoresSafeArea()
-                    .id(localURL.absoluteString)
-            } else if let errorText {
-                VStack(spacing: 16) {
-                    Image(systemName: "play.slash").font(.largeTitle).foregroundStyle(.orange)
-                    Text(errorText).font(.footnote).foregroundStyle(.white.opacity(0.85))
-                        .multilineTextAlignment(.center).padding(.horizontal, 32)
-                    HStack(spacing: 14) {
-                        Button(fallbackLabel) { onFallback() }
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 20).padding(.vertical, 10)
-                            .background(.ultraThinMaterial, in: Capsule())
-                        Button("重试") { errorText = nil; attempt += 1 }
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 20).padding(.vertical, 10)
-                            .background(.ultraThinMaterial, in: Capsule())
-                        Button("关闭") { onClose() }
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 20).padding(.vertical, 10)
-                            .background(.ultraThinMaterial, in: Capsule())
-                    }
-                }
-            } else {
-                VStack(spacing: 16) {
-                    ProgressView().tint(.white).controlSize(.large)
-                    Text(statusText).font(.footnote).foregroundStyle(.white.opacity(0.85))
-                    Button("取消") { onClose() }
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 20).padding(.vertical, 10)
-                        .background(.ultraThinMaterial, in: Capsule())
-                }
-            }
+            content
         }
-        .task(id: url.absoluteString + "|" + (audioURL?.absoluteString ?? "") + "|\(attempt)") {
+        .task(id: startTaskID) {
             await start()
         }
-        .task(id: localURL?.absoluteString ?? "") {
-            // 中途泵死信号：截断不当播完，自动路由降 Aether，手动显错误
-            guard localURL != nil else { return }
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
-                if session?.pumpFailed == true {
-                    session?.stop()
-                    if autoRouted {
-                        onFallback()
-                    } else {
-                        localURL = nil
-                        errorText = "重封装供流中断"
-                    }
-                    return
-                }
-                if session?.isFinished == true { return }
-            }
+        .task(id: pumpTaskID) {
+            await watchPump()
         }
         .onDisappear {
             session?.stop()
             session = nil
+        }
+    }
+
+    private var startTaskID: String {
+        url.absoluteString + "|" + (audioURL?.absoluteString ?? "") + "|\(attempt)"
+    }
+
+    private var pumpTaskID: String {
+        localURL?.absoluteString ?? ""
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        if let localURL {
+            playerView(localURL)
+        } else if let errorText {
+            errorView(errorText)
+        } else {
+            loadingView
+        }
+    }
+
+    private func playerView(_ localURL: URL) -> some View {
+        let remuxSession = session
+        let kernelBinding: Binding<String> = Binding(
+            get: { "remux" },
+            set: { onKernelChange($0) }
+        )
+        var failureHandler: (() -> Void)? = nil
+        if autoRouted {
+            failureHandler = { onFallback() }
+        }
+        let stateProvider: () -> (duration: Double, finished: Bool) = {
+            (duration: remuxSession?.duration ?? 0,
+             finished: remuxSession?.isFinished ?? false)
+        }
+        var noticeText: String? = nil
+        if audioURL != nil {
+            noticeText = "分离音轨合流 · 重封装"
+        }
+        // 内层原生错误页与本视图错误页同文案同动作：走宿主 onFallback
+        // （分离音轨无声 AV、其余 Aether，并记回退状态位），
+        // 不许内层写死切 Aether 被强制路由顶回
+        let errorFallback: () -> Void = { onFallback() }
+        return MerlinPlayerView(
+            url: localURL,
+            headers: [:],
+            title: title,
+            danmakuURL: danmakuURL,
+            kernel: kernelBinding,
+            progressKey: progressKey,
+            onPlaybackFailure: failureHandler,
+            episodeNames: episodeNames,
+            currentEpisode: currentEpisode,
+            onSelectEpisode: onSelectEpisode,
+            variantLabels: variantLabels,
+            currentVariant: currentVariant,
+            onSelectVariant: onSelectVariant,
+            onNext: onNext,
+            isLive: isLive,
+            remuxState: stateProvider,
+            notice: noticeText,
+            fallbackLabel: fallbackLabel,
+            onErrorFallback: errorFallback
+        )
+        .ignoresSafeArea()
+        .id(localURL.absoluteString)
+    }
+
+    private func errorView(_ message: String) -> some View {
+        VStack(spacing: 16) {
+            Image(systemName: "play.slash").font(.largeTitle).foregroundStyle(.orange)
+            Text(message).font(.footnote).foregroundStyle(.white.opacity(0.85))
+                .multilineTextAlignment(.center).padding(.horizontal, 32)
+            HStack(spacing: 14) {
+                capsuleButton(fallbackLabel) { onFallback() }
+                capsuleButton("重试") { errorText = nil; attempt += 1 }
+                capsuleButton("关闭") { onClose() }
+            }
+        }
+    }
+
+    private var loadingView: some View {
+        VStack(spacing: 16) {
+            ProgressView().tint(.white).controlSize(.large)
+            Text(statusText).font(.footnote).foregroundStyle(.white.opacity(0.85))
+            capsuleButton("取消") { onClose() }
+        }
+    }
+
+    private func capsuleButton(_ label: String, action: @escaping () -> Void) -> some View {
+        Button(label, action: action)
+            .foregroundStyle(.white)
+            .padding(.horizontal, 20).padding(.vertical, 10)
+            .background(.ultraThinMaterial, in: Capsule())
+    }
+
+    // 中途泵死信号：截断不当播完，自动路由降 Aether，手动显错误
+    private func watchPump() async {
+        guard localURL != nil else { return }
+        while !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            if session?.pumpFailed == true {
+                session?.stop()
+                if autoRouted {
+                    onFallback()
+                } else {
+                    localURL = nil
+                    errorText = "重封装供流中断"
+                }
+                return
+            }
+            if session?.isFinished == true { return }
         }
     }
 
