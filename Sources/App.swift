@@ -784,10 +784,9 @@ struct DetailView: View {
             $0.episodes.indices.contains(episodeIndex) ? $0.episodes[episodeIndex] : $0.episodes.first
         }
         let epCount = d.sources.map { $0.episodes.count }.max() ?? 0
-        let resume = (source != nil && episode != nil)
-            ? (UserDefaults.standard.dictionary(forKey: SettingsKey.progress) as? [String: Int] ?? [:])
-                ["\(module.id)|\(d.id)|\(source!.id)|\(episode!.id)|\(episode!.name)"] ?? 0
-            : 0
+        let progressDict = UserDefaults.standard.dictionary(forKey: SettingsKey.progress) as? [String: Int] ?? [:]
+        let resumeKey = (source != nil && episode != nil) ? "\(module.id)|\(d.id)|\(source!.id)|\(episode!.id)|\(episode!.name)" : ""
+        let resume = progressDict[resumeKey] ?? 0
         return HStack(spacing: 12) {
             if let source, let episode {
                 NavigationLink {
