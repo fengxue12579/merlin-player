@@ -1069,9 +1069,9 @@ struct PosterImage: View {
                 // 缓存键带模块 id：不同模块同名 image:// 地址不串图
                 if let cached = Self.lazyCache.object(forKey: (module.id + "|" + s) as NSString) {
                     let data = cached as Data
-                    if let ui = await Task.detached(priority: .utility) {
+                    if let ui = await Task.detached(priority: .utility, operation: {
                         Self.decodeDownsampled(data)
-                    }.value {
+                    }).value {
                         if Task.isCancelled == false, normalized == s { decodedImage = (s, ui) }
                     } else if Task.isCancelled == false, normalized == s { failedURL = s }
                     return
