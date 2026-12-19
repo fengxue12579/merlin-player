@@ -393,7 +393,7 @@ enum DanmakuTitle {
         for pat in [#"(?i)\b(OVA|OAD|SP)\b"#, #"(?i)(OVA|OAD|SP)\s*$"#,
                     #"更新至\s*第?\s*\d+\s*[集话]?"#, #"全\s*\d+\s*[集话]"#,
                     #"共\s*\d+\s*[集话]"#, #"\d+\s*[集话]全"#,
-                    #"第[一二三四五六七八九十百\d]+部分"#, #"(?i)\bpart\s*\d+\b"#] {
+                    #"第[一二三四五六七八九十百千零\d]+部分"#, #"(?i)\bpart\s*\d+\b"#] {
             while let r = RegexCache.firstRange(pat, in: out) {
                 out.removeSubrange(r)
             }
@@ -482,7 +482,7 @@ enum DanmakuTitle {
     }
 
     static func seasonNumber(in s: String) -> Int? {
-        if let m = firstMatch(#"第([一二三四五六七八九十\d]+)季"#, in: s) {
+        if let m = firstMatch(#"第([一二三四五六七八九十百千零\d]+)季"#, in: s) {
             return cnNumber(m)
         }
         if let m = firstMatch(#"(?i)\bseason\s*0*(\d{1,2})\b"#, in: s) { return Int(m) }
@@ -492,7 +492,7 @@ enum DanmakuTitle {
 
     /// 集名集号：第X集/EPX/E X/纯数字。标题末数字组猜集已废弃（年份/体积误取）。
     static func episodeNumber(in s: String) -> Int? {
-        if let m = firstMatch(#"第([一二三四五六七八九十百\d]+)[集话回]"#, in: s) {
+        if let m = firstMatch(#"第([一二三四五六七八九十百千零\d]+)[集话回]"#, in: s) {
             return cnNumber(m)
         }
         if let m = firstMatch(#"(?i)\bS\d{1,2}E0*(\d{1,4})\b"#, in: s) { return Int(m) }
@@ -509,7 +509,7 @@ enum DanmakuTitle {
         for pat in [#"\s*更新至\s*第?\s*\d+\s*[集话]?\s*$"#,
         #"\s*第?\s*\d+\s*[-~至]\s*\d+\s*[集话]\s*$"#,
         #"\s*\d+\s*[集话]全\s*$"#,
-        #"\s*第[一二三四五六七八九十百\d]+[集话回]\s*$"#,
+        #"\s*第[一二三四五六七八九十百千零\d]+[集话回]\s*$"#,
         #"(?i)(?<![A-Za-z])\s*EP?\s*\d{1,4}\s*$"#] {
             if let r = RegexCache.firstRange(pat, in: out) {
                 out.removeSubrange(r)
@@ -525,7 +525,7 @@ enum DanmakuTitle {
         while let last = chars.last, last.isWhitespace { chars.removeLast() }
         guard let tail = chars.last, "集话回".contains(tail) else { return s }
         var i = chars.count - 2
-        let digits: Set<Character> = Set("0123456789一二三四五六七八九十百零")
+        let digits: Set<Character> = Set("0123456789一二三四五六七八九十百千零")
         var sawDigit = false
         while i >= 0, digits.contains(chars[i]) { sawDigit = true; i -= 1 }
         guard sawDigit, i >= 0, chars[i] == "第" else { return s }
@@ -536,7 +536,7 @@ enum DanmakuTitle {
 
     private static func stripSeason(_ s: String) -> String {
         var out = s
-        for pat in [#"第[一二三四五六七八九十\d]+季"#,
+        for pat in [#"第[一二三四五六七八九十百千零\d]+季"#,
         #"(?i)\bseason\s*\d{1,2}\b"#,
         #"(?i)\bs\d{1,2}\b"#] {
             while let r = RegexCache.firstRange(pat, in: out) {
@@ -562,6 +562,7 @@ enum DanmakuTitle {
             if let d = cnDigits[ch], d < 10 { current = d}
             else if ch == "十" { total += (current == 0 ? 1 : current) * 10; current = 0}
             else if ch == "百" { total += (current == 0 ? 1 : current) * 100; current = 0}
+            else if ch == "千" { total += (current == 0 ? 1 : current) * 1000; current = 0}
             else if ch == "零" { current = 0}
             else { return nil}
         }
