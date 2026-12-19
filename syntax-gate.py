@@ -305,11 +305,197 @@ def check_run347(name, s):
     return fail
 
 
+
+def check_param_assign(name, s):
+    """run351: func 参数是 let 常量，body 内赋值必编译失败
+    （Views2 resolveErrorOverlay(_ resolveError:) 影子盖 @State，
+    兜底钮 resolveError = nil 打在参数上）。var 同名影子声明后
+    赋值合法不报；inout 参数合法不报。字符串/注释已抹除。"""
+    masked = mask_code(s)
+    lines = masked.split("\n")
+    fail = 0
+    for i, line in enumerate(lines):
+        m = re.search(r"\bfunc\s+(\w+)\s*\(([^)]*)\)", line)
+        if not m:
+            continue
+        params = []
+        for part in m.group(2).split(","):
+            pm = re.match(r"\s*(?:\w+\s+)?(\w+)\s*:(.*)$", part)
+            if pm and "inout" not in pm.group(2):
+                params.append(pm.group(1))
+        if not params:
+            continue
+        depth, started, shadowed = 0, False, set()
+        for j in range(i, min(len(lines), i + 600)):
+            depth += lines[j].count("{") - lines[j].count("}")
+            if "{" in lines[j]:
+                started = True
+            if j >= i:
+                shadowed |= set(re.findall(r"\b(?:let|var)\s+(\w+)", lines[j]))
+                for pname in params:
+                    if pname in shadowed:
+                        continue
+                    if re.search(rf"(?<![\w.]){pname}\s*(?:\+=|-=|\*=|/=|=(?![=>]))",
+                                 lines[j]):
+                        print(f"{name}:{j + 1} 参数常量赋值 {pname}"
+                              f"（{m.group(1)} 参数影子，改名参数或 var 影子，run351 同类）")
+                        fail += 1
+            if started and depth <= 0 and j > i:
+                break
+    return fail
+
+
+def check_run351(name, s):
+    """run351 两类本地真错（旧门禁全漏，CI exit65 才报）：
+    ①跨类型误落：EmbyGridView 的 @State filterText/typeFilter 分页守卫
+      误落同形 TMDBGridView.onAppear（Views2:470），本类型无此声明
+      = cannot find in scope。启发式：存储属性（4 空格缩进 let/var）
+      在本文件仅一个类型声明、却在另一类型裸用且该类型无任何同名
+      声明（let/var/参数/闭包参/for/if-let/case）-> FAIL。全局声明、
+      函数名同名者排除防误报；成员访问 .x、标签 x:、$x 不算裸用。
+    ②解包后可选链：`if let r = try? await resolveEpisodeURL(next)`
+      已解包（try? 扁平化，r 非可选），体内 r?.url 六处（Views2:
+      4343-4348）必编译失败。if/guard let 绑定名在随后 40 行内
+      出现 NAME?. -> FAIL（同名 let/var 重声明后不再报；双重可选
+      源为已知启发式边界，本仓无此形态）。"""
+    masked = mask_code(s)
+    lines = masked.split("\n")
+    fail = 0
+    # ② 解包后可选链
+    # 只查显式赋值绑定：简写 if let controller（影子属性）作用域外
+    # controller?. 指回可选属性，合法不报（AetherKit/App 多处实锤）
+    bind_re = re.compile(
+        r"\b(if|guard)\s+let\s+([A-Za-z_]\w*)\s*=(?![=>])")
+    depth_start, _d = [], 0
+    for _line in lines:
+        depth_start.append(_d)
+        _d += _line.count("{") - _line.count("}")
+    for i, line in enumerate(lines):
+        for bm in bind_re.finditer(line):
+            bn = bm.group(2)
+            if bn == "self":
+                continue
+            for j in range(i, min(len(lines), i + 41)):
+                if j > i and depth_start[j] < depth_start[i]:
+                    break  # 出绑定作用域，同名可选属性 ?. 合法
+                if bm.group(1) == "if" and j > i \
+                        and depth_start[j] <= depth_start[i]:
+                    break  # if 块结束
+                if j > i and re.search(
+                        rf"\b(?:let|var)\s+{bn}\b", lines[j]):
+                    break  # 同名重声明，后续 ?. 可能合法
+                if re.search(rf"(?<![\w.]){bn}\?\.", lines[j]):
+                    print(f"{name}:{j + 1} 解包后可选链 {bn}?."
+                          f"（:{i + 1} if/guard let 已解包，改 {bn}.，"
+                          f"run351 同类）")
+                    fail += 1
+    # ① 跨类型误落：按顶层类型段（extension 同名合并）查
+    segs, depth, cur = [], 0, None
+    globals_ = set()
+    type_re = re.compile(
+        r"\s*(?:@\w+\s+)*(?:public\s+|private\s+|fileprivate\s+|internal\s+|"
+        r"open\s+|final\s+)*(?:struct|class|enum|actor|extension)\s+"
+        r"([A-Za-z_][\w.]*)")
+    for n, line in enumerate(lines, 1):
+        if depth == 0:
+            tm = type_re.match(line)
+            if tm:
+                cur = (tm.group(1), [])
+                segs.append(cur)
+            else:
+                globals_ |= set(re.findall(
+                    r"^\s*(?:let|var|func)\s+([A-Za-z_]\w*)", line))
+                if re.match(r"\s*(?:public\s+|private\s+|fileprivate\s+|"
+                            r"internal\s+|open\s+|final\s+|static\s+)*"
+                            r"(?:func|let|var)\b", line):
+                    cur = None  # 顶层自由函数/变量不归上一类型段
+        if cur:
+            cur[1].append((n, line))
+        depth += line.count("{") - line.count("}")
+    by_type = {}
+    for tname, seg_lines in segs:
+        by_type.setdefault(tname, []).extend(seg_lines)
+    stored_re = re.compile(
+        r"^    (?:@\w+(?:\([^)]*\))?\s+)*"
+        r"(?:public\s+|private(?:\(set\))?\s+|fileprivate\s+|internal\s+|"
+        r"open\s+|final\s+|static\s+|class\s+|weak\s+|lazy\s+|override\s+)*"
+        r"(?:let|var)\s+([A-Za-z_]\w*)")
+    owners, declared, func_names = {}, {}, set()
+    for tname, seg_lines in by_type.items():
+        decl = set()
+        seg_text = "\n".join(line for _n, line in seg_lines)
+        if re.search(r"\bcatch\b", seg_text):
+            decl.add("error")  # catch 隐式 error
+        # 多行 func/init 参数表（平衡括号取参，内部名=冒号前末 token）
+        for fm in re.finditer(
+                r"\b(?:func\s+([A-Za-z_]\w*)|init)\s*(?:<[^>]*>)?\s*\(",
+                seg_text):
+            if fm.group(1):
+                func_names.add(fm.group(1))
+            i, d = fm.end(), 1
+            while i < len(seg_text) and d:
+                d += (seg_text[i] == "(") - (seg_text[i] == ")")
+                i += 1
+            parts, cur_part, d = [], "", 0
+            for ch in seg_text[fm.end():i - 1]:
+                if ch == "," and d == 0:
+                    parts.append(cur_part); cur_part = ""
+                    continue
+                d += ch in "([{"; d -= ch in ")]}"
+                cur_part += ch
+            parts.append(cur_part)
+            for part in parts:
+                head = part.split(":", 1)[0].split("=")[0]
+                toks = re.findall(r"[A-Za-z_]\w*", head)
+                if toks and ":" in part:
+                    decl.add(toks[-1])
+        for _n, line in seg_lines:
+            decl |= set(re.findall(r"\b(?:let|var)\s+([A-Za-z_]\w*)", line))
+            decl |= set(re.findall(r"\bfor\s+([A-Za-z_]\w*)\s+in\b", line))
+            decl |= set(re.findall(r"\bcase\s+([A-Za-z_]\w*)", line))
+            # 元组解构 let (data, resp) / if let (data, _) / let (a, b, body)
+            for tm in re.finditer(r"\b(?:let|var)\s+\(([^)]*)\)", line):
+                decl |= {x.strip() for x in tm.group(1).split(",")
+                         if re.fullmatch(r"[A-Za-z_]\w*", x.strip())}
+            # enum case 名单 case ok(Data), oversize, failed(String)
+            for em in re.finditer(r"\bcase\s+([^\n{]+)", line):
+                for part in em.group(1).split(","):
+                    cm2 = re.match(r"\s*\.?([A-Za-z_]\w*)", part)
+                    if cm2:
+                        decl.add(cm2.group(1))
+            for cm in re.finditer(r"\{\s*([A-Za-z_][\w\s,]*?)\s+in\b", line):
+                decl |= {x.strip() for x in cm.group(1).split(",")
+                         if re.fullmatch(r"[A-Za-z_]\w*", x.strip())}
+            sm = stored_re.match(line)
+            if sm:
+                owners.setdefault(sm.group(1), set()).add(tname)
+        declared[tname] = decl
+    unique = {p: next(iter(ts)) for p, ts in owners.items()
+              if len(ts) == 1 and p not in globals_ and p not in func_names}
+    for tname, seg_lines in by_type.items():
+        for n, line in seg_lines:
+            for prop, owner in unique.items():
+                if owner == tname or prop in declared[tname]:
+                    continue
+                for m in re.finditer(
+                        rf"(?<![\w.$]){prop}\b(?!\s*:)", line):
+                    if re.search(r"\b(?:let|var|func)\s+$",
+                                 line[:m.start()]):
+                        continue
+                    print(f"{name}:{n} {prop} 在 {tname} 内未声明"
+                          f"（仅 {owner} 声明，疑跨类型误落，run351 同类）")
+                    fail += 1
+                    break
+    return fail
+
+
 def check_text(name, s):
     """返回 (fail 数, warning 数)，并打印命中行。"""
     fail = check_strings(name, s)
     fail += check_extension_stored(name, s)
     fail += check_run347(name, s)
+    fail += check_param_assign(name, s)
+    fail += check_run351(name, s)
     bf, warn = check_body_span(name, s)
     fail += bf
     for n, line in enumerate(s.splitlines(), 1):
@@ -617,10 +803,40 @@ def self_test():
         ("dollar-undeclared-fail",
          "struct V: View {\n    var body: some View {\n"
          "        QualityTabBar(selected: $qualityTab)\n    }\n}\n", 1),
+        ("param-assign-fail",
+         "struct V {\n    func f(_ e: String) { g { e = nil } }\n}\n", 1),
+        ("param-shadow-var-ok",
+         "struct V {\n    func f(_ e: String) { var e = e; e = \"x\" }\n}\n", 0),
+        ("param-inout-ok",
+         "struct V {\n    func f(_ e: inout String) { e = \"x\" }\n}\n", 0),
         ("dollar-declared-ok",
          "struct V: View {\n    @State var qualityTab = \"all\"\n"
          "    var body: some View {\n"
          "        QualityTabBar(selected: $qualityTab)\n    }\n}\n", 0),
+        # run351: 解包后可选链须 FAIL，未解包可选链须 PASS
+        ("optchain-after-iflet-fail",
+         "func f() async {\n    if let r = try? await g() {\n"
+         "        x = r?.url\n    }\n}\n", 1),
+        ("optchain-unwrapped-ok",
+         "func f() async {\n    if let r = try? await g() {\n"
+         "        x = r.url\n    }\n}\n", 0),
+        ("optchain-plain-ok",
+         "func f() {\n    let r: Int? = nil\n    x = r?.description\n}\n", 0),
+        # run351: 唯一存储属性跨类型裸用须 FAIL，本家/自声明须 PASS
+        ("cross-type-prop-fail",
+         "struct A {\n    @State var filterText = \"\"\n"
+         "    var body: some View { Text(filterText) }\n}\n"
+         "struct B {\n    var body: some View { Text(filterText) }\n}\n", 1),
+        ("cross-type-prop-own-ok",
+         "struct A {\n    @State var filterText = \"\"\n"
+         "    var body: some View { Text(filterText) }\n}\n"
+         "struct B {\n    @State var filterText = \"\"\n"
+         "    var body: some View { Text(filterText) }\n}\n", 0),
+        ("cross-type-prop-local-ok",
+         "struct A {\n    @State var filterText = \"\"\n"
+         "    var body: some View { Text(filterText) }\n}\n"
+         "struct B {\n    func f() { let filterText = \"x\"; g(filterText) }\n}\n",
+         0),
     ]
     bad = 0
     for name, src, want_fail in cases:
