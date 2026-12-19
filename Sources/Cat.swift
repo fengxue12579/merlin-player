@@ -135,15 +135,21 @@ struct CatItem: Codable, Identifiable, Hashable {
     var vod_content: String?
     var vod_play_from: String?
     var vod_play_url: String?
+    // 苹果 CMS 站方评分/豆瓣分（可选字段，站方不给则评分行明说暂无）
+    var vod_score: String?
+    var vod_douban_score: String?
     var id: String { vod_id }
     enum CodingKeys: String, CodingKey {
         case vod_id, vod_name, vod_pic, vod_remarks, vod_year, vod_content, vod_play_from, vod_play_url
+        case vod_score, vod_douban_score
     }
     init(vod_id: String, vod_name: String, vod_pic: String?, vod_remarks: String?,
-         vod_year: String?, vod_content: String?, vod_play_from: String?, vod_play_url: String?) {
+         vod_year: String?, vod_content: String?, vod_play_from: String?, vod_play_url: String?,
+         vod_score: String? = nil, vod_douban_score: String? = nil) {
         self.vod_id = vod_id; self.vod_name = vod_name; self.vod_pic = vod_pic
         self.vod_remarks = vod_remarks; self.vod_year = vod_year; self.vod_content = vod_content
         self.vod_play_from = vod_play_from; self.vod_play_url = vod_play_url
+        self.vod_score = vod_score; self.vod_douban_score = vod_douban_score
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -157,6 +163,10 @@ struct CatItem: Codable, Identifiable, Hashable {
         vod_content = try? c.decode(String.self, forKey: .vod_content)
         vod_play_from = try? c.decode(String.self, forKey: .vod_play_from)
         vod_play_url = try? c.decode(String.self, forKey: .vod_play_url)
+        vod_score = (try? c.decode(String.self, forKey: .vod_score))
+            ?? (try? c.decode(Double.self, forKey: .vod_score)).map { String($0) }
+        vod_douban_score = (try? c.decode(String.self, forKey: .vod_douban_score))
+            ?? (try? c.decode(Double.self, forKey: .vod_douban_score)).map { String($0) }
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -168,6 +178,8 @@ struct CatItem: Codable, Identifiable, Hashable {
         try c.encodeIfPresent(vod_content, forKey: .vod_content)
         try c.encodeIfPresent(vod_play_from, forKey: .vod_play_from)
         try c.encodeIfPresent(vod_play_url, forKey: .vod_play_url)
+        try c.encodeIfPresent(vod_score, forKey: .vod_score)
+        try c.encodeIfPresent(vod_douban_score, forKey: .vod_douban_score)
     }
 }
 
@@ -839,6 +851,8 @@ struct CatDetailView: View {
     @State private var groupIndex = -1
     // 九段模板选集：选中集 key（集号优先、无集号按集名），资源区按此过滤
     @State private var selectedEpisodeKey: String?
+    // 猫源全量档位折叠态：nil=默认只展开第一档大组，用户点过后以集合为准
+    @State private var expandedCatDriveGroups: Set<String>?
     @ObservedObject private var watchlist = WatchlistStore.shared
     @State private var detailError: String?
     @State private var detailLoading = true
@@ -877,12 +891,16 @@ struct CatDetailView: View {
                     .padding(.bottom, 8)
                 }
                 VStack(alignment: .leading, spacing: 20) {
-                // 九段模板：头图→播放行+收藏→简介→(评分/选季猫源无数据隐藏)→选集横滚
-                // →资源画质分组横滚→网盘两级入口保留→(演员/剧照无数据隐藏)
+                // 九段模板：头图→播放行+收藏→简介→评分行→(选季猫源无数据隐藏)→选集横滚
+                // →资源画质分组横滚（网盘大组已在资源段内，不再另起网盘段重复）
+                // →(演员/剧照无数据隐藏)
                 playRow
                 if let c = (detail ?? item).vod_content, !c.isEmpty {
                     ExpandableText(text: c)
                 }
+                DetailRatingRow(primaryLabel: "站方评分",
+                                primaryValue: (detail ?? item).vod_score.flatMap(Double.init),
+                                doubanValue: (detail ?? item).vod_douban_score.flatMap(Double.init))
                 if groups.isEmpty {
                     if let detailError {
                         VStack(alignment: .leading, spacing: 8) {
@@ -902,8 +920,7 @@ struct CatDetailView: View {
                     }
                 } else {
                     episodeSection
-                    qualityResourceSection
-                    netdiskSection
+                    fullResourceSection
                 }
                 }
                 .padding(.horizontal, 20)
@@ -948,7 +965,7 @@ struct CatDetailView: View {
             }
         }
     }
-    // MARK: - 九段模板（选集/画质资源/收藏，网盘两级入口保留）
+    // MARK: - 九段模板（选集/画质资源/收藏）
     private struct CatEpisodeChoice: Identifiable {
         var key: String
         var name: String
@@ -1005,19 +1022,45 @@ struct CatDetailView: View {
         }
         return choices.first
     }
-    // 某线路里对位选中集：集号匹配优先；线路集名全无集号才按集序；对不上跳过不展开全部
-    private func matchedEpisode(in group: (String, [(String, String, String)]),
-                                choice: CatEpisodeChoice) -> (String, String, String)? {
+    // 某线路里复数对位选中集：同集多清晰度变体（百度/夸克一集多文件）全量返回，
+    // 不再 first 截断；集号匹配优先，无集号同名全量，线路集名全无集号才按集序；
+    // 对不上返回空跳过不展开全部。去重只去完全相同条目（同 flag+同 id/url）
+    private func matchedEpisodes(in group: (String, [(String, String, String)]),
+                                 choice: CatEpisodeChoice) -> [(String, String, String)] {
+        let hits: [(String, String, String)]
         if let n = choice.number {
-            if let hit = group.1.first(where: { DanmakuTitle.episodeNumber(in: $0.0) == n }) {
-                return hit
+            hits = group.1.filter { DanmakuTitle.episodeNumber(in: $0.0) == n }
+            if hits.isEmpty {
+                let anyNumbered = group.1.contains { DanmakuTitle.episodeNumber(in: $0.0) != nil }
+                if anyNumbered { return [] }
+                return group.1.indices.contains(choice.index) ? [group.1[choice.index]] : []
             }
-            let anyNumbered = group.1.contains { DanmakuTitle.episodeNumber(in: $0.0) != nil }
-            if anyNumbered { return nil }
-            return group.1.indices.contains(choice.index) ? group.1[choice.index] : nil
+        } else {
+            hits = group.1.filter { $0.0 == choice.name }
+            if hits.isEmpty {
+                return group.1.indices.contains(choice.index) ? [group.1[choice.index]] : []
+            }
         }
-        if let hit = group.1.first(where: { $0.0 == choice.name }) { return hit }
-        return group.1.indices.contains(choice.index) ? group.1[choice.index] : nil
+        var seen = Set<String>()
+        return hits.filter { seen.insert($0.1 + "|" + $0.2).inserted }
+    }
+    // 播放行默认目标：全量候选里选画质最高（同画质先比格式再比大小）的一个，
+    // 猫源不归池不留三，资源区全量展示（范围更正：归池留三只模块 Hamo/TMDB）
+    private func bestPlayHit(choice: CatEpisodeChoice) -> (Int, (String, String, String))? {
+        var best: (rank: Int, format: Int, size: Double, hit: (Int, (String, String, String)))?
+        for (i, g) in groups.enumerated() {
+            for ep in matchedEpisodes(in: g, choice: choice) {
+                let rank = QualityBucket.rank(QualityBucket.bucket(g.0 + " " + ep.0))
+                let format = QualityBucket.formatRank(g.0 + " " + ep.0)
+                let size = QualityBucket.parseSize(ep.0)
+                if best == nil || rank < best!.rank
+                    || (rank == best!.rank && format < best!.format)
+                    || (rank == best!.rank && format == best!.format && size > best!.size) {
+                    best = (rank, format, size, (i, ep))
+                }
+            }
+        }
+        return best?.hit
     }
     private var favoriteModuleId: String { effSite.historyModuleId(base: base) }
     private var favoriteItem: Item {
@@ -1026,9 +1069,7 @@ struct CatDetailView: View {
     private var playRow: some View {
         HStack(spacing: 12) {
             if let choice = selectedChoice,
-               let hit = groups.enumerated().lazy.compactMap({ i, g in
-                   matchedEpisode(in: g, choice: choice).map { (i, $0) }
-               }).first {
+               let hit = bestPlayHit(choice: choice) {
                 Button {
                     groupIndex = hit.0
                     beginPlay(hit.1)
@@ -1078,7 +1119,10 @@ struct CatDetailView: View {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(alignment: .top, spacing: 12) {
                             ForEach(choices) { choice in
-                                Button { selectedEpisodeKey = choice.key } label: {
+                                Button {
+                                    selectedEpisodeKey = choice.key
+                                    expandedCatDriveGroups = nil
+                                } label: {
                                     VStack(alignment: .leading, spacing: 8) {
                                         PosterImage(urlString: effectivePic, baseURL: base,
                                                     fallbackEpisode: choice.number ?? (choice.index + 1))
@@ -1117,89 +1161,102 @@ struct CatDetailView: View {
             }
         }
     }
-    // 资源按画质分组横滚：只显选中集在各线路的对位资源，全量横滚不截断
-    @ViewBuilder private var qualityResourceSection: some View {
+    // 同壳不同策·猫源全量：不归池留三、不截断——选中集对位资源全量按
+    // 网盘大组→档位子组分组，默认只展开第一档大组、其余折叠（点组头
+    // 展开/收起），组内再按画质 4K→1080P→720P→其他分组横滚。
+    // 与模块精选共用 DetailResourceCard/组头壳，策略只差全量+折叠
+    private struct CatResourceEntry: Identifiable {
+        var id: String
+        var groupIndex: Int
+        var line: String
+        var ep: (String, String, String)
+        var bucket: String
+    }
+    @ViewBuilder private var fullResourceSection: some View {
         if let choice = selectedChoice {
-            VStack(alignment: .leading, spacing: 16) {
-                Text("资源").font(.title3.bold())
-                let entries: [(Int, String, (String, String, String), String)] =
-                    groups.enumerated().compactMap { i, g in
-                        guard let ep = matchedEpisode(in: g, choice: choice) else { return nil }
-                        let line = g.0.isEmpty ? "线路\(i + 1)" : g.0
-                        return (i, line, ep, QualityBucket.bucket(line + " " + ep.0))
-                    }
-                if entries.isEmpty {
-                    Text("该集暂无资源").font(.subheadline).foregroundStyle(.secondary)
-                }
-                ForEach(QualityBucket.order, id: \.self) { bucket in
-                    let bucketEntries = entries.filter { $0.3 == bucket }
-                    if !bucketEntries.isEmpty {
-                        VStack(alignment: .leading, spacing: 10) {
-                            Text("\(bucket) · \(bucketEntries.count)").font(.headline)
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 10) {
-                                    ForEach(bucketEntries, id: \.0) { i, line, ep, _ in
-                                        Button {
-                                            groupIndex = i
-                                            beginPlay(ep)
-                                        } label: {
-                                            DetailResourceCard(icon: "externaldrive.fill",
-                                                               title: ep.0,
-                                                               subtitle: line,
-                                                               detail: bucket)
-                                        }
-                                        .buttonStyle(PressableButtonStyle())
-                                    }
-                                }
-                                .padding(.trailing, 4)
-                            }
-                        }
-                    }
+            let allEntries: [CatResourceEntry] = groups.enumerated().flatMap { i, g in
+                matchedEpisodes(in: g, choice: choice).enumerated().map { j, ep in
+                    CatResourceEntry(
+                        id: "\(i)|\(j)|\(ep.1)|\(ep.2)|\(ep.0)",
+                        groupIndex: i,
+                        line: g.0.isEmpty ? "线路\(i + 1)" : g.0,
+                        ep: ep,
+                        bucket: QualityBucket.bucket(g.0 + " " + ep.0))
                 }
             }
-        }
-    }
-    // 网盘两级入口保留：先选网盘/线路（资源数），展开后横滚该线全部资源
-    private var netdiskSection: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("网盘线路").font(.title3.bold())
-            ForEach(Array(groups.enumerated()), id: \.offset) { i, g in
-                Button {
-                    groupIndex = groupIndex == i ? -1 : i
-                } label: {
-                    HStack(spacing: 12) {
-                        RoundedRectangle(cornerRadius: Theme.Radius.m)
-                            .fill(Theme.card).frame(width: 56, height: 56)
-                            .overlay(Image(systemName: "externaldrive").foregroundStyle(.secondary))
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(g.0.isEmpty ? "线路\(i + 1)" : g.0).font(.headline).foregroundStyle(.primary)
-                            Text("\(g.1.count) 条资源").font(.subheadline).foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Image(systemName: groupIndex == i ? "chevron.down" : "chevron.right")
-                            .foregroundStyle(.secondary)
-                    }
-                    .contentShape(Rectangle())
+            let driveGroups = DriveGroup.groupTwoLevel(allEntries,
+                line: { $0.line },
+                bucket: { $0.bucket },
+                size: { QualityBucket.parseSize($0.ep.0) },
+                formatRank: { QualityBucket.formatRank($0.line + " " + $0.ep.0) })
+            // 默认展开第一档：expandedCatDriveGroups 为 nil 时只认首个大组
+            let expandedMajors: Set<String> = expandedCatDriveGroups
+                ?? Set(driveGroups.first.map { [$0.major] } ?? [])
+            VStack(alignment: .leading, spacing: 16) {
+                ResourceGroupHeader(title: "资源", strategy: "全量",
+                                    shown: allEntries.count, total: allEntries.count,
+                                    font: .title3.bold())
+                if driveGroups.isEmpty {
+                    Text("该集暂无资源").font(.subheadline).foregroundStyle(.secondary)
                 }
-                .buttonStyle(PressableButtonStyle())
-                if groupIndex == i {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 10) {
-                            ForEach(Array(g.1.enumerated()), id: \.offset) { _, ep in
-                                Button {
-                                    groupIndex = i
-                                    selectedEpisodeKey = Self.episodeKey(name: ep.0)
-                                    beginPlay(ep)
-                                } label: {
-                                    DetailResourceCard(icon: "externaldrive.fill",
-                                                       title: ep.0,
-                                                       subtitle: g.0.isEmpty ? "线路\(i + 1)" : g.0,
-                                                       detail: QualityBucket.bucket(g.0 + " " + ep.0))
+                ForEach(driveGroups, id: \.major) { drive in
+                    let driveTotal = drive.subs.reduce(0) { $0 + $1.entries.count }
+                    let driveExpanded = expandedMajors.contains(drive.major)
+                    VStack(alignment: .leading, spacing: 10) {
+                        Button {
+                            var next = expandedMajors
+                            if driveExpanded { next.remove(drive.major) }
+                            else { next.insert(drive.major) }
+                            expandedCatDriveGroups = next
+                        } label: {
+                            HStack(spacing: 8) {
+                                ResourceGroupHeader(title: drive.major, strategy: "全量",
+                                                    shown: driveTotal, total: driveTotal)
+                                Image(systemName: driveExpanded ? "chevron.down" : "chevron.right")
+                                    .font(.caption.bold()).foregroundStyle(.secondary)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(PressableButtonStyle())
+                        if driveExpanded {
+                            ForEach(drive.subs, id: \.sub) { subGroup in
+                                VStack(alignment: .leading, spacing: 8) {
+                                    ResourceGroupHeader(title: subGroup.sub, strategy: "全量",
+                                                        shown: subGroup.entries.count,
+                                                        total: subGroup.entries.count,
+                                                        font: .subheadline.bold())
+                                    // 组内画质分组：4K→1080P→720P→其他，空档不显
+                                    ForEach(QualityBucket.order, id: \.self) { bucket in
+                                        let bucketEntries = subGroup.entries.filter { $0.bucket == bucket }
+                                        if !bucketEntries.isEmpty {
+                                            VStack(alignment: .leading, spacing: 6) {
+                                                Text("\(bucket) · \(bucketEntries.count)")
+                                                    .font(.caption.bold()).foregroundStyle(.secondary)
+                                                ScrollView(.horizontal, showsIndicators: false) {
+                                                    HStack(spacing: 10) {
+                                                        ForEach(bucketEntries) { entry in
+                                                            Button {
+                                                                groupIndex = entry.groupIndex
+                                                                beginPlay(entry.ep)
+                                                            } label: {
+                                                                DetailResourceCard(
+                                                                    icon: "externaldrive.fill",
+                                                                    title: entry.ep.0,
+                                                                    subtitle: entry.line,
+                                                                    detail: entry.bucket,
+                                                                    badgeText: entry.line + " " + entry.ep.0)
+                                                            }
+                                                            .buttonStyle(PressableButtonStyle())
+                                                        }
+                                                    }
+                                                    .padding(.trailing, 4)
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
-                                .buttonStyle(PressableButtonStyle())
                             }
                         }
-                        .padding(.trailing, 4)
                     }
                 }
             }

@@ -153,6 +153,8 @@ struct AetherTrialView: View {
     var onSelectVariant: ((Int) -> Void)? = nil
     var onNext: (() -> Void)? = nil
     var onKernel: ((String) -> Void)? = nil
+    // 自动失败出口（黑屏/超时/stalled/error）：宿主接 FS 自动切换；nil 时旧路降重封装
+    var onAutoFailure: (() -> Void)? = nil
     var onTime: ((Double) -> Void)? = nil
     var onPlayingChange: ((Bool) -> Void)? = nil
     // native 路径 presentationSize 探针：AetherEngine 无公开尺寸 API，宿主据此自动旋转
@@ -297,7 +299,8 @@ struct AetherTrialView: View {
                             wantsPlayback = true
                             failed = false; loadAttempt += 1
                         }
-                        Button("切重封装播放") { switchKernel("remux") }
+                        Button("切 FSPlayer") { switchKernel("fsplayer") }
+                        Button("切重封装") { switchKernel("remux") }
                         Button("关闭") { close() }
                     }
                     .foregroundStyle(.white)
@@ -812,6 +815,7 @@ struct AetherTrialView: View {
         switch currentKernel {
         case "auto": return "自动"
         case "aether": return "Aether"
+        case "fsplayer": return "FSPlayer"
         case "remux": return "重封装"
         case "avplayer": return "AV"
         case "": return "内核"
@@ -910,7 +914,7 @@ struct AetherTrialView: View {
                                 }
                             }
                         case "kernel":
-                            ForEach([("auto", "自动"), ("aether", "Aether"), ("remux", "重封装"), ("avplayer", "AVPlayer")], id: \.0) { value, label in
+                            ForEach([("auto", "自动"), ("aether", "Aether"), ("fsplayer", "FSPlayer"), ("remux", "重封装"), ("avplayer", "AVPlayer")], id: \.0) { value, label in
                                 panelRow(label, selected: currentKernel == value) {
                                     closePanel()
                                     // 同值不上报不 stop：宿主 kernel 不变视图不重建，停引擎画面死住；
@@ -1179,16 +1183,25 @@ struct AetherTrialView: View {
         }
     }
     // 自动回退统一入口：超时/stalled/error/load 抛错/init 失败都走这里，只降一次防环
+    // 自动回退：Aether 黑屏/失败直达 FSPlayer（怪封装真机已验，含直播 FLV）；
+    // 宿主 onAutoFailure 按 URL 防环（FS 已失败过则改降重封装/AV），
+    // 未接宿主时旧路降重封装、直播落错误页（片A P0 不自动进重封装）。
     @MainActor private func fallbackToRemux() {
         guard !fellBack else { return }
         fellBack = true
-        // 直播不自动降重封装（片A P0）：EVENT 清单贴直播边缘约6秒冻结且控制全死。
-        // 落错误页（重试/关闭可点、手动「切重封装」按钮保留），不自动进重封装。
+        if let onAutoFailure {
+            invalidateLoad()
+            closedExplicitly = true
+            AetherPiPSession.shared.teardown()
+            engine?.stop()
+            onAutoFailure()
+            return
+        }
         if isLive {
             invalidateLoad()
             engine?.stop()
             failed = true
-            failMsg = "直播播放中断，可重试或手动切重封装"
+            failMsg = "直播播放中断，可重试或手动切 FSPlayer/重封装"
             return
         }
         invalidateLoad()
@@ -1414,7 +1427,7 @@ public func stopAetherPiPSession() {
                                 danmakuOn: Bool = true, danmakuCount: Int = 0, onToggleDanmaku: ((Bool) -> Void)? = nil,
                                 onOpenDanmakuPanel: (() -> Void)? = nil,
                                 externalSubtitles: [AetherExternalSubtitle] = [],
-                                onKernel: ((String) -> Void)? = nil, onTime: ((Double) -> Void)? = nil, onPlayingChange: ((Bool) -> Void)? = nil, onVideoSize: ((CGSize) -> Void)? = nil, startAt: Double = 0,
+                                onKernel: ((String) -> Void)? = nil, onAutoFailure: (() -> Void)? = nil, onTime: ((Double) -> Void)? = nil, onPlayingChange: ((Bool) -> Void)? = nil, onVideoSize: ((CGSize) -> Void)? = nil, startAt: Double = 0,
                                 onMarkIntro: ((Double) -> Void)? = nil, onMarkOutro: ((Double) -> Void)? = nil, onResetSkip: (() -> Void)? = nil, skipOutro: Double = 0) -> AnyView {
     var v = AetherTrialView(url: url, headers: headers)
     v.onClose = onClose
@@ -1435,6 +1448,7 @@ public func stopAetherPiPSession() {
     v.onOpenDanmakuPanel = onOpenDanmakuPanel
     v.externalSubtitles = externalSubtitles
     v.onKernel = onKernel
+    v.onAutoFailure = onAutoFailure
     v.onTime = onTime
     v.onPlayingChange = onPlayingChange
     v.onVideoSize = onVideoSize

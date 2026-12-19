@@ -598,7 +598,9 @@ struct LibraryView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        NavigationStack { libraryContent }
+    }
+    private var libraryContent: AnyView { AnyView(
             ZStack {
                 Theme.bg.ignoresSafeArea()
                 if entries.isEmpty {
@@ -715,8 +717,7 @@ struct LibraryView: View {
                     openFolderId = nil
                 }
             }
-        }
-    }
+    ) }
 
     private var editBar: some View {
         HStack(spacing: 12) {

@@ -13,7 +13,7 @@ struct EmbyItem: Codable, Identifiable, Hashable {
     var Id: String
     var Name: String
     var type: String?
-    enum CodingKeys: String, CodingKey { case Id, Name, type = "Type", ProductionYear, Overview, ImageTags, BackdropImageTags, SeriesName, IndexNumber, ParentIndexNumber, SeriesId }
+    enum CodingKeys: String, CodingKey { case Id, Name, type = "Type", ProductionYear, Overview, ImageTags, BackdropImageTags, SeriesName, IndexNumber, ParentIndexNumber, SeriesId, CommunityRating, UserData }
     var ProductionYear: Int?
     var Overview: String?
     var ImageTags: [String: String]?
@@ -22,12 +22,40 @@ struct EmbyItem: Codable, Identifiable, Hashable {
     var IndexNumber: Int?
     var ParentIndexNumber: Int?
     var SeriesId: String?
+    // Emby 社区评分（TMDB/IMDb 刮削分）；UserData 带服务端收藏态
+    var CommunityRating: Double?
+    var UserData: EmbyUserData?
     var id: String { Id }
+}
+
+struct EmbyUserData: Codable, Hashable {
+    var IsFavorite: Bool?
 }
 
 struct EmbyItemsResponse: Codable {
     var Items: [EmbyItem]
     var TotalRecordCount: Int?
+}
+
+/// Emby 多版本（MediaSources 一项）：同集多清晰度版本全列择优用
+struct EmbyMediaSource: Identifiable {
+    var id: String
+    var name: String
+    var container: String
+    var width: Int?
+    var height: Int?
+    var bitrate: Int?
+    var size: Int64?
+    // 画质标文本：文件名优先，无名用分辨率+容器；带高度数字供分桶
+    var label: String {
+        if !name.isEmpty { return name }
+        var parts: [String] = []
+        if let height { parts.append("\(height)p") }
+        if !container.isEmpty { parts.append(container.uppercased()) }
+        return parts.isEmpty ? "默认版本" : parts.joined(separator: " · ")
+    }
+    var bucketText: String { label + " " + (height.map(String.init) ?? "") + " " + container }
+    var sortSize: Double { Double(bitrate ?? 0) > 0 ? Double(bitrate ?? 0) : Double(size ?? 0) }
 }
 
 final class EmbyClient {
@@ -96,7 +124,7 @@ final class EmbyClient {
 
     func items(parentId: String, startIndex: Int = 0, limit: Int = 60) async throws -> [EmbyItem] {
         let path = "/Users/\(server.userId)/Items?ParentId=\(parentId)&StartIndex=\(startIndex)&Limit=\(limit)"
-            + "&Recursive=true&IncludeItemTypes=Movie,Series,Video&Fields=Overview,ProductionYear"
+            + "&Recursive=true&IncludeItemTypes=Movie,Series,Video&Fields=Overview,ProductionYear,CommunityRating"
             + "&SortBy=DateCreated&SortOrder=Descending"
         let data = try await request(path)
         return try JSONDecoder().decode(EmbyItemsResponse.self, from: data).Items
@@ -122,25 +150,31 @@ final class EmbyClient {
     }
 
     func resume(startIndex: Int = 0, limit: Int = 20) async throws -> [EmbyItem] {
-        let data = try await request("/Users/\(server.userId)/Items/Resume?StartIndex=\(startIndex)&Limit=\(limit)&Fields=Overview,ProductionYear")
+        let data = try await request("/Users/\(server.userId)/Items/Resume?StartIndex=\(startIndex)&Limit=\(limit)&Fields=Overview,ProductionYear,CommunityRating")
         return try JSONDecoder().decode(EmbyItemsResponse.self, from: data).Items
     }
     func latest(limit: Int = 20) async throws -> [EmbyItem] {
         // Latest 接口无 StartIndex，续拉靠加大 Limit 取全量前缀再去重
-        let data = try await request("/Users/\(server.userId)/Items/Latest?Limit=\(limit)&Fields=Overview,ProductionYear")
+        let data = try await request("/Users/\(server.userId)/Items/Latest?Limit=\(limit)&Fields=Overview,ProductionYear,CommunityRating")
         return try JSONDecoder().decode([EmbyItem].self, from: data)
     }
     func byTmdbId(_ tmdbId: Int) async throws -> [EmbyItem] {
-        let data = try await request("/Users/\(server.userId)/Items?AnyProviderIdEquals=tmdb.\(tmdbId)&Recursive=true&IncludeItemTypes=Movie,Series&Limit=20&Fields=Overview,ProductionYear,ProviderIds")
+        let data = try await request("/Users/\(server.userId)/Items?AnyProviderIdEquals=tmdb.\(tmdbId)&Recursive=true&IncludeItemTypes=Movie,Series&Limit=20&Fields=Overview,ProductionYear,CommunityRating,ProviderIds")
         return try JSONDecoder().decode(EmbyItemsResponse.self, from: data).Items
     }
     func search(_ keyword: String) async throws -> [EmbyItem] {
         let q = keyword.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? keyword
-        let data = try await request("/Users/\(server.userId)/Items?SearchTerm=\(q)&Recursive=true&IncludeItemTypes=Movie,Series&Limit=60&Fields=Overview,ProductionYear")
+        let data = try await request("/Users/\(server.userId)/Items?SearchTerm=\(q)&Recursive=true&IncludeItemTypes=Movie,Series&Limit=60&Fields=Overview,ProductionYear,CommunityRating")
         return try JSONDecoder().decode(EmbyItemsResponse.self, from: data).Items
     }
+    /// 服务端收藏开关：POST 加入 / DELETE 移除（Emby FavoriteItems 接口），
+    /// 与本地待看同步，Emby 首页「收藏」分区才认
+    func setFavorite(itemId: String, favorite: Bool) async throws {
+        _ = try await request("/Users/\(enc(server.userId))/FavoriteItems/\(enc(itemId))",
+                              method: favorite ? "POST" : "DELETE")
+    }
     func favorites(startIndex: Int = 0, limit: Int = 60) async throws -> [EmbyItem] {
-        let data = try await request("/Users/\(server.userId)/Items?Filters=IsFavorite&Recursive=true&IncludeItemTypes=Movie,Series&StartIndex=\(startIndex)&Limit=\(limit)&Fields=Overview,ProductionYear")
+        let data = try await request("/Users/\(server.userId)/Items?Filters=IsFavorite&Recursive=true&IncludeItemTypes=Movie,Series&StartIndex=\(startIndex)&Limit=\(limit)&Fields=Overview,ProductionYear,CommunityRating")
         return try JSONDecoder().decode(EmbyItemsResponse.self, from: data).Items
     }
     /// 播放请求头：api_key 已在 URL，头再带 X-Emby-Token 双保险（重定向/反代丢 query 时仍鉴权）
@@ -224,7 +258,7 @@ final class EmbyClient {
     /// DirectStreamUrl → stream.{Container} → stream（无后缀）→ TranscodingUrl。
     /// 真机曾单候选源站 404 已供 0 字节（1.1.19），单点形态错就全灭，故探活择优；
     /// 全 404 抛诊断（路径形态+状态码，不带 token）供截图定点。
-    func playbackURL(itemId: String) async throws -> String {
+    private func playbackInfo(itemId: String) async throws -> (sources: [[String: Any]], playSession: String) {
         let profile: [String: Any] = ["Name": "MerlinPlayer", "MaxStreamingBitrate": 120_000_000,
             "DirectPlayProfiles": [["Container": "mp4,mkv,mov,ts,m2ts,avi,wmv,flv,webm", "Type": "Video"]],
             "TranscodingProfiles": [["Container": "ts", "Type": "Video", "Protocol": "hls",
@@ -240,7 +274,32 @@ final class EmbyClient {
             throw JSError.message("Emby PlaybackInfo 无 MediaSources")
         }
         let playSession = (obj["PlaySessionId"] as? String) ?? UUID().uuidString.replacingOccurrences(of: "-", with: "")
-        let src = sources.first { ($0["SupportsDirectStream"] as? Bool) == true }
+        return (sources, playSession)
+    }
+    /// 同集多版本全列（详情资源区择优三用）：去重只去同 Id 完全相同版本
+    func mediaSources(itemId: String) async throws -> [EmbyMediaSource] {
+        let (sources, _) = try await playbackInfo(itemId: itemId)
+        var seen = Set<String>()
+        return sources.compactMap { src -> EmbyMediaSource? in
+            let id = (src["Id"] as? String) ?? itemId
+            guard seen.insert(id).inserted else { return nil }
+            let streams = src["MediaStreams"] as? [[String: Any]] ?? []
+            let video = streams.first { ($0["Type"] as? String) == "Video" }
+            return EmbyMediaSource(
+                id: id,
+                name: (src["Name"] as? String) ?? "",
+                container: (src["Container"] as? String) ?? "",
+                width: video?["Width"] as? Int,
+                height: video?["Height"] as? Int,
+                bitrate: (src["Bitrate"] as? Int) ?? (video?["BitRate"] as? Int),
+                size: (src["Size"] as? NSNumber)?.int64Value)
+        }
+    }
+    func playbackURL(itemId: String, mediaSourceId: String? = nil) async throws -> String {
+        let (sources, playSession) = try await playbackInfo(itemId: itemId)
+        // 指定版本（详情资源卡点选）优先；未指定按直串支持选首个
+        let src = sources.first { ($0["Id"] as? String) == mediaSourceId }
+            ?? sources.first { ($0["SupportsDirectStream"] as? Bool) == true }
             ?? sources.first { ($0["SupportsDirectPlay"] as? Bool) == true } ?? sources[0]
         let msId = (src["Id"] as? String) ?? itemId
         // Container 可能是逗号列表（如 "mkv,mp4"）/大写/带点，拼 stream.mkv,mp4 必坏：

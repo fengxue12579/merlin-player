@@ -1,6 +1,7 @@
 import SwiftUI
 import UIKit
 import AetherKit
+import FSKit
 import UniformTypeIdentifiers
 import WebKit
 
@@ -1085,6 +1086,8 @@ struct DetailView: View {
     @State private var loading = true
     @State private var sourceIndex = 0
     @State private var episodeIndex = 0
+    // 模块精选展开态：key=大组|档位子组，展开后该组全量、其余仍精选 3
+    @State private var expandedResourceGroups: Set<String> = []
     @ObservedObject var watchlist = WatchlistStore.shared
 
     var body: some View {
@@ -1103,6 +1106,9 @@ struct DetailView: View {
                             if let summary = detail.summary, !summary.isEmpty {
                                 ExpandableText(text: summary)
                             }
+                            DetailRatingRow(primaryLabel: "站方评分",
+                                            primaryValue: detail.rating,
+                                            doubanValue: detail.doubanRating)
                             episodesSection(detail)
                             castSection(detail)
                             stillsSection(detail)
@@ -1161,12 +1167,21 @@ struct DetailView: View {
     private func playRow(_ d: DetailResult) -> some View {
         // 大播放键播当前选中的集（默认恢复上次看到的集），不再恒播第 1 集
         let selectedNumber = selectedEpisodeNumber(d)
-        var source = d.sources.indices.contains(sourceIndex) ? d.sources[sourceIndex] : d.sources.first
-        var episode = source.flatMap { EpisodeMatcher.match($0.episodes, number: selectedNumber) }
-        if episode == nil {
-            for candidate in d.sources {
-                if let ep = EpisodeMatcher.match(candidate.episodes, number: selectedNumber) {
-                    source = candidate; episode = ep; break
+        // 同集多清晰度全量候选，播放行默认最高画质变体；同画质优先当前选中线路
+        var source: DetailResult.Source?
+        var episode: DetailResult.Episode?
+        var bestRank = Int.max
+        var bestFormat = Int.max
+        var bestSize = -1.0
+        for (idx, candidate) in d.sources.enumerated() {
+            for ep in EpisodeMatcher.matchAll(candidate.episodes, number: selectedNumber) {
+                let rank = QualityBucket.rank(QualityBucket.bucket(candidate.name + " " + ep.name))
+                let format = QualityBucket.formatRank(candidate.name + " " + ep.name)
+                let size = QualityBucket.parseSize(ep.name)
+                if rank < bestRank || (rank == bestRank && format < bestFormat)
+                    || (rank == bestRank && format == bestFormat && size > bestSize)
+                    || (rank == bestRank && format == bestFormat && size == bestSize && idx == sourceIndex) {
+                    bestRank = rank; bestFormat = format; bestSize = size; source = candidate; episode = ep
                 }
             }
         }
@@ -1252,7 +1267,7 @@ struct DetailView: View {
                     HStack(spacing: 12) {
                         ForEach(0..<epCount, id: \.self) { i in
                             let name = d.sources.first { $0.episodes.indices.contains(i) }?.episodes[i].name ?? "第\(i + 1)集"
-                            Button { episodeIndex = i } label: {
+                            Button { episodeIndex = i; expandedResourceGroups = [] } label: {
                                 VStack(alignment: .leading, spacing: 8) {
                                     Color.clear.aspectRatio(16 / 9, contentMode: .fit)
                                         .frame(width: 168)
@@ -1300,35 +1315,87 @@ struct DetailView: View {
                     withAnimation { proxy.scrollTo(newIndex, anchor: .center) }
                 }
                 }
-                Text("播放资源").font(.headline)
-                // 按画质分组横滚（4K/1080P/720P/其他），每组全量横滚可见不截断
-                ForEach(QualityBucket.order, id: \.self) { bucket in
-                    let entries = Array(d.sources.enumerated()).compactMap { idx, source -> (Int, DetailResult.Source, DetailResult.Episode)? in
-                        guard let ep = EpisodeMatcher.match(source.episodes, number: selectedEpisodeNumber(d)),
-                              QualityBucket.bucket(source.name + " " + ep.name) == bucket
-                        else { return nil }
-                        return (idx, source, ep)
+                HStack(spacing: 8) {
+                    Text("播放资源").font(.headline)
+                    ResourceStrategyBadge(label: "精选")
+                }
+                // 同壳不同策·模块精选：网盘大组→档位子组全量分组，每子组
+                // 默认精选最优 3（不跨组抢名额），查看全部展开该组全量
+                let driveGroups: [(major: String, subs: [(sub: String, entries: [(String, Int, DetailResult.Source, DetailResult.Episode)])])] = {
+                    var seen = Set<String>()
+                    var out: [(String, Int, DetailResult.Source, DetailResult.Episode)] = []
+                    for (idx, source) in d.sources.enumerated() {
+                        for ep in EpisodeMatcher.matchAll(source.episodes,
+                                                          number: selectedEpisodeNumber(d)) {
+                            let entryId = "\(idx)|\(source.id)|\(ep.id)|\(ep.name)"
+                            guard seen.insert(entryId).inserted else { continue }
+                            out.append((entryId, idx, source, ep))
+                        }
                     }
-                    if !entries.isEmpty {
-                        VStack(alignment: .leading, spacing: 10) {
-                            Text("\(bucket) · \(entries.count)").font(.subheadline.bold())
-                                .foregroundStyle(.secondary)
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 10) {
-                                    ForEach(entries, id: \.0) { idx, source, ep in
-                                        NavigationLink {
-                                            PlayerPage(module: module, detail: d, source: source,
-                                                       episode: ep, sourceItem: item)
-                                                .onAppear { sourceIndex = idx }
-                                        } label: {
-                                            DetailResourceCard(title: module.name,
-                                                               subtitle: source.name,
-                                                               detail: ep.name)
+                    return DriveGroup.groupTwoLevel(out,
+                        line: { $0.2.name },
+                        bucket: { QualityBucket.bucket($0.2.name + " " + $0.3.name) },
+                        size: { QualityBucket.parseSize($0.3.name) },
+                        formatRank: { QualityBucket.formatRank($0.2.name + " " + $0.3.name) })
+                }()
+                ForEach(driveGroups, id: \.major) { drive in
+                    let driveTotal = drive.subs.reduce(0) { $0 + $1.entries.count }
+                    let driveShown = drive.subs.reduce(0) { sum, subGroup in
+                        sum + (expandedResourceGroups.contains("\(drive.major)|\(subGroup.sub)")
+                               ? subGroup.entries.count : min(3, subGroup.entries.count))
+                    }
+                    VStack(alignment: .leading, spacing: 10) {
+                        ResourceGroupHeader(
+                            title: drive.major, strategy: "精选",
+                            shown: driveShown, total: driveTotal,
+                            font: .subheadline.bold())
+                        ForEach(drive.subs, id: \.sub) { subGroup in
+                            if !subGroup.entries.isEmpty {
+                                let groupKey = "\(drive.major)|\(subGroup.sub)"
+                                let expanded = expandedResourceGroups.contains(groupKey)
+                                let shownEntries = expanded
+                                    ? subGroup.entries
+                                    : QualityBucket.pickTop3(subGroup.entries,
+                                          bucket: { QualityBucket.bucket($0.2.name + " " + $0.3.name) },
+                                          size: { QualityBucket.parseSize($0.3.name) },
+                                          formatRank: { QualityBucket.formatRank($0.2.name + " " + $0.3.name) })
+                                VStack(alignment: .leading, spacing: 8) {
+                                    HStack(spacing: 8) {
+                                        ResourceGroupHeader(
+                                            title: subGroup.sub, strategy: "精选",
+                                            shown: shownEntries.count,
+                                            total: subGroup.entries.count,
+                                            font: .caption.bold())
+                                        if subGroup.entries.count > 3 {
+                                            ShowAllResourcesButton(
+                                                total: subGroup.entries.count,
+                                                expanded: expanded) {
+                                                if expanded {
+                                                    expandedResourceGroups.remove(groupKey)
+                                                } else {
+                                                    expandedResourceGroups.insert(groupKey)
+                                                }
+                                            }
                                         }
-                                        .buttonStyle(PressableButtonStyle())
+                                    }
+                                    ScrollView(.horizontal, showsIndicators: false) {
+                                        HStack(spacing: 10) {
+                                            ForEach(shownEntries, id: \.0) { _, idx, source, ep in
+                                                NavigationLink {
+                                                    PlayerPage(module: module, detail: d, source: source,
+                                                               episode: ep, sourceItem: item)
+                                                        .onAppear { sourceIndex = idx }
+                                                } label: {
+                                                    DetailResourceCard(title: module.name,
+                                                                       subtitle: source.name,
+                                                                       detail: "\(QualityBucket.bucket(source.name + " " + ep.name)) · \(ep.name)")
+                                                }
+                                                .buttonStyle(PressableButtonStyle())
+                                            }
+                                        }
+                                        .padding(.trailing, 4)
                                     }
                                 }
-                                .padding(.trailing, 4)
                             }
                         }
                     }
@@ -1440,11 +1507,14 @@ struct PlayerPage: View {
     @State private var loading = false
     @State private var currentURL: URL?
     @State private var currentHeaders: [String: String] = [:]
+    // 自动切换：Aether 起始+预探怪流直达 FS，黑屏/失败自动切 FS
     @State private var kernel: String = "aether"
-    // 用户手动切过（含自动回退降档）后，resolve 的模块自报 kernel 不得再覆盖
+    // 用户手动切过（含自动回退降档）后，resolve 的模块自报 kernel 不得再覆盖；
     @State private var kernelManuallySet = false
-    // 自动路由预探结果（按 URL 记，切集/切档重新探）：怪流自动走重封装
-    @State private var autoRemuxURL: String? = nil
+    // 自动路由预探结果（按 URL 记，切集/切档重新探）：怪流预探直达 FSPlayer
+    @State private var autoFSURL: String? = nil
+    // FS 自动回退状态位（按 URL 记）：FS 已失败过的 URL 不再自动进 FS，防 Aether↔FS 互踢
+    @State private var fsFailedURL: String? = nil
     @State private var probeDoneURL: String? = nil
     // AV 直连失败自动降档只降一次（按 URL 记，防环）
     @State private var nativeFallbackURL: String? = nil
@@ -1467,6 +1537,10 @@ struct PlayerPage: View {
 
     // 各内核同一进度 key / 同一按剧标记 key，互通续播与片头片尾
     private var progressKey: String { "\(module.id)|\(detail.id)|\(source.id)|\(episode.id)|\(episode.name)" }
+    // 卡顿记忆线路身份：模块+线路+画质桶（尺寸维度），集名不进 key 下一集同跳
+    private var stallLine: String {
+        StallMemory.lineKey(module.id, source.id, QualityBucket.bucket(source.name + " " + episode.name))
+    }
     // 弹幕 task id 必须含剧/线路/集名/集号/resolved 到位标记：旧 id 只有 episode.id+danmaku，
     // resolved 无自带弹幕时 id 前后不变（"ep|"→"ep|"），task 不重跑、自动匹配永不触发；
     // 切到同 episode.id 的另一部剧也不重跑，旧弹幕串上屏（片A P0）
@@ -1480,10 +1554,13 @@ struct PlayerPage: View {
     private var autoRouteEligible: Bool {
         kernel == "auto" || (!kernelManuallySet && resolved?.kernel == nil && kernel == "aether")
     }
-    // 仅预探判定怪流才算自动路由：失败可静默降 Aether。手动选/分离音轨强制
-    // 进重封装不算自动路由，失败必须落显性错误态，不许静默回退成假出口
-    private var probeRoutedRemux: Bool {
-        autoRouteEligible && autoRemuxURL != nil && autoRemuxURL == currentURL?.absoluteString
+    // 预探判定怪流（HEVC-in-TS/伪装分片）直达 FS，不再绕重封装；FS 失败自动降重封装
+    private var probeRoutedFS: Bool {
+        autoRouteEligible && autoFSURL != nil && autoFSURL == currentURL?.absoluteString
+            && fsFailedURL != currentURL?.absoluteString
+    }
+    private var useFS: Bool {
+        (kernel == "fsplayer" || probeRoutedFS) && resolved?.audio == nil
     }
     private var useRemux: Bool {
         // 重封装已失败回退的 URL 不再进重封装（压过下面分离音轨强制条件）
@@ -1492,9 +1569,9 @@ struct PlayerPage: View {
         // 外一律强制重封装，手动选 Aether/自动也不落无声假出口，菜单 pill 显实际路由「重封装」
         // 直播守卫（片A P0）：分离音轨强制/预探自动路由不进重封装（贴边缘冻结）；
         // kernel=="remux" 是用户手动选，保留。直播分离音轨落 Aether/AV 并有无声 notice
+        // 分离音轨 FS 也无合流接口：强制重封装压过 FS（手动 AV 除外显性无声）
         return kernel == "remux"
             || (!isLiveStream && resolved?.audio != nil && kernel != "avplayer")
-            || (!isLiveStream && probeRoutedRemux)
     }
     private var probePending: Bool {
         // 直播不挡预探（FLV 直播本就不路由重封装）；分离音轨已强制重封装也不探
@@ -1519,7 +1596,8 @@ struct PlayerPage: View {
         return max(saved, Double(defaults.integer(forKey: "skipIntro." + detail.title)))
     }
 
-    var body: some View {
+    var body: some View { AnyView(playerPageContent) }
+    private var playerPageContent: AnyView { AnyView(
         ZStack {
             Theme.bg.ignoresSafeArea()
             VStack(spacing: 0) {
@@ -1619,6 +1697,12 @@ struct PlayerPage: View {
             await resolve()
         }
         .onAppear {
+            // 卡顿记忆：本线路某内核卡过，下次直达替代内核跳过卡顿档；
+            // kernelManuallySet 置位防 resolve 模块钉内核覆盖（手动菜单切回清除记忆）
+            if !kernelManuallySet, let pref = StallMemory.preferredKernel(line: stallLine) {
+                kernel = pref
+                kernelManuallySet = true
+            }
             if !didAutoFullscreen {
                 didAutoFullscreen = true
                 // 无动画呈现全屏，避免 push＋cover 两段过渡叠着
@@ -1650,12 +1734,13 @@ struct PlayerPage: View {
                                         onOpenDanmakuPanel: { showDanmakuPanel = true },
                                         onTime: { aetherTime = $0 },
                                         onPlayingChange: { danmakuPlaying = $0 },
-                                        autoRouted: probeRoutedRemux, isLive: isLiveStream,
+                                        autoRouted: fsFailedURL == url.absoluteString, isLive: isLiveStream,
                                         fallbackLabel: resolved?.audio != nil
                                             ? "无声播放（分离音轨未合流）" : "切 Aether 播放",
                                         onClose: { OrientationResolver.exitPlayer(); showFullscreen = false },
                                         onKernelChange: { k in
                                             kernelManuallySet = true
+                                            StallMemory.clear(line: stallLine, ifBadKernel: k)
                                             if k == "remux" { remuxFailedURL = nil }
                                             kernel = k
                                         },
@@ -1663,8 +1748,11 @@ struct PlayerPage: View {
                                             // 记失败状态位压过分离音轨强制重封装；分离音轨降 AV 无声
                                             // （显性 notice），其余降 Aether。不记位会停 spinner 假出口
                                             remuxFailedURL = url.absoluteString
+                                            StallMemory.record(line: stallLine, badKernel: "remux")
                                             kernelManuallySet = true
-                                            kernel = resolved?.audio != nil ? "avplayer" : "aether"
+                                            // 自动链 Aether→FS→重封装→AV：FS 已失败过不再回 Aether 互踢
+                                            kernel = (resolved?.audio != nil || fsFailedURL == url.absoluteString)
+                                                ? "avplayer" : "aether"
                                         },
                                         progressKey: progressKey,
                                         episodeNames: source.episodes.map { $0.name },
@@ -1685,6 +1773,80 @@ struct PlayerPage: View {
                                         onNext: nextEpisodeAction)
                             .ignoresSafeArea()
                             .id("remux" + url.absoluteString + episode.id)
+                    } else if useFS {
+                        makeFSPlayerTrialView(
+                            url: url, headers: currentHeaders,
+                            onClose: { OrientationResolver.exitPlayer(); showFullscreen = false },
+                            onFullscreen: { OrientationResolver.toggleFullscreen() },
+                            title: "\(detail.title) · \(episode.name)",
+                            episodeNames: source.episodes.map { $0.name },
+                            currentEpisode: source.episodes.firstIndex { $0.id == episode.id } ?? 0,
+                            onSelectEpisode: { idx in
+                                guard source.episodes.indices.contains(idx) else { return }
+                                episode = source.episodes[idx]
+                                Task { await resolve() }
+                            },
+                            variantLabels: (resolved?.variants ?? []).map { $0.label },
+                            currentVariant: currentVariant,
+                            onSelectVariant: { idx in
+                                guard let v = resolved?.variants, v.indices.contains(idx) else { return }
+                                currentVariant = idx
+                                currentURL = Self.playURL(v[idx].url)
+                                currentHeaders = v[idx].headers ?? resolved?.headers ?? [:]
+                            },
+                            onNext: nextEpisodeAction,
+                            isLive: isLiveStream, currentKernel: "fsplayer",
+                            danmakuOn: danmaku.isOn, danmakuCount: danmaku.items.count,
+                            onToggleDanmaku: { danmaku.isOn = $0 },
+                            onOpenDanmakuPanel: { showDanmakuPanel = true },
+                            externalSubtitles: (resolved?.subtitles ?? []).compactMap { sub in
+                                URL(string: sub.url).map { FSExternalSubtitle(url: $0, label: sub.label, headers: sub.headers) }
+                            },
+                            onKernel: { k in
+                                kernelManuallySet = true
+                                StallMemory.clear(line: stallLine, ifBadKernel: k)
+                                if k == "remux" { remuxFailedURL = nil }
+                                if k == "fsplayer" { fsFailedURL = nil }
+                                kernel = k
+                            },
+                            onTime: { [key = progressKey, live = isLiveStream] t in
+                                if abs(t - aetherTime) >= 1 {
+                                    aetherTime = t
+                                    if !live && t > 5 && (UserDefaults.standard.object(forKey: SettingsKey.rememberProgress) as? Bool ?? true) {
+                                        var dict = UserDefaults.standard.dictionary(forKey: SettingsKey.progress) as? [String: Int] ?? [:]
+                                        dict[key] = Int(t)
+                                        UserDefaults.standard.set(dict, forKey: SettingsKey.progress)
+                                    }
+                                }
+                            },
+                            onPlayingChange: { danmakuPlaying = $0 },
+                            onVideoSize: { size in
+                                OrientationResolver.autoRotateIfEnabled(videoSize: size, isLive: isLiveStream)
+                            },
+                            startAt: aetherStartAt,
+                            onMarkIntro: { [show = detail.title] t in
+                                UserDefaults.standard.set(Int(t), forKey: "skipIntro." + show)
+                            },
+                            onMarkOutro: { [show = detail.title] remain in
+                                UserDefaults.standard.set(Int(remain), forKey: "skipOutro." + show)
+                            },
+                            onResetSkip: { [show = detail.title] in
+                                UserDefaults.standard.removeObject(forKey: "skipIntro." + show)
+                                UserDefaults.standard.removeObject(forKey: "skipOutro." + show)
+                            },
+                            skipOutro: isLiveStream ? 0 : Double(UserDefaults.standard.integer(forKey: "skipOutro." + detail.title)),
+                            onFailure: fsFailedURL == url.absoluteString ? nil : { _ in
+                                // FS 失败自动降重封装（分离音轨已强制重封装不会进 FS）；
+                                // 重封装也失败过则降 Aether，链有界不互踢
+                                fsFailedURL = url.absoluteString
+                                StallMemory.record(line: stallLine, badKernel: "fsplayer")
+                                kernelManuallySet = true
+                                kernel = remuxFailedURL == url.absoluteString ? "aether" : "remux"
+                            })
+                            .ignoresSafeArea()
+                            .id("fsplayer" + url.absoluteString + episode.id)
+                            .onAppear { NativePiPSession.shared.takeover(except: nil) }
+                            .playerOrientation(isLive: isLiveStream)
                     } else if (kernel == "aether" || kernel == "auto") && resolved?.audio == nil {
                         makeAetherTrialView(url: url, headers: currentHeaders,
                                             onClose: { OrientationResolver.exitPlayer(); showFullscreen = false },
@@ -1717,10 +1879,22 @@ struct PlayerPage: View {
                                             },
                                             onKernel: { k in
                                                 kernelManuallySet = true
-                                                if k == "remux" { remuxFailedURL = nil }
+                                                // 手动切离 Aether 记坏内核下次跳过；切回清记忆可选回
+                                                if k == "remux" || k == "fsplayer" {
+                                                    StallMemory.record(line: stallLine, badKernel: "aether")
+                                                    if k == "remux" { remuxFailedURL = nil }
+                                                    if k == "fsplayer" { fsFailedURL = nil }
+                                                } else {
+                                                    StallMemory.clear(line: stallLine, ifBadKernel: k)
+                                                }
                                                 kernel = k
                                             },
-                                            onPlayingChange: { danmakuPlaying = $0 },
+                                            onAutoFailure: {
+                                                // Aether 黑屏/失败自动切 FS；FS 已失败过的 URL 改降重封装防环
+                                                StallMemory.record(line: stallLine, badKernel: "aether")
+                                                kernelManuallySet = true
+                                                kernel = fsFailedURL == url.absoluteString ? "remux" : "fsplayer"
+                                            },
                                             onTime: { [key = progressKey, live = isLiveStream] t in
                                                 if abs(t - aetherTime) >= 1 {
                                                     aetherTime = t
@@ -1732,6 +1906,7 @@ struct PlayerPage: View {
                                                     }
                                                 }
                                             },
+                                            onPlayingChange: { danmakuPlaying = $0 },
                                             onVideoSize: { size in
                                                 OrientationResolver.autoRotateIfEnabled(videoSize: size, isLive: isLiveStream)
                                             },
@@ -1761,6 +1936,7 @@ struct PlayerPage: View {
                                         onPlayingChange: { danmakuPlaying = $0 },
                                       kernel: Binding(get: { kernel }, set: {
                                           kernelManuallySet = true
+                                          StallMemory.clear(line: stallLine, ifBadKernel: $0)
                                           if $0 == "remux" { remuxFailedURL = nil }
                                           kernel = $0
                                       }),
@@ -1769,6 +1945,7 @@ struct PlayerPage: View {
                                           // AV 直连失败自动降档一次：分离音轨降重封装合流，其余降 Aether
                                           guard nativeFallbackURL != url.absoluteString else { return }
                                           nativeFallbackURL = url.absoluteString
+                                          StallMemory.record(line: stallLine, badKernel: "avplayer")
                                           kernelManuallySet = true
                                           // 直播自动降档不进重封装（手动错误页出口保留）
                                           kernel = (!isLiveStream && resolved?.audio != nil) ? "remux" : "aether"
@@ -1798,6 +1975,7 @@ struct PlayerPage: View {
                                           ? "切重封装合流播放" : "切 Aether 播放",
                                       onErrorFallback: {
                                           kernelManuallySet = true
+                                          StallMemory.clear(line: stallLine, ifBadKernel: resolved?.audio != nil ? "remux" : "aether")
                                           if resolved?.audio != nil {
                                               remuxFailedURL = nil
                                               kernel = "remux"
@@ -1860,12 +2038,11 @@ struct PlayerPage: View {
                 if let size = r.videoSize {
                     OrientationResolver.autoRotateIfEnabled(videoSize: size, isLive: isLiveStream)
                 }
-                if r.useRemux { autoRemuxURL = url.absoluteString }
+                if r.useRemux { autoFSURL = url.absoluteString }
                 probeDoneURL = url.absoluteString
             }
         }
-    }
-
+    ) }
 
     private var nextEpisodeAction: (() -> Void)? {
         guard let idx = source.episodes.firstIndex(where: { $0.id == episode.id }),
@@ -1904,23 +2081,34 @@ struct PlayerPage: View {
                     // 清单只有几秒产出、贴直播边缘播一下就停且控制无反应；Aether 直开
                     // 低延迟。用户仍可在内核菜单手动切重封装。
                     kernel = "aether"
-                } else if k == "avplayer" || k == "aether" || k == "remux" || k == "auto" { kernel = k }
-                else if k == "ffmpeg" { kernel = "auto" }
+                } else if k == "avplayer" || k == "aether" || k == "remux" || k == "auto" || k == "fsplayer" { kernel = k }
+                else if k == "ffmpeg" {
+                    // 看剧AI海外线（wikjdd.cn）模块钉 ffmpeg：Aether 黑屏有声、重封装卡，
+                    // FSPlayer 真机已验可播（2026-12-19），直达 FS 不再预探/降档绕圈。
+                    // 其余模块钉 ffmpeg 维持 auto（先 Aether、怪流预探、失败降重封装）。
+                    kernel = (r.url.lowercased().contains("wikjdd.cn") || source.name.contains("海外"))
+                        ? "fsplayer" : "auto"
+                }
             }
             // 画质优先：默认选最高档 variant（旧版固定第 0 档，点 4K 线路播 1080）
             if let variants = r.variants, variants.count > 1 {
                 func score(_ label: String) -> Int {
                     let s = label.lowercased()
-                    if s.contains("原画") || s.contains("原盘") || s.contains("uhd") || s.contains("蓝光") { return 4320 }
-                    if s.contains("4k") || s.contains("2160") { return 2160 }
+                    if s.contains("原画") { return 4320 }
+                    if s.contains("4k") || s.contains("2160") || s.contains("uhd") { return 2160 }
                     if s.contains("2k") || s.contains("1440") { return 1440 }
-                    if s.contains("1080") { return 1080 }
+                    // 蓝光/原盘多为 1080，不再排到 4K 之上（与 QualityBucket 同口径）
+                    if s.contains("1080") || s.contains("蓝光") || s.contains("原盘") { return 1080 }
                     if s.contains("超高清") || s.contains("超清") { return 1080 }
                     if s.contains("720") || s.contains("高清") { return 720 }
                     if s.contains("480") { return 480 }
                     return 0
                 }
-                currentVariant = variants.indices.max { score(variants[$0].label) < score(variants[$1].label) } ?? 0
+                // 同画质格式优先：杜比>HDR>SDR>无标记（分差远小于画质档差，不跨档）
+                func totalScore(_ label: String) -> Int {
+                    score(label) * 10 + (3 - QualityBucket.formatRank(label))
+                }
+                currentVariant = variants.indices.max { totalScore(variants[$0].label) < totalScore(variants[$1].label) } ?? 0
             } else {
                 currentVariant = 0
             }

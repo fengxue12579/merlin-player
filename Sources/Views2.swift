@@ -1,5 +1,6 @@
 import SwiftUI
 import AetherKit
+import FSKit
 import WebKit
 import MediaPlayer
 
@@ -500,59 +501,379 @@ struct TMDBImagesResponse: Codable {
     var posters: [Img]?
 }
 // 资源画质分组：只按线路名+集名里的画质标记分桶（模块名带 4K 字样会误桶，不参与），
-// 顺序 4K→1080→720→其他（录屏排版）；蓝光多为 1080P 归 1080P，带 4K/2160 标记才进 4K
+// 顺序 4K→1080→720→其他（录屏排版）；4K 只认 4K/2160/UHD 实际标记，
+// 蓝光/原盘多为 1080P 归 1080P（1080 原盘不再误桶 4K，带 4K 标记才进 4K）
 enum QualityBucket {
     static func bucket(_ text: String) -> String {
         let t = text.lowercased()
-        if t.contains("4k") || t.contains("2160") || t.contains("uhd") || t.contains("原盘") { return "4K" }
-        if t.contains("1080") || t.contains("蓝光") || t.contains("超清") || t.contains("超高清") { return "1080P" }
+        if t.contains("4k") || t.contains("2160") || t.contains("uhd") { return "4K" }
+        if t.contains("1080") || t.contains("蓝光") || t.contains("原盘")
+            || t.contains("超清") || t.contains("超高清") { return "1080P" }
         if t.contains("720") || t.contains("高清") { return "720P" }
         return "其他"
     }
     static let order = ["4K", "1080P", "720P", "其他"]
+    // 画质优先排序键：4K 最小；播放行默认选最高画质变体用
+    static func rank(_ bucket: String) -> Int { order.firstIndex(of: bucket) ?? order.count }
+    // 格式徽标（用户令并入资源卡）：只认线路名+集名里的明确标记，
+    // 无标记不编造。杜比全景声/Atmos 是音频标记，不冒充杜比视界；
+    // 裸「杜比/Dolby」（非全景声语境）按站方简写认杜比档。
+    // SDR 与杜比/HDR 互斥展示：同名带杜比/HDR 时不再挂 SDR
+    static func badges(_ text: String) -> [String] {
+        let t = text.lowercased()
+        func token(_ pattern: String) -> Bool {
+            t.range(of: "(?<![a-z0-9])" + pattern + "(?![a-z0-9])",
+                    options: .regularExpression) != nil
+        }
+        let atmos = token("atmos") || t.contains("全景声")
+        // 剥掉全景声语境再判杜比视频档，防「杜比全景声」误升杜比视界
+        var video = t
+        for phrase in ["dolby atmos", "dolbyatmos", "杜比全景声", "全景声"] {
+            video = video.replacingOccurrences(of: phrase, with: " ")
+        }
+        let vision = video.contains("杜比视界") || video.contains("杜比影像")
+            || video.contains("dolby vision") || video.contains("dolbyvision")
+            || video.range(of: "(?<![a-z0-9])(dv|dovi)(?![a-z0-9])",
+                           options: .regularExpression) != nil
+        let dolby = vision || video.contains("杜比")
+            || video.range(of: "(?<![a-z0-9])dolby(?![a-z0-9])",
+                           options: .regularExpression) != nil
+        let hdr = token("hdr10\\+") || token("hdr10") || token("hdr") || token("hlg")
+        var out: [String] = []
+        if vision { out.append("杜比视界") } else if dolby { out.append("杜比") }
+        if hdr { out.append("HDR") }
+        if atmos { out.append("Atmos") }
+        if !dolby, !hdr, token("sdr") { out.append("SDR") }
+        return out
+    }
+    // 同画质格式排序键：杜比 > HDR > SDR > 无标记；Atmos 只挂徽标不参与
+    static func formatRank(_ text: String) -> Int {
+        let found = badges(text)
+        if found.contains("杜比视界") || found.contains("杜比") { return 0 }
+        if found.contains("HDR") { return 1 }
+        if found.contains("SDR") { return 2 }
+        return 3
+    }
+    // 文件名里解析大小（2.0GB/800MB 等）作同画质码率代理；无大小回 0 不编造。
+    // 收窄口径：数字须有左边界（前字非字母数字，不抓 EP12GB 这类尾巴数字；
+    // 点号是文件名分隔符放行，HDR.18.5GB 要能抓）、单位只认
+    // TB/GB/MB/KB 全称（单字母 G/M 会误抓 5G/60M，混写 Mb/Gb 是比特不认）、
+    // 单位后跟字母或 /s 是码率（10Mbps/10MB/s）不抓
+    static func parseSize(_ text: String) -> Double {
+        let pattern = #"(?<![0-9A-Za-z])([0-9]+(?:\.[0-9]+)?)\s*(TB|GB|MB|KB|tb|gb|mb|kb)(?![A-Za-z]|/s(?![A-Za-z]))"#
+        guard let re = try? NSRegularExpression(pattern: pattern),
+              let m = re.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              let numRange = Range(m.range(at: 1), in: text),
+              let unitRange = Range(m.range(at: 2), in: text),
+              let value = Double(text[numRange]) else { return 0 }
+        switch text[unitRange].uppercased() {
+        case "TB": return value * 1_099_511_627_776
+        case "GB": return value * 1_073_741_824
+        case "MB": return value * 1_048_576
+        case "KB": return value * 1_024
+        default: return 0
+        }
+    }
+    // 同集只留最优三个（用户定版）：画质优先，同画质先比格式（杜比>HDR>SDR）再比码率/大小，
+    // 无速度数据按原顺序不编造；三个名额尽量不同档（一档一个最优），
+    // 不足三档才同档补第二优。返回按综合排序（第一即播放默认）
+    static func pickTop3<T>(_ items: [T], bucket: (T) -> String, size: (T) -> Double,
+                            formatRank: (T) -> Int = { _ in 3 }) -> [T] {
+        // 综合排序：画质档 > 同档格式（杜比>HDR>SDR>无标记）> 大小 > 原序
+        func precedes(_ a: (offset: Int, element: T),
+                      _ b: (offset: Int, element: T)) -> Bool {
+            let ra = rank(bucket(a.element)), rb = rank(bucket(b.element))
+            if ra != rb { return ra < rb }
+            let fa = formatRank(a.element), fb = formatRank(b.element)
+            if fa != fb { return fa < fb }
+            let sa = size(a.element), sb = size(b.element)
+            if sa != sb { return sa > sb }
+            return a.offset < b.offset
+        }
+        let sorted = items.enumerated().sorted(by: precedes)
+        guard items.count > 3 else { return sorted.map(\.element) }
+        var picked: [(offset: Int, element: T)] = []
+        var pickedBuckets = Set<String>()
+        for entry in sorted where picked.count < 3 {
+            if pickedBuckets.insert(bucket(entry.element)).inserted { picked.append(entry) }
+        }
+        if picked.count < 3 {
+            let pickedOffsets = Set(picked.map(\.offset))
+            for entry in sorted where picked.count < 3 && !pickedOffsets.contains(entry.offset) {
+                picked.append(entry)
+            }
+        }
+        return picked.sorted(by: precedes).map(\.element)
+    }
+}
+
+// 档位/线路类型分组（用户追加）：百度/夸克/UC/115/阿里/迅雷/天翼/123/无限/直连
+// 各成一组不跨组抢名额，每组内留最优三个；组序无测速数据按站方原序（首现顺序），
+// 不编造速度。认不出的线路以线路名自成一组（等各成一组）
+enum DriveGroup {
+    // 大组：网盘类型。先认网盘名（夸克无限属夸克、UC无限属UC，不因「无限」
+    // 误并百度）；「无限」只作兜底——无网盘名的裸「无限」是百度无限简写，归百度
+    static func major(_ lineName: String) -> String {
+        let t = lineName.lowercased()
+        if t.contains("百度") { return "百度" }
+        if t.contains("夸克") { return "夸克" }
+        // UC/115/123 边界匹配，与 sub 同口径，防英文词/长数字误认
+        if t.range(of: "(?<![a-z])uc(?![a-z])", options: .regularExpression) != nil { return "UC" }
+        if t.range(of: "(?<![0-9])115(?![0-9])", options: .regularExpression) != nil { return "115" }
+        if t.contains("阿里") { return "阿里" }
+        if t.contains("迅雷") { return "迅雷" }
+        if t.contains("天翼") { return "天翼" }
+        if t.range(of: "(?<![0-9])123(?![0-9])", options: .regularExpression) != nil { return "123" }
+        if t.contains("直连") { return "直连" }
+        if t.contains("无限") { return "百度" }
+        let name = lineName.trimmingCharacters(in: .whitespaces)
+        return name.isEmpty ? "其他" : name
+    }
+    // 子组（档位池）：已知网盘一律归一化为规范池名（百度/百度无限/夸克/
+    // 夸克无限/UC/UC无限/115/阿里/迅雷/天翼/123/直连，带「无限」加后缀），
+    // 站方写法差异（百度网盘/阿里云盘/夸克网盘4K-2 等）不再各成一池；
+    // 未知线路保留原名，只剥画质词与镜像后缀 -2/-3/-4
+    static func sub(_ lineName: String) -> String {
+        let t = lineName.lowercased()
+        // 顺序与 major 一致；UC/115/123 用边界匹配防英文词/长数字误认
+        let known: [(token: String, canonical: String)] = [
+            ("百度", "百度"), ("夸克", "夸克"),
+            ("(?<![a-z])uc(?![a-z])", "UC"),
+            ("(?<![0-9])115(?![0-9])", "115"),
+            ("阿里", "阿里"), ("迅雷", "迅雷"), ("天翼", "天翼"),
+            ("(?<![0-9])123(?![0-9])", "123"), ("直连", "直连"),
+        ]
+        for entry in known
+        where t.range(of: entry.token, options: .regularExpression) != nil {
+            // 直连无无限池；其余已知网盘带「无限」归无限池
+            if entry.canonical != "直连", t.contains("无限") {
+                return entry.canonical + "无限"
+            }
+            return entry.canonical
+        }
+        var name = lineName
+        for token in ["2160P", "2160", "1080P", "1080", "720P", "720", "4K", "UHD",
+                      "原盘", "蓝光", "超高清", "超清", "高清"] {
+            name = name.replacingOccurrences(of: token, with: "", options: [.caseInsensitive])
+        }
+        name = name.trimmingCharacters(in: CharacterSet(charactersIn: " \t-_|·/"))
+        // 镜像后缀：尾部 -数字（-2/-3/-4…）剥掉归池；循环防 -2-3 连缀
+        while let dash = name.lastIndex(of: "-") {
+            let tail = name[name.index(after: dash)...]
+            guard !tail.isEmpty, tail.allSatisfy({ $0.isNumber }) else { break }
+            name = String(name[..<dash])
+                .trimmingCharacters(in: CharacterSet(charactersIn: " \t-_|·/"))
+        }
+        if name.isEmpty { return major(lineName) }
+        // 裸「无限」=百度无限简写，与百度无限同池；未知线路带无限保留原名
+        if name == "无限" { return "百度无限" }
+        return name
+    }
+    // 两层全量分组（同壳不同策的分组底座）：大组（首现顺序，无测速不编造
+    // 速度）→ 档位子组（首现顺序）→ 组内全量，画质优先、同画质比大小、
+    // 其余原序。模块精选与猫源全量共用此分组，只差展示策略
+    static func groupTwoLevel<T>(_ items: [T], line: (T) -> String,
+                                 bucket: (T) -> String, size: (T) -> Double,
+                                 formatRank: (T) -> Int = { _ in 3 })
+        -> [(major: String, subs: [(sub: String, entries: [T])])] {
+        var majorOrder: [String] = []
+        var subOrder: [String: [String]] = [:]
+        var grouped: [String: [String: [T]]] = [:]
+        for item in items {
+            let lineName = line(item)
+            let m = major(lineName), s = sub(lineName)
+            if grouped[m] == nil { majorOrder.append(m) }
+            if grouped[m]?[s] == nil { subOrder[m, default: []].append(s) }
+            grouped[m, default: [:]][s, default: []].append(item)
+        }
+        return majorOrder.map { m in
+            (major: m, subs: (subOrder[m] ?? []).map { s in
+                (sub: s, entries: (grouped[m]?[s] ?? []).enumerated().sorted {
+                    let ra = QualityBucket.rank(bucket($0.element))
+                    let rb = QualityBucket.rank(bucket($1.element))
+                    if ra != rb { return ra < rb }
+                    let fa = formatRank($0.element), fb = formatRank($1.element)
+                    if fa != fb { return fa < fb }
+                    let sa = size($0.element), sb = size($1.element)
+                    if sa != sb { return sa > sb }
+                    return $0.offset < $1.offset
+                }.map(\.element))
+            })
+        }
+    }
 }
 
 // 选集资源对位：先按集名集号匹配（线路集数不足/起始集号偏移时不错位），
 // 集名全无集号才按索引；对不上返回 nil，调用方跳过该线路，不展开全部集数刷屏
 enum EpisodeMatcher {
-    static func match(_ episodes: [DetailResult.Episode], number: Int) -> DetailResult.Episode? {
-        guard number > 0, !episodes.isEmpty else { return nil }
-        if let hit = episodes.first(where: { DanmakuTitle.episodeNumber(in: $0.name) == number }) {
-            return hit
+    // 复数对位：同线路同集多清晰度变体（百度/夸克一集 4K/1080/720 多文件）全量返回，
+    // 不再 first 截断只剩首个。去重只去完全相同条目（同 id+同名），
+    // 不同清晰度/大小/后缀（名或 id 任一不同）一律保留
+    static func matchAll(_ episodes: [DetailResult.Episode], number: Int) -> [DetailResult.Episode] {
+        guard number > 0, !episodes.isEmpty else { return [] }
+        let hits = episodes.filter { DanmakuTitle.episodeNumber(in: $0.name) == number }
+        if !hits.isEmpty {
+            var seen = Set<String>()
+            return hits.filter { seen.insert($0.id + "|" + $0.name).inserted }
         }
         let anyNumbered = episodes.contains { DanmakuTitle.episodeNumber(in: $0.name) != nil }
-        if anyNumbered { return nil }
-        return episodes.indices.contains(number - 1) ? episodes[number - 1] : nil
+        if anyNumbered { return [] }
+        return episodes.indices.contains(number - 1) ? [episodes[number - 1]] : []
+    }
+    // 单数对位（播放行等）：同集变体里选最优，画质优先、同画质先比格式再比大小、
+    // 再同则原序（旧版只比画质 rank，同画质恒取首项）
+    static func match(_ episodes: [DetailResult.Episode], number: Int) -> DetailResult.Episode? {
+        matchAll(episodes, number: number).enumerated().min {
+            let ra = QualityBucket.rank(QualityBucket.bucket($0.element.name))
+            let rb = QualityBucket.rank(QualityBucket.bucket($1.element.name))
+            if ra != rb { return ra < rb }
+            let fa = QualityBucket.formatRank($0.element.name)
+            let fb = QualityBucket.formatRank($1.element.name)
+            if fa != fb { return fa < fb }
+            let sa = QualityBucket.parseSize($0.element.name)
+            let sb = QualityBucket.parseSize($1.element.name)
+            if sa != sb { return sa > sb }
+            return $0.offset < $1.offset
+        }?.element
     }
 }
 
-// 四详情共用资源卡：名称 2 行可读不单行截断，宽 200 横滚全量
+// 四详情共用资源卡：短名宽 200 名称 2 行；长资源名（长集文件名带
+// HDR/音轨/字幕后缀）单独占一行整行显示不截尾（映匣 1.7.7(95) 同口径，
+// 用户令并进 1.1.20）——卡加宽到 340、三段文字不限行数，末尾信息看得清
 struct DetailResourceCard: View {
     var icon: String = "puzzlepiece.extension.fill"
     var title: String
     var subtitle: String
     var detail: String
+    // 徽标认字文本：默认线路名+集名（subtitle+detail），标题是模块/服务器名
+    // 不参与防误标；猫源卡标题即集名，调用方显式传线路名+集名
+    var badgeText: String? = nil
+    private var formatBadges: [String] {
+        QualityBucket.badges(badgeText ?? (subtitle + " " + detail))
+    }
+    // 任一段超长即长名卡：阈值按 200 宽 2 行约容 28 字估，超了必截尾
+    private var isLongName: Bool {
+        max(title.count, subtitle.count, detail.count) > 28
+    }
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
+            HStack(alignment: .top, spacing: 6) {
                 Image(systemName: icon).foregroundStyle(Theme.accent)
-                Text(title).font(.subheadline.bold()).lineLimit(2)
+                Text(title).font(.subheadline.bold())
+                    .lineLimit(isLongName ? nil : 2)
                     .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
                 Image(systemName: "play.circle.fill").foregroundStyle(Theme.accent)
             }
+            if !formatBadges.isEmpty {
+                HStack(spacing: 4) {
+                    ForEach(formatBadges, id: \.self) { badge in
+                        Text(badge).font(.caption2.bold())
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(Theme.accent.opacity(0.14), in: Capsule())
+                            .foregroundStyle(Theme.accent)
+                            .fixedSize()
+                    }
+                    Spacer(minLength: 0)
+                }
+            }
             if !subtitle.isEmpty {
                 Text(subtitle).font(.caption).foregroundStyle(.secondary)
-                    .lineLimit(2).multilineTextAlignment(.leading)
+                    .lineLimit(isLongName ? nil : 2)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if !detail.isEmpty {
+                // 长集文件名独占一行：整行不限行，HDR/音轨/字幕后缀不截尾
                 Text(detail).font(.caption).foregroundStyle(.secondary)
-                    .lineLimit(2).multilineTextAlignment(.leading)
+                    .lineLimit(isLongName ? nil : 2)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .frame(width: 200, alignment: .leading)
+        .frame(width: isLongName ? 340 : 200, alignment: .leading)
         .padding(14)
         .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.Radius.l))
+    }
+}
+
+// 同壳不同策共享组头：模块精选 / 猫源全量共用同一组头与徽标，
+// 策略差异只在条目截取与折叠，不另起一套排版。组题必标精选/全量
+struct ResourceStrategyBadge: View {
+    var label: String
+    var body: some View {
+        Text(label).font(.caption2.bold())
+            .padding(.horizontal, 7).padding(.vertical, 2)
+            .background(Theme.accent.opacity(0.14), in: Capsule())
+            .foregroundStyle(Theme.accent)
+    }
+}
+struct ResourceGroupHeader: View {
+    var title: String
+    var strategy: String
+    var shown: Int
+    var total: Int
+    var font: Font = .headline
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(title).font(font)
+            ResourceStrategyBadge(label: strategy)
+            Text(shown == total ? "\(total)" : "\(shown)/\(total)")
+                .font(.caption).foregroundStyle(.secondary)
+            Spacer(minLength: 0)
+        }
+    }
+}
+// 四详情共用评分行：左卡数据源评分（TMDB/站方/Emby），右卡豆瓣。
+// 无分数明说暂无评分/暂无数据源，不编造；四详情同壳同位（简介后）
+struct DetailRatingRow: View {
+    var primaryLabel: String
+    var primaryValue: Double?
+    var primarySuffix: String = ""
+    var doubanValue: Double? = nil
+    var body: some View {
+        HStack(spacing: 12) {
+            ratingCard(label: primaryLabel, value: primaryValue,
+                       suffix: primarySuffix, emptyText: "暂无评分")
+            ratingCard(label: "豆瓣", value: doubanValue,
+                       suffix: "", emptyText: "暂无数据源")
+        }
+    }
+    private func ratingCard(label: String, value: Double?,
+                            suffix: String, emptyText: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(label).font(.caption.bold()).foregroundStyle(.secondary)
+            if let v = value, v > 0 {
+                Text(String(format: "★ %.1f", v) + suffix).font(.title3.bold())
+            } else {
+                Text(emptyText).font(.subheadline).foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.Radius.l))
+    }
+}
+
+// 模块精选展开钮：精选 3 之外还有条目才出现，点开全量、再点收回精选
+struct ShowAllResourcesButton: View {
+    var total: Int
+    var expanded: Bool
+    var action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Text(expanded ? "收起精选" : "查看全部 \(total)")
+                Image(systemName: expanded ? "chevron.up" : "chevron.down")
+            }
+            .font(.caption.bold()).foregroundStyle(Theme.accent)
+            .padding(.horizontal, 10).padding(.vertical, 6)
+            .background(Theme.accent.opacity(0.12), in: Capsule())
+        }
+        .buttonStyle(PressableButtonStyle())
     }
 }
 
@@ -574,6 +895,8 @@ struct TMDBDetailView: View {
     @State private var embyDiag = ""
     @State private var matchGen = 0
     @State private var seasonGen = 0
+    // 模块精选展开态：key=大组|档位子组，展开后该组全量、其余仍精选 3
+    @State private var expandedResourceGroups: Set<String> = []
     @State private var cast: [TMDBCastMember] = []
     @State private var stills: [String] = []
     @AppStorage(SettingsKey.tmdbKey) private var tmdbKey = ""
@@ -796,6 +1119,7 @@ struct TMDBDetailView: View {
         guard selectedEpisode?.id != ep.id else { return }
         // 点集只过滤已匹配资源，不清空不全量重搜（旧版每点一集重搜全部模块，慢且闪空）
         selectedEpisode = ep
+        expandedResourceGroups = []
         UserDefaults.standard.set(ep.episode_number,
                                   forKey: "tmdb.selectedEp.\(item.id).\(selectedSeason)")
     }
@@ -803,18 +1127,31 @@ struct TMDBDetailView: View {
     // 大播放键目标：选集时按集号在全部匹配里找，对不上不回退第 1 集错位播放
     private var firstPlayable: (JSModule, DetailResult.Source, DetailResult.Episode, DetailResult, Item)? {
         if episodesLoading { return nil }
+        // 同集多清晰度全量候选，播放行默认最高画质变体（线路名+集名分桶，画质优先）
+        var best: (rank: Int, format: Int, size: Double, value: (JSModule, DetailResult.Source, DetailResult.Episode, DetailResult, Item))?
         for match in matches {
             for source in match.1.sources {
+                let eps: [DetailResult.Episode]
                 if let sel = selectedEpisode {
-                    if let ep = EpisodeMatcher.match(source.episodes, number: sel.episode_number) {
-                        return (match.0, source, ep, match.1, match.2)
+                    eps = EpisodeMatcher.matchAll(source.episodes, number: sel.episode_number)
+                } else if item.isTV {
+                    eps = Array(source.episodes.prefix(1))
+                } else {
+                    eps = source.episodes   // 电影多版本全量候选选最高画质
+                }
+                for ep in eps {
+                    let rank = QualityBucket.rank(QualityBucket.bucket(source.name + " " + ep.name))
+                    let format = QualityBucket.formatRank(source.name + " " + ep.name)
+                    let size = QualityBucket.parseSize(ep.name)
+                    if best == nil || rank < best!.rank
+                        || (rank == best!.rank && format < best!.format)
+                        || (rank == best!.rank && format == best!.format && size > best!.size) {
+                        best = (rank, format, size, (match.0, source, ep, match.1, match.2))
                     }
-                } else if let ep = source.episodes.first {
-                    return (match.0, source, ep, match.1, match.2)
                 }
             }
         }
-        return nil
+        return best?.value
     }
 
     // 续播/上次选中集号：本页记住的优先，其次历史记录同名条目集名解析/集序
@@ -833,28 +1170,8 @@ struct TMDBDetailView: View {
     }
 
     private var ratingRow: some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("TMDB").font(.caption.bold()).foregroundStyle(.secondary)
-                if let v = item.vote_average, v > 0 {
-                    Text(String(format: "★ %.1f", v) + (item.vote_count.map { " · \($0) 票" } ?? ""))
-                        .font(.title3.bold())
-                } else {
-                    Text("暂无评分").font(.subheadline).foregroundStyle(.secondary)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(14)
-            .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.Radius.l))
-            VStack(alignment: .leading, spacing: 4) {
-                Text("豆瓣").font(.caption.bold()).foregroundStyle(.secondary)
-                // 无豆瓣数据源（无 API/授权），明说不编造分数
-                Text("暂无数据源").font(.subheadline).foregroundStyle(.secondary)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(14)
-            .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.Radius.l))
-        }
+        DetailRatingRow(primaryLabel: "TMDB", primaryValue: item.vote_average,
+                        primarySuffix: item.vote_count.map { " · \($0) 票" } ?? "")
     }
 
     // 选集后的资源按画质分组（4K/1080P/720P/其他），每组横滚全量可见，不截断
@@ -870,27 +1187,32 @@ struct TMDBDetailView: View {
     private var resourceEntries: [ResourceEntry] {
         if episodesLoading { return [] }
         var out: [ResourceEntry] = []
+        var seen = Set<String>()
         for match in matches {
             for source in match.1.sources {
                 let eps: [DetailResult.Episode]
                 if let sel = selectedEpisode {
-                    // 按集号匹配，集数不足/对不上跳过该线路，不展开全部集数错位刷屏
-                    guard let ep = EpisodeMatcher.match(source.episodes, number: sel.episode_number)
-                    else { continue }
-                    eps = [ep]
+                    // 复数对位：同集多清晰度变体全量进资源区，各按自己名称分画质桶；
+                    // 集数不足/对不上跳过该线路，不展开全部集数错位刷屏
+                    eps = EpisodeMatcher.matchAll(source.episodes, number: sel.episode_number)
                 } else {
                     eps = source.episodes
                 }
                 for ep in eps {
+                    // 带 match 条目 id+详情 id+集名：同模块多条目/同集多变体 id 不撞；
+                    // 去重只去完全相同条目（同线路同 id 同名），不同清晰度保留
+                    let entryId = "\(match.0.id)|\(match.2.id)|\(match.1.id)|\(source.id)|\(ep.id)|\(ep.name)"
+                    guard seen.insert(entryId).inserted else { continue }
                     out.append(ResourceEntry(
-                        // 带 match 条目 id+详情 id：同模块多条目同线路同集 id 不撞，ForEach 不串卡
-                        id: "\(match.0.id)|\(match.2.id)|\(match.1.id)|\(source.id)|\(ep.id)",
+                        id: entryId,
                         module: match.0, detail: match.1, item: match.2,
                         source: source, episode: ep,
                         bucket: QualityBucket.bucket(source.name + " " + ep.name)))
                 }
             }
         }
+        // 全量变体收集，分组择优在 resourceSection 按档位组内做；
+        // 电视剧未选集时 out 是全部集数，section 不分组截断
         return out
     }
     private var resourceSection: some View {
@@ -917,26 +1239,79 @@ struct TMDBDetailView: View {
                     }
                 }
             }
-            ForEach(QualityBucket.order, id: \.self) { bucket in
-                let entries = resourceEntries.filter { $0.bucket == bucket }
-                if !entries.isEmpty {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("\(bucket) · \(entries.count)").font(.headline)
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 10) {
-                                ForEach(entries) { entry in
-                                    NavigationLink {
-                                        PlayerPage(module: entry.module, detail: entry.detail,
-                                                   source: entry.source, episode: entry.episode, sourceItem: entry.item)
-                                    } label: {
-                                        DetailResourceCard(title: entry.module.name,
-                                                           subtitle: entry.source.name,
-                                                           detail: entry.episode.name)
+            // 同壳不同策·模块精选：网盘大组→档位子组全量分组，每子组默认
+            // 精选最优 3，查看全部展开该组全量；电视剧未选集为全量不截断
+            let pickedStrategy = selectedEpisode != nil || !item.isTV
+            let driveGroups: [(major: String, subs: [(sub: String, entries: [ResourceEntry])])] =
+                pickedStrategy
+                ? DriveGroup.groupTwoLevel(resourceEntries,
+                      line: { $0.source.name },
+                      bucket: { $0.bucket },
+                      size: { QualityBucket.parseSize($0.episode.name) },
+                      formatRank: { QualityBucket.formatRank($0.source.name + " " + $0.episode.name) })
+                : [(major: "全部", subs: [(sub: "全部", entries: resourceEntries)])]
+            ForEach(driveGroups, id: \.major) { drive in
+                let driveTotal = drive.subs.reduce(0) { $0 + $1.entries.count }
+                let driveShown = pickedStrategy
+                    ? drive.subs.reduce(0) { sum, subGroup in
+                        sum + (expandedResourceGroups.contains("\(drive.major)|\(subGroup.sub)")
+                               ? subGroup.entries.count : min(3, subGroup.entries.count))
+                      }
+                    : driveTotal
+                VStack(alignment: .leading, spacing: 10) {
+                    ResourceGroupHeader(
+                        title: drive.major,
+                        strategy: pickedStrategy ? "精选" : "全量",
+                        shown: driveShown, total: driveTotal)
+                    ForEach(drive.subs, id: \.sub) { subGroup in
+                        if !subGroup.entries.isEmpty {
+                            let groupKey = "\(drive.major)|\(subGroup.sub)"
+                            let expanded = expandedResourceGroups.contains(groupKey)
+                            let shownEntries = (pickedStrategy && !expanded)
+                                ? QualityBucket.pickTop3(subGroup.entries,
+                                      bucket: { $0.bucket },
+                                      size: { QualityBucket.parseSize($0.episode.name) },
+                                      formatRank: { QualityBucket.formatRank($0.source.name + " " + $0.episode.name) })
+                                : subGroup.entries
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(spacing: 8) {
+                                    if drive.major != "全部" {
+                                        ResourceGroupHeader(
+                                            title: subGroup.sub,
+                                            strategy: pickedStrategy ? "精选" : "全量",
+                                            shown: shownEntries.count,
+                                            total: subGroup.entries.count,
+                                            font: .subheadline.bold())
                                     }
-                                    .buttonStyle(PressableButtonStyle())
+                                    if pickedStrategy && subGroup.entries.count > 3 {
+                                        ShowAllResourcesButton(
+                                            total: subGroup.entries.count,
+                                            expanded: expanded) {
+                                            if expanded {
+                                                expandedResourceGroups.remove(groupKey)
+                                            } else {
+                                                expandedResourceGroups.insert(groupKey)
+                                            }
+                                        }
+                                    }
+                                }
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 10) {
+                                        ForEach(shownEntries) { entry in
+                                            NavigationLink {
+                                                PlayerPage(module: entry.module, detail: entry.detail,
+                                                           source: entry.source, episode: entry.episode, sourceItem: entry.item)
+                                            } label: {
+                                                DetailResourceCard(title: entry.module.name,
+                                                                   subtitle: entry.source.name,
+                                                                   detail: "\(entry.bucket) · \(entry.episode.name)")
+                                            }
+                                            .buttonStyle(PressableButtonStyle())
+                                        }
+                                    }
+                                    .padding(.trailing, 4)
                                 }
                             }
-                            .padding(.trailing, 4)
                         }
                     }
                 }
@@ -1219,6 +1594,7 @@ final class WatchlistStore: ObservableObject {
 struct WatchlistView: View {
     @ObservedObject var watchlist = WatchlistStore.shared
     @EnvironmentObject var store: ModuleStore
+    @EnvironmentObject var embyStore: EmbyStore
     var body: some View {
         NavigationStack {
             ZStack {
@@ -1248,7 +1624,27 @@ struct WatchlistView: View {
                         }
                         .onDelete { watchlist.removeItems(at: $0) }
                         ForEach(watchlist.moduleEntries) { entry in
-                            if entry.moduleId.hasPrefix("cat|"),
+                            if entry.moduleId.hasPrefix("emby|"),
+                               let server = embyStore.servers.first(where: { "emby|" + $0.id == entry.moduleId }) {
+                                // Emby 收藏：moduleId 存 emby|serverId，点回 Emby 详情；
+                                // 海报地址现拼不落盘（不存带 token 的 URL）
+                                NavigationLink {
+                                    EmbyDetailView(server: server,
+                                                   item: EmbyItem(Id: entry.item.id, Name: entry.item.title,
+                                                                  type: { if case .string(let t)? = entry.item.ref { return t }; return nil }()))
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        PosterImage(urlString: "\(EmbyClient(server: server).normalizedBase)/Items/\(entry.item.id)/Images/Primary?maxWidth=200&api_key=\(server.token)")
+                                            .frame(width: 44, height: 62)
+                                            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.s))
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            Text(entry.item.title).font(.headline).lineLimit(2)
+                                            Text(server.name).font(.caption).foregroundStyle(.secondary)
+                                        }
+                                    }
+                                }
+                                .listRowBackground(Color.clear)
+                            } else if entry.moduleId.hasPrefix("cat|"),
                                let parsed = CatSite.fromHistory(moduleId: entry.moduleId, currentBase: "") {
                                 // 猫源收藏：moduleId 存 cat 历史格式，点回猫源详情
                                 NavigationLink {
@@ -1423,7 +1819,7 @@ struct SettingsView: View {
                 }
                 Section("关于") {
                     HStack { Text("版本"); Spacer(); Text(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "").foregroundStyle(.secondary) }
-                    HStack { Text("内核"); Spacer(); Text("Aether 默认 / 重封装回退").foregroundStyle(.secondary) }
+                    HStack { Text("内核"); Spacer(); Text("自动（Aether/FSPlayer）").foregroundStyle(.secondary) }
                 }
                 Section("鸣谢") {
                     creditRow("AetherEngine", "播放内核", "github.com/superuser404notfound/AetherEngine")
@@ -1696,14 +2092,76 @@ struct EmbyDetailView: View {
     @State private var loading = true
     @State private var selectedSeason: Int? = nil
     @State private var selectedEpisodeId: String? = nil
+    // 同集多版本（MediaSources）全量展示不截断（范围更正：归池留三
+    // 只模块 Hamo / TMDB 匹配资源）；仅按画质/大小排序，播放默认第一
+    @State private var variants: [EmbyMediaSource] = []
+    @State private var variantsForId: String? = nil
+    @State private var fetchedSeasonNumbers: [Int] = []
+    @State private var favoriteOverride: Bool? = nil
+    @ObservedObject private var watchlist = WatchlistStore.shared
     private var client: EmbyClient { EmbyClient(server: server) }
+    private var sortedVariants: [EmbyMediaSource] {
+        variants.enumerated().sorted {
+            let ra = QualityBucket.rank(QualityBucket.bucket($0.element.bucketText))
+            let rb = QualityBucket.rank(QualityBucket.bucket($1.element.bucketText))
+            if ra != rb { return ra < rb }
+            let fa = QualityBucket.formatRank($0.element.bucketText)
+            let fb = QualityBucket.formatRank($1.element.bucketText)
+            if fa != fb { return fa < fb }
+            if $0.element.sortSize != $1.element.sortSize {
+                return $0.element.sortSize > $1.element.sortSize
+            }
+            return $0.offset < $1.offset
+        }.map(\.element)
+    }
     private var isSeries: Bool { item.type == "Series" || item.type == "Episode" }
     private var seasonNumbers: [Int] {
-        Array(Set(episodes.compactMap { $0.ParentIndexNumber })).sorted()
+        let fromEpisodes = Array(Set(episodes.compactMap { $0.ParentIndexNumber })).sorted()
+        if !fromEpisodes.isEmpty { return fromEpisodes }
+        if !fetchedSeasonNumbers.isEmpty { return fetchedSeasonNumbers }
+        // 单季/集无季号时也显选季行（第 1 季），不整段消失
+        return isSeries ? [focusSeason ?? 1] : []
     }
     private var seasonEpisodes: [EmbyItem] {
         guard let selectedSeason else { return episodes }
-        return episodes.filter { $0.ParentIndexNumber == selectedSeason }
+        let filtered = episodes.filter { $0.ParentIndexNumber == selectedSeason }
+        // 集全无季号（单季形态）过滤必空，退全量不误显暂无集数
+        if filtered.isEmpty, episodes.allSatisfy({ $0.ParentIndexNumber == nil }) {
+            return episodes
+        }
+        return filtered
+    }
+    // 收藏：本地待看 + Emby 服务端收藏双写，初始态认服务端 UserData
+    private var favoriteModuleId: String { "emby|\(server.id)" }
+    private var favoriteItemId: String { item.SeriesId ?? item.Id }
+    private var favoriteItem: Item {
+        var it = Item(id: favoriteItemId, title: item.SeriesName ?? item.Name)
+        it.ref = .string(isSeries ? "Series" : (item.type ?? "Movie"))
+        return it
+    }
+    private var isFavorite: Bool {
+        favoriteOverride ?? item.UserData?.IsFavorite
+            ?? watchlist.containsModule(moduleId: favoriteModuleId, item: favoriteItem)
+    }
+    private func toggleFavorite() {
+        let target = !isFavorite
+        favoriteOverride = target
+        if watchlist.containsModule(moduleId: favoriteModuleId, item: favoriteItem) != target {
+            watchlist.toggleModule(moduleId: favoriteModuleId, item: favoriteItem)
+        }
+        Task {
+            do {
+                try await client.setFavorite(itemId: favoriteItemId, favorite: target)
+            } catch {
+                // 服务端失败回滚双边，不留假收藏态
+                await MainActor.run {
+                    favoriteOverride = !target
+                    if watchlist.containsModule(moduleId: favoriteModuleId, item: favoriteItem) == target {
+                        watchlist.toggleModule(moduleId: favoriteModuleId, item: favoriteItem)
+                    }
+                }
+            }
+        }
     }
     private var selectedEpisode: EmbyItem? {
         episodes.first { $0.Id == selectedEpisodeId } ?? seasonEpisodes.first
@@ -1712,7 +2170,7 @@ struct EmbyDetailView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
-                // 段1 头图+标题+元信息；评分/演员/剧照无数据整段隐藏不占位
+                // 段1 头图+标题+元信息；演员/剧照无数据整段隐藏不占位
                 ZStack(alignment: .bottom) {
                     Color.clear.aspectRatio(16 / 9, contentMode: .fit)
                         .overlay { PosterImage(urlString: client.imageURL(item: item, type: "Backdrop") ?? client.imageURL(item: item)) }
@@ -1728,23 +2186,38 @@ struct EmbyDetailView: View {
                     .padding(.bottom, 8)
                 }
                 VStack(alignment: .leading, spacing: 20) {
-                    // 段2 播放行
-                    if isSeries {
-                        if let ep = selectedEpisode {
-                            playLink(ep: ep, label: "播放\(episodeLabel(ep))")
-                        } else {
-                            Label(loading ? "加载集数中…" : "暂无集数", systemImage: "play.fill")
-                                .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 16)
-                                .background(Color.gray.opacity(0.35), in: RoundedRectangle(cornerRadius: Theme.Radius.xl))
-                                .foregroundStyle(.white)
+                    // 段2 播放行 + 收藏钮（四详情同壳）
+                    HStack(spacing: 12) {
+                        Group {
+                            if isSeries {
+                                if let ep = selectedEpisode {
+                                    playLink(ep: ep, label: "播放\(episodeLabel(ep))")
+                                } else {
+                                    Label(loading ? "加载集数中…" : "暂无集数", systemImage: "play.fill")
+                                        .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 16)
+                                        .background(Color.gray.opacity(0.35), in: RoundedRectangle(cornerRadius: Theme.Radius.xl))
+                                        .foregroundStyle(.white)
+                                }
+                            } else {
+                                playLink(ep: item, label: "播放")
+                            }
                         }
-                    } else {
-                        playLink(ep: item, label: "播放")
+                        Button { toggleFavorite() } label: {
+                            Image(systemName: isFavorite ? "bookmark.fill" : "bookmark")
+                                .font(.title3)
+                                .frame(width: 58, height: 54)
+                                .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.Radius.xl))
+                                .shadow(color: .black.opacity(0.08), radius: 6, y: 2)
+                        }
+                        .buttonStyle(PressableButtonStyle())
+                        .accessibilityLabel("收藏")
                     }
                     // 段3 简介
                     if let overview = item.Overview, !overview.isEmpty {
                         ExpandableText(text: overview)
                     }
+                    // 段4 评分行（四详情同壳）
+                    DetailRatingRow(primaryLabel: "Emby 评分", primaryValue: item.CommunityRating)
                     if isSeries {
                         HStack {
                             Text("选集").font(.title3.bold())
@@ -1759,14 +2232,14 @@ struct EmbyDetailView: View {
                                 HStack(spacing: 8) {
                                     ForEach(seasonNumbers, id: \.self) { n in
                                         Button("第\(n)季") {
-                                            guard selectedSeason != n else { return }
+                                            guard (selectedSeason ?? seasonNumbers.first) != n else { return }
                                             selectedSeason = n
                                             selectedEpisodeId = episodes.first { $0.ParentIndexNumber == n }?.Id
                                         }
-                                        .font(.subheadline.weight(selectedSeason == n ? .bold : .regular))
+                                        .font(.subheadline.weight((selectedSeason ?? seasonNumbers.first) == n ? .bold : .regular))
                                         .padding(.horizontal, 14).padding(.vertical, 7)
-                                        .background(selectedSeason == n ? AnyShapeStyle(Theme.accent) : AnyShapeStyle(Theme.card), in: Capsule())
-                                        .foregroundStyle(selectedSeason == n ? .white : .primary)
+                                        .background((selectedSeason ?? seasonNumbers.first) == n ? AnyShapeStyle(Theme.accent) : AnyShapeStyle(Theme.card), in: Capsule())
+                                        .foregroundStyle((selectedSeason ?? seasonNumbers.first) == n ? .white : .primary)
                                         .buttonStyle(PressableButtonStyle())
                                     }
                                 }
@@ -1824,18 +2297,30 @@ struct EmbyDetailView: View {
                             }
                         }
                     }
-                    // 段7 资源：Emby 组横滚，卡名称 2 行，点卡播选中集
+                    // 段7 资源：Emby 同集多版本全量横滚不截断，画质排序
+                    // 画质从高到低横滚；版本未拉到/拉取失败退单卡默认版本
                     if let ep = isSeries ? selectedEpisode : item {
                         VStack(alignment: .leading, spacing: 10) {
                             Text("资源").font(.title3.bold())
-                            Text("Emby · 1").font(.headline)
+                            ResourceGroupHeader(
+                                title: server.name, strategy: "全量",
+                                shown: variantsForId == ep.Id && !sortedVariants.isEmpty ? sortedVariants.count : 1,
+                                total: variantsForId == ep.Id && !sortedVariants.isEmpty ? sortedVariants.count : 1,
+                                font: .subheadline.bold())
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 10) {
-                                    playCardLink(ep: ep)
+                                    if variantsForId == ep.Id && !sortedVariants.isEmpty {
+                                        ForEach(sortedVariants) { variant in
+                                            playCardLink(ep: ep, variant: variant)
+                                        }
+                                    } else {
+                                        playCardLink(ep: ep)
+                                    }
                                 }
                                 .padding(.trailing, 4)
                             }
                         }
+                        .task(id: ep.Id) { await loadVariants(epId: ep.Id) }
                     }
                 }
                 .padding(.horizontal, 20)
@@ -1861,7 +2346,10 @@ struct EmbyDetailView: View {
 
     @ViewBuilder
     private func playLink(ep: EmbyItem, label: String) -> some View {
-        NavigationLink { playerPage(ep: ep) } label: {
+        // 播放行默认排序第一（画质最高码率最优版本），版本未拉到走默认取流
+        NavigationLink {
+            playerPage(ep: ep, mediaSourceId: variantsForId == ep.Id ? sortedVariants.first?.id : nil)
+        } label: {
             Label(label, systemImage: "play.fill")
                 .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 16)
                 .background(Color.black, in: RoundedRectangle(cornerRadius: Theme.Radius.xl))
@@ -1871,23 +2359,35 @@ struct EmbyDetailView: View {
     }
 
     @ViewBuilder
-    private func playCardLink(ep: EmbyItem) -> some View {
-        NavigationLink { playerPage(ep: ep) } label: {
+    private func playCardLink(ep: EmbyItem, variant: EmbyMediaSource? = nil) -> some View {
+        NavigationLink { playerPage(ep: ep, mediaSourceId: variant?.id) } label: {
             DetailResourceCard(icon: "server.rack", title: server.name,
-                               subtitle: ep.Name, detail: episodeLabel(ep))
+                               subtitle: ep.Name,
+                               detail: variant.map {
+                                   "\(QualityBucket.bucket($0.bucketText)) · \($0.label)"
+                               } ?? episodeLabel(ep))
         }
         .buttonStyle(PressableButtonStyle())
     }
 
+    private func loadVariants(epId: String) async {
+        if variantsForId == epId && !variants.isEmpty { return }
+        let list = (try? await client.mediaSources(itemId: epId)) ?? []
+        // 切集竞态：回来时选中集已变不串版本
+        guard (isSeries ? selectedEpisode : item)?.Id == epId else { return }
+        variants = list
+        variantsForId = epId
+    }
+
     @ViewBuilder
-    private func playerPage(ep: EmbyItem) -> some View {
+    private func playerPage(ep: EmbyItem, mediaSourceId: String? = nil) -> some View {
         if isSeries {
             DirectPlayerPage(title: "\(item.Name) · \(ep.Name)",
                              urlString: client.streamURL(itemId: ep.Id),
                              episodeTitles: episodes.map { "\(item.Name) · \($0.Name)" },
                              episodeURLs: episodes.map { client.streamURL(itemId: $0.Id) },
                              startEpisode: episodes.firstIndex(of: ep) ?? 0,
-                             headers: client.playbackHeaders, startKernel: "auto", progressKey: "emby|\(server.id)|\(item.SeriesId ?? item.Id)",
+                             headers: client.playbackHeaders, startKernel: "fsplayer", progressKey: "emby|\(server.id)|\(item.SeriesId ?? item.Id)",
                              historyId: "emby|\(item.SeriesId ?? item.Id)", historyTitle: item.SeriesName ?? item.Name,
                              historyPoster: client.imageURL(item: item), historyModuleId: "emby|\(server.id)",
                              historyItemId: item.SeriesId ?? item.Id, historyItemRef: .string("Series"),
@@ -1895,13 +2395,13 @@ struct EmbyDetailView: View {
                                  guard episodes.indices.contains(idx) else { return nil }
                                  return try? await client.playbackURL(itemId: episodes[idx].Id)
                              },
-                             resolveInitialURL: { try await client.playbackURL(itemId: ep.Id) })
+                             resolveInitialURL: { try await client.playbackURL(itemId: ep.Id, mediaSourceId: mediaSourceId) })
         } else {
-            DirectPlayerPage(title: item.Name, urlString: client.streamURL(itemId: item.Id), headers: client.playbackHeaders, startKernel: "auto", progressKey: "emby|\(server.id)|\(item.Id)",
+            DirectPlayerPage(title: item.Name, urlString: client.streamURL(itemId: item.Id), headers: client.playbackHeaders, startKernel: "fsplayer", progressKey: "emby|\(server.id)|\(item.Id)",
                              historyId: "emby|\(item.Id)", historyTitle: item.Name,
                              historyPoster: client.imageURL(item: item), historyModuleId: "emby|\(server.id)",
                              historyItemId: item.Id, historyItemRef: .string(item.type ?? "Movie"),
-                             resolveInitialURL: { try await client.playbackURL(itemId: item.Id) })
+                             resolveInitialURL: { try await client.playbackURL(itemId: item.Id, mediaSourceId: mediaSourceId) })
         }
     }
 
@@ -1915,6 +2415,7 @@ struct EmbyDetailView: View {
         guard isSeries, let seriesId else { loading = false; return }
         loading = true
         if let seasons = try? await client.seasons(seriesId: seriesId) {
+            fetchedSeasonNumbers = seasons.compactMap { $0.IndexNumber }.sorted()
             var all: [EmbyItem] = []
             for season in seasons {
                 all += (try? await client.episodes(seriesId: seriesId, seasonId: season.Id)) ?? []
@@ -1987,8 +2488,11 @@ struct DirectPlayerPage: View {
     @State private var currentTitle: String? = nil
     // 切集后 variantLabels/variantURLs 仍是上一集的（resolve 只回单 url），标记失效不再展示/可选
     @State private var variantsStale = false
-    // 自动路由预探结果（按 URL 记）：怪流自动走重封装；Emby 已改 auto（用户拍板先 Aether 失败降重封装），同样预探
-    @State private var autoRemuxURL: String? = nil
+    // 自动路由预探结果（按 URL 记）：怪流预探直达 FS；Emby 直达 FS 不预探
+    @State private var autoFSURL: String? = nil
+    // 自动回退状态位（按 URL 记）：FS/重封装已失败过的 URL 不再自动进，防互踢成环
+    @State private var fsFailedURL: String? = nil
+    @State private var remuxFailedURL: String? = nil
     @State private var probeDoneURL: String? = nil
     // AV 直连失败自动降 Aether 只降一次（按 URL 记，防环）
     @State private var nativeFallbackURL: String? = nil
@@ -1996,13 +2500,28 @@ struct DirectPlayerPage: View {
     // isLiveInput 目前无调用方传 true（Emby/猫源三处均默认 false），保留入参供将来直播直连，
     // 下方 onTime/startAt 已按 !isLive 守卫与 App 路一致，接线时不需再改进度逻辑。
     var isLiveInput = false
+    // 卡顿记忆线路身份：progressKey（Emby 服务器+剧 / 猫源站源）+画质桶
+    private var stallLine: String {
+        StallMemory.lineKey(progressKey.isEmpty ? title : progressKey,
+                            QualityBucket.bucket((variantLabels.indices.contains(variantIndex ?? startVariant)
+                                ? variantLabels[variantIndex ?? startVariant] : "") + " " + title))
+    }
+    // 卡顿记忆优先于 startKernel：本线路卡过的内核下次直接跳过（手动切回清除）
+    private var effectiveStartKernel: String {
+        // Emby 直达 FS（用户拍板不再猜取流形态）：卡顿记忆不压过 FS 起始，手动切走仍可
+        if startKernel == "fsplayer" { return "fsplayer" }
+        return StallMemory.preferredKernel(line: stallLine) ?? startKernel
+    }
     private var autoRouteEligible: Bool {
-        kernel == "auto" || (kernel == nil && (startKernel == "aether" || startKernel == "auto"))
+        kernel == "auto" || (kernel == nil && (effectiveStartKernel == "aether" || effectiveStartKernel == "auto"))
     }
     private var useRemux: Bool {
-        // 直播不自动路由重封装；显式 remux（手动切/回退降档）保留
-        (kernel ?? startKernel) == "remux"
-            || (!isLive && autoRouteEligible && autoRemuxURL != nil && autoRemuxURL == activeURL)
+        (kernel ?? effectiveStartKernel) == "remux"
+    }
+    private var useFS: Bool {
+        (kernel ?? effectiveStartKernel) == "fsplayer"
+            || (!isLive && autoRouteEligible && autoFSURL != nil && autoFSURL == activeURL
+                && fsFailedURL != activeURL)
     }
     private var probePending: Bool {
         // 直播不挡预探（FLV 直播本就不路由重封装）
@@ -2062,10 +2581,20 @@ struct DirectPlayerPage: View {
                                     danmakuInfoText: danmakuInfoText,
                                     onOpenDanmakuPanel: { showDanmakuPanel = true },
                                     onTime: { aetherTime = $0 }, onPlayingChange: { danmakuPlaying = $0 },
-                                    autoRouted: (kernel ?? startKernel) != "remux", isLive: isLive,
+                                    autoRouted: fsFailedURL == activeURL, isLive: isLive,
                                     onClose: { OrientationResolver.exitPlayer(); dismiss() },
-                                    onKernelChange: { k in kernel = k },
-                                    onFallback: { kernel = "aether" },
+                                    onKernelChange: { k in
+                                        StallMemory.clear(line: stallLine, ifBadKernel: k)
+                                        if k == "fsplayer" { fsFailedURL = nil }
+                                        if k == "remux" { remuxFailedURL = nil }
+                                        kernel = k
+                                    },
+                                    onFallback: {
+                                        remuxFailedURL = activeURL
+                                        StallMemory.record(line: stallLine, badKernel: "remux")
+                                        // 自动链 Aether→FS→重封装→AV：FS 已失败过不再回 Aether 互踢
+                                        kernel = fsFailedURL == activeURL ? "avplayer" : "aether"
+                                    },
                                     progressKey: (progressKey.isEmpty ? "direct|\(title)|\(urlString)" : progressKey) + "|\(curEp)",
                                     episodeNames: episodeTitles, currentEpisode: curEp,
                                     onSelectEpisode: episodeTitles.isEmpty ? nil : { idx in selectEpisode(idx) },
@@ -2078,7 +2607,70 @@ struct DirectPlayerPage: View {
                                     onNext: (curEp + 1 < episodeTitles.count) ? { selectEpisode(curEp + 1) } : nil)
                         .id(activeURL + "|remux|\(curEp)")
                         .ignoresSafeArea()
-                } else if (kernel ?? startKernel) == "aether" || (kernel ?? startKernel) == "auto" {
+                } else if useFS {
+                    makeFSPlayerTrialView(
+                        url: url, headers: headers,
+                        onClose: { OrientationResolver.exitPlayer(); dismiss() },
+                        onFullscreen: { OrientationResolver.toggleFullscreen() },
+                        title: activeTitle, episodeNames: episodeTitles, currentEpisode: curEp,
+                        onSelectEpisode: episodeTitles.isEmpty ? nil : { idx in selectEpisode(idx) },
+                        variantLabels: activeVariantLabels, currentVariant: variantIndex ?? startVariant,
+                        onSelectVariant: activeVariantURLs.count > 1 ? { idx in
+                            variantIndex = idx
+                            if activeVariantURLs.indices.contains(idx) { currentURL = activeVariantURLs[idx] }
+                        } : nil,
+                        onNext: (curEp + 1 < episodeTitles.count) ? { selectEpisode(curEp + 1) } : nil,
+                        isLive: isLive, currentKernel: "fsplayer",
+                        danmakuOn: danmaku.isOn, danmakuCount: danmaku.items.count,
+                        onToggleDanmaku: { danmaku.isOn = $0 },
+                        onOpenDanmakuPanel: { showDanmakuPanel = true },
+                        externalSubtitles: externalSubtitles.map {
+                            FSExternalSubtitle(url: $0.url, label: $0.label, headers: $0.headers)
+                        },
+                        onKernel: { k in
+                            StallMemory.clear(line: stallLine, ifBadKernel: k)
+                            if k == "fsplayer" { fsFailedURL = nil }
+                            if k == "remux" { remuxFailedURL = nil }
+                            kernel = k
+                        },
+                        onTime: { t in
+                            if abs(t - aetherTime) >= 1 {
+                                aetherTime = t
+                                let key = (progressKey.isEmpty ? "direct|\(title)|\(urlString)" : progressKey) + "|\(curEp)"
+                                if !isLive && t > 5 && (UserDefaults.standard.object(forKey: SettingsKey.rememberProgress) as? Bool ?? true) {
+                                    var dict = UserDefaults.standard.dictionary(forKey: SettingsKey.progress) as? [String: Int] ?? [:]
+                                    dict[key] = Int(t)
+                                    UserDefaults.standard.set(dict, forKey: SettingsKey.progress)
+                                }
+                            }
+                        },
+                        onPlayingChange: { danmakuPlaying = $0 },
+                        onVideoSize: { size in
+                            OrientationResolver.autoRotateIfEnabled(videoSize: size, isLive: isLive)
+                        },
+                        startAt: aetherStartAt,
+                        onMarkIntro: { [show = showName] t in
+                            UserDefaults.standard.set(Int(t), forKey: "skipIntro." + show)
+                        },
+                        onMarkOutro: { [show = showName] remain in
+                            UserDefaults.standard.set(Int(remain), forKey: "skipOutro." + show)
+                        },
+                        onResetSkip: { [show = showName] in
+                            UserDefaults.standard.removeObject(forKey: "skipIntro." + show)
+                            UserDefaults.standard.removeObject(forKey: "skipOutro." + show)
+                        },
+                        skipOutro: isLive ? 0 : Double(UserDefaults.standard.integer(forKey: "skipOutro." + showName)),
+                        onFailure: fsFailedURL == activeURL ? nil : { _ in
+                            // FS 失败自动降重封装；重封装也失败过则降 Aether，链有界不互踢
+                            fsFailedURL = activeURL
+                            StallMemory.record(line: stallLine, badKernel: "fsplayer")
+                            kernel = remuxFailedURL == activeURL ? "aether" : "remux"
+                        })
+                        .id(activeURL + "|fsplayer|\(curEp)")
+                        .onAppear { NativePiPSession.shared.takeover(except: nil) }
+                        .ignoresSafeArea()
+                        .playerOrientation(isLive: isLive)
+                } else if (kernel ?? effectiveStartKernel) == "aether" || (kernel ?? effectiveStartKernel) == "auto" {
                     makeAetherTrialView(
                         url: url, headers: headers,
                         onClose: { OrientationResolver.exitPlayer(); dismiss() },
@@ -2091,13 +2683,24 @@ struct DirectPlayerPage: View {
                             if activeVariantURLs.indices.contains(idx) { currentURL = activeVariantURLs[idx] }
                         } : nil,
                         onNext: (curEp + 1 < episodeTitles.count) ? { selectEpisode(curEp + 1) } : nil,
-                        isLive: isLive, currentKernel: kernel ?? startKernel,
+                        isLive: isLive, currentKernel: kernel ?? effectiveStartKernel,
                         danmakuOn: danmaku.isOn, danmakuCount: danmaku.items.count,
                         onToggleDanmaku: { danmaku.isOn = $0 },
                         onOpenDanmakuPanel: { showDanmakuPanel = true },
                         externalSubtitles: externalSubtitles,
-                        onKernel: { k in kernel = k },
-                        onPlayingChange: { danmakuPlaying = $0 },
+                        onKernel: { k in
+                            if k == "remux" || k == "fsplayer" {
+                                StallMemory.record(line: stallLine, badKernel: "aether")
+                                if k == "fsplayer" { fsFailedURL = nil }
+                                if k == "remux" { remuxFailedURL = nil }
+                            } else { StallMemory.clear(line: stallLine, ifBadKernel: k) }
+                            kernel = k
+                        },
+                        onAutoFailure: {
+                            // Aether 黑屏/失败自动切 FS；FS 已失败过的 URL 改降重封装防环
+                            StallMemory.record(line: stallLine, badKernel: "aether")
+                            kernel = fsFailedURL == activeURL ? "remux" : "fsplayer"
+                        },
                         onTime: { t in
                             if abs(t - aetherTime) >= 1 {
                                 aetherTime = t
@@ -2108,7 +2711,7 @@ struct DirectPlayerPage: View {
                                     UserDefaults.standard.set(dict, forKey: SettingsKey.progress)
                                 }
                             }
-                        }, onVideoSize: { size in
+                        }, onPlayingChange: { danmakuPlaying = $0 }, onVideoSize: { size in
                             OrientationResolver.autoRotateIfEnabled(videoSize: size, isLive: isLive)
                         }, startAt: aetherStartAt,
                         onMarkIntro: { [show = showName] t in
@@ -2119,7 +2722,7 @@ struct DirectPlayerPage: View {
                             UserDefaults.standard.removeObject(forKey: "skipIntro." + show)
                             UserDefaults.standard.removeObject(forKey: "skipOutro." + show)
                         }, skipOutro: isLive ? 0 : Double(UserDefaults.standard.integer(forKey: "skipOutro." + showName)))
-                        .id(activeURL + "|aether|" + (kernel ?? startKernel) + "|\(curEp)")
+                        .id(activeURL + "|aether|" + (kernel ?? effectiveStartKernel) + "|\(curEp)")
                         // Aether 页接管：停旧 Native 小窗，防跨内核双播
                         .onAppear { NativePiPSession.shared.takeover(except: nil) }
                         .ignoresSafeArea()
@@ -2130,13 +2733,17 @@ struct DirectPlayerPage: View {
                                  danmakuInfoText: danmakuInfoText,
                                  onOpenDanmakuPanel: { showDanmakuPanel = true },
                                  onTime: { aetherTime = $0 }, onPlayingChange: { danmakuPlaying = $0 },
-                                 kernel: Binding(get: { kernel ?? startKernel }, set: { kernel = $0 }),
+                                 kernel: Binding(get: { kernel ?? effectiveStartKernel }, set: { StallMemory.clear(line: stallLine, ifBadKernel: $0); kernel = $0 }),
                                  progressKey: (progressKey.isEmpty ? "direct|\(title)|\(urlString)" : progressKey) + "|\(curEp)",
                                  onPlaybackFailure: {
                                      // AV 直连失败自动降 Aether 一次，不只剩错误文字困死
                                      guard nativeFallbackURL != activeURL else { return }
                                      nativeFallbackURL = activeURL
-                                     kernel = "aether"
+                                     StallMemory.record(line: stallLine, badKernel: "avplayer")
+                                     // 链尾 AV 也失败且 FS/重封装都失败过：停错误页手动选，不回 Aether 互踢
+                                     if !(fsFailedURL == activeURL && remuxFailedURL == activeURL) {
+                                         kernel = "aether"
+                                     }
                                  },
                                  episodeNames: episodeTitles,
                                  currentEpisode: curEp,
@@ -2151,8 +2758,8 @@ struct DirectPlayerPage: View {
                                  isLive: isLive,
                                  // 直连页无分离音轨，AV 失败手动出口与自动降档同路：切 Aether
                                  fallbackLabel: "切 Aether 播放",
-                                 onErrorFallback: { kernel = "aether" })
-                    .id(activeURL + (kernel ?? startKernel) + "|\(curEp)")
+                                 onErrorFallback: { StallMemory.clear(line: stallLine, ifBadKernel: "aether"); kernel = "aether" })
+                    .id(activeURL + (kernel ?? effectiveStartKernel) + "|\(curEp)")
                     .ignoresSafeArea()
                 }
             } else {
@@ -2216,7 +2823,7 @@ struct DirectPlayerPage: View {
             if let size = r.videoSize {
                 OrientationResolver.autoRotateIfEnabled(videoSize: size, isLive: isLive)
             }
-            if r.useRemux { autoRemuxURL = target }
+            if r.useRemux { autoFSURL = target }
             probeDoneURL = target
         }
     }
@@ -2774,7 +3381,7 @@ struct MerlinPlayerView: View {
                                 }
                             }
                         case "kernel":
-                            ForEach([("auto", "自动"), ("aether", "Aether"), ("remux", "重封装"), ("avplayer", "AVPlayer")], id: \.0) { value, label in
+                            ForEach([("auto", "自动"), ("aether", "Aether"), ("fsplayer", "FSPlayer"), ("remux", "重封装"), ("avplayer", "AVPlayer")], id: \.0) { value, label in
                                 Button {
                                     closePanel()
                                     kernel = value
@@ -2832,7 +3439,7 @@ struct MerlinPlayerView: View {
     private var infoPanel: some View {
         VStack(alignment: .leading, spacing: 12) {
             infoRow("标题", title)
-            infoRow("内核", kernel == "auto" ? "自动" : kernel == "aether" ? "Aether" : kernel == "remux" ? "重封装" : kernel == "avplayer" ? "AVPlayer" : (kernel.isEmpty ? "内核" : kernel))
+            infoRow("内核", kernel == "auto" ? "自动" : kernel == "aether" ? "Aether" : kernel == "fsplayer" ? "FSPlayer" : kernel == "remux" ? "重封装" : kernel == "avplayer" ? "AVPlayer" : (kernel.isEmpty ? "内核" : kernel))
             if variantLabels.count > 1 {
                 infoRow("清晰度", variantLabels.indices.contains(currentVariant) ? variantLabels[currentVariant] : "-")
             }

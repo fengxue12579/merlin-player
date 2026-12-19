@@ -220,7 +220,7 @@ struct RexOverlay: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 10) {
                 Button { onInteract(); onPanel("kernel") } label: {
-                    pill(kernel == "auto" ? "自动" : kernel == "aether" ? "Aether" : kernel == "remux" ? "重封装" : kernel == "avplayer" ? "AV" : (kernel.isEmpty ? "内核" : kernel))
+                    pill(kernel == "auto" ? "自动" : kernel == "aether" ? "Aether" : kernel == "fsplayer" ? "FSPlayer" : kernel == "remux" ? "重封装" : kernel == "avplayer" ? "AV" : (kernel.isEmpty ? "内核" : kernel))
                 }
                 if !isLive {
                     Button { onInteract(); setSpeed(!showSpeed) } label: {

@@ -119,6 +119,10 @@ struct Item: Codable, Identifiable, Hashable {
         poster = c.flexString(.poster); backdrop = c.flexString(.backdrop)
         summary = c.flexString(.summary); status = c.flexString(.status)
         genres = try? c.decodeIfPresent([String].self, forKey: .genres) ?? nil
+        rating = [c.flexString(.rating), c.flexString(.score), c.flexString(.vote_average)]
+            .compactMap { $0.flatMap(Double.init) }.first { $0 > 0 }
+        doubanRating = [c.flexString(.doubanRating), c.flexString(.douban_score)]
+            .compactMap { $0.flatMap(Double.init) }.first { $0 > 0 }
         ref = try? c.decodeIfPresent(JSONValue.self, forKey: .ref) ?? nil
         aspectRatio = try? c.decodeIfPresent(Double.self, forKey: .aspectRatio) ?? nil
     }
@@ -130,6 +134,8 @@ struct Item: Codable, Identifiable, Hashable {
         try c.encodeIfPresent(summary, forKey: .summary)
         try c.encodeIfPresent(status, forKey: .status)
         try c.encodeIfPresent(genres, forKey: .genres)
+        try c.encodeIfPresent(rating, forKey: .rating)
+        try c.encodeIfPresent(doubanRating, forKey: .doubanRating)
         try c.encodeIfPresent(ref, forKey: .ref)
         try c.encodeIfPresent(aspectRatio, forKey: .aspectRatio)
     }
@@ -195,12 +201,16 @@ struct DetailResult: Codable {
     var year: String?
     var status: String?
     var genres: [String]?
+    // 站方评分（模块可选给）：rating/score/vote_average 任一，豆瓣分 doubanRating
+    var rating: Double?
+    var doubanRating: Double?
     var actors: [String]?
     var cast: [CastMember]?
     struct CastMember: Codable, Hashable { var id: String?; var name: String; var avatar: String?; var character: String?; var ref: JSONValue? }
     var sources: [Source]
     enum CodingKeys: String, CodingKey {
         case id, title, poster, backdrop, previewPoster, summary, year, status, genres, actors, cast, sources
+        case rating, score, vote_average, doubanRating, douban_score
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
