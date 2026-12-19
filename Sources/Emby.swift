@@ -34,8 +34,15 @@ final class EmbyClient {
     let server: EmbyServer
     init(server: EmbyServer) { self.server = server }
 
+    /// 存量服务器 baseURL 可能带尾斜杠，拼路径会出双斜杠（部分反代直接 404），统一剥掉
+    var normalizedBase: String {
+        var b = server.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        while b.hasSuffix("/") { b.removeLast() }
+        return b
+    }
+
     private func request(_ path: String, method: String = "GET", body: [String: Any]? = nil) async throws -> Data {
-        guard let url = URL(string: server.baseURL + path) else { throw JSError.message("地址无效") }
+        guard let url = URL(string: normalizedBase + path) else { throw JSError.message("地址无效") }
         var req = URLRequest(url: url)
         req.httpMethod = method
         req.timeoutInterval = 30
@@ -108,10 +115,10 @@ final class EmbyClient {
     func imageURL(item: EmbyItem, type: String = "Primary", maxWidth: Int = 400) -> String? {
         if type == "Backdrop" {
             guard let tag = item.BackdropImageTags?.first else { return nil }
-            return "\(server.baseURL)/Items/\(item.Id)/Images/Backdrop/0?maxWidth=900&tag=\(tag)&api_key=\(server.token)"
+            return "\(normalizedBase)/Items/\(item.Id)/Images/Backdrop/0?maxWidth=900&tag=\(tag)&api_key=\(server.token)"
         }
         guard let tag = item.ImageTags?["Primary"] else { return nil }
-        return "\(server.baseURL)/Items/\(item.Id)/Images/Primary?maxWidth=\(maxWidth)&tag=\(tag)&api_key=\(server.token)"
+        return "\(normalizedBase)/Items/\(item.Id)/Images/Primary?maxWidth=\(maxWidth)&tag=\(tag)&api_key=\(server.token)"
     }
 
     func resume(startIndex: Int = 0, limit: Int = 20) async throws -> [EmbyItem] {
@@ -141,16 +148,82 @@ final class EmbyClient {
         ["X-Emby-Token": server.token,
          "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"]
     }
+    /// 路径段/查询值编码：Id、token 含特殊字符时不编码会拼出坏 URL（源站 404）
+    private func enc(_ s: String) -> String {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        return s.addingPercentEncoding(withAllowedCharacters: allowed) ?? s
+    }
+
+    /// 诊断形态：只留路径 + 查询参数名，不带 token/参数值，可安全上屏截图
+    static func diagnosticForm(_ urlString: String) -> String {
+        guard let c = URLComponents(string: urlString) else { return "无法解析的URL" }
+        let keys = (c.queryItems ?? []).map { $0.name }.joined(separator: "&")
+        return keys.isEmpty ? c.path : c.path + "?" + keys
+    }
+
+    /// 相对地址绝对化。真机 404 嫌疑形态逐个堵：
+    /// ① base 带路径前缀（如 https://host/emby）且 DirectStreamUrl 已带 /emby 前缀，
+    ///    旧版直拼成 /emby/emby/Videos/... 必 404——已带前缀只补 origin；
+    /// ② DirectStreamUrl/TranscodingUrl 未带 api_key 时补上，已带不重复拼；
+    /// ③ 协议相对 //host、相对无前导斜杠、空格未编码。
+    private func absolutize(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: " ", with: "%20")
+        let base = normalizedBase
+        if s.hasPrefix("//") {
+            let scheme = URLComponents(string: base)?.scheme ?? "http"
+            s = scheme + ":" + s
+        } else if !s.lowercased().hasPrefix("http://") && !s.lowercased().hasPrefix("https://") {
+            let rel = s.hasPrefix("/") ? s : "/" + s
+            if let c = URLComponents(string: base), let host = c.host {
+                var origin = (c.scheme ?? "http") + "://" + host
+                if let port = c.port { origin += ":\(port)" }
+                let basePath = c.path.hasSuffix("/") ? String(c.path.dropLast()) : c.path
+                let relPath = rel.split(separator: "?").first.map(String.init) ?? rel
+                if !basePath.isEmpty && (relPath == basePath || relPath.hasPrefix(basePath + "/")) {
+                    s = origin + rel
+                } else {
+                    s = base + rel
+                }
+            } else {
+                s = base + rel
+            }
+        }
+        if !server.token.isEmpty && !s.lowercased().contains("api_key=") {
+            s += (s.contains("?") ? "&" : "?") + "api_key=" + enc(server.token)
+        }
+        return s
+    }
+
+    /// 候选探活：Range bytes=0-0 拿到响应头即取消，不下整片。
+    /// 返回 HTTP 状态码，网络错误/超时回 -1（探活失败不等于地址坏）。
+    private func probeStatus(_ urlString: String) async -> Int {
+        guard let url = URL(string: urlString) else { return -2 }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 8
+        req.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+        for (k, v) in playbackHeaders { req.setValue(v, forHTTPHeaderField: k) }
+        let delegate = EmbyProbeDelegate()
+        let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        return await withCheckedContinuation { cont in
+            delegate.continuation = cont
+            session.dataTask(with: req).resume()
+        }
+    }
+
     /// 兜底直链（PlaybackInfo 失败时）：官方文档 stream 必带 MediaSourceId+PlaySessionId，
     /// 不走 MediaSource API 时 PlaySessionId 随机生成、MediaSourceId 常用 itemId（dev.emby.media 实锤）。
     /// 旧版两参全缺、无容器后缀，双内核都播不了（1.1.18 真机）。
     func streamURL(itemId: String) -> String {
         let ps = UUID().uuidString.replacingOccurrences(of: "-", with: "")
-        return "\(server.baseURL)/Videos/\(itemId)/stream?static=true&MediaSourceId=\(itemId)&PlaySessionId=\(ps)&api_key=\(server.token)"
+        return "\(normalizedBase)/Videos/\(enc(itemId))/stream?static=true&MediaSourceId=\(enc(itemId))&PlaySessionId=\(ps)&api_key=\(enc(server.token))"
     }
-    /// 正规取流：POST PlaybackInfo 拿 MediaSources，优先 DirectStreamUrl，
-    /// 否则按官方形态拼 stream.{Container}?static=true&MediaSourceId&PlaySessionId&api_key
-    /// （容器后缀帮 Aether 探测，无后缀直链 Aether 认不出——旧结论）。
+    /// 正规取流：POST PlaybackInfo 拿 MediaSources，组候选链逐个探活取首个可用：
+    /// DirectStreamUrl → stream.{Container} → stream（无后缀）→ TranscodingUrl。
+    /// 真机曾单候选源站 404 已供 0 字节（1.1.19），单点形态错就全灭，故探活择优；
+    /// 全 404 抛诊断（路径形态+状态码，不带 token）供截图定点。
     func playbackURL(itemId: String) async throws -> String {
         let profile: [String: Any] = ["Name": "MerlinPlayer", "MaxStreamingBitrate": 120_000_000,
             "DirectPlayProfiles": [["Container": "mp4,mkv,mov,ts,m2ts,avi,wmv,flv,webm", "Type": "Video"]],
@@ -160,7 +233,7 @@ final class EmbyClient {
                                    "EnableDirectPlay": true, "EnableDirectStream": true,
                                    "EnableTranscoding": true, "AllowVideoStreamCopy": true,
                                    "AllowAudioStreamCopy": true]
-        let data = try await request("/Items/\(itemId)/PlaybackInfo?UserId=\(server.userId)",
+        let data = try await request("/Items/\(enc(itemId))/PlaybackInfo?UserId=\(enc(server.userId))",
                                      method: "POST", body: body)
         guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let sources = obj["MediaSources"] as? [[String: Any]], !sources.isEmpty else {
@@ -169,26 +242,80 @@ final class EmbyClient {
         let playSession = (obj["PlaySessionId"] as? String) ?? UUID().uuidString.replacingOccurrences(of: "-", with: "")
         let src = sources.first { ($0["SupportsDirectStream"] as? Bool) == true }
             ?? sources.first { ($0["SupportsDirectPlay"] as? Bool) == true } ?? sources[0]
-        if let direct = src["DirectStreamUrl"] as? String, !direct.isEmpty {
-            return direct.hasPrefix("http") ? direct : server.baseURL + (direct.hasPrefix("/") ? direct : "/" + direct)
-        }
         let msId = (src["Id"] as? String) ?? itemId
-        // Container 可能是逗号列表（如 "mkv,mp4"），拼 stream.mkv,mp4 必坏，取首段
-        let container = (((src["Container"] as? String) ?? "")
-            .split(separator: ",").first.map(String.init) ?? "")
-            .lowercased().trimmingCharacters(in: .whitespaces)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
-        let ext = container.isEmpty ? "" : ".\(container)"
-        if (src["SupportsDirectStream"] as? Bool) == true || (src["SupportsDirectPlay"] as? Bool) == true {
-            return "\(server.baseURL)/Videos/\(itemId)/stream\(ext)?static=true&MediaSourceId=\(msId)&PlaySessionId=\(playSession)&api_key=\(server.token)"
+        // Container 可能是逗号列表（如 "mkv,mp4"）/大写/带点，拼 stream.mkv,mp4 必坏：
+        // 取首段、小写、只留字母数字；strm 是指针文件不是媒体容器，后缀必 404，按无后缀处理
+        var container = (((src["Container"] as? String) ?? "")
+            .split(whereSeparator: { ",;| ".contains($0) }).first.map(String.init) ?? "")
+            .lowercased().filter { $0.isLetter || $0.isNumber }
+        container = ["mpegts": "ts", "matroska": "mkv", "quicktime": "mov", "strm": ""][container] ?? container
+        let supportsDirect = (src["SupportsDirectStream"] as? Bool) == true
+            || (src["SupportsDirectPlay"] as? Bool) == true
+        func constructed(ext: String) -> String {
+            "\(normalizedBase)/Videos/\(enc(itemId))/stream\(ext)?static=true&MediaSourceId=\(enc(msId))&PlaySessionId=\(enc(playSession))&api_key=\(enc(server.token))"
+        }
+        var candidates: [(label: String, url: String)] = []
+        if let direct = src["DirectStreamUrl"] as? String, !direct.isEmpty {
+            candidates.append(("DirectStreamUrl", absolutize(direct)))
+        }
+        if supportsDirect {
+            if !container.isEmpty { candidates.append(("stream.\(container)", constructed(ext: ".\(container)"))) }
+            candidates.append(("stream", constructed(ext: "")))
         }
         if let trans = src["TranscodingUrl"] as? String, !trans.isEmpty {
-            return trans.hasPrefix("http") ? trans : server.baseURL + (trans.hasPrefix("/") ? trans : "/" + trans)
+            candidates.append(("TranscodingUrl", absolutize(trans)))
         }
-        throw JSError.message("Emby 无可播 MediaSource（容器 \(container.isEmpty ? "未知" : container)）")
+        if !supportsDirect {
+            if !container.isEmpty { candidates.append(("stream.\(container)", constructed(ext: ".\(container)"))) }
+            candidates.append(("stream", constructed(ext: "")))
+        }
+        // 去重保序
+        var seen = Set<String>()
+        candidates = candidates.filter { seen.insert($0.url).inserted }
+        guard !candidates.isEmpty else {
+            throw JSError.message("Emby 无可播 MediaSource（容器 \(container.isEmpty ? "未知" : container)）")
+        }
+        var results: [(label: String, url: String, status: Int)] = []
+        for cand in candidates {
+            let status = await probeStatus(cand.url)
+            if status == 200 || status == 206 { return cand.url }
+            results.append((cand.label, cand.url, status))
+        }
+        // 全 404/410：形态全错，抛诊断不兜底（兜底直链同形态只会再 404 一遍）
+        if results.allSatisfy({ $0.status == 404 || $0.status == 410 }) {
+            let diag = results.map { "\($0.label) HTTP\($0.status) \(Self.diagnosticForm($0.url))" }
+                .joined(separator: "；")
+            throw JSError.message("Emby 取流全 404：\(diag)")
+        }
+        // 探活 inconclusive（网络错/405/403 等）：优先首个非 404 候选，探活不误杀可播地址
+        if let first = results.first(where: { $0.status != 404 && $0.status != 410 }) {
+            return first.url
+        }
+        return candidates[0].url
     }
 }
 
+/// 探活代理：拿到响应头即回状态码并取消，避免服务器忽略 Range 时下整片
+private final class EmbyProbeDelegate: NSObject, URLSessionDataDelegate {
+    var continuation: CheckedContinuation<Int, Never>?
+    private let lock = NSLock()
+    private func finish(_ status: Int) {
+        lock.lock()
+        let cont = continuation
+        continuation = nil
+        lock.unlock()
+        cont?.resume(returning: status)
+    }
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        finish((response as? HTTPURLResponse)?.statusCode ?? -1)
+        completionHandler(.cancel)
+    }
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        finish(-1)
+    }
+}
 @MainActor
 final class EmbyStore: ObservableObject {
     @Published var servers: [EmbyServer] = []
