@@ -618,18 +618,19 @@ struct CatSiteView: View {
     @State private var searchKeyword = ""
     // 首页态分区标题显「推荐」，不误标首个分类名（loadHome 预选首分类只为高亮）
     @State private var homeMode = true
+    @Namespace private var chipNS
     var body: some View {
         VStack(spacing: 0) {
             if !classes.isEmpty {
                 VStack(spacing: 0) {
-                    chipRow(roots.map { ($0.type_name, selected?.id == $0.id) }) { i in
+                    chipRow(roots.map { ($0.type_name, selected?.id == $0.id) }, slideId: "cat-root") { i in
                         selected = roots[i]; selectedChild = nil; selectedFilters = [:]; filterExpanded = false; page = 1
                         Task { await loadCategory(reset: true) }
                     }
                     if let root = selected {
                         let kids = childrenOf(root)
                         if !kids.isEmpty {
-                            chipRow([("全部", selectedChild == nil)] + kids.map { ($0.type_name, selectedChild?.id == $0.id) }) { i in
+                            chipRow([("全部", selectedChild == nil)] + kids.map { ($0.type_name, selectedChild?.id == $0.id) }, slideId: "cat-child") { i in
                                 selectedChild = i == 0 ? nil : kids[i - 1]
                                 selectedFilters = [:]; filterExpanded = false; page = 1
                                 Task { await loadCategory(reset: true) }
@@ -649,12 +650,21 @@ struct CatSiteView: View {
                                         HStack(spacing: 8) {
                                             ForEach(f.options) { opt in
                                                 Button(opt.n) {
-                                                    selectedFilters[f.key] = opt.v; page = 1
+                                                    withAnimation(Theme.Motion.base) {
+                                                        selectedFilters[f.key] = opt.v; page = 1
+                                                    }
                                                     Task { await loadCategory(reset: true) }
                                                 }
                                                 .font(.subheadline)
                                                 .padding(.horizontal, 12).padding(.vertical, 6)
-                                                .background((selectedFilters[f.key] ?? "") == opt.v ? Theme.accent : Theme.accentSoft, in: Capsule())
+                                                .background {
+                                                    if (selectedFilters[f.key] ?? "") == opt.v {
+                                                        Capsule().fill(Theme.accent)
+                                                            .matchedGeometryEffect(id: "cat-filter-\(f.key)", in: chipNS)
+                                                    } else {
+                                                        Capsule().fill(Theme.accentSoft)
+                                                    }
+                                                }
                                                 .foregroundStyle((selectedFilters[f.key] ?? "") == opt.v ? .white : .primary)
                                                 .buttonStyle(PressableButtonStyle())
                                             }
@@ -714,6 +724,8 @@ struct CatSiteView: View {
                         }
                     }
                 }.padding(16)
+                .id(searching ? "search" : (effectiveClass?.type_id ?? "home"))
+                .transition(.opacity.combined(with: .offset(y: 12)))
                 if loading { ProgressView().padding(.bottom, 20) }
                 else if hasMore {
                     // 页脚兜底含首页态：自动触发失效可手动续拉，不停在第一批
@@ -737,19 +749,38 @@ struct CatSiteView: View {
         .onSubmit(of: .search) { Task { await search(reset: true) } }
         .task { if items.isEmpty { await loadHome() } }
     }
-    private func chipRow(_ chips: [(String, Bool)], onTap: @escaping (Int) -> Void) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(Array(chips.enumerated()), id: \.offset) { i, chip in
-                    Button(chip.0) { onTap(i) }
+    private func chipRow(_ chips: [(String, Bool)], slideId: String,
+                         onTap: @escaping (Int) -> Void) -> some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(Array(chips.enumerated()), id: \.offset) { i, chip in
+                        Button(chip.0) {
+                            withAnimation(Theme.Motion.base) { onTap(i) }
+                        }
                         .font(.subheadline.bold())
                         .padding(.horizontal, 14).padding(.vertical, 7)
-                        .background(chip.1 ? Theme.accent : Theme.accentSoft, in: Capsule())
-                        .overlay(Capsule().stroke(chip.1 ? Color.clear : Theme.chipBorder, lineWidth: 1))
+                        .background {
+                            // 选中高亮在 chip 间滑动（与模块页同口径）
+                            if chip.1 {
+                                Capsule().fill(Theme.accent)
+                                    .matchedGeometryEffect(id: slideId, in: chipNS)
+                            } else {
+                                Capsule().fill(Theme.accentSoft)
+                                    .overlay(Capsule().stroke(Theme.chipBorder, lineWidth: 1))
+                            }
+                        }
                         .foregroundStyle(chip.1 ? .white : .primary)
                         .buttonStyle(PressableButtonStyle())
+                        .id(i)
+                    }
+                }.padding(.horizontal, Theme.Space.m).padding(.vertical, 8)
+            }
+            .onChange(of: chips.firstIndex(where: { $0.1 })) { idx in
+                if let idx {
+                    withAnimation(Theme.Motion.base) { proxy.scrollTo(idx, anchor: .center) }
                 }
-            }.padding(.horizontal, Theme.Space.m).padding(.vertical, 8)
+            }
         }
     }
     private func loadHome() async {
@@ -839,7 +870,7 @@ struct CatSiteView: View {
             if let f = r.filters, !f.isEmpty { filterDefs.merge(f) { _, new in new } }
             let list = r.list ?? []
             if reset {
-                items = list
+                withAnimation(Theme.Motion.base) { items = list }
                 hasMore = !list.isEmpty
             } else {
                 let fresh = list.filter { n in !items.contains { $0.id == n.id } }
@@ -872,7 +903,7 @@ struct CatSiteView: View {
             guard gen == listGen else { return }
             let list = r.list ?? []
             if reset {
-                items = list
+                withAnimation(Theme.Motion.base) { items = list }
                 hasMore = !list.isEmpty
             } else {
                 let fresh = list.filter { n in !items.contains { $0.id == n.id } }

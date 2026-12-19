@@ -674,6 +674,9 @@ struct ModuleHomeView: View {
                             }
                         }
                         .padding(16)
+                        // 切分类内容淡入+轻微上移（旧内容保留到新回包，换批时过渡）
+                        .id(searching ? "search" : (effectiveCategory?.id ?? "home"))
+                        .transition(.opacity.combined(with: .offset(y: 12)))
                         if loading { ProgressView().padding(.bottom, 20) }
                         else if hasMore {
                             // 页脚兜底：自动触发失效时用户可手动续拉，不停在第一页；
@@ -778,7 +781,7 @@ struct ModuleHomeView: View {
             let r: ListResult = try await host.call("category", params: [
                 "categoryId": c.id, "page": page, "filters": filters, "extra": [:]])
             guard gen == generation else { return }
-            if reset { items = dedupe(r.items); hasMore = !r.items.isEmpty } else {
+            if reset { withAnimation(Theme.Motion.base) { items = dedupe(r.items) }; hasMore = !r.items.isEmpty } else {
                 let known = Set(items.map { $0.id })
                 let fresh = dedupe(r.items).filter { !known.contains($0.id) }
                 items += fresh
@@ -807,7 +810,7 @@ struct ModuleHomeView: View {
             let r: ListResult = try await host.call("search", params: [
                 "keyword": keyword, "page": page, "extra": [:]])
             guard gen == generation else { return }
-            if reset { items = dedupe(r.items); hasMore = !r.items.isEmpty } else {
+            if reset { withAnimation(Theme.Motion.base) { items = dedupe(r.items) }; hasMore = !r.items.isEmpty } else {
                 let known = Set(items.map { $0.id })
                 let fresh = dedupe(r.items).filter { !known.contains($0.id) }
                 items += fresh

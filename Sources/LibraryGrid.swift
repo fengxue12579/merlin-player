@@ -370,43 +370,33 @@ struct LibraryEntryIcon: View {
     }
 }
 
-/// 文件夹格图标：2x2 迷你图标预览 + 计数角标。
+/// 文件夹格图标：3x3 迷你图标预览（录屏样式，浅底圆角方块内 9 格）。
 struct LibraryFolderIcon: View {
     let folder: LibraryFolder
     let entriesById: [String: LibraryEntry]
     let size: CGFloat
 
     var body: some View {
-        let mini = size * 0.36
-        let gap = size * 0.07
-        ZStack(alignment: .topTrailing) {
-            RoundedRectangle(cornerRadius: size * 0.22)
-                .fill(Color.black.opacity(0.07))
-                .overlay(
-                    RoundedRectangle(cornerRadius: size * 0.22)
-                        .stroke(Theme.separator, lineWidth: 1))
-                .frame(width: size, height: size)
-                .overlay {
-                    VStack(spacing: gap) {
+        let mini = size * 0.255
+        let gap = size * 0.055
+        RoundedRectangle(cornerRadius: size * 0.22)
+            .fill(Color.black.opacity(0.06))
+            .overlay(
+                RoundedRectangle(cornerRadius: size * 0.22)
+                    .stroke(Theme.separator, lineWidth: 1))
+            .frame(width: size, height: size)
+            .overlay {
+                VStack(spacing: gap) {
+                    ForEach(0..<3, id: \.self) { row in
                         HStack(spacing: gap) {
-                            miniIcon(at: 0, mini: mini)
-                            miniIcon(at: 1, mini: mini)
-                        }
-                        HStack(spacing: gap) {
-                            miniIcon(at: 2, mini: mini)
-                            miniIcon(at: 3, mini: mini)
+                            ForEach(0..<3, id: \.self) { col in
+                                miniIcon(at: row * 3 + col, mini: mini)
+                            }
                         }
                     }
                 }
-            Text("\(folder.memberIds.count)")
-                .font(.caption2.bold())
-                .foregroundStyle(.white)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background(Theme.accent, in: Capsule())
-                .offset(x: 6, y: -6)
-        }
-        .frame(width: size, height: size)
+            }
+            .frame(width: size, height: size)
     }
 
     @ViewBuilder
@@ -437,16 +427,11 @@ struct LibraryCell<Icon: View>: View {
         VStack(spacing: 6) {
             icon.frame(width: iconSize, height: iconSize)
             Text(title)
-                .font(.subheadline.weight(.medium))
+                .font(.footnote.weight(.medium))
                 .foregroundStyle(.primary)
                 .multilineTextAlignment(.center)
                 .lineLimit(2)
-                .frame(height: 40, alignment: .top)
-            Text(subtitle)
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .truncationMode(.middle)
+                .frame(height: 34, alignment: .top)
             if let badge {
                 Text(badge)
                     .font(.caption2.bold())
@@ -524,15 +509,31 @@ struct LibraryDropDelegate: DropDelegate {
     }
 }
 
+/// 进入模块缩放过渡：iOS 17 无 navigationTransition(.zoom)（18 才有），
+/// 目标页出现时 0.96→1 缩放+淡入 spring，近似录屏图标展开进模块。
+struct EntryZoomIn: ViewModifier {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var shown = false
+    func body(content: Content) -> some View {
+        content
+            .scaleEffect(shown || reduceMotion ? 1 : 0.96)
+            .opacity(shown || reduceMotion ? 1 : 0)
+            .onAppear {
+                if reduceMotion { shown = true }
+                else { withAnimation(Theme.Motion.base) { shown = true } }
+            }
+    }
+}
+
 @ViewBuilder
 func libraryEntryDestination(_ entry: LibraryEntry) -> some View {
     switch entry.payload {
     case .module(let m):
-        ModuleHomeView(module: m)
+        ModuleHomeView(module: m).modifier(EntryZoomIn())
     case .cat(let base):
-        CatHomeView(base: base)
+        CatHomeView(base: base).modifier(EntryZoomIn())
     case .emby(let server):
-        EmbyHomeView(server: server)
+        EmbyHomeView(server: server).modifier(EntryZoomIn())
     }
 }
 
@@ -567,12 +568,7 @@ struct LibraryView: View {
     @State private var createName = ""
     @State private var selectedForCreate: Set<String> = []
 
-    // 文件夹全屏页内独立导航/配置/命名，避免与主层 sheet/alert 冲突
-    @State private var folderNavEntry: LibraryEntry?
-    @State private var folderConfigModule: JSModule?
-    @State private var folderAlertMessage: String?
-    @State private var showFolderRename = false
-    @State private var folderRenameText = ""
+    @Namespace private var folderNS
 
     private enum CellContext: Equatable {
         case main
@@ -621,6 +617,12 @@ struct LibraryView: View {
                         }
                     }
                 }
+                if let folderId = openFolderId, let folder = layout.folder(id: folderId) {
+                    folderOverlay(folder)
+                        .transition(reduceMotion ? .opacity
+                                    : .scale(scale: 0.82).combined(with: .opacity))
+                        .zIndex(10)
+                }
             }
             .navigationTitle("媒体库")
             .searchable(text: $searchText, prompt: "搜索模块、猫源、Emby")
@@ -656,13 +658,6 @@ struct LibraryView: View {
             .sheet(isPresented: $showAddCat) { AddCatView() }
             .sheet(isPresented: $showGlobalSearch) { GlobalSearchView() }
             .sheet(item: $configModule) { m in ModuleConfigView(module: m) }
-            // 文件夹全屏打开（旧 .sheet + [.medium,.large] 默认半屏，内容被截断）
-            .fullScreenCover(isPresented: Binding(get: { openFolderId != nil },
-                                                  set: { if !$0 { openFolderId = nil } })) {
-                if let folderId = openFolderId {
-                    folderSheet(folderId: folderId)
-                }
-            }
             .sheet(isPresented: $showCreateFolder) { createFolderSheet }
     ) }
     private var libraryStage3: AnyView { AnyView(libraryStage2
@@ -688,7 +683,7 @@ struct LibraryView: View {
     ) }
     private var libraryStage4: AnyView { AnyView(libraryStage3
             .confirmationDialog(pendingDeleteEntry.map { "删除「\($0.title)」？" } ?? "删除？",
-                                isPresented: Binding(get: { pendingDeleteEntry != nil && openFolderId == nil },
+                                isPresented: Binding(get: { pendingDeleteEntry != nil },
                                                      set: { if !$0 { pendingDeleteEntry = nil } }),
                                 titleVisibility: .visible) {
                 if let entry = pendingDeleteEntry {
@@ -759,8 +754,8 @@ struct LibraryView: View {
     // MARK: 网格几何（竖屏 3 列，横屏自适应更多列）
 
     private func columnCount(width: CGFloat) -> Int {
-        if width < 520 { return 3 }
-        return max(4, Int((width + 12) / 124))
+        if width < 520 { return 4 }
+        return max(5, Int((width + 12) / 104))
     }
 
     private func gridColumns(width: CGFloat) -> [GridItem] {
@@ -768,10 +763,10 @@ struct LibraryView: View {
                      count: columnCount(width: width))
     }
 
-    private func iconSize(width: CGFloat) -> CGFloat {
-        let cols = CGFloat(columnCount(width: width))
+    private func iconSize(width: CGFloat, columns: Int? = nil) -> CGFloat {
+        let cols = CGFloat(columns ?? columnCount(width: width))
         let cellWidth = (width - (cols - 1) * 12) / cols
-        return cellWidth * 0.6
+        return cellWidth * 0.78
     }
 
     private func jiggleAngle(index: Int, phase: Double) -> Double {
@@ -856,22 +851,19 @@ struct LibraryView: View {
                            phase: Double, context: CellContext) -> some View {
         let highlighted = editing && hoverToken == entry.id &&
             hoverZone == .center && draggingToken != entry.id
+        let cellColumns: Int? = { if case .folder = context { return 3 }; return nil }()
         let cell = LibraryCell(title: entry.title, subtitle: entry.subtitle,
                                badge: searchBadge(entry, context: context),
-                               iconSize: iconSize(width: width),
+                               iconSize: iconSize(width: width, columns: cellColumns),
                                editing: editing,
                                jiggleAngle: jiggleAngle(index: index, phase: phase),
                                highlighted: highlighted) {
-            LibraryEntryIcon(entry: entry, size: iconSize(width: width))
+            LibraryEntryIcon(entry: entry, size: iconSize(width: width, columns: cellColumns))
         }
         let content = ZStack(alignment: .topLeading) {
             Button {
                 if !editing {
-                    if case .folder = context {
-                        folderNavEntry = entry
-                    } else {
-                        navEntry = entry
-                    }
+                    navEntry = entry
                 }
             } label: {
                 cell
@@ -921,16 +913,20 @@ struct LibraryView: View {
                                highlighted: highlighted) {
             LibraryFolderIcon(folder: folder, entriesById: entriesById,
                               size: iconSize(width: width))
+                .matchedGeometryEffect(id: "folder-\(folder.id)", in: folderNS,
+                                       isSource: openFolderId != folder.id)
         }
         let content = ZStack(alignment: .topLeading) {
             Button {
-                openFolderId = folder.id
+                withAnimation(reduceMotion ? nil : Theme.Motion.base) {
+                    openFolderId = folder.id
+                }
             } label: {
                 cell
             }
             .buttonStyle(PressableButtonStyle())
             if editing && context != .search {
-                dropZones(token: token, onTap: { openFolderId = folder.id }) { dragged, target, zone in
+                dropZones(token: token, onTap: { withAnimation(Theme.Motion.base) { openFolderId = folder.id } }) { dragged, target, zone in
                     handleDrop(dragged: dragged, target: target, zone: zone, context: context)
                 }
             }
@@ -1047,11 +1043,7 @@ struct LibraryView: View {
     private func entryMenu(_ entry: LibraryEntry, context: CellContext) -> some View {
         if let m = entry.module, m.configSchemaJSON != nil {
             Button {
-                if case .folder = context {
-                    folderConfigModule = m
-                } else {
-                    configModule = m
-                }
+configModule = m
             } label: {
                 Label("模块配置", systemImage: "slider.horizontal.3")
             }
@@ -1061,17 +1053,9 @@ struct LibraryView: View {
                 Task {
                     do {
                         let summary = try await store.importURL(subURL).summary
-                        if case .folder = context {
-                            folderAlertMessage = summary
-                        } else {
-                            alertMessage = summary
-                        }
+alertMessage = summary
                     } catch {
-                        if case .folder = context {
-                            folderAlertMessage = error.localizedDescription
-                        } else {
-                            alertMessage = error.localizedDescription
-                        }
+alertMessage = error.localizedDescription
                     }
                 }
             } label: {
@@ -1118,7 +1102,7 @@ struct LibraryView: View {
     @ViewBuilder
     private func folderMenu(_ folder: LibraryFolder) -> some View {
         Button {
-            openFolderId = folder.id
+            withAnimation(Theme.Motion.base) { openFolderId = folder.id }
         } label: {
             Label("打开文件夹", systemImage: "folder")
         }
@@ -1170,114 +1154,70 @@ struct LibraryView: View {
         }
     }
 
-    // MARK: 文件夹全屏页
-
-    @ViewBuilder
-    private func folderSheet(folderId: String) -> some View {
-        if let folder = layout.folder(id: folderId) {
-            NavigationStack {
-                ZStack {
-                    Theme.bg.ignoresSafeArea()
-                    GeometryReader { geo in
-                        ScrollView {
-                            VStack(alignment: .leading, spacing: 16) {
-                                folderHeader(folder)
-                                if editing {
-                                    Text("拖动排序 · 拖到下方区域移出文件夹")
-                                        .font(.footnote)
-                                        .foregroundStyle(.secondary)
-                                }
-                                folderGrid(folder, width: geo.size.width - 32)
-                                if editing {
-                                    moveOutZone
-                                }
-                            }
-                            .padding(16)
+    // MARK: 文件夹毛玻璃大卡浮层（录屏样式）
+    // 背景模糊变暗、标题在卡上方、卡内 3 列图标网格；点卡外关闭。
+    // 浮层在主 NavigationStack 同层级：点条目 push 进模块，返回仍在文件夹里。
+    private func folderOverlay(_ folder: LibraryFolder) -> some View {
+        GeometryReader { geo in
+            ZStack {
+                Rectangle()
+                    .fill(.ultraThinMaterial)
+                    .overlay(Color.black.opacity(0.18))
+                    .ignoresSafeArea()
+                    .onTapGesture {
+                        withAnimation(reduceMotion ? nil : Theme.Motion.base) {
+                            openFolderId = nil
                         }
                     }
-                }
-                .navigationTitle(folder.name)
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .topBarLeading) {
+                    .accessibilityLabel("关闭文件夹")
+                VStack(spacing: 14) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Button {
+                            renameText = folder.name
+                            renameFolderId = folder.id
+                        } label: {
+                            HStack(spacing: 6) {
+                                Text(folder.name).font(.title.bold())
+                                Image(systemName: "pencil")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .foregroundStyle(.primary)
+                        }
+                        .buttonStyle(PressableButtonStyle())
+                        .accessibilityLabel("重命名文件夹 \(folder.name)")
+                        Spacer(minLength: 8)
                         Button { toggleEditing() } label: {
                             Text(editing ? "完成" : "整理")
-                                .fontWeight(editing ? .bold : .regular)
+                                .font(.subheadline.bold())
                         }
+                        .buttonStyle(PressableButtonStyle())
                     }
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button("关闭") { openFolderId = nil }
+                    .padding(.horizontal, 6)
+                    ScrollView {
+                        VStack(spacing: 12) {
+                            folderGrid(folder, width: geo.size.width - 80)
+                            if editing {
+                                Text("拖动排序 · 拖到下方区域移出文件夹")
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                                moveOutZone
+                            }
+                        }
+                        .padding(18)
                     }
+                    .frame(maxHeight: geo.size.height * 0.58)
+                    .background(.regularMaterial,
+                                in: RoundedRectangle(cornerRadius: 28))
+                    .overlay(RoundedRectangle(cornerRadius: 28)
+                        .stroke(Color.white.opacity(0.35), lineWidth: 1))
+                    .shadow(color: .black.opacity(0.25), radius: 24, y: 12)
+                    .matchedGeometryEffect(id: "folder-\(folder.id)", in: folderNS,
+                                           isSource: true)
                 }
-                .navigationDestination(item: $folderNavEntry) { entry in
-                    libraryEntryDestination(entry)
-                }
+                .padding(.horizontal, 22)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
             }
-            .sheet(item: $folderConfigModule) { m in ModuleConfigView(module: m) }
-            .alert("文件夹名称", isPresented: $showFolderRename) {
-                TextField("名称", text: $folderRenameText)
-                Button("保存") {
-                    layout.rename(folderId: folder.id, name: folderRenameText)
-                }
-                Button("取消", role: .cancel) {}
-            } message: {
-                Text("空名称将恢复为「文件夹」")
-            }
-            .alert("订阅更新", isPresented: Binding(get: { folderAlertMessage != nil },
-                                                    set: { if !$0 { folderAlertMessage = nil } })) {
-                Button("好", role: .cancel) { folderAlertMessage = nil }
-            } message: {
-                Text(folderAlertMessage ?? "")
-            }
-            // 全屏页内删除角标的确认框须挂在本层级，主层那份会被 cover 挡住
-            .confirmationDialog(pendingDeleteEntry.map { "删除「\($0.title)」？" } ?? "删除？",
-                                isPresented: Binding(get: { pendingDeleteEntry != nil },
-                                                     set: { if !$0 { pendingDeleteEntry = nil } }),
-                                titleVisibility: .visible) {
-                if let entry = pendingDeleteEntry {
-                    Button(entry.deleteLabel, role: .destructive) {
-                        pendingDeleteEntry = nil
-                        deleteEntry(entry)
-                    }
-                }
-                Button("取消", role: .cancel) { pendingDeleteEntry = nil }
-            }
-        } else {
-            // 全屏 cover 无下滑关闭，解散兜底页须自带关闭钮防困死
-            VStack(spacing: 16) {
-                Text("文件夹已解散")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                Button("关闭") { openFolderId = nil }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Theme.bg.ignoresSafeArea())
-            .padding(24)
-        }
-    }
-
-    private func folderHeader(_ folder: LibraryFolder) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
-                Button {
-                    folderRenameText = folder.name
-                    showFolderRename = true
-                } label: {
-                    HStack(spacing: 6) {
-                        Text(folder.name).font(.title2.bold())
-                        Image(systemName: "pencil")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                    }
-                    .foregroundStyle(.primary)
-                }
-                .buttonStyle(PressableButtonStyle())
-                .accessibilityLabel("重命名文件夹 \(folder.name)")
-                Text("\(folder.memberIds.count) 个条目")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            }
-            Spacer(minLength: 8)
         }
     }
 
@@ -1295,7 +1235,8 @@ struct LibraryView: View {
 
     private func folderGridContent(_ folder: LibraryFolder, width: CGFloat,
                                    phase: Double) -> some View {
-        LazyVGrid(columns: gridColumns(width: width), spacing: 16) {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 3),
+                  spacing: 16) {
             ForEach(Array(folder.memberIds.enumerated()), id: \.element) { pair in
                 if let entry = entriesById[pair.element] {
                     entryCell(entry, index: pair.offset, width: width,
