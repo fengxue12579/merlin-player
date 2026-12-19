@@ -427,48 +427,53 @@ struct TMDBGridView: View {
     @State private var loadingGen = -1
     @State private var hasMore = true
     private let genres: [(String, Int)] = [("全部",0),("动作",28),("喜剧",35),("爱情",10749),("科幻",878),("悬疑",9648),("恐怖",27),("剧情",18),("动画",16),("犯罪",80),("战争",10752)]
+    // run351:430 type-check 超时拆分：body 只组装，筛选栏/网格/格子各单独 type-check，逻辑零改动
+    private var yearOptions: [Int] {
+        [0] + (0...8).map { Calendar.current.component(.year, from: Date()) - $0 }
+    }
     var body: some View {
         VStack(spacing: 0) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach([0] + (0...8).map { Calendar.current.component(.year, from: Date()) - $0 }, id: \.self) { y in
-                        Button(y == 0 ? "全部年份" : "\(y)") { year = y; Task { await reload() } }
-                            .font(.subheadline.bold())
-                            .padding(.horizontal, 14).padding(.vertical, 7)
-                            .background(year == y ? Theme.accent : Theme.accentSoft, in: Capsule())
-                            .overlay(Capsule().stroke(year == y ? Color.clear : Theme.chipBorder, lineWidth: 1))
-                            .foregroundStyle(year == y ? .white : .primary)
-                            .buttonStyle(PressableButtonStyle())
+            yearFilterBar
+            genreFilterBar
+            gridScroll
+        }
+    }
+    @ViewBuilder private var yearFilterBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(yearOptions, id: \.self) { y in
+                    filterChip(label: y == 0 ? "全部年份" : "\(y)", selected: year == y) {
+                        year = y; Task { await reload() }
                     }
-                }.padding(.horizontal, 16).padding(.vertical, 8)
-            }
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(genres, id: \.1) { g in
-                        Button(g.0) { genre = g.1; Task { await reload() } }
-                            .font(.subheadline.bold())
-                            .padding(.horizontal, 14).padding(.vertical, 7)
-                            .background(genre == g.1 ? Theme.accent : Theme.accentSoft, in: Capsule())
-                            .overlay(Capsule().stroke(genre == g.1 ? Color.clear : Theme.chipBorder, lineWidth: 1))
-                            .foregroundStyle(genre == g.1 ? .white : .primary)
-                            .buttonStyle(PressableButtonStyle())
+                }
+            }.padding(.horizontal, 16).padding(.vertical, 8)
+        }
+    }
+    @ViewBuilder private var genreFilterBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(genres, id: \.1) { g in
+                    filterChip(label: g.0, selected: genre == g.1) {
+                        genre = g.1; Task { await reload() }
                     }
-                }.padding(.horizontal, 16).padding(.bottom, 8)
-            }
+                }
+            }.padding(.horizontal, 16).padding(.bottom, 8)
+        }
+    }
+    private func filterChip(label: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(label, action: action)
+            .font(.subheadline.bold())
+            .padding(.horizontal, 14).padding(.vertical, 7)
+            .background(selected ? Theme.accent : Theme.accentSoft, in: Capsule())
+            .overlay(Capsule().stroke(selected ? Color.clear : Theme.chipBorder, lineWidth: 1))
+            .foregroundStyle(selected ? .white : .primary)
+            .buttonStyle(PressableButtonStyle())
+    }
+    @ViewBuilder private var gridScroll: some View {
         ScrollView {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 12)], spacing: 16) {
                 ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
-                    NavigationLink { TMDBDetailView(item: item) } label: {
-                        VStack(alignment: .leading, spacing: 6) {
-                            PosterImage(urlString: item.posterURL)
-                                .aspectRatio(0.72, contentMode: .fit)
-                                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.m))
-                            Text(item.displayTitle).font(.footnote.weight(.medium)).lineLimit(2)
-                            Text(item.year).font(.caption2).foregroundStyle(.secondary)
-                        }
-                    }.buttonStyle(PressableButtonStyle())
-                    .onAppear { if filterText.isEmpty && typeFilter == "全部"
-                                    && idx >= items.count - 9 { Task { await loadMore() } } }
+                    gridCell(idx: idx, item: item)
                 }
             }.padding(16)
             if loading { ProgressView().padding(.bottom, 20) }
@@ -485,7 +490,18 @@ struct TMDBGridView: View {
                 if initial.isEmpty { await loadMore() }
             }
         }
-        }
+    }
+    private func gridCell(idx: Int, item: TMDBItem) -> some View {
+        NavigationLink { TMDBDetailView(item: item) } label: {
+            VStack(alignment: .leading, spacing: 6) {
+                PosterImage(urlString: item.posterURL)
+                    .aspectRatio(0.72, contentMode: .fit)
+                    .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.m))
+                Text(item.displayTitle).font(.footnote.weight(.medium)).lineLimit(2)
+                Text(item.year).font(.caption2).foregroundStyle(.secondary)
+            }
+        }.buttonStyle(PressableButtonStyle())
+        .onAppear { if idx >= items.count - 9 { Task { await loadMore() } } }
     }
     private func reload() async {
         loadGen += 1; let gen = loadGen
@@ -2823,7 +2839,8 @@ struct EmbyGridView: View {
                         }
                     }
                     .buttonStyle(.plain)
-                    .onAppear { if idx >= items.count - 9 { Task { await loadMore() } } }
+                    .onAppear { if filterText.isEmpty && typeFilter == "全部"
+                                    && idx >= items.count - 9 { Task { await loadMore() } } }
                 }
             }
             .padding(16)
@@ -3782,14 +3799,14 @@ struct DirectPlayerPage: View {
 
     // run347 停线拆分：body 391 行整链 type-check 超时风险（run340 同类），
     // 以下分支为原 body 内联代码纯搬移，逻辑零改动，各层单独 type-check。
-    @ViewBuilder private func resolveErrorOverlay(_ resolveError: String) -> some View {
+    @ViewBuilder private func resolveErrorOverlay(_ errorText: String) -> some View {
                 // 取流全失败诊断常驻上屏可截图，不自动兜底同形态直链再 404 一遍
                 // （旧版诊断显 1.2 秒后兜底 streamURL 同形态，定点信息一闪而过）
                 VStack(spacing: 16) {
                     Image(systemName: "play.slash").font(.largeTitle).foregroundStyle(.orange)
                     Text("取流失败").font(.headline).foregroundStyle(.white)
                     ScrollView {
-                        Text(resolveError).font(.caption.monospaced())
+                        Text(errorText).font(.caption.monospaced())
                             .foregroundStyle(.white.opacity(0.85))
                             .textSelection(.enabled)
                             .multilineTextAlignment(.leading)
@@ -4340,12 +4357,12 @@ extension DirectPlayerPage {
             if let resolveEpisodeURL {
                 // 预载失败静默（不打断正片），切集时现取并诊断上屏
                 if let r = try? await resolveEpisodeURL(next) {
-                    resolved = r?.url
-                    resolvedSession = r?.playSessionId
-                    resolvedMediaSource = r?.mediaSourceId
-                    resolvedHdrs = r?.headers
-                    resolvedLabels = r?.variantLabels ?? []
-                    resolvedURLs = r?.variantURLs ?? []
+                    resolved = r.url
+                    resolvedSession = r.playSessionId
+                    resolvedMediaSource = r.mediaSourceId
+                    resolvedHdrs = r.headers
+                    resolvedLabels = r.variantLabels
+                    resolvedURLs = r.variantURLs
                 }
             } else if episodeURLs.indices.contains(next), !episodeURLs[next].isEmpty {
                 resolved = episodeURLs[next]
