@@ -1282,10 +1282,14 @@ struct CatDetailView: View {
                         if driveExpanded {
                             ForEach(drive.subs, id: \.sub) { subGroup in
                                 VStack(alignment: .leading, spacing: 8) {
-                                    ResourceGroupHeader(title: subGroup.sub, strategy: "全量",
-                                                        shown: subGroup.entries.count,
-                                                        total: subGroup.entries.count,
-                                                        font: .subheadline.bold())
+                                    // 组头去重：单子组且子组名=大组名（如百度/百度）
+                                    // 只留大组一行；多子组保留子组头区分档位池
+                                    if !(drive.subs.count == 1 && subGroup.sub == drive.major) {
+                                        ResourceGroupHeader(title: subGroup.sub, strategy: "全量",
+                                                            shown: subGroup.entries.count,
+                                                            total: subGroup.entries.count,
+                                                            font: .subheadline.bold())
+                                    }
                                     // 组内画质分组：4K→1080P→720P→其他，空档不显
                                     ForEach(QualityBucket.order, id: \.self) { bucket in
                                         let bucketEntries = subGroup.entries.filter { $0.bucket == bucket }

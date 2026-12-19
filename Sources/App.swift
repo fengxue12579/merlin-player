@@ -1514,13 +1514,19 @@ struct DetailView: View {
                                           bucket: { QualityBucket.bucket($0.2.name + " " + $0.3.name) },
                                           size: { QualityBucket.parseSize($0.3.name) },
                                           formatRank: { QualityBucket.formatRank($0.2.name + " " + $0.3.name) })
+                                // 组头去重：单子组且子组名=大组名（如百度/百度）
+                                // 只留大组一行；多子组（百度+百度无限）保留子组头区分档位池
+                                let showSubHeader = !(drive.subs.count == 1 && subGroup.sub == drive.major)
                                 VStack(alignment: .leading, spacing: 8) {
+                                    if showSubHeader || subGroup.entries.count > 3 {
                                     HStack(spacing: 8) {
+                                        if showSubHeader {
                                         ResourceGroupHeader(
                                             title: subGroup.sub, strategy: "精选",
                                             shown: shownEntries.count,
                                             total: subGroup.entries.count,
                                             font: .caption.bold())
+                                        }
                                         if subGroup.entries.count > 3 {
                                             ShowAllResourcesButton(
                                                 total: subGroup.entries.count,
@@ -1532,6 +1538,7 @@ struct DetailView: View {
                                                 }
                                             }
                                         }
+                                    }
                                     }
                                     ScrollView(.horizontal, showsIndicators: false) {
                                         LazyHStack(spacing: 10) {

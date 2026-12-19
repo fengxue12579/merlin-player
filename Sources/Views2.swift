@@ -1350,9 +1350,14 @@ struct TMDBDetailView: View {
                                       size: { QualityBucket.parseSize($0.episode.name) },
                                       formatRank: { QualityBucket.formatRank($0.source.name + " " + $0.episode.name) })
                                 : subGroup.entries
+                            // 组头去重：单子组且子组名=大组名（如百度/百度）
+                            // 只留大组一行；多子组保留子组头区分档位池
+                            let showSubHeader = drive.major != "全部"
+                                && !(drive.subs.count == 1 && subGroup.sub == drive.major)
                             VStack(alignment: .leading, spacing: 8) {
+                                if showSubHeader || (pickedStrategy && subGroup.entries.count > 3) {
                                 HStack(spacing: 8) {
-                                    if drive.major != "全部" {
+                                    if showSubHeader {
                                         ResourceGroupHeader(
                                             title: subGroup.sub,
                                             strategy: pickedStrategy ? "精选" : "全量",
@@ -1371,6 +1376,7 @@ struct TMDBDetailView: View {
                                             }
                                         }
                                     }
+                                }
                                 }
                                 ScrollView(.horizontal, showsIndicators: false) {
                                     LazyHStack(spacing: 10) {
