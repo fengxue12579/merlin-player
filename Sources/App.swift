@@ -1105,6 +1105,7 @@ struct DetailView: View {
                             }
                             episodesSection(detail)
                             castSection(detail)
+                            stillsSection(detail)
                         }
                         .padding(.horizontal, 20)
                         .padding(.bottom, 32)
@@ -1159,9 +1160,15 @@ struct DetailView: View {
 
     private func playRow(_ d: DetailResult) -> some View {
         // 大播放键播当前选中的集（默认恢复上次看到的集），不再恒播第 1 集
-        let source = d.sources.indices.contains(sourceIndex) ? d.sources[sourceIndex] : d.sources.first
-        let episode = source.flatMap {
-            $0.episodes.indices.contains(episodeIndex) ? $0.episodes[episodeIndex] : $0.episodes.first
+        let selectedNumber = selectedEpisodeNumber(d)
+        var source = d.sources.indices.contains(sourceIndex) ? d.sources[sourceIndex] : d.sources.first
+        var episode = source.flatMap { EpisodeMatcher.match($0.episodes, number: selectedNumber) }
+        if episode == nil {
+            for candidate in d.sources {
+                if let ep = EpisodeMatcher.match(candidate.episodes, number: selectedNumber) {
+                    source = candidate; episode = ep; break
+                }
+            }
         }
         let epCount = d.sources.map { $0.episodes.count }.max() ?? 0
         let progressDict = UserDefaults.standard.dictionary(forKey: SettingsKey.progress) as? [String: Int] ?? [:]
@@ -1173,7 +1180,7 @@ struct DetailView: View {
                     PlayerPage(module: module, detail: d,
                                source: source, episode: episode, sourceItem: item)
                 } label: {
-                    Label(resume > 0 ? "继续播放" : (epCount > 1 ? "播放第 \(episodeIndex + 1) 集" : "播放"),
+                    Label(resume > 0 ? "继续播放" : (epCount > 1 ? "播放第 \(selectedNumber) 集" : "播放"),
                           systemImage: "play.fill")
                         .font(.headline)
                         .frame(maxWidth: .infinity).padding(.vertical, 16)
@@ -1193,6 +1200,43 @@ struct DetailView: View {
         }
     }
 
+    // 选中集号：集名解析优先，无集号按集序；资源按此集号匹配，集数不足的线路跳过不错位
+    private func selectedEpisodeNumber(_ d: DetailResult) -> Int {
+        let name = d.sources.first { $0.episodes.indices.contains(episodeIndex) }?
+            .episodes[episodeIndex].name ?? ""
+        return DanmakuTitle.episodeNumber(in: name) ?? (episodeIndex + 1)
+    }
+
+    // 剧照行：集 still 去重横滚，无剧照整段隐藏不占位
+    private func stillsSection(_ d: DetailResult) -> some View {
+        var seen = Set<String>()
+        var urls: [String] = []
+        for source in d.sources {
+            for ep in source.episodes {
+                if let still = ep.still, !still.isEmpty, seen.insert(still).inserted {
+                    urls.append(still)
+                }
+            }
+        }
+        return Group {
+            if !urls.isEmpty {
+                VStack(alignment: .leading, spacing: 14) {
+                    Text("剧照").font(.title3.bold())
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 12) {
+                            ForEach(urls, id: \.self) { url in
+                                PosterImage(urlString: url, module: module)
+                                    .frame(width: 240, height: 135)
+                                    .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.l))
+                            }
+                        }
+                        .padding(.trailing, 4)
+                    }
+                }
+            }
+        }
+    }
+
     private func episodesSection(_ d: DetailResult) -> some View {
         // Rex 模子：上面一整排集数点选，下面挂该集的播放资源（线路）再选
         let epCount = d.sources.map { $0.episodes.count }.max() ?? 0
@@ -1203,6 +1247,7 @@ struct DetailView: View {
                 Text("\(d.sources.count) 条线路").font(.subheadline).foregroundStyle(.secondary)
             }
             if epCount > 0 {
+                ScrollViewReader { proxy in
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 12) {
                         ForEach(0..<epCount, id: \.self) { i in
@@ -1245,26 +1290,46 @@ struct DetailView: View {
                                 .frame(width: 168, alignment: .leading)
                             }
                             .buttonStyle(PressableButtonStyle())
+                            .id(i)
                         }
                     }
+                    .padding(.trailing, 4)
+                }
+                .onAppear { proxy.scrollTo(episodeIndex, anchor: .center) }
+                .onChange(of: episodeIndex) { _, newIndex in
+                    withAnimation { proxy.scrollTo(newIndex, anchor: .center) }
+                }
                 }
                 Text("播放资源").font(.headline)
-                VStack(spacing: 10) {
-                    ForEach(Array(d.sources.enumerated()), id: \.offset) { idx, source in
-                        if source.episodes.indices.contains(episodeIndex) {
-                            NavigationLink {
-                                PlayerPage(module: module, detail: d, source: source,
-                                           episode: source.episodes[episodeIndex], sourceItem: item)
-                            } label: {
-                                HStack {
-                                    Text(source.name).font(.subheadline.weight(.medium))
-                                    Spacer()
-                                    Image(systemName: "play.circle.fill").foregroundStyle(Theme.accent)
+                // 按画质分组横滚（4K/1080P/720P/其他），每组全量横滚可见不截断
+                ForEach(QualityBucket.order, id: \.self) { bucket in
+                    let entries = Array(d.sources.enumerated()).compactMap { idx, source -> (Int, DetailResult.Source, DetailResult.Episode)? in
+                        guard let ep = EpisodeMatcher.match(source.episodes, number: selectedEpisodeNumber(d)),
+                              QualityBucket.bucket(source.name + " " + ep.name) == bucket
+                        else { return nil }
+                        return (idx, source, ep)
+                    }
+                    if !entries.isEmpty {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("\(bucket) · \(entries.count)").font(.subheadline.bold())
+                                .foregroundStyle(.secondary)
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 10) {
+                                    ForEach(entries, id: \.0) { idx, source, ep in
+                                        NavigationLink {
+                                            PlayerPage(module: module, detail: d, source: source,
+                                                       episode: ep, sourceItem: item)
+                                                .onAppear { sourceIndex = idx }
+                                        } label: {
+                                            DetailResourceCard(title: module.name,
+                                                               subtitle: source.name,
+                                                               detail: ep.name)
+                                        }
+                                        .buttonStyle(PressableButtonStyle())
+                                    }
                                 }
-                                .padding(.horizontal, 16).padding(.vertical, 14)
-                                .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.Radius.l))
+                                .padding(.trailing, 4)
                             }
-                            .buttonStyle(PressableButtonStyle())
                         }
                     }
                 }
@@ -1305,8 +1370,13 @@ struct DetailView: View {
                                                 .font(.title2).foregroundStyle(.gray.opacity(0.5))
                                         }
                                     }
-                                    Text(name).font(.caption).foregroundStyle(.secondary)
-                                        .lineLimit(1).frame(width: 84)
+                                    Text(name).font(.caption).foregroundStyle(.primary)
+                                        .lineLimit(2).frame(width: 84)
+                                    if let cast = d.cast, idx < cast.count,
+                                       let ch = cast[idx].character, !ch.isEmpty {
+                                        Text(ch).font(.caption2).foregroundStyle(.secondary)
+                                            .lineLimit(1).frame(width: 84)
+                                    }
                                 }
                                 }
                                 .buttonStyle(PressableButtonStyle())
