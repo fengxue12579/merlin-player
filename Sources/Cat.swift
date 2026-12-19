@@ -904,6 +904,8 @@ struct CatDetailView: View {
     @State private var episodeRange = -2  // 选集区间，-2 未初始化定位已选集
     // 猫源全量档位折叠态：nil=默认只展开第一档大组，用户点过后以集合为准
     @State private var expandedCatDriveGroups: Set<String>?
+    @State private var lineSheet: ResourceLineSheetData?
+    @State private var selectedResourceId: String?
     @ObservedObject private var watchlist = WatchlistStore.shared
     @State private var detailError: String?
     @State private var detailLoading = true
@@ -1300,16 +1302,42 @@ struct CatDetailView: View {
                                                 ScrollView(.horizontal, showsIndicators: false) {
                                                     LazyHStack(spacing: 10) {
                                                         ForEach(bucketEntries) { entry in
+                                                            let option = ResourceLineOption(
+                                                                id: entry.id, title: entry.line,
+                                                                path: ResourceLineOption.displayPath(
+                                                                    entry.ep.1,
+                                                                    fallback: "\(entry.bucket) · \(entry.ep.0)"),
+                                                                source: effSite.name,
+                                                                desc: "\(entry.bucket) · \(entry.ep.0)",
+                                                                badgeText: entry.line + " " + entry.ep.0)
                                                             Button {
-                                                                groupIndex = entry.groupIndex
-                                                                beginPlay(entry.ep)
+                                                                selectedResourceId = entry.id
+                                                                let all = subGroup.entries
+                                                                lineSheet = ResourceLineSheetData(
+                                                                    title: effSite.name,
+                                                                    options: all.map { e in
+                                                                        ResourceLineOption(
+                                                                            id: e.id, title: e.line,
+                                                                            path: ResourceLineOption.displayPath(
+                                                                                e.ep.1,
+                                                                                fallback: "\(e.bucket) · \(e.ep.0)"),
+                                                                            source: effSite.name,
+                                                                            desc: "\(e.bucket) · \(e.ep.0)",
+                                                                            badgeText: e.line + " " + e.ep.0)
+                                                                    },
+                                                                    selectedId: entry.id,
+                                                                    onSelect: { selectedResourceId = $0.id },
+                                                                    action: { opt in
+                                                                        guard let hit = all.first(where: { $0.id == opt.id })
+                                                                        else { return }
+                                                                        groupIndex = hit.groupIndex
+                                                                        beginPlay(hit.ep)
+                                                                    })
                                                             } label: {
-                                                                DetailResourceCard(
-                                                                    icon: "externaldrive.fill",
-                                                                    title: entry.ep.0,
-                                                                    subtitle: entry.line,
-                                                                    detail: entry.bucket,
-                                                                    badgeText: entry.line + " " + entry.ep.0)
+                                                                ResourceLineCard(
+                                                                    option: option,
+                                                                    selected: (selectedResourceId
+                                                                               ?? bucketEntries.first?.id) == entry.id)
                                                             }
                                                             .buttonStyle(PressableButtonStyle())
                                                         }
@@ -1325,6 +1353,7 @@ struct CatDetailView: View {
                     }
                 }
             }
+            .sheet(item: $lineSheet) { ResourceLineListSheet(data: $0) }
         }
     }
     private var catMetaLine: String {

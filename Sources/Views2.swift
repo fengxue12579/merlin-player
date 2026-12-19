@@ -611,6 +611,21 @@ enum QualityBucket {
         if !dolby, !hdr, token("sdr") { out.append("SDR") }
         return out
     }
+    // 编码徽标（线路列表行）：只认名称里明确标记，无标记不编造；
+    // HEVC/H.265/x265 归一 HEVC，AVC/H.264/x264 归一 AVC
+    static func codecBadges(_ text: String) -> [String] {
+        let t = text.lowercased()
+        var out: [String] = []
+        if t.contains("hevc") || t.contains("h.265") || t.contains("h265") || t.contains("x265") {
+            out.append("HEVC")
+        } else if t.contains("avc") || t.contains("h.264") || t.contains("h264") || t.contains("x264") {
+            out.append("AVC")
+        }
+        if t.contains("av1") { out.append("AV1") }
+        if t.contains("vp9") { out.append("VP9") }
+        out += badges(text)
+        return out
+    }
     // 同画质格式排序键：杜比 > HDR > SDR > 无标记；Atmos 只挂徽标不参与
     static func formatRank(_ text: String) -> Int {
         let found = badges(text)
@@ -954,6 +969,165 @@ struct ShowAllResourcesButton: View {
     }
 }
 
+
+// MARK: - 播放资源线路卡/列表（参考格式：卡横滚，点卡弹线路列表）
+// 卡：线路名 + 展开标 / 路径（截断去 query 防 token 露出）/ 来源 + 选中勾。
+// 列表 sheet：来源名 (n) + 关闭，行=完整线路名/说明/编码徽标/勾选，
+// 点行即播（destination 导航或 action 回调，猫源走 action 关 sheet 后解析）。
+struct ResourceLineOption: Identifiable {
+    var id: String
+    var title: String      // 线路完整名
+    var path: String       // 路径/集名副行
+    var source: String     // 来源（模块/站源/服务器名）
+    var desc: String       // 说明（画质 · 集名等）
+    var badgeText: String  // 编码徽标认字文本
+    // 路径展示：URL/路径只留尾部两段加省略号、剥 query/fragment；
+    // 非路径形态（纯 id/集名）回退 fallback，不把令牌类 id 整串露出
+    static func displayPath(_ raw: String, fallback: String) -> String {
+        var t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard t.contains("/") else { return fallback }
+        if let cut = t.firstIndex(where: { $0 == "?" || $0 == "#" }) {
+            t = String(t[..<cut])
+        }
+        let parts = t.split(separator: "/").map(String.init)
+            .filter { !$0.isEmpty && !$0.contains(":") }
+        guard parts.count >= 2 else { return fallback }
+        return "…/" + parts.suffix(2).joined(separator: "/")
+    }
+}
+struct ResourceLineCard: View {
+    var option: ResourceLineOption
+    var selected: Bool
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Text(option.title).font(.subheadline.bold())
+                    .lineLimit(1).truncationMode(.tail)
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.caption.bold()).foregroundStyle(.secondary)
+            }
+            Text(option.path).font(.caption).foregroundStyle(.secondary)
+                .lineLimit(1).truncationMode(.middle)
+            HStack(spacing: 6) {
+                Image(systemName: "puzzlepiece.extension.fill")
+                    .font(.caption).foregroundStyle(Theme.accent)
+                Text(option.source).font(.caption).foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(selected ? Color.green : Color.secondary.opacity(0.5))
+            }
+        }
+        .frame(width: 300, alignment: .leading)
+        .padding(14)
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.Radius.l))
+        .overlay(RoundedRectangle(cornerRadius: Theme.Radius.l)
+            .stroke(selected ? Color.green.opacity(0.6) : .clear, lineWidth: 1.5))
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel([option.title, option.path, option.source,
+                             selected ? "已选" : ""].filter { !$0.isEmpty }
+            .joined(separator: "，"))
+    }
+}
+struct ResourceLineSheetData: Identifiable {
+    let id = UUID()
+    var title: String
+    var options: [ResourceLineOption]
+    var selectedId: String?
+    var onSelect: (ResourceLineOption) -> Void = { _ in }
+    var destination: ((ResourceLineOption) -> AnyView)? = nil
+    var action: ((ResourceLineOption) -> Void)? = nil
+}
+struct ResourceLineListSheet: View {
+    let data: ResourceLineSheetData
+    @Environment(\.dismiss) private var dismiss
+    @State private var selectedId: String?
+    init(data: ResourceLineSheetData) {
+        self.data = data
+        _selectedId = State(initialValue: data.selectedId ?? data.options.first?.id)
+    }
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 12) {
+                    ForEach(data.options) { option in
+                        if let destination = data.destination {
+                            NavigationLink { destination(option) } label: {
+                                row(option)
+                            }
+                            .buttonStyle(PressableButtonStyle())
+                            .simultaneousGesture(TapGesture().onEnded {
+                                selectedId = option.id
+                                data.onSelect(option)
+                            })
+                        } else {
+                            Button {
+                                selectedId = option.id
+                                data.onSelect(option)
+                                dismiss()
+                                data.action?(option)
+                            } label: { row(option) }
+                            .buttonStyle(PressableButtonStyle())
+                        }
+                    }
+                }
+                .padding(16)
+            }
+            .background(Theme.bg.ignoresSafeArea())
+            .navigationTitle("\(data.title) (\(data.options.count))")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button { dismiss() } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .accessibilityLabel("关闭")
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+    private func row(_ option: ResourceLineOption) -> some View {
+        let badges = QualityBucket.codecBadges(option.badgeText)
+        return HStack(alignment: .top, spacing: 10) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(option.title).font(.headline)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                if !option.desc.isEmpty {
+                    Text(option.desc).font(.subheadline).foregroundStyle(.secondary)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if !badges.isEmpty {
+                    HStack(spacing: 8) {
+                        ForEach(badges, id: \.self) { badge in
+                            Text(badge).font(.caption.bold().italic())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+            Spacer(minLength: 0)
+            Image(systemName: selectedId == option.id
+                  ? "checkmark.circle.fill" : "checkmark.circle")
+                .font(.title3)
+                .foregroundStyle(selectedId == option.id
+                                 ? Color.green : Color.secondary.opacity(0.6))
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(16)
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.Radius.l))
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel([option.title, option.desc,
+                             selectedId == option.id ? "已选" : ""]
+            .filter { !$0.isEmpty }.joined(separator: "，"))
+    }
+}
+
 struct TMDBDetailView: View {
     let item: TMDBItem
     @EnvironmentObject var store: ModuleStore
@@ -975,6 +1149,8 @@ struct TMDBDetailView: View {
     @State private var seasonGen = 0
     // 模块精选展开态：key=大组|档位子组，展开后该组全量、其余仍精选 3
     @State private var expandedResourceGroups: Set<String> = []
+    @State private var lineSheet: ResourceLineSheetData?
+    @State private var selectedResourceId: String?
     @State private var cast: [TMDBCastMember] = []
     @State private var stills: [String] = []
     @State private var tmdbKey = CredentialStore.get(SettingsKey.tmdbKey) ?? ""
@@ -1381,13 +1557,42 @@ struct TMDBDetailView: View {
                                 ScrollView(.horizontal, showsIndicators: false) {
                                     LazyHStack(spacing: 10) {
                                         ForEach(shownEntries) { entry in
-                                            NavigationLink {
-                                                PlayerPage(module: entry.module, detail: entry.detail,
-                                                           source: entry.source, episode: entry.episode, sourceItem: entry.item)
+                                            let option = ResourceLineOption(
+                                                id: entry.id, title: entry.source.name,
+                                                path: ResourceLineOption.displayPath(
+                                                    entry.episode.id,
+                                                    fallback: "\(entry.bucket) · \(entry.episode.name)"),
+                                                source: entry.module.name,
+                                                desc: "\(entry.bucket) · \(entry.episode.name)",
+                                                badgeText: entry.source.name + " " + entry.episode.name)
+                                            Button {
+                                                selectedResourceId = entry.id
+                                                let all = subGroup.entries
+                                                lineSheet = ResourceLineSheetData(
+                                                    title: entry.module.name,
+                                                    options: all.map { e in
+                                                        ResourceLineOption(
+                                                            id: e.id, title: e.source.name,
+                                                            path: ResourceLineOption.displayPath(
+                                                                e.episode.id,
+                                                                fallback: "\(e.bucket) · \(e.episode.name)"),
+                                                            source: e.module.name,
+                                                            desc: "\(e.bucket) · \(e.episode.name)",
+                                                            badgeText: e.source.name + " " + e.episode.name)
+                                                    },
+                                                    selectedId: entry.id,
+                                                    onSelect: { selectedResourceId = $0.id },
+                                                    destination: { opt in
+                                                        let hit = all.first { $0.id == opt.id } ?? entry
+                                                        return AnyView(PlayerPage(
+                                                            module: hit.module, detail: hit.detail,
+                                                            source: hit.source, episode: hit.episode,
+                                                            sourceItem: hit.item))
+                                                    })
                                             } label: {
-                                                DetailResourceCard(title: entry.module.name,
-                                                                   subtitle: entry.source.name,
-                                                                   detail: "\(entry.bucket) · \(entry.episode.name)")
+                                                ResourceLineCard(
+                                                    option: option,
+                                                    selected: (selectedResourceId ?? shownEntries.first?.id) == entry.id)
                                             }
                                             .buttonStyle(PressableButtonStyle())
                                         }
@@ -1400,8 +1605,8 @@ struct TMDBDetailView: View {
                 }
             }
         }
+        .sheet(item: $lineSheet) { ResourceLineListSheet(data: $0) }
     }
-
     private var castSection: some View {
         Group {
             if !cast.isEmpty {
@@ -2379,6 +2584,8 @@ struct EmbyDetailView: View {
     @State private var variantsForId: String? = nil
     @State private var fetchedSeasonNumbers: [Int] = []
     @State private var favoriteOverride: Bool? = nil
+    @State private var lineSheet: ResourceLineSheetData?
+    @State private var selectedVariantId: String?
     @ObservedObject private var watchlist = WatchlistStore.shared
     private var client: EmbyClient { EmbyClient(server: server) }
     private var sortedVariants: [EmbyMediaSource] {
@@ -2601,6 +2808,7 @@ struct EmbyDetailView: View {
                             }
                         }
                         .task(id: ep.Id) { await loadVariants(epId: ep.Id) }
+                        .sheet(item: $lineSheet) { ResourceLineListSheet(data: $0) }
                     }
                 }
                 .padding(.horizontal, 20)
@@ -2640,12 +2848,39 @@ struct EmbyDetailView: View {
 
     @ViewBuilder
     private func playCardLink(ep: EmbyItem, variant: EmbyMediaSource? = nil) -> some View {
-        NavigationLink { playerPage(ep: ep, mediaSourceId: variant?.id) } label: {
-            DetailResourceCard(icon: "server.rack", title: server.name,
-                               subtitle: ep.Name,
-                               detail: variant.map {
-                                   "\(QualityBucket.bucket($0.bucketText)) · \($0.label)"
-                               } ?? episodeLabel(ep))
+        let option = ResourceLineOption(
+            id: variant?.id ?? "default",
+            title: variant?.label ?? ep.Name,
+            path: variant.map { "\(QualityBucket.bucket($0.bucketText)) · \(ep.Name)" }
+                ?? episodeLabel(ep),
+            source: server.name,
+            desc: variant.map {
+                "\(QualityBucket.bucket($0.bucketText)) · \($0.container.uppercased())"
+            } ?? episodeLabel(ep),
+            badgeText: variant?.bucketText ?? ep.Name)
+        Button {
+            selectedVariantId = option.id
+            let all = sortedVariants
+            lineSheet = ResourceLineSheetData(
+                title: server.name,
+                options: all.isEmpty ? [option] : all.map { v in
+                    ResourceLineOption(
+                        id: v.id, title: v.label,
+                        path: "\(QualityBucket.bucket(v.bucketText)) · \(ep.Name)",
+                        source: server.name,
+                        desc: "\(QualityBucket.bucket(v.bucketText)) · \(v.container.uppercased())",
+                        badgeText: v.bucketText)
+                },
+                selectedId: option.id,
+                onSelect: { selectedVariantId = $0.id },
+                destination: { opt in
+                    AnyView(playerPage(ep: ep,
+                                       mediaSourceId: opt.id == "default" ? nil : opt.id))
+                })
+        } label: {
+            ResourceLineCard(option: option,
+                             selected: (selectedVariantId ?? sortedVariants.first?.id
+                                        ?? "default") == option.id)
         }
         .buttonStyle(PressableButtonStyle())
     }

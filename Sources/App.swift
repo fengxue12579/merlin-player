@@ -1240,6 +1240,8 @@ struct DetailView: View {
     @State private var episodeRange = -2  // -2 未初始化（定位当前集区间），-1 全部
     // 模块精选展开态：key=大组|档位子组，展开后该组全量、其余仍精选 3
     @State private var expandedResourceGroups: Set<String> = []
+    @State private var lineSheet: ResourceLineSheetData?
+    @State private var selectedResourceId: String?
     @ObservedObject var watchlist = WatchlistStore.shared
 
     var body: some View {
@@ -1542,15 +1544,46 @@ struct DetailView: View {
                                     }
                                     ScrollView(.horizontal, showsIndicators: false) {
                                         LazyHStack(spacing: 10) {
-                                            ForEach(shownEntries, id: \.0) { _, idx, source, ep in
-                                                NavigationLink {
-                                                    PlayerPage(module: module, detail: d, source: source,
-                                                               episode: ep, sourceItem: item)
-                                                        .onAppear { sourceIndex = idx }
+                                            ForEach(shownEntries, id: \.0) { entryId, idx, source, ep in
+                                                let bucket = QualityBucket.bucket(source.name + " " + ep.name)
+                                                let option = ResourceLineOption(
+                                                    id: entryId, title: source.name,
+                                                    path: ResourceLineOption.displayPath(
+                                                        ep.id, fallback: "\(bucket) · \(ep.name)"),
+                                                    source: module.name,
+                                                    desc: "\(bucket) · \(ep.name)",
+                                                    badgeText: source.name + " " + ep.name)
+                                                Button {
+                                                    selectedResourceId = entryId
+                                                    let all = subGroup.entries
+                                                    lineSheet = ResourceLineSheetData(
+                                                        title: module.name,
+                                                        options: all.map { e in
+                                                            let b = QualityBucket.bucket(e.2.name + " " + e.3.name)
+                                                            return ResourceLineOption(
+                                                                id: e.0, title: e.2.name,
+                                                                path: ResourceLineOption.displayPath(
+                                                                    e.3.id, fallback: "\(b) · \(e.3.name)"),
+                                                                source: module.name,
+                                                                desc: "\(b) · \(e.3.name)",
+                                                                badgeText: e.2.name + " " + e.3.name)
+                                                        },
+                                                        selectedId: entryId,
+                                                        onSelect: { selectedResourceId = $0.id },
+                                                        destination: { opt in
+                                                            let hit = all.first { $0.0 == opt.id }
+                                                            return AnyView(PlayerPage(
+                                                                module: module, detail: d,
+                                                                source: hit?.2 ?? source,
+                                                                episode: hit?.3 ?? ep,
+                                                                sourceItem: item)
+                                                                .onAppear { sourceIndex = hit?.1 ?? idx })
+                                                        })
                                                 } label: {
-                                                    DetailResourceCard(title: module.name,
-                                                                       subtitle: source.name,
-                                                                       detail: "\(QualityBucket.bucket(source.name + " " + ep.name)) · \(ep.name)")
+                                                    ResourceLineCard(
+                                                        option: option,
+                                                        selected: (selectedResourceId
+                                                                   ?? shownEntries.first?.0) == entryId)
                                                 }
                                                 .buttonStyle(PressableButtonStyle())
                                             }
@@ -1567,6 +1600,7 @@ struct DetailView: View {
                 Text("无播放资源（站方未返回集数）").foregroundStyle(.secondary)
             }
         }
+        .sheet(item: $lineSheet) { ResourceLineListSheet(data: $0) }
     }
 
     private func castSection(_ d: DetailResult) -> some View {
