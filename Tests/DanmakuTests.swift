@@ -10,6 +10,9 @@ final class DanmakuTitleTests: XCTestCase {
                        "斗破苍穹")
         XCTAssertEqual(DanmakuTitle.searchKeyword("某剧 · 第3集"), "某剧")
         XCTAssertEqual(DanmakuTitle.searchKeyword("某剧 2024"), "某剧") // 尾随年份
+        // run332 报告的失败形态：无分隔符的集数尾巴也必须剥（空格/贴字两形）
+        XCTAssertEqual(DanmakuTitle.searchKeyword("某剧 第11集"), "某剧")
+        XCTAssertEqual(DanmakuTitle.searchKeyword("某剧第11集"), "某剧")
     }
 
     func testSearchKeywordKeepsSeasonMark() {
