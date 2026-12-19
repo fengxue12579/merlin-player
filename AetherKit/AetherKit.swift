@@ -1142,7 +1142,7 @@ struct AetherTrialView: View {
                     })
                 .overlay(alignment: .topLeading) {
                     if let s = scrubTime {
-                        Text("\(fmt(s)) / \(dur > 0 ? fmt(dur) : \"--:--\")")
+                        Text("\(fmt(s)) / \(dur > 0 ? fmt(dur) : "--:--")")
                             .font(.caption.bold().monospacedDigit())
                             .foregroundStyle(.white).lineLimit(1).minimumScaleFactor(0.8)
                             .padding(.horizontal, 10).padding(.vertical, 6)
