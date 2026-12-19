@@ -87,6 +87,26 @@ targets:
           mkdir -p "$DIR"
           base64 -D -i "$SRCROOT/Sources/icon-1024.png.b64" -o "$DIR/icon-1024.png"
           for sz in 40 58 60 80 87 120 180; do sips -z $sz $sz "$DIR/icon-1024.png" --out "$DIR/icon-$sz.png" >/dev/null; done
+    postBuildScripts:
+      - name: Embed FSPlayer framework
+        script: |
+          set -e
+          DEST="$TARGET_BUILD_DIR/$FRAMEWORKS_FOLDER_PATH"
+          mkdir -p "$DEST"
+          SRC=""
+          for root in "$BUILD_DIR/../.." "$SRCROOT"; do
+            [ -d "$root" ] || continue
+            SRC=$(find "$root" -maxdepth 8 -path "*FSPlayer.xcframework/ios-arm64/FSPlayer.framework" -type d -print -quit 2>/dev/null || true)
+            [ -n "$SRC" ] && break
+          done
+          if [ -z "$SRC" ]; then
+            echo "error: FSPlayer.framework ios-arm64 slice not found under DerivedData/SourcePackages" >&2
+            exit 1
+          fi
+          rm -rf "$DEST/FSPlayer.framework"
+          cp -R "$SRC" "$DEST/FSPlayer.framework"
+          test -f "$DEST/FSPlayer.framework/FSPlayer"
+          echo "Embedded FSPlayer.framework from $SRC"
     dependencies:
       - target: AetherKit
         embed: true
@@ -97,10 +117,11 @@ targets:
       - target: FSKit
         embed: true
         codeSign: true
+      # FSPlayer 是 SPM binaryTarget 动态 xcframework：XcodeGen 对 package
+      # product 写 embed:true 会生成坏拷贝引用（lstat FSPlayer 失败），
+      # App 只 link product，framework slice 由上方 postBuildScript 拷入。
       - package: FSPlayer
         product: FSPlayer
-        embed: true
-        codeSign: true
       - framework: Vendor/NodeMobile.xcframework
         embed: true
         codeSign: true
