@@ -7,6 +7,7 @@ permissions:
   contents: write
 jobs:
   build:
+    needs: test
     runs-on: macos-15
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
@@ -42,15 +43,32 @@ jobs:
           exit "$code"
       - name: Package IPA
         run: |
+          set -e
           APP=$(find build/Build/Products -name "MerlinPlayer.app" -maxdepth 3 | head -1)
+          test -n "$APP"
           for fw in $(find build/Build/Products -name "AetherLib*.framework" -maxdepth 3); do cp -R "$fw" "$APP/Frameworks/"; done
-          ls "$APP/Frameworks" | grep Aether
-          ls "$APP/Frameworks" | grep RemuxKit
           echo "APP=$APP"
+          # P2-6/PR#1：framework 二进制统一 755、只读文件拦截（签名只读防复发）
           chmod -R u+w "$APP"
+          find "$APP/Frameworks" -type f -perm +111 -exec chmod 755 {} +
+          if find "$APP" -type f ! -perm -200 | grep -q .; then
+            echo "::error::只读文件残留，签名会失败"; find "$APP" -type f ! -perm -200; exit 1
+          fi
+          # P2-6 打包后系统校验：四 framework + Aether 9 库 + 架构 + Info.plist 版本
+          for fw in AetherKit FSKit RemuxKit FSPlayer NodeMobile; do
+            test -d "$APP/Frameworks/$fw.framework" || { echo "::error::缺 $fw.framework"; exit 1; }
+          done
+          AETHER_LIBS=$(ls -d "$APP"/Frameworks/AetherLib*.framework | wc -l | tr -d ' ')
+          test "$AETHER_LIBS" = "9" || { echo "::error::AetherLib 应 9 个实 $AETHER_LIBS"; exit 1; }
+          file "$APP/MerlinPlayer" | grep -q arm64 || { echo "::error::主二进制非 arm64"; exit 1; }
+          VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Info.plist")
+          BUILD=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP/Info.plist")
+          echo "version=$VER build=$BUILD" >> "$GITHUB_ENV"
           mkdir -p Payload
           cp -R "$APP" Payload/
-          zip -qry MerlinPlayer.ipa Payload
+          zip -qry "MerlinPlayer-$VER-$BUILD.ipa" Payload
+          cp "MerlinPlayer-$VER-$BUILD.ipa" MerlinPlayer.ipa
+          shasum -a 256 MerlinPlayer.ipa | tee sha256.txt
           ls -lh MerlinPlayer.ipa
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -62,6 +80,46 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="build-${{ github.run_number }}"
-          gh release create "$TAG" MerlinPlayer.ipa \
-            --title "MerlinPlayer $TAG" \
-            --notes "未签名 IPA，自签安装。Aether / 重封装内核 + Hamo JS 模块宿主。"
+          NOTES="未签名 IPA，自签安装。版本 $version ($build) 分支 ${{ github.ref_name }} sha ${{ github.sha }} SHA-256 $(cut -d' ' -f1 sha256.txt)"
+          # --target 钉本次 commit（试验分支 tag 不再指错 main）；同 run 重跑撞 tag 改 clobber 上传
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" MerlinPlayer.ipa --clobber
+            gh release edit "$TAG" --notes "$NOTES"
+          else
+            gh release create "$TAG" MerlinPlayer.ipa --target "${{ github.sha }}" \
+              --title "MerlinPlayer $version ($build) $TAG" --notes "$NOTES"
+          fi
+
+  # P0-8 纯逻辑单测门禁：logic test 不依赖 App/ffmpeg/NodeMobile，
+  # 不拉 NodeMobile、不编 ffmpeg，失败即拦 build（build needs: test）。
+  # 模拟器不写死机型名（runner 镜像换代即失效），运行时挑第一台可用 iPhone。
+  test:
+    runs-on: macos-15
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Generate project
+        run: xcodegen generate
+      - name: Run pure-logic unit tests
+        run: |
+          set +e
+          SIM_ID=$(xcrun simctl list devices available -j | python3 -c "import json,sys; d=json.load(sys.stdin)['devices']; print(next(dev['udid'] for runtime,devs in d.items() if 'iOS' in runtime for dev in devs if dev.get('isAvailable') and dev['name'].startswith('iPhone')))")
+          echo "simulator: $SIM_ID"
+          xcodebuild test -project MerlinPlayer.xcodeproj -scheme MerlinPlayerTests \
+            -destination "platform=iOS Simulator,id=$SIM_ID" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            -derivedDataPath build-test -resultBundlePath TestResults.xcresult 2>&1 | tee test.log
+          code=${PIPESTATUS[0]}
+          if [ "$code" -ne 0 ]; then
+            grep -E "error:|XCTAssert|failed|TEST FAILED|Testing failed" test.log | head -n 60 | while IFS= read -r line; do echo "::error::$line"; done
+          fi
+          exit "$code"
+      - name: Upload test results on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: MerlinPlayer-test-results
+          path: TestResults.xcresult
