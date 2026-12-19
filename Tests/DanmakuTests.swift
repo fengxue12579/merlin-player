@@ -31,6 +31,12 @@ final class DanmakuTitleTests: XCTestCase {
     func testEpisodeNumberForms() {
         XCTAssertEqual(DanmakuTitle.episodeNumber(in: "第十二集"), 12)
         XCTAssertEqual(DanmakuTitle.episodeNumber(in: "第一百零五话"), 105)
+        // run335：集号正则字符类曾漏「零」，含零形态恒 nil；同类形态锁死
+        XCTAssertEqual(DanmakuTitle.episodeNumber(in: "第105集"), 105)
+        XCTAssertEqual(DanmakuTitle.episodeNumber(in: "第十一集"), 11)
+        XCTAssertEqual(DanmakuTitle.episodeNumber(in: "第二十一话"), 21)
+        XCTAssertEqual(DanmakuTitle.episodeNumber(in: "第一百一十集"), 110)
+        XCTAssertEqual(DanmakuTitle.episodeNumber(in: "第一百零一集"), 101)
         XCTAssertEqual(DanmakuTitle.episodeNumber(in: "S01E05"), 5)
         XCTAssertEqual(DanmakuTitle.episodeNumber(in: "EP 7"), 7)
         XCTAssertEqual(DanmakuTitle.episodeNumber(in: "12"), 12)
