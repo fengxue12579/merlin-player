@@ -115,10 +115,203 @@ def check_strings(name, s):
     return fail
 
 
+def check_extension_stored(name, s):
+    """run347 停线实锤：extension 不许存属性，static let 亦然
+    （App.swift extension Theme { static let surfaceMuted } 本地真错，
+    旧门禁全漏）。计算属性（var x: T { ... }）合法不报。"""
+    masked = mask_code(s)
+    fail = 0
+    for m in re.finditer(r"(?m)^extension\s+([A-Za-z_][\w.]*)[^{]*\{", masked):
+        i = j = m.end() - 1
+        depth = 0
+        while j < len(masked):
+            if masked[j] == "{":
+                depth += 1
+            elif masked[j] == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        start = masked[:i].count("\n") + 1
+        d = 0
+        for k, ln in enumerate(masked[i:j].split("\n")):
+            if d == 1 and re.match(
+                    r"\s*(?:public\s+|private\s+|fileprivate\s+|internal\s+|"
+                    r"final\s+|static\s+|class\s+|weak\s+|lazy\s+)*"
+                    r"(let|var)\s+[A-Za-z_]\w*\s*(?::[^={]+)?=[^=]", ln) \
+                    and "{" not in ln.split("=")[0]:
+                print(f"{name}:{start + k} extension {m.group(1)} 存属性"
+                      f"（extension 不许存属性，改计算属性）{ln.strip()[:80]}")
+                fail += 1
+            d += ln.count("{") - ln.count("}")
+    return fail
+
+
+def check_body_span(name, s):
+    """run340/run347 教训：View body 整链过长 type-check 超时。
+    >260 行 FAIL 须拆 @ViewBuilder 分支，>170 行 WARN。返回 (fail, warn)。"""
+    masked = mask_code(s)
+    fail = warn = 0
+    for m in re.finditer(r"\bvar\s+body\s*:\s*some\s+View\s*\{", masked):
+        i, depth, j = m.end() - 1, 0, m.end() - 1
+        while j < len(masked):
+            if masked[j] == "{":
+                depth += 1
+            elif masked[j] == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        span = masked[i:j].count("\n")
+        ln = masked[:m.start()].count("\n") + 1
+        if span > 260:
+            print(f"{name}:{ln} body 跨度 {span} 行 >260（type-check 超时风险，拆分支）")
+            fail += 1
+        elif span > 170:
+            print(f"{name}:{ln} body 跨度 {span} 行 >170（WARN，type-check 风险）")
+            warn += 1
+    return fail, warn
+
+
+def check_run347(name, s):
+    """run347 annotation 五类本地真错（旧门禁全漏，CI exit65 才报）：
+    ①重复赋值 `= nil = nil`（Views2:3410，Swift 赋值非表达式、字面量不可变）
+    ②同作用域重复声明 `var text` 后再 `var text = text`（RemuxRoute:189）
+    ③let 赋值：`if let loadError` 影子绑定内 `loadError = nil`（Person:90，
+      绑定的 let 盖住 @State，赋值打在常量上）
+    ④多传参：`.frame(width:maxHeight:)` 混两种重载标签（LibraryGrid:1271）
+    ⑤未声明变量：`$qualityTab` 本类型无声明（Cat:1400，复制 QualityTabBar
+      接线漏带 @State）
+    启发式边界：作用域按花括号帧近似（switch case 重置帧、条件 let 绑定
+    挂分支帧、guard let 挂当前帧、无初值 let 允分支定值不报）；
+    $绑定按顶层类型段（extension 同名合并）查声明。"""
+    masked = mask_code(s)
+    fail = 0
+    # ① 同行链式赋值（字符串已抹除，跨行 `x = "s"\\n y =` 不误报）
+    chained = re.compile(
+        r"(?<![=!<>+\-*/%&|^])=(?!=)[ \t]*"
+        r"(?:nil|true|false|-?\d[\d_]*(?:\.\d+)?|\.[A-Za-z]\w*|[A-Za-z_][\w.]*)"
+        r"[ \t]*=(?![=>])")
+    for m in chained.finditer(masked):
+        ln = masked[:m.start()].count("\n") + 1
+        print(f"{name}:{ln} 链式/重复赋值 {m.group(0).strip()[:60]}"
+              f"（run347 同类，删多余 = …）")
+        fail += 1
+    # ②③ 作用域帧：重复声明 + let 赋值
+    decl_re = re.compile(
+        r"^\s*(?:@\w+(?:\([^)]*\))?\s+)*"
+        r"(?:public\s+|private(?:\(set\))?\s+|fileprivate\s+|internal\s+|"
+        r"open\s+|final\s+|static\s+|class\s+|weak\s+|lazy\s+|override\s+|"
+        r"mutating\s+)*(let|var)\s+([A-Za-z_]\w*)(.*)$")
+    assign_re = re.compile(r"(?<![\w.])([A-Za-z_]\w*)\s*(?:\+=|-=|\*=|/=|=(?![=>]))")
+    frames = [{}]  # name -> (let|var, 声明行)
+    pending = []   # if/while let 绑定，挂下一个打开的分支帧
+    prev = ""
+    for n, line in enumerate(masked.split("\n"), 1):
+        stripped = line.strip()
+        if re.match(r"(case\b.*|default)\s*:\s*$", stripped):
+            frames[-1] = {}  # switch 每 case 独立作用域
+        if re.match(r"\s*(?:\}\s*)?(?:else\s+)?(?:if|while)\b", line):
+            pending += re.findall(r"\blet\s+([A-Za-z_]\w*)", line)
+        elif re.match(r"\s*guard\b", line):
+            for bn in re.findall(r"\blet\s+([A-Za-z_]\w*)", line):
+                frames[-1].setdefault(bn, ("let", n))
+        elif prev.rstrip().endswith((",", "&&", "||")) \
+                and re.match(r"\s*let\s+", line):
+            pending += re.findall(r"\blet\s+([A-Za-z_]\w*)", line)
+        else:
+            dm = decl_re.match(line)
+            if dm:
+                kind, dname, rest = dm.groups()
+                # 无初值 let（let x: T）允分支定值，不按常量报赋值
+                eff = "let" if kind == "let" and re.search(
+                    r"(?<![=!<>])=(?!=)", rest) else "var"
+                if dname in frames[-1]:
+                    print(f"{name}:{n} 同作用域重复声明 {dname}"
+                          f"（首见 :{frames[-1][dname][1]}，run347 同类）")
+                    fail += 1
+                else:
+                    frames[-1][dname] = (eff, n)
+            if not re.search(r"\bfunc\s+[A-Za-z_]\w*\s*\(", line):
+                for am in assign_re.finditer(line):
+                    aname = am.group(1)
+                    if re.search(r"\b(?:let|var)\s+$", line[:am.start()]):
+                        continue
+                    for fr in reversed(frames):
+                        if aname in fr:
+                            if fr[aname][0] == "let":
+                                print(f"{name}:{n} let 常量赋值 {aname}"
+                                      f"（声明 :{fr[aname][1]}，run347 同类，"
+                                      f"影子绑定改名或改 var）")
+                                fail += 1
+                            break
+        for ch in line:
+            if ch == "{":
+                frames.append({bn: ("let", n) for bn in pending})
+                pending = []
+            elif ch == "}":
+                if len(frames) > 1:
+                    frames.pop()
+        if stripped:
+            prev = line
+    # ④ frame 混标签：width/height 与 min/ideal/max 同调用无此重载
+    for m in re.finditer(r"\.frame\s*\(", masked):
+        i, depth, j = m.end(), 1, m.end()
+        while j < len(masked) and depth:
+            depth += (masked[j] == "(") - (masked[j] == ")")
+            j += 1
+        args, labels, d = masked[i:j - 1], set(), 0
+        for lm in re.finditer(r"([A-Za-z]\w*)\s*:|([()\[\]{}])", args):
+            if lm.group(2):
+                d += lm.group(2) in "([{" 
+                d -= lm.group(2) in ")]}"
+            elif d == 0:
+                labels.add(lm.group(1))
+        if labels & {"width", "height"} and labels & {
+                "minWidth", "idealWidth", "maxWidth",
+                "minHeight", "idealHeight", "maxHeight"}:
+            ln = masked[:m.start()].count("\n") + 1
+            print(f"{name}:{ln} .frame 混标签 {sorted(labels)}"
+                  f"（无此重载，拆两次 .frame，run347 同类）")
+            fail += 1
+    # ⑤ $绑定未声明：按顶层类型段查（extension 同名段合并）
+    segs, depth, cur = [], 0, None
+    type_re = re.compile(
+        r"\s*(?:@\w+\s+)*(?:public\s+|private\s+|fileprivate\s+|internal\s+|"
+        r"open\s+|final\s+)*(?:struct|class|enum|actor|extension)\s+"
+        r"([A-Za-z_][\w.]*)")
+    for n, line in enumerate(masked.split("\n"), 1):
+        if depth == 0:
+            tm = type_re.match(line)
+            if tm:
+                cur = (tm.group(1), [])
+                segs.append(cur)
+        if cur:
+            cur[1].append((n, line))
+        depth += line.count("{") - line.count("}")
+    by_type = {}
+    for tname, lines in segs:
+        by_type.setdefault(tname, []).extend(lines)
+    for tname, lines in by_type.items():
+        declared = set()
+        for _n, line in lines:
+            declared |= set(re.findall(r"\b(?:let|var)\s+([A-Za-z_]\w*)", line))
+        for n, line in lines:
+            for m in re.finditer(r"\$([A-Za-z_]\w*)", line):
+                if m.group(1) not in declared:
+                    print(f"{name}:{n} ${m.group(1)} 在 {tname} 内未声明"
+                          f"（漏带 @State/@Binding，run347 同类）")
+                    fail += 1
+    return fail
+
+
 def check_text(name, s):
     """返回 (fail 数, warning 数)，并打印命中行。"""
     fail = check_strings(name, s)
-    warn = 0
+    fail += check_extension_stored(name, s)
+    fail += check_run347(name, s)
+    bf, warn = check_body_span(name, s)
+    fail += bf
     for n, line in enumerate(s.splitlines(), 1):
         code = line.split("//")[0]
         if STICKY.search(code) and '"' not in code and "function(" not in code:
@@ -384,6 +577,50 @@ def self_test():
         ("multiline-ok", 'let x = """\na "b" \\(c)\n"""\n', 0),
         ("unterminated", 'let x = "abc\n', 1),
         ("nested-interp-ok", 'let x = "\\(f("\\(g)"))"\n', 0),
+        # run347: extension 存属性（static let 亦然）须 FAIL，计算属性须 PASS
+        ("ext-stored-static",
+         "extension Theme {\n    static let c = 1\n}\n", 1),
+        ("ext-stored-var",
+         "extension Foo {\n    var x = 1\n}\n", 1),
+        ("ext-computed-ok",
+         "extension Theme {\n    static var c: Int { 1 }\n}\n", 0),
+        ("ext-func-ok",
+         "extension Foo {\n    func f() { let x = 1 }\n}\n", 0),
+        # run347: body 跨度 >260 须 FAIL
+        ("body-span-fail",
+         "struct V: View {\n    var body: some View {\n"
+         + "        Text(\"x\")\n" * 270 + "    }\n}\n", 1),
+        ("body-span-ok",
+         "struct V: View {\n    var body: some View { Text(\"x\") }\n}\n", 0),
+        # run347 五类：重复赋值/重复声明/let赋值/frame混标签/$未声明
+        ("chained-assign-fail",
+         "struct V {\n    var x: Int? = nil = nil\n}\n", 1),
+        ("chained-assign-ok",
+         "struct V {\n    var x: Int? = nil\n    var y = a == nil\n}\n", 0),
+        ("dup-decl-fail",
+         "func f() {\n    var text = a\n    var text = text\n}\n", 1),
+        ("dup-param-shadow-ok",
+         "func f(chunk: Int) {\n    var chunk = chunk\n    chunk = 1\n}\n", 0),
+        ("dup-switch-case-ok",
+         "func f() {\n    switch op {\n    case .a:\n        let x = 1\n"
+         "    default:\n        let x = 2\n    }\n}\n", 0),
+        ("let-shadow-assign-fail",
+         "func f() {\n    if let e {\n        g { e = nil }\n    }\n}\n", 1),
+        ("let-noinit-branch-ok",
+         "func f() {\n    let x: Int\n    if a { x = 1 } else { x = 2 }\n}\n", 0),
+        ("frame-mix-fail",
+         "struct V: View {\n    var body: some View {\n"
+         "        Text(\"x\").frame(width: 10, maxHeight: 20)\n    }\n}\n", 1),
+        ("frame-chain-ok",
+         "struct V: View {\n    var body: some View {\n"
+         "        Text(\"x\").frame(width: 10).frame(maxHeight: 20)\n    }\n}\n", 0),
+        ("dollar-undeclared-fail",
+         "struct V: View {\n    var body: some View {\n"
+         "        QualityTabBar(selected: $qualityTab)\n    }\n}\n", 1),
+        ("dollar-declared-ok",
+         "struct V: View {\n    @State var qualityTab = \"all\"\n"
+         "    var body: some View {\n"
+         "        QualityTabBar(selected: $qualityTab)\n    }\n}\n", 0),
     ]
     bad = 0
     for name, src, want_fail in cases:
@@ -433,6 +670,27 @@ def main():
         f, w = check_text(str(p.relative_to(ROOT)), p.read_text())
         fail += f
         warn += w
+    # run347: 同 target 顶层类型重名 = Invalid redeclaration，本地先拦
+    for d in ("Sources", "AetherKit", "FSKit"):
+        seen = {}
+        for p in sorted((ROOT / d).rglob("*.swift")):
+            masked = mask_code(p.read_text())
+            depth = 0
+            for n, line in enumerate(masked.split("\n"), 1):
+                if depth == 0:
+                    m = re.match(
+                        r"\s*(?:@\w+\s+)*(?:public\s+|private\s+|fileprivate\s+|"
+                        r"internal\s+|open\s+|final\s+)*"
+                        r"(struct|class|enum|actor|protocol|typealias)\s+([A-Za-z_]\w*)",
+                        line)
+                    if m:
+                        if m.group(2) in seen:
+                            print(f"{p.relative_to(ROOT)}:{n} 顶层类型重名 "
+                                  f"{m.group(2)}（首见 {seen[m.group(2)]}）")
+                            fail += 1
+                        else:
+                            seen[m.group(2)] = f"{p.name}:{n}"
+                depth += line.count("{") - line.count("}")
     closure_fail = check_player_closure()
     print(f"CLOSURE {'FAIL' if closure_fail else 'PASS'} "
           f"types={len(PLAYER_UI)} fail={closure_fail}")
