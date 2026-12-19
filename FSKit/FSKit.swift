@@ -137,10 +137,16 @@ private struct FSPlayerSurface: UIViewRepresentable {
         }
         let player = FSPlayer(content: url.absoluteString, options: options)
         holder.player = player
-        let view = player.view
-        view.frame = container.bounds
-        view.autoresizingMask = UIView.AutoresizingMask([.flexibleWidth, .flexibleHeight])
-        container.addSubview(view)
+        if let videoView = player.view {
+            videoView.translatesAutoresizingMaskIntoConstraints = false
+            container.addSubview(videoView)
+            NSLayoutConstraint.activate([
+                videoView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+                videoView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+                videoView.topAnchor.constraint(equalTo: container.topAnchor),
+                videoView.bottomAnchor.constraint(equalTo: container.bottomAnchor)
+            ])
+        }
         player.shouldAutoplay = true
         player.prepareToPlay()
         if startAt > 5, !isLive {
