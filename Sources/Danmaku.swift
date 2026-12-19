@@ -364,6 +364,11 @@ enum DanmakuTitle {
             s = stripBoundaryWord(w, in: s)
         }
         s = stripEpisodeTail(s)
+        // 集尾冗余直剥（run332）：不只依赖 RegexCache.firstRange 一条路，
+        // 「某剧 第11集」类无分隔集尾在此再锚定剥一次，幂等无副作用。
+        s = s.replacingOccurrences(
+            of: #"\s*第[一二三四五六七八九十百\d]+[集话回]\s*$"#,
+            with: "", options: .regularExpression)
         if let r = s.range(of: #"\s*(19|20)\d{2}\s*(年|版)?\s*$"#, options: .regularExpression),
            s[..<r.lowerBound].trimmingCharacters(in: .whitespaces).isEmpty == false {
             s.removeSubrange(r)
