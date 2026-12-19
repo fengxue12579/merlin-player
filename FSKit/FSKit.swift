@@ -1,6 +1,30 @@
+import AVKit
+import Network
 import SwiftUI
 import UIKit
 @_implementationOnly import FSPlayer
+
+// P1-8 断网监听（FSKit 独立 target 不能引主模块/AetherKit，同
+// AetherNetworkMonitor 口径）：断网置 isDown 抑制看门狗误判降档，
+// 恢复后看门狗重新计时。不标 @MainActor 免 @StateObject 初始化并发错。
+private final class FSNetworkMonitor: ObservableObject, @unchecked Sendable {
+    @Published private(set) var isDown = false
+    private var monitor: NWPathMonitor?
+    func start() {
+        guard monitor == nil else { return }
+        let m = NWPathMonitor()
+        monitor = m
+        m.pathUpdateHandler = { [weak self] path in
+            let down = path.status != .satisfied
+            Task { @MainActor in
+                guard let self, down != self.isDown else { return }
+                self.isDown = down
+            }
+        }
+        m.start(queue: DispatchQueue(label: "merlin.fs.pathmonitor"))
+    }
+    func stop() { monitor?.cancel(); monitor = nil }
+}
 
 // FSPlayer 隔离层（同 AetherKit 形态）：App 侧只见工厂函数，
 // FSPlayer 的 FFmpeg 与 Aether 改名库分 framework 共存。真机已验看剧AI海外线可播（2026-12-19）。
@@ -36,6 +60,7 @@ public struct FSExternalSubtitle {
     onKernel: @escaping (String) -> Void,
     onTime: @escaping (Double) -> Void,
     onPlayingChange: @escaping (Bool) -> Void = { _ in },
+    onRateChange: ((Double) -> Void)? = nil,
     onVideoSize: ((CGSize) -> Void)? = nil,
     startAt: Double = 0,
     onMarkIntro: ((Double) -> Void)? = nil,
@@ -60,6 +85,7 @@ public struct FSExternalSubtitle {
     v.onToggleDanmaku = onToggleDanmaku; v.onOpenDanmakuPanel = onOpenDanmakuPanel
     v.externalSubtitles = externalSubtitles
     v.onVideoSize = onVideoSize
+    v.onRateChange = onRateChange
     v.onMarkIntro = onMarkIntro; v.onMarkOutro = onMarkOutro; v.onResetSkip = onResetSkip
     v.skipOutro = skipOutro; v.onFailure = onFailure
     v.progressKey = progressKey
@@ -67,15 +93,15 @@ public struct FSExternalSubtitle {
 }
 
 private enum FSTheme {
-    static let accent = Color(red: 0.55, green: 0.36, blue: 0.96)
-    static let accentSoft = Color(red: 0.55, green: 0.36, blue: 0.96).opacity(0.25)
-    static let live = Color.red
+    static let accent = Color(red: 0.45, green: 0.35, blue: 0.95)
+    static let accentSoft = Color(red: 0.45, green: 0.35, blue: 0.95).opacity(0.12)
+    static let live = Color(red: 1, green: 0.23, blue: 0.19)
     enum Radius { static let m: CGFloat = 12; static let l: CGFloat = 16 }
     enum Space { static let s: CGFloat = 8; static let m: CGFloat = 16 }
     enum Motion {
-        static let base = Animation.easeInOut(duration: 0.25)
-        static let drawer = Animation.easeInOut(duration: 0.3)
-        static let fast = Animation.easeInOut(duration: 0.15)
+        static let fast = Animation.easeOut(duration: 0.16)
+        static let base = Animation.spring(response: 0.34, dampingFraction: 0.86)
+        static let drawer = Animation.easeOut(duration: 0.28)
     }
 }
 
@@ -83,7 +109,11 @@ private struct FSPressableButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .scaleEffect(configuration.isPressed ? 0.96 : 1)
-            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+            .opacity(configuration.isPressed ? 0.85 : 1)
+            .animation(FSTheme.Motion.base, value: configuration.isPressed)
+            .onChange(of: configuration.isPressed) { pressed in
+                if pressed { UIImpactFeedbackGenerator(style: .light).impactOccurred() }
+            }
     }
 }
 
@@ -170,6 +200,7 @@ private struct FSPlayerTrialView: View {
     var onOpenDanmakuPanel: (() -> Void)? = nil
     var externalSubtitles: [FSExternalSubtitle] = []
     var onVideoSize: ((CGSize) -> Void)? = nil
+    var onRateChange: ((Double) -> Void)? = nil
     var onMarkIntro: ((Double) -> Void)? = nil
     var onMarkOutro: ((Double) -> Void)? = nil
     var onResetSkip: (() -> Void)? = nil
@@ -196,6 +227,8 @@ private struct FSPlayerTrialView: View {
     @State private var failed = false
     @State private var failMsg = ""
     @State private var sawPlaying = false
+    @State private var sawFirstFrame = false
+    @State private var retryResumeAt: Double? = nil
     @State private var loadElapsed = 0
     @State private var reloadTick = 0
     @State private var didSeekStart = false
@@ -204,6 +237,16 @@ private struct FSPlayerTrialView: View {
     @State private var fellBack = false
     @State private var closedExplicitly = false
     @State private var hideTask: Task<Void, Never>? = nil
+    @StateObject private var networkMonitor = FSNetworkMonitor()
+    // P1-8 首帧等待只累计未抑制的轮询 tick（0.5s/ tick）：PiP/后台/
+    // 断网期间不累计，回前台/恢复后重新给满 30 秒宽限
+    @State private var loadWaitSeconds = 0.0
+    // P1-8 seek 合并：快速连 seek 只执行最后一次（代次作废旧任务）
+    @State private var seekTask: Task<Void, Never>? = nil
+    @State private var seekGeneration = 0
+    @State private var seekPending = false
+    // P0-3 续播等时长：prepared 后 dur 仍未知时的等待起点（超时兜底用）
+    @State private var seekStartWaitSince: Date? = nil
     @State private var lastPosAdvance = Date()
     @State private var lastWatchPos: Double = 0
     @State private var videoSize: CGSize = .zero
@@ -215,6 +258,27 @@ private struct FSPlayerTrialView: View {
     @State private var mountedExternal = false
     @AppStorage("showShortcuts") private var showShortcuts = false
     @AppStorage("seekSeconds") private var seekSeconds = 15
+    @AppStorage("settings.autoSkip") private var autoSkip = true
+    @AppStorage("settings.nextEpisodePreload") private var preloadNext = true
+    @State private var dismissedIntro = false
+    @State private var dismissedOutro = false
+    @State private var introOverride: Double? = nil // 本页新标片头当场生效（宿主 UD key 与 showKey 可能不一）
+    @State private var outroOverride: Double? = nil // 本页新标/重置片尾当场生效，不等父视图重建
+    @State private var sawPastIntro = false
+    private var showKey: String {
+        title.components(separatedBy: "·").first?.trimmingCharacters(in: .whitespaces) ?? title
+    }
+    private var skipIntroMark: Double {
+        introOverride ?? Double(UserDefaults.standard.integer(forKey: "skipIntro." + showKey))
+    }
+    private var effectiveSkipOutro: Double { outroOverride ?? skipOutro }
+    private func validNeedles(total: Double) -> (intro: Double?, outroStart: Double?) {
+        guard total > 60, !isLive else { return (nil, nil) }
+        let intro = (skipIntroMark > 0 && skipIntroMark < total - 30) ? skipIntroMark : nil
+        let outro = (effectiveSkipOutro > 0 && effectiveSkipOutro < total - 30) ? total - effectiveSkipOutro : nil
+        if let intro, let outro, intro >= outro { return (intro, nil) }
+        return (intro, outro)
+    }
     @Environment(\.scenePhase) private var scenePhase
     @State private var myGeneration = 0
     // 自动画中画（P1-6）：与 Native/Aether 同开关 settings.autoPiP，默认开
@@ -262,12 +326,16 @@ private struct FSPlayerTrialView: View {
                 if showSpeed && showControls { speedLayer(geo: geo) }
             }
             .animation(FSTheme.Motion.base, value: showControls)
+        .onChange(of: pos) { t in
+            if skipIntroMark > 0, t >= skipIntroMark { sawPastIntro = true }
+        }
             .animation(FSTheme.Motion.base, value: showSpeed)
             .animation(FSTheme.Motion.drawer, value: panel)
             .animation(FSTheme.Motion.fast, value: seekHintText)
             .ignoresSafeArea()
         }
         .onAppear {
+            networkMonitor.start()
             scheduleHide()
             FSPiPSession.generation += 1
             myGeneration = FSPiPSession.generation
@@ -285,6 +353,7 @@ private struct FSPlayerTrialView: View {
             FSPiPSession.progressIsLive = isLive
         }
         .onDisappear {
+            networkMonitor.stop()
             hideTask?.cancel()
             if holder.player?.isPictureInPictureActive == true && !closedExplicitly {
                 FSPiPSession.holder = holder
@@ -335,12 +404,15 @@ private struct FSPlayerTrialView: View {
             handleFinish(note)
         }
         .onReceive(NotificationCenter.default.publisher(
-            for: Notification.Name(rawValue: NSNotification.Name.FSPlayerIsPreparedToPlay.rawValue))) { _ in
+            for: Notification.Name(rawValue: NSNotification.Name.FSPlayerIsPreparedToPlay.rawValue))) { note in
+            guard let obj = note.object as? FSPlayer, obj === holder.player else { return }
             onPrepared()
         }
         .onReceive(NotificationCenter.default.publisher(
-            for: Notification.Name(rawValue: NSNotification.Name.FSPlayerFirstVideoFrameRendered.rawValue))) { _ in
+            for: Notification.Name(rawValue: NSNotification.Name.FSPlayerFirstVideoFrameRendered.rawValue))) { note in
+            guard let obj = note.object as? FSPlayer, obj === holder.player else { return }
             sawPlaying = true
+            sawFirstFrame = true
             preparePiP()
             refreshTracks()
         }
@@ -431,7 +503,8 @@ private struct FSPlayerTrialView: View {
             Spacer()
             centerControls
             Spacer()
-            if !isLive { progressBar }
+            skipFloatingButton
+            if !isLive { progressBar } else { Color.clear.frame(height: 44) }
             bottomBar
         }
         .padding(.top, max(12, geo.safeAreaInsets.top + 4))
@@ -475,35 +548,72 @@ private struct FSPlayerTrialView: View {
                     .lineLimit(1).truncationMode(.tail)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .layoutPriority(-1)
-                if isLive {
-                    Text("LIVE").font(.caption.bold()).foregroundStyle(.white).lineLimit(1).fixedSize()
-                        .padding(.horizontal, 8).padding(.vertical, 3)
-                        .background(FSTheme.live, in: Capsule())
+                Text("LIVE").font(.caption.bold()).foregroundStyle(.white).lineLimit(1)
+                    .frame(width: 44, height: 22)
+                    .background(FSTheme.live, in: Capsule())
+                    .opacity(isLive ? 1 : 0)
+                    .accessibilityHidden(isLive == false)
+                if true { // 窄屏也保留档位胶囊+时钟（定版），槽位常驻不跳位
+                    Text(infoText ?? " ").font(.caption2.monospacedDigit()).lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(width: geo.size.width >= 700 ? 110 : 0, height: 24)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .foregroundStyle(.white)
+                        .opacity(geo.size.width >= 700 && infoText != nil ? 1 : 0)
+                    Text(clockText).font(.subheadline.monospacedDigit())
+                        .foregroundStyle(.white).lineLimit(1)
+                        .frame(width: 48)
                 }
                 if geo.size.width >= 700 {
-                    if let info = infoText {
-                        Text(info).font(.caption2.monospacedDigit()).lineLimit(1).fixedSize()
-                            .padding(.horizontal, 10).padding(.vertical, 5)
-                            .background(.ultraThinMaterial, in: Capsule())
-                            .foregroundStyle(.white)
-                    }
-                    Text(clockText).font(.subheadline.monospacedDigit())
-                        .foregroundStyle(.white).lineLimit(1).fixedSize()
+                    Text(statusText).font(.caption2.monospacedDigit()).lineLimit(1)
+                        .frame(width: 104, height: 24)
+                        .background(.ultraThinMaterial, in: Capsule()).foregroundStyle(.white)
+                    glassButton("captions.bubble") { pokeControls(); refreshTracks(); openPanel("tracks") }
+                        .accessibilityLabel("字幕音轨")
+                    glassButton("arrow.up.left.and.arrow.down.right") { pokeControls(); onFullscreen() }
+                        .accessibilityLabel("全屏旋转")
+                    glassButton("pip.enter") { pokeControls(); startPiP() }
+                        .opacity(pipSupported ? 1 : 0.35).disabled(pipSupported == false)
+                        .accessibilityLabel("画中画")
                 }
-                if onOpenDanmakuPanel != nil || onToggleDanmaku != nil {
-                    Button {
+                KernelAirPlayButton().frame(width: 44, height: 44)
+                    .accessibilityLabel("AirPlay 投屏")
+                Button {
                         pokeControls()
                         if let onOpenDanmakuPanel { onOpenDanmakuPanel() } else { openPanel("danmaku") }
                     } label: {
                         Text("弹").font(.headline.bold()).foregroundStyle(.white)
                             .frame(width: 44, height: 44)
                             .background(.ultraThinMaterial, in: Circle())
-                            .overlay(Circle().stroke(.white.opacity(0.25), lineWidth: 0.5))
+                            .overlay(Circle().fill(FSTheme.accent.opacity(danmakuOn ? 0.85 : 0)))
+                            .overlay(Circle().stroke(danmakuOn ? FSTheme.accent : .white.opacity(0.25),
+                                                     lineWidth: danmakuOn ? 1.5 : 0.5))
                             .contentShape(Rectangle())
                     }
+                    .buttonStyle(FSPressableButtonStyle())
                     .accessibilityLabel("弹幕")
-                }
+                    .accessibilityAddTraits(danmakuOn ? .isSelected : [])
+                    .disabled(onOpenDanmakuPanel == nil && onToggleDanmaku == nil)
+                    .opacity(onOpenDanmakuPanel == nil && onToggleDanmaku == nil ? 0.35 : 1)
                 Menu {
+                    Button { pokeControls(); openPanel("kernel") } label: {
+                        Label("内核：\("FSPlayer")", systemImage: "cpu")
+                    }
+                    Button {
+                        aspectFill.toggle()
+                        UserDefaults.standard.set(aspectFill, forKey: "settings.aspectFill")
+                        applyScaling(); pokeControls()
+                    } label: {
+                        Label(aspectFill ? "画面：填充" : "画面：适应", systemImage: "aspectratio")
+                    }
+                    Button { pokeControls(); openPanel("skip") } label: {
+                        Label("跳过片头 / 片尾", systemImage: "forward.end")
+                    }
+                    Toggle(isOn: $autoSkip) { Label("自动跳过片头片尾", systemImage: "wand.and.stars") }
+                    Toggle(isOn: $preloadNext) { Label("下一集预加载", systemImage: "arrow.down.circle") }
+                    Button { pokeControls(); onFullscreen() } label: {
+                        Label("全屏 / 旋转", systemImage: "arrow.up.left.and.arrow.down.right")
+                    }
                     Button { pokeControls(); refreshTracks(); openPanel("tracks") } label: {
                         Label("字幕 / 音轨", systemImage: "captions.bubble")
                     }
@@ -522,6 +632,7 @@ private struct FSPlayerTrialView: View {
                         .overlay(Circle().stroke(.white.opacity(0.25), lineWidth: 0.5))
                         .contentShape(Rectangle())
                 }
+                .buttonStyle(FSPressableButtonStyle())
                 .accessibilityLabel("更多")
             }
             .frame(width: geo.size.width, height: 44)
@@ -533,47 +644,115 @@ private struct FSPlayerTrialView: View {
 
     private var centerControls: some View {
         HStack(spacing: 36) {
-            if showShortcuts && !isLive {
-                glassButton("gobackward") {
+            glassButton("gobackward") {
                     pokeControls()
                     seek(to: max(pos - Double(seekSeconds), 0))
                 }
-            }
+                .opacity(showShortcuts && isLive == false ? 1 : 0)
+                .disabled(showShortcuts == false || isLive)
+                .accessibilityHidden(showShortcuts == false || isLive)
             Button { togglePlay(); pokeControls() } label: {
                 Image(systemName: playing ? "pause.fill" : "play.fill")
-                    .font(.title).foregroundStyle(.white)
-                    .frame(width: 56, height: 56)
+                    .font(.title3).foregroundStyle(.white)
+                    .frame(width: 44, height: 44)
                     .background(.ultraThinMaterial, in: Circle())
                     .contentShape(Rectangle())
             }
             .accessibilityLabel(playing ? "暂停" : "播放")
-            if showShortcuts && !isLive {
-                glassButton("goforward") {
+            .buttonStyle(FSPressableButtonStyle())
+            glassButton("goforward") {
                     pokeControls()
                     seek(to: dur > 0 ? min(pos + Double(seekSeconds), dur) : pos + Double(seekSeconds))
                 }
-            }
+                .opacity(showShortcuts && isLive == false ? 1 : 0)
+                .disabled(showShortcuts == false || isLive)
+                .accessibilityHidden(showShortcuts == false || isLive)
         }
         .transition(.opacity)
+    }
+
+    // Rex 跳过浮钮：区间内右下毛玻璃胶囊+圆叉；自动跳开起播已跳不弹，拖回才弹
+    @ViewBuilder private var skipFloatingButton: some View {
+        let needles = validNeedles(total: dur)
+        let inIntro = needles.intro.map { pos < $0 } ?? false
+        let inOutro = needles.outroStart.map { pos >= $0 } ?? false
+        if inIntro, !dismissedIntro, !autoSkip || sawPastIntro, let target = needles.intro {
+            skipCapsule("跳过片头", dismiss: { dismissedIntro = true }) {
+                pokeControls(); seek(to: target)
+            }
+        } else if inOutro, !dismissedOutro, !autoSkip {
+            skipCapsule("跳过片尾", dismiss: { dismissedOutro = true }) {
+                pokeControls()
+                if let onNext { onNext() } else { seek(to: dur) }
+            }
+        }
+    }
+    private func skipCapsule(_ label: String, dismiss: @escaping () -> Void,
+                             action: @escaping () -> Void) -> some View {
+        HStack(spacing: 8) {
+            Spacer()
+            Button(action: action) {
+                Text(label).font(.subheadline.bold()).foregroundStyle(.white)
+                    .padding(.horizontal, 16).frame(height: 40)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .overlay(Capsule().stroke(.white.opacity(0.25), lineWidth: 0.5))
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(FSPressableButtonStyle())
+            Button(action: dismiss) {
+                Image(systemName: "xmark").font(.caption.bold()).foregroundStyle(.white)
+                    .frame(width: 32, height: 32)
+                    .background(.ultraThinMaterial, in: Circle())
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(FSPressableButtonStyle())
+            .accessibilityLabel("本集不再提示")
+        }
+        .padding(.horizontal, 16).padding(.bottom, 4)
+        .transition(.move(edge: .bottom).combined(with: .opacity))
+    }
+    private func textButton(_ label: String, width: CGFloat, selected: Bool = false,
+                            enabled: Bool = true) -> some View {
+        Text(label).font(.headline.bold())
+            .foregroundStyle(selected ? FSTheme.accent : .white)
+            .lineLimit(1).minimumScaleFactor(0.75)
+            .frame(width: width, height: 36)
+            .background(.ultraThinMaterial, in: Capsule()) // 底栏文字钮毛玻璃胶囊三内核统一（退修）
+            .frame(width: width, height: 44)
+            .opacity(enabled ? 1 : 0.35)
+            .contentShape(Rectangle())
+            .shadow(color: .black.opacity(0.5), radius: 2, y: 1)
     }
 
     private var progressBar: some View {
         HStack(spacing: 10) {
             Text(fmt(scrubTime ?? pos)).font(.caption.monospacedDigit()).foregroundStyle(.white)
+                .lineLimit(1).frame(width: 56, alignment: .trailing)
             GeometryReader { geo in
                 let total = max(1, dur)
-                let frac = min(1, max(0, (scrubTime ?? pos) / total))
+                // 时长未知不冒充播满：比例 0、右显 --:--、禁拖（照 Rex 路）
+                let frac = dur > 0 ? min(1, max(0, (scrubTime ?? pos) / total)) : 0
                 let knobX = min(max(geo.size.width * frac, 6), max(6, geo.size.width - 6))
+                let needles = validNeedles(total: dur)
                 ZStack(alignment: .leading) {
                     Capsule().fill(.white.opacity(0.35)).frame(height: 3)
                     Capsule().fill(.white).frame(width: geo.size.width * frac, height: 3)
-                    Circle().fill(.white).frame(width: 12, height: 12)
-                        .offset(x: knobX - 6)
+                    if let intro = needles.intro {
+                        Capsule().fill(.white.opacity(0.9)).frame(width: 2, height: 10)
+                            .offset(x: geo.size.width * intro / total - 1)
+                    }
+                    if let outro = needles.outroStart {
+                        Capsule().fill(.white.opacity(0.9)).frame(width: 2, height: 10)
+                            .offset(x: geo.size.width * outro / total - 1)
+                    }
+                    Circle().fill(.white).frame(width: 10, height: 10)
+                        .offset(x: knobX - 5)
                 }
                 .frame(height: 44)
                 .contentShape(Rectangle())
                 .gesture(DragGesture(minimumDistance: 0)
                     .onChanged { v in
+                        guard dur > 0 else { return }
                         scrubbing = true
                         hideTask?.cancel()
                         scrubTime = min(total, max(0, Double(v.location.x / max(geo.size.width, 1)) * total))
@@ -586,7 +765,7 @@ private struct FSPlayerTrialView: View {
                     })
                 .overlay(alignment: .topLeading) {
                     if let s = scrubTime {
-                        Text("\(fmt(s)) / \(fmt(dur))")
+                        Text("\(fmt(s)) / \(dur > 0 ? fmt(dur) : \"--:--\")")
                             .font(.caption.bold().monospacedDigit())
                             .foregroundStyle(.white).lineLimit(1).minimumScaleFactor(0.8)
                             .padding(.horizontal, 10).padding(.vertical, 6)
@@ -597,52 +776,70 @@ private struct FSPlayerTrialView: View {
                 }
             }
             .frame(height: 44)
-            Text(fmt(dur)).font(.caption.monospacedDigit()).foregroundStyle(.white)
+            Text(dur > 0 ? fmt(dur) : "--:--").font(.caption.monospacedDigit()).foregroundStyle(.white)
+                .lineLimit(1).frame(width: 56, alignment: .leading)
         }
         .padding(.horizontal, 16)
         .transition(.asymmetric(insertion: .move(edge: .bottom).combined(with: .opacity),
                                 removal: .move(edge: .bottom).combined(with: .opacity)))
     }
 
-    // 底栏 pill 固定顺序：内核/倍速/填充/清晰度/选集/下一集/跳过/全屏（无数据项不占位）
+    // 底栏照 Rex：左播放/暂停+下一集，右清晰度/选集/倍速文字钮；
+    // 内核/适应/跳过/全屏归顶栏与更多，槽位定宽禁用变暗不移位
     private var bottomBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 10) {
-                Button { pokeControls(); openPanel("kernel") } label: { pill("FSPlayer") }
-                if !isLive {
-                    Button { pokeControls(); setSpeed(!showSpeed) } label: {
-                        pill(rate == 1 ? "倍速" : String(format: "%.2gx", rate))
-                    }
-                }
-                Button {
-                    aspectFill.toggle()
-                    UserDefaults.standard.set(aspectFill, forKey: "settings.aspectFill")
-                    applyScaling(); pokeControls()
-                } label: { pill(aspectFill ? "填充" : "适应") }
-                if variantLabels.count > 1 {
-                    Button { pokeControls(); openPanel("variants") } label: {
-                        pill(variantLabels.indices.contains(currentVariant) ? variantLabels[currentVariant] : "清晰度")
-                    }
-                }
-                if !episodeNames.isEmpty && !isLive {
-                    Button { pokeControls(); openPanel("episodes") } label: { pill("选集") }
-                }
-                if let onNext, !isLive {
-                    Button { pokeControls(); onNext() } label: { pill("下一集") }
-                }
-                if !isLive && onMarkIntro != nil {
-                    Button { pokeControls(); openPanel("skip") } label: { pill("跳过") }
-                }
-                glassButton("arrow.up.left.and.arrow.down.right") { pokeControls(); onFullscreen() }
-                    .accessibilityLabel("全屏")
+        HStack(spacing: 6) {
+            Button { togglePlay(); pokeControls() } label: {
+                Image(systemName: playing ? "pause.fill" : "play.fill")
+                    .font(.title3).foregroundStyle(.white)
+                    .frame(width: 44, height: 44).contentShape(Rectangle())
+                    .shadow(color: .black.opacity(0.5), radius: 2, y: 1)
             }
-            .padding(.horizontal, 16)
+            .buttonStyle(FSPressableButtonStyle())
+            .accessibilityLabel(playing ? "暂停" : "播放")
+            Button { pokeControls(); onNext?() } label: {
+                Image(systemName: "forward.end.fill").font(.title3).foregroundStyle(.white)
+                    .frame(width: 44, height: 44).contentShape(Rectangle())
+                    .opacity(onNext != nil && !isLive ? 1 : 0.35)
+                    .shadow(color: .black.opacity(0.5), radius: 2, y: 1)
+            }
+            .buttonStyle(FSPressableButtonStyle())
+            .disabled(onNext == nil || isLive)
+            .accessibilityLabel("下一集")
+            Spacer(minLength: 8)
+            Button { pokeControls(); openPanel("variants") } label: {
+                textButton(variantLabels.indices.contains(currentVariant) ? variantLabels[currentVariant] : "清晰度", width: 72, selected: panel == "variants",
+                           enabled: variantLabels.count > 1)
+            }
+            .buttonStyle(FSPressableButtonStyle())
+            .disabled(variantLabels.count <= 1)
+            Button { pokeControls(); openPanel("episodes") } label: {
+                textButton("选集", width: 52, selected: panel == "episodes",
+                           enabled: !episodeNames.isEmpty && !isLive)
+            }
+            .buttonStyle(FSPressableButtonStyle())
+            .disabled(episodeNames.isEmpty || isLive)
+            Button { pokeControls(); setSpeed(!showSpeed) } label: {
+                textButton(rate == 1 ? "倍速" : String(format: "%.2gx", rate), width: 60,
+                           selected: showSpeed || rate != 1, enabled: !isLive)
+            }
+            .buttonStyle(FSPressableButtonStyle())
+            .disabled(isLive)
         }
-        .padding(.bottom, 14)
+        .padding(.horizontal, 12)
+        .padding(.bottom, 10)
         .transition(.asymmetric(insertion: .move(edge: .bottom).combined(with: .opacity),
                                 removal: .move(edge: .bottom).combined(with: .opacity)))
     }
 
+    private var statusText: String {
+        UIDevice.current.isBatteryMonitoringEnabled = true
+        let lvl = UIDevice.current.batteryLevel
+        let bat = lvl >= 0 ? "\(Int((lvl * 100).rounded()))%" : "--%"
+        if let p = holder.player, p.currentDownloadSpeed() > 0 {
+            return String(format: "%.1fMB/s · %@", Double(p.currentDownloadSpeed()) / 1_048_576, bat)
+        }
+        return "电量 \(bat)"
+    }
     private var clockText: String {
         let f = DateFormatter(); f.dateFormat = "HH:mm"
         return f.string(from: Date())
@@ -656,37 +853,40 @@ private struct FSPlayerTrialView: View {
         return "\(Int(videoSize.width))×\(Int(videoSize.height))"
     }
 
+    // 倍速面板照 Rex：右侧竖列贴边毛玻璃，选中 accent+勾
     private var speedPopover: some View {
-        VStack(alignment: .leading, spacing: FSTheme.Space.s) {
-            Text("倍速").font(.footnote.bold()).foregroundStyle(.secondary)
-            LazyVGrid(columns: [GridItem(.fixed(72)), GridItem(.fixed(72)), GridItem(.fixed(72))], spacing: 8) {
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(spacing: 2) {
                 ForEach([Float(0.5), 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3], id: \.self) { r in
                     Button {
                         rate = r
+                        onRateChange?(Double(r))
                         UserDefaults.standard.set(Double(r), forKey: "aether.rate")
-                        UserDefaults.standard.set(Double(r), forKey: "settings.defaultRate") // P2-8 跨内核统一
+                        UserDefaults.standard.set(Double(r), forKey: "settings.defaultRate")
                         holder.player?.playbackRate = r
                         setSpeed(false)
                         pokeControls()
                     } label: {
-                        HStack(spacing: 2) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "checkmark").font(.caption.bold())
+                                .opacity(rate == r ? 1 : 0)
                             Text(String(format: "%.2gx", r)).monospacedDigit()
-                            if rate == r {
-                                Image(systemName: "checkmark").font(.caption.bold())
-                            }
+                            Spacer(minLength: 0)
                         }
-                        .font(.subheadline)
-                        .foregroundStyle(rate == r ? .white : .primary)
-                        .frame(width: 72, height: 40)
-                        .background(rate == r ? FSTheme.accent : FSTheme.accentSoft,
+                        .font(.subheadline.bold())
+                        .foregroundStyle(rate == r ? FSTheme.accent : .white)
+                        .padding(.horizontal, 14).frame(width: 116, height: 38)
+                        .background(rate == r ? Color.white.opacity(0.16) : .clear,
                                     in: RoundedRectangle(cornerRadius: FSTheme.Radius.m))
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(FSPressableButtonStyle())
                 }
             }
+            .padding(8)
         }
-        .padding(FSTheme.Space.m)
+        .frame(width: 132)
+        .frame(maxHeight: 330)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: FSTheme.Radius.l))
         .shadow(color: .black.opacity(0.25), radius: 16, y: 6)
     }
@@ -727,7 +927,7 @@ private struct FSPlayerTrialView: View {
             .padding(18)
             .frame(width: min(320, width - 48))
             .frame(maxHeight: .infinity)
-            .background(.ultraThinMaterial)
+            .background(.regularMaterial)
         }
         .transition(.move(edge: .trailing).combined(with: .opacity))
     }
@@ -767,11 +967,15 @@ private struct FSPlayerTrialView: View {
                 }
             }
         case "skip":
-            Button("片头（记当前帧）") { onMarkIntro?(pos); closePanel() }
+            Button("片头（记当前帧）") { introOverride = pos; dismissedIntro = false; onMarkIntro?(pos); closePanel() }
                 .foregroundStyle(.white)
-            Button("片尾（记当前帧）") { onMarkOutro?(max(dur - pos, 0)); closePanel() }
+            Button("片尾（记当前帧）") { outroOverride = max(dur - pos, 0); dismissedOutro = false; onMarkOutro?(max(dur - pos, 0)); closePanel() }
                 .foregroundStyle(.white)
-            Button("重置") { onResetSkip?(); closePanel() }
+            Toggle("自动跳过（关则显示跳过按钮）", isOn: $autoSkip).foregroundStyle(.white)
+            Toggle("下一集预加载", isOn: $preloadNext).foregroundStyle(.white)
+            Text("标记后进度条显示小针；自动跳开直接跳，关则区间内弹跳过按钮。")
+                .font(.caption).foregroundStyle(.white.opacity(0.65))
+            Button("重置") { introOverride = 0; outroOverride = 0; onResetSkip?(); closePanel() }
                 .foregroundStyle(.white)
         case "tracks":
             tracksPanel
@@ -886,15 +1090,6 @@ private struct FSPlayerTrialView: View {
         .font(.subheadline)
     }
 
-    private func pill(_ text: String) -> some View {
-        Text(text).font(.subheadline.bold()).foregroundStyle(.white).lineLimit(1).fixedSize()
-            .padding(.horizontal, 13).padding(.vertical, 7)
-            .frame(minHeight: 44)
-            .background(.ultraThinMaterial, in: Capsule())
-            .overlay(Capsule().stroke(.white.opacity(0.25), lineWidth: 0.5))
-            .contentShape(Rectangle())
-    }
-
     private func glassButton(_ icon: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: icon).font(.headline).foregroundStyle(.white)
@@ -903,6 +1098,7 @@ private struct FSPlayerTrialView: View {
                 .overlay(Circle().stroke(.white.opacity(0.25), lineWidth: 0.5))
                 .contentShape(Rectangle())
         }
+        .buttonStyle(FSPressableButtonStyle())
     }
 
     private func fmt(_ t: Double) -> String {
@@ -928,15 +1124,40 @@ private struct FSPlayerTrialView: View {
         onPlayingChange(playing)
     }
 
+    // P1-8 seek 合并/在途保护：旧版直调 currentPlaybackTime，快速连点
+    // 快进/连拖时多次 seek 在途互相打架（accurate-seek 更慢）。现只
+    // 乐观更新 pos（连点按新 pos 累加），250ms 内新 seek 作废旧任务，
+    // 只执行最后一次；执行时再刷看门狗基线。关页/切内核/重试取消在途。
     private func seek(to target: Double) {
         guard !isLive else { return }
-        holder.player?.currentPlaybackTime = max(0, target)
-        pos = max(0, target)
+        let clamped = max(0, target)
+        pos = clamped
         lastWatchPos = pos
         lastPosAdvance = Date()
+        seekGeneration += 1
+        let gen = seekGeneration
+        seekPending = true
+        seekTask?.cancel()
+        seekTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard !Task.isCancelled, gen == seekGeneration,
+                  !closedExplicitly, !failed else { return }
+            seekPending = false
+            holder.player?.currentPlaybackTime = clamped
+            lastWatchPos = clamped
+            lastPosAdvance = Date()
+        }
+    }
+
+    private func cancelPendingSeek() {
+        seekGeneration += 1
+        seekTask?.cancel()
+        seekTask = nil
+        seekPending = false
     }
 
     private func close() {
+        cancelPendingSeek()
         closedExplicitly = true
         if holder.player?.isPictureInPictureActive == true {
             holder.player?.stopPictureInPicture()
@@ -947,6 +1168,7 @@ private struct FSPlayerTrialView: View {
     }
 
     private func switchKernel(_ k: String) {
+        cancelPendingSeek()
         closedExplicitly = true
         if holder.player?.isPictureInPictureActive == true {
             holder.player?.stopPictureInPicture()
@@ -957,11 +1179,16 @@ private struct FSPlayerTrialView: View {
     }
 
     private func retry() {
+        cancelPendingSeek()
+        if pos > 5 { retryResumeAt = pos }
         holder.shutdown()
         failed = false
         failMsg = ""
         sawPlaying = false
+        sawFirstFrame = false
         loadElapsed = 0
+        loadWaitSeconds = 0
+        seekStartWaitSince = nil
         didSeekStart = false
         didEnd = false
         didSkipOutro = false
@@ -992,6 +1219,10 @@ private struct FSPlayerTrialView: View {
         guard let obj = note.object as? FSPlayer, obj === holder.player else { return }
         let reason = (note.userInfo?[FSPlayerDidFinishReasonUserInfoKey] as? NSNumber)?.intValue ?? 0
         if reason == 1 {   // FSFinishReasonPlaybackError
+            // P1-8 PiP/后台/断网期间的播放错误不立刻降档杀小窗：
+            // 抑制解除后 pollLoop 看门狗（首帧/冻结）重新计时判死，
+            // 有界退出不困死；前台正常错误照旧立刻 autoFail
+            if watchdogSuppressed { return }
             autoFail("FSPlayer 播放出错，可重试或切内核")
         } else if reason == 0 && !isLive {   // 播完
             if let onNext, !didEnd {
@@ -1009,6 +1240,7 @@ private struct FSPlayerTrialView: View {
     private func onPrepared() {
         guard let p = holder.player else { return }
         p.playbackRate = rate
+        onRateChange?(Double(rate))
         applyScaling()
         pipSupported = p.isPictureInPictureSupported()
         mountExternalSubtitles()
@@ -1017,17 +1249,46 @@ private struct FSPlayerTrialView: View {
     }
 
     private func seekStartIfNeeded() {
-        guard !didSeekStart, !isLive, startAt > 5, let p = holder.player else { return }
-        // 时长未知时先等轮询拿到 dur 再 seek，避免 seek 到未就绪被吞
-        if dur > 0 || p.isPreparedToPlay {
+        let resumeAt = retryResumeAt ?? startAt
+        guard !didSeekStart, !isLive, resumeAt > 5, let p = holder.player else { return }
+        // P0-3 时长未知不 seek：旧版 isPreparedToPlay 即 seek 并置
+        // didSeekStart，dur=0 时无从钳制、seek 可能被未就绪播放器吞掉
+        // 且永不重试，续播回开头。现等轮询拿到 dur>0 再钳制 seek；
+        // prepared 后 8 秒 dur 仍未知（无时长源）才兜底按原点 seek
+        // 一次，且位置已越过续播点就不往回跳。
+        if dur > 0 {
             didSeekStart = true
+            seekStartWaitSince = nil
             // P1-播10 近尾续播钳到 dur-10，不丢弃续播点从头播
-            // （dur 未知时无从钳制，按原点 seek，边界）
-            let target = dur > 15 ? min(startAt, dur - 10)
-                : (dur > 0 ? min(startAt, max(0, dur - 1)) : startAt)
+            let target = dur > 15 ? min(resumeAt, dur - 10)
+                : min(resumeAt, max(0, dur - 1))
             p.currentPlaybackTime = target
             pos = target
+            lastWatchPos = target
+            lastPosAdvance = Date()
+        } else if p.isPreparedToPlay {
+            if seekStartWaitSince == nil { seekStartWaitSince = Date() }
+            if let since = seekStartWaitSince,
+               Date().timeIntervalSince(since) > 8 {
+                didSeekStart = true
+                seekStartWaitSince = nil
+                if pos < resumeAt - 2 {
+                    p.currentPlaybackTime = resumeAt
+                    pos = resumeAt
+                    lastWatchPos = resumeAt
+                    lastPosAdvance = Date()
+                }
+            }
         }
+    }
+
+    // P1-8 看门狗抑制：PiP 活跃/ App 非活跃/断网时进度与首帧信号
+    // 不可靠（小窗暂停、系统挂起、断流都像冻结），误判 autoFail 会
+    // shutdown 杀小窗/误降档。与 Aether suppressFallback 同口径。
+    private var watchdogSuppressed: Bool {
+        holder.player?.isPictureInPictureActive == true
+            || networkMonitor.isDown
+            || UIApplication.shared.applicationState != .active
     }
 
     private func mountExternalSubtitles() {
@@ -1116,17 +1377,29 @@ private struct FSPlayerTrialView: View {
     @MainActor private func pollLoop() async {
         var tick = 0
         while !Task.isCancelled {
-            try? await Task.sleep(nanoseconds: 500_000_000)
+            // 功耗分档（与 Aether 同口径）：前台播放/PiP 500ms 保看门狗粒度；
+            // 前台暂停 1s；后台无 PiP 2s（看门狗本就 suppress）
+            let pipNow = holder.player?.isPictureInPictureActive == true
+            let interval: UInt64 = pipNow || (scenePhase == .active && wantsPlayback)
+                ? 500_000_000
+                : (scenePhase == .active ? 1_000_000_000 : 2_000_000_000)
+            try? await Task.sleep(nanoseconds: interval)
             if Task.isCancelled { return }
             tick += 1
             guard let p = holder.player, !failed, !closedExplicitly else { continue }
-            if !sawPlaying { loadElapsed = tick / 2 }
+            // P1-8 首帧等待只累计未抑制 tick；抑制期冻结计数，
+            // 解除后继续累计（不把后台/断网时间算进 30 秒宽限）
+            if !sawFirstFrame && !watchdogSuppressed {
+                loadWaitSeconds += Double(interval) / 1_000_000_000
+                loadElapsed = Int(loadWaitSeconds)
+            }
             // duration 头文件注释单位 ms、playableDuration 为 s；真机形态未定版，
             // 超 10 小时秒数按 ms 归一，正常片长两种口径都落对
             var d = p.duration
             if d > 36_000 { d /= 1000 }
             if d > 0 { dur = d }
-            if !scrubbing { pos = p.currentPlaybackTime }
+            // seek 合并窗口内 pos 是乐观目标，不被旧播放位置覆盖回退
+            if !scrubbing && !seekPending { pos = p.currentPlaybackTime }
             let nowPlaying = p.isPlaying()
             // P1-播9 小窗暂停同步意图：小窗活跃且停播且已起播过，
             // 即用户在小窗暂停（缓冲停播 isPlaying 同样 false，靠
@@ -1145,6 +1418,7 @@ private struct FSPlayerTrialView: View {
                 onPlayingChange(nowPlaying)
             }
             if nowPlaying && pos > 0 { sawPlaying = true }
+            if p.naturalSize.width > 0 && p.naturalSize.height > 0 { sawFirstFrame = true }
             onTime(pos)
             let size = p.naturalSize
             if size.width > 0 && size != videoSize {
@@ -1154,13 +1428,17 @@ private struct FSPlayerTrialView: View {
             if tick % 4 == 0 && tracks.isEmpty { refreshTracks() }
             seekStartIfNeeded()
             // 片尾自动下一集（与 Aether 同口径）
-            if !isLive, skipOutro > 0, dur > 0, pos >= dur - skipOutro, !didSkipOutro {
+            if autoSkip, !isLive, effectiveSkipOutro > 0, dur > effectiveSkipOutro + 30, pos > 5, pos >= dur - effectiveSkipOutro, !didSkipOutro {
                 didSkipOutro = true
                 if let onNext { onNext() } else { seek(to: dur) }
             }
-            // 看门狗：首帧 30 秒零进展 / 起播后进度冻结（点播 15 秒、直播 8 秒）自动回退
-            if wantsPlayback && !pipUserPaused && !scrubbing {
-                if !sawPlaying && loadElapsed > 30 {
+            // 看门狗：首帧 30 秒零进展 / 起播后进度冻结（点播 15 秒、直播 8 秒）自动回退。
+            // P1-8 PiP/后台/断网抑制：期间重置冻结基线，解除后重新给满宽限
+            if watchdogSuppressed {
+                lastWatchPos = pos
+                lastPosAdvance = Date()
+            } else if wantsPlayback && !pipUserPaused && !scrubbing {
+                if !sawFirstFrame && loadElapsed > 30 {
                     autoFail("FSPlayer 30 秒无首帧，可重试或切内核")
                     return
                 }
@@ -1198,9 +1476,21 @@ private struct FSPlayerSurface: UIViewRepresentable {
         options.setFormatOptionIntValue(0, forKey: "extension_picky")
         options.setPlayerOptionIntValue(1, forKey: "videotoolbox_hwaccel")
         options.setPlayerOptionIntValue(1, forKey: "enable-accurate-seek")
-        if isLive {
-            options.setPlayerOptionIntValue(1, forKey: "infbuf")
-        }
+        // P1-7 infbuf 有界：旧版直播 infbuf=1 输入缓冲无界（长播内存/
+        // 延迟只增不减）。现直播/点播都显式 infbuf=0 走引擎默认有界。
+        options.setPlayerOptionIntValue(0, forKey: "infbuf")
+        // max-buffer-size 试接（实证片2：key 名在 1.1.5 二进制 strings
+        // 实锤存在，语义/单位头文件未文档化）：按 ijk 字节口径试，
+        // bufferSeconds×假定 16Mbps/8 钳 16...64MB、直播钳 8...16MB。
+        // 未证实真生效——验收看 playableDuration/内存峰值随设置变化，
+        // 无变化须撤此接线不留假生效（日志带置值供真机对照）。
+        let bufSec = UserDefaults.standard.object(forKey: "settings.bufferSeconds") as? Double ?? 60
+        let wantBytes = bufSec * 16_000_000 / 8
+        let capBytes = isLive ? min(max(wantBytes, 8_388_608), 16_777_216)
+                              : min(max(wantBytes, 16_777_216), 67_108_864)
+        options.setPlayerOptionIntValue(Int64(capBytes), forKey: "max-buffer-size")
+        NSLog("[Buffer] fs live=%@ bufSec=%.0f max-buffer-size=%lld (trial, unverified)",
+              isLive ? "yes" : "no", bufSec, Int64(capBytes))
         // PiP 接口开关须创建播放器前设置（FSOptions.h 明示，默认 NO 时 prepare/start 均 NO）
         options.pictureInPictureEnabled = true
         if !headers.isEmpty {
@@ -1215,6 +1505,17 @@ private struct FSPlayerSurface: UIViewRepresentable {
         }
         let player = FSPlayer(content: url.absoluteString, options: options)
         holder.player = player
+        // HDR 转 SDR（设置 settings.hdrToSDR 默认开）：FSPlayer 头文件
+        // FSVideoRenderingProtocol.allowHDRDirectDisplay，置 false 强制
+        // Metal 渲染器 HDR→SDR 色调映射（官方文档口径）；关设置恢复直出。
+        // 杜比视界免费版不支持 P5、走 Aether 路由，不在此处理。
+        let hdrToSDR = UserDefaults.standard.object(forKey: "settings.hdrToSDR") as? Bool ?? true
+        let hdrView = player.view as? FSVideoRenderingProtocol
+        hdrView?.allowHDRDirectDisplay = !hdrToSDR
+        // 退修6 路由日志：设置开关/协议遵从/实际置值三值，SDR 片置 false 无副作用不误触发
+        NSLog("[HDR] hdrToSDR=%@ conforms=%@ allowDirect=%@",
+              hdrToSDR ? "on" : "off", hdrView != nil ? "yes" : "NO",
+              hdrView.map { $0.allowHDRDirectDisplay ? "yes" : "no" } ?? "n/a")
         if let videoView = player.view {
             videoView.translatesAutoresizingMaskIntoConstraints = false
             container.addSubview(videoView)
@@ -1233,4 +1534,16 @@ private struct FSPlayerSurface: UIViewRepresentable {
 
     func updateUIView(_ uiView: UIView, context: Context) {}
     static func dismantleUIView(_ uiView: UIView, coordinator: ()) {}
+}
+
+// 真投屏选择器（系统 AVRoutePickerView）：三内核同槽同位，不做假图标占位
+private struct KernelAirPlayButton: UIViewRepresentable {
+    func makeUIView(context: Context) -> AVRoutePickerView {
+        let v = AVRoutePickerView()
+        v.tintColor = .white
+        v.activeTintColor = .systemPurple
+        v.prioritizesVideoDevices = true
+        return v
+    }
+    func updateUIView(_ uiView: AVRoutePickerView, context: Context) {}
 }
