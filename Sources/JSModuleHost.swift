@@ -584,7 +584,7 @@ final class JSModuleHost {
                                 ext: obj["ext"] as? String ?? "mp4")
                 done(nil, ["ok": true], sync: true)
             case "log":
-                print("[JS \(moduleId)] \(obj["msg"] ?? "")")
+                NSLog("[JS %@] %@", moduleId, String(describing: obj["msg"] ?? ""))
                 done(nil, ["ok": true], sync: true)
             default:
                 done("未知桥: \(name)", nil)

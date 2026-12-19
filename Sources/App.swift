@@ -1802,6 +1802,43 @@ struct PlayerPage: View {
 
     var body: some View { AnyView(playerPageContent) }
     private var playerPageContent: AnyView { AnyView(
+        playerBaseContent
+        .navigationTitle(episode.name)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.hidden, for: .tabBar)
+        .toolbarBackground(Theme.bg, for: .navigationBar)
+        .task {
+            HistoryStore.shared.record(id: "\(module.id)|\(detail.id)",
+                                       title: "\(detail.title) · \(episode.name)",
+                                       poster: (detail.poster?.isEmpty == false ? detail.poster : sourceItem?.poster),
+                                       progressKey: "\(module.id)|\(detail.id)|\(source.id)|\(episode.id)|\(episode.name)", moduleId: module.id, itemId: sourceItem?.id ?? detail.id, itemRef: sourceItem?.ref, moduleVersion: module.version)
+            await resolve()
+        }
+        .onAppear {
+            // 卡顿记忆：本线路某内核卡过，下次直达替代内核跳过卡顿档；
+            // kernelManuallySet 置位防 resolve 模块钉内核覆盖（手动菜单切回清除记忆）
+            if !kernelManuallySet, let pref = StallMemory.preferredKernel(line: stallLine) {
+                kernel = pref
+                kernelManuallySet = true
+            }
+            if !didAutoFullscreen {
+                didAutoFullscreen = true
+                // 无动画呈现全屏，避免 push＋cover 两段过渡叠着
+                var t = Transaction(); t.disablesAnimations = true
+                withTransaction(t) { showFullscreen = true }
+            }
+        }
+        .onChange(of: showFullscreen) { shown in
+            // 退出全屏直接回详情，不落回海报选集页
+            if !shown && didAutoFullscreen { dismissPage() }
+        }
+        .opacity(didAutoFullscreen && !showFullscreen ? 0 : 1)
+        .fullScreenCover(isPresented: $showFullscreen) {
+            fullscreenPlayerContent
+        }
+    ) }
+
+    @ViewBuilder private var playerBaseContent: some View {
         ZStack {
             Theme.bg.ignoresSafeArea()
             VStack(spacing: 0) {
@@ -1889,37 +1926,9 @@ struct PlayerPage: View {
                 }
             }
         }
-        .navigationTitle(episode.name)
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar(.hidden, for: .tabBar)
-        .toolbarBackground(Theme.bg, for: .navigationBar)
-        .task {
-            HistoryStore.shared.record(id: "\(module.id)|\(detail.id)",
-                                       title: "\(detail.title) · \(episode.name)",
-                                       poster: (detail.poster?.isEmpty == false ? detail.poster : sourceItem?.poster),
-                                       progressKey: "\(module.id)|\(detail.id)|\(source.id)|\(episode.id)|\(episode.name)", moduleId: module.id, itemId: sourceItem?.id ?? detail.id, itemRef: sourceItem?.ref, moduleVersion: module.version)
-            await resolve()
-        }
-        .onAppear {
-            // 卡顿记忆：本线路某内核卡过，下次直达替代内核跳过卡顿档；
-            // kernelManuallySet 置位防 resolve 模块钉内核覆盖（手动菜单切回清除记忆）
-            if !kernelManuallySet, let pref = StallMemory.preferredKernel(line: stallLine) {
-                kernel = pref
-                kernelManuallySet = true
-            }
-            if !didAutoFullscreen {
-                didAutoFullscreen = true
-                // 无动画呈现全屏，避免 push＋cover 两段过渡叠着
-                var t = Transaction(); t.disablesAnimations = true
-                withTransaction(t) { showFullscreen = true }
-            }
-        }
-        .onChange(of: showFullscreen) { shown in
-            // 退出全屏直接回详情，不落回海报选集页
-            if !shown && didAutoFullscreen { dismissPage() }
-        }
-        .opacity(didAutoFullscreen && !showFullscreen ? 0 : 1)
-        .fullScreenCover(isPresented: $showFullscreen) {
+    }
+
+    @ViewBuilder private var fullscreenPlayerContent: some View {
             ZStack {
                 Color.black.ignoresSafeArea()
                 if let url = currentURL {
@@ -2248,8 +2257,7 @@ struct PlayerPage: View {
                 if r.useRemux { autoFSURL = url.absoluteString }
                 probeDoneURL = url.absoluteString
             }
-        }
-    ) }
+    }
 
     private var nextEpisodeAction: (() -> Void)? {
         guard let idx = source.episodes.firstIndex(where: { $0.id == episode.id }),

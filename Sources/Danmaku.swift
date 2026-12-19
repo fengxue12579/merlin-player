@@ -1208,6 +1208,7 @@ struct DanmakuOverlay: View {
             .suffix(controller.densityCap))
         return capped.filter { $0.isFixed == false } + capped.filter { $0.isFixed }
     }
+}
 
 // MARK: - 面板（宿主一份，两页同规格同顺序）
 
@@ -1443,5 +1444,4 @@ struct DanmakuPanel: View {
             in: RoundedRectangle(cornerRadius: Theme.Radius.m))
         }
     }
-}
 }
