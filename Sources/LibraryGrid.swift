@@ -567,7 +567,7 @@ struct LibraryView: View {
     @State private var createName = ""
     @State private var selectedForCreate: Set<String> = []
 
-    // 文件夹浮层内独立导航/配置/命名，避免与主层 sheet/alert 冲突
+    // 文件夹全屏页内独立导航/配置/命名，避免与主层 sheet/alert 冲突
     @State private var folderNavEntry: LibraryEntry?
     @State private var folderConfigModule: JSModule?
     @State private var folderAlertMessage: String?
@@ -656,11 +656,11 @@ struct LibraryView: View {
             .sheet(isPresented: $showAddCat) { AddCatView() }
             .sheet(isPresented: $showGlobalSearch) { GlobalSearchView() }
             .sheet(item: $configModule) { m in ModuleConfigView(module: m) }
-            .sheet(isPresented: Binding(get: { openFolderId != nil },
-                                         set: { if !$0 { openFolderId = nil } })) {
+            // 文件夹全屏打开（旧 .sheet + [.medium,.large] 默认半屏，内容被截断）
+            .fullScreenCover(isPresented: Binding(get: { openFolderId != nil },
+                                                  set: { if !$0 { openFolderId = nil } })) {
                 if let folderId = openFolderId {
                     folderSheet(folderId: folderId)
-                        .presentationDetents([.medium, .large])
                 }
             }
             .sheet(isPresented: $showCreateFolder) { createFolderSheet }
@@ -1170,7 +1170,7 @@ struct LibraryView: View {
         }
     }
 
-    // MARK: 文件夹浮层
+    // MARK: 文件夹全屏页
 
     @ViewBuilder
     private func folderSheet(folderId: String) -> some View {
@@ -1229,7 +1229,7 @@ struct LibraryView: View {
             } message: {
                 Text(folderAlertMessage ?? "")
             }
-            // 浮层内删除角标的确认框须挂在浮层层级，主层那份会被 sheet 挡住
+            // 全屏页内删除角标的确认框须挂在本层级，主层那份会被 cover 挡住
             .confirmationDialog(pendingDeleteEntry.map { "删除「\($0.title)」？" } ?? "删除？",
                                 isPresented: Binding(get: { pendingDeleteEntry != nil },
                                                      set: { if !$0 { pendingDeleteEntry = nil } }),
@@ -1243,10 +1243,16 @@ struct LibraryView: View {
                 Button("取消", role: .cancel) { pendingDeleteEntry = nil }
             }
         } else {
-            Text("文件夹已解散")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .padding(24)
+            // 全屏 cover 无下滑关闭，解散兜底页须自带关闭钮防困死
+            VStack(spacing: 16) {
+                Text("文件夹已解散")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                Button("关闭") { openFolderId = nil }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Theme.bg.ignoresSafeArea())
+            .padding(24)
         }
     }
 

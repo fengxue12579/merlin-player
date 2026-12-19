@@ -49,6 +49,104 @@ final class AetherPiPSession: NSObject, @preconcurrency AVPictureInPictureContro
     var progressKey: String = ""
     var progressIsLive = false
     private var progressTask: Task<Void, Never>?
+    // 直播小窗画面卡住有声音：Aether 软件路每次 load/reconnect 都新建
+    // display layer（官方 host guide 明示：Each software load builds a new
+    // display layer, any load ends PiP on that route and the old controller
+    // points at nothing）。直播断流重连发生在小窗后台期间时，视图 pollLoop
+    // 已挂起、ensurePiP 不再跑，旧 controller 绑死已死的 layer 只剩最后一帧，
+    // 音频在新 load 上照播——概率性冻结。修法：session 自持 1 秒源监测
+    // （后台音频模式下进程存活），源换了就停旧窗→didStop 里重建 controller
+    // 并自动重开小窗；另堵启动过渡竞态：start 后 isPictureInPictureActive
+    // 变 true 前 ensurePiP 换掉 controller 会释放正在启动的那个，同样冻帧。
+    private var pipStarting = false
+    private var restartAfterStop = false
+    private var startTimeout: DispatchWorkItem?
+
+    private var autoPiPEnabled: Bool {
+        UserDefaults.standard.object(forKey: "settings.autoPiP") as? Bool ?? true
+    }
+    // 当前源身份：软件路 source、native 路 layer，二者只居其一
+    private func currentSourceID() -> ObjectIdentifier? {
+        if let source = engine?.softwarePiPSource { return ObjectIdentifier(source) }
+        if let layer = engine?.nativePlayerLayer { return ObjectIdentifier(layer) }
+        return nil
+    }
+    // 源换了才重建 controller；返回是否已有可用 controller
+    @discardableResult
+    func rebuildControllerIfNeeded() -> Bool {
+        guard let engine else { return false }
+        if let source = engine.softwarePiPSource {
+            let id = ObjectIdentifier(source)
+            if sourceID != id || controller == nil {
+                controller = source.makePictureInPictureController()
+                sourceID = id
+                controller?.delegate = self
+            }
+        } else if let layer = engine.nativePlayerLayer {
+            let id = ObjectIdentifier(layer)
+            if sourceID != id || controller == nil {
+                controller = AVPictureInPictureController(playerLayer: layer)
+                sourceID = id
+                controller?.delegate = self
+            }
+        } else {
+            return false
+        }
+        controller?.canStartPictureInPictureAutomaticallyFromInline = autoPiPEnabled
+        return controller != nil
+    }
+    // 统一启动入口：置 pipStarting 堵 ensurePiP 在过渡期换 controller；
+    // 3 秒未 willStart（启动被系统拒/无回调）自动清标志防永久堵死重建。
+    func startPiP() {
+        guard let controller, !controller.isPictureInPictureActive else { return }
+        pipStarting = true
+        startTimeout?.cancel()
+        let work = DispatchWorkItem {
+            MainActor.assumeIsolated {
+                let session = AetherPiPSession.shared
+                guard session.controller?.isPictureInPictureActive != true else { return }
+                session.pipStarting = false
+            }
+        }
+        startTimeout = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
+        controller.startPictureInPicture()
+    }
+    var isStartingOrActive: Bool {
+        pipStarting || controller?.isPictureInPictureActive == true
+    }
+    // 小窗活跃/启动中源被换（直播 reconnect/切集 load）：旧窗画面已死，
+    // 停旧窗后在 didStop 重建+重开；启动中直接重建并对新 controller 启动。
+    private func retryRestartPiP(attemptsLeft: Int) {
+        guard attemptsLeft > 0, engine != nil else {
+            stopProgressSaving(save: true)
+            if !viewAlive { engine?.stop(); controller = nil; engine = nil; sourceID = nil }
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+            MainActor.assumeIsolated {
+                let session = AetherPiPSession.shared
+                guard session.engine != nil else { return }
+                if session.rebuildControllerIfNeeded() {
+                    session.startPiP()
+                    session.startProgressSaving()
+                } else {
+                    session.retryRestartPiP(attemptsLeft: attemptsLeft - 1)
+                }
+            }
+        }
+    }
+    private func checkSourceChange() {
+        guard engine != nil, isStartingOrActive else { return }
+        guard let current = currentSourceID(), current != sourceID else { return }
+        if controller?.isPictureInPictureActive == true {
+            restartAfterStop = true
+            controller?.stopPictureInPicture()
+        } else if rebuildControllerIfNeeded() {
+            pipStarting = false
+            startPiP()
+        }
+    }
 
     func saveProgressSnapshot() {
         guard !progressIsLive, !progressKey.isEmpty, let engine,
@@ -63,10 +161,14 @@ final class AetherPiPSession: NSObject, @preconcurrency AVPictureInPictureContro
     private func startProgressSaving() {
         progressTask?.cancel()
         progressTask = Task { @MainActor [weak self] in
+            var tick = 0
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
                 guard let self, !Task.isCancelled else { return }
-                self.saveProgressSnapshot()
+                tick += 1
+                // 直播小窗冻帧自愈：每秒查源身份，reconnect 换 layer 即重启小窗
+                self.checkSourceChange()
+                if tick % 5 == 0 { self.saveProgressSnapshot() }
             }
         }
     }
@@ -85,8 +187,10 @@ final class AetherPiPSession: NSObject, @preconcurrency AVPictureInPictureContro
         let cid = ObjectIdentifier(c)
         MainActor.assumeIsolated {
             if let controller, ObjectIdentifier(controller) == cid {
+                pipStarting = false
+                startTimeout?.cancel(); startTimeout = nil
                 engine?.pictureInPictureActive = true
-                startProgressSaving()   // P1-播4：小窗期间每 5 秒落盘
+                startProgressSaving()   // P1-播4：小窗期间每 5 秒落盘+每秒查源
             }
         }
     }
@@ -95,6 +199,24 @@ final class AetherPiPSession: NSObject, @preconcurrency AVPictureInPictureContro
         MainActor.assumeIsolated {
             // 绑定名不用 controller：同名 let 会遮蔽属性，令下方 controller = nil 赋给 let 常量编译不过
             guard let current = controller, ObjectIdentifier(current) == cid else { return }
+            pipStarting = false
+            startTimeout?.cancel(); startTimeout = nil
+            // 直播 reconnect 换源触发的停窗：不算用户关窗，重建 controller
+            // 自动重开小窗，engine 不停（音频一直在播，画面接新 layer）
+            if restartAfterStop {
+                restartAfterStop = false
+                engine?.pictureInPictureActive = false
+                if rebuildControllerIfNeeded() {
+                    startPiP()
+                    startProgressSaving()
+                    return
+                }
+                // 新 load 的 source 尚未就绪：退避重试重开，不停 engine
+                // （音频一直在播，停了就从冻帧变全灭）；5 次仍无源才放弃，
+                // 落回下方正常关窗清理
+                retryRestartPiP(attemptsLeft: 5)
+                return
+            }
             // P1-播4：关小窗存最后位置再停周期落盘（页内关窗后 pollLoop 接管）
             stopProgressSaving(save: true)
             engine?.pictureInPictureActive = false
@@ -106,6 +228,9 @@ final class AetherPiPSession: NSObject, @preconcurrency AVPictureInPictureContro
         MainActor.assumeIsolated {
             // 绑定名不用 controller：同名 let 会遮蔽属性，令下方 controller = nil 赋给 let 常量编译不过
             guard let current = controller, ObjectIdentifier(current) == cid else { return }
+            pipStarting = false
+            restartAfterStop = false
+            startTimeout?.cancel(); startTimeout = nil
             stopProgressSaving(save: !viewAlive)   // P1-播4：退页失败停引擎前存位置
             engine?.pictureInPictureActive = false
             // 退页后自动小窗启动失败：没人看的 engine 不能留后台播，必须停并清 owner；
@@ -117,6 +242,9 @@ final class AetherPiPSession: NSObject, @preconcurrency AVPictureInPictureContro
         }
     }
     func teardown() {
+        pipStarting = false
+        restartAfterStop = false
+        startTimeout?.cancel(); startTimeout = nil
         // P1-播4：接管/显式关闭停引擎前存最后位置（didStop 迟到时 engine 已清）
         stopProgressSaving(save: true)
         pendingStart?.cancel(); pendingStart = nil
@@ -483,9 +611,10 @@ struct AetherTrialView: View {
                 let work = DispatchWorkItem {
                     MainActor.assumeIsolated {
                         let session = AetherPiPSession.shared
-                        guard session.generation == gen, !session.viewAlive, let c = session.controller,
-                              !c.isPictureInPictureActive else { return }
-                        c.startPictureInPicture()
+                        guard session.generation == gen, !session.viewAlive,
+                              session.controller != nil,
+                              !session.isStartingOrActive else { return }
+                        session.startPiP()
                     }
                 }
                 session.pendingStart = work
@@ -754,7 +883,7 @@ struct AetherTrialView: View {
                     Label("播放信息", systemImage: "info.circle")
                 }
                 if pipReady {
-                    Button { pokeControls(); AetherPiPSession.shared.controller?.startPictureInPicture() } label: {
+                    Button { pokeControls(); AetherPiPSession.shared.startPiP() } label: {
                         Label("画中画", systemImage: "pip.enter")
                     }
                 }
@@ -1482,29 +1611,13 @@ struct AetherTrialView: View {
         // P1-播4：登记进度身份（teardown 旧 owner 已按旧 key 存完再覆盖）
         session.progressKey = progressKey
         session.progressIsLive = isLive
-        if session.controller?.isPictureInPictureActive == true { pipReady = true; return }
-        if let source = engine.softwarePiPSource {
-            let id = ObjectIdentifier(source)
-            if session.sourceID != id || session.controller == nil {
-                session.controller = source.makePictureInPictureController()
-                session.sourceID = id
-                session.engine = engine
-                session.controller?.delegate = session
-                session.controller?.canStartPictureInPictureAutomaticallyFromInline = autoPiPEnabled
-            }
-        } else if let layer = engine.nativePlayerLayer {
-            let id = ObjectIdentifier(layer)
-            if session.sourceID != id || session.controller == nil {
-                session.controller = AVPictureInPictureController(playerLayer: layer)
-                session.sourceID = id
-                session.engine = engine
-                session.controller?.delegate = session
-                session.controller?.canStartPictureInPictureAutomaticallyFromInline = autoPiPEnabled
-            }
-        }
+        // 小窗活跃/启动过渡期绝不换 controller：释放正在启动/活跃的那个
+        // 会让小窗绑死已死 layer 冻帧（直播 reconnect 换源由 session
+        // 自持监测走停旧窗→重建→重开，不在此处硬换）
+        if session.isStartingOrActive { pipReady = true; return }
+        session.engine = engine
         // source/layer 都没了时旧 controller 是死的，不显 PiP 入口（不加假按钮）
-        pipReady = session.controller != nil && (engine.softwarePiPSource != nil || engine.nativePlayerLayer != nil)
-        session.controller?.canStartPictureInPictureAutomaticallyFromInline = autoPiPEnabled
+        pipReady = session.rebuildControllerIfNeeded()
         applyGravity()  // nativePlayerLayer 可能 load 后才出现，轮询 ensurePiP 时补设
     }
     private func fmt(_ s: Double) -> String {
