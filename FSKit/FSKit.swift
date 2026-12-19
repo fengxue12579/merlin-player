@@ -215,15 +215,15 @@ private struct FSPlayerTrialView: View {
         }
         .task { await pollLoop() }
         .onReceive(NotificationCenter.default.publisher(
-            for: Notification.Name(rawValue: FSPlayerDidFinishNotification.rawValue))) { note in
+            for: Notification.Name(rawValue: NSNotification.Name.FSPlayerDidFinish.rawValue))) { note in
             handleFinish(note)
         }
         .onReceive(NotificationCenter.default.publisher(
-            for: Notification.Name(rawValue: FSPlayerIsPreparedToPlayNotification.rawValue))) { _ in
+            for: Notification.Name(rawValue: NSNotification.Name.FSPlayerIsPreparedToPlay.rawValue))) { _ in
             onPrepared()
         }
         .onReceive(NotificationCenter.default.publisher(
-            for: Notification.Name(rawValue: FSPlayerFirstVideoFrameRenderedNotification.rawValue))) { _ in
+            for: Notification.Name(rawValue: NSNotification.Name.FSPlayerFirstVideoFrameRendered.rawValue))) { _ in
             sawPlaying = true
             preparePiP()
             refreshTracks()
