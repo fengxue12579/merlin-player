@@ -142,6 +142,24 @@ final class JSModuleHost {
         return String(out.prefix(500))
     }
 
+
+    // 旧模块（P0-1 前导入）envPaths 为 nil，网盘 Cookie 全空致 401。
+    // 从代码字面引用推断声明：env:[...] 数组 + $env.cookies/custom.<name> 直引，
+    // 只注入代码明说要用的项，不恢复八家全集。
+    static func inferredEnvPaths(code: String) -> [String]? {
+        var found: [String] = []
+        let patterns = [#"["'](cookies|custom)\.([A-Za-z0-9_-]+)["']"#,
+                        #"\$env\.(cookies|custom)\.([A-Za-z0-9_-]+)"#]
+        for pat in patterns {
+            guard let re = try? NSRegularExpression(pattern: pat) else { continue }
+            let ns = code as NSString
+            for m in re.matches(in: code, range: NSRange(location: 0, length: ns.length)) {
+                let path = ns.substring(with: m.range(at: 1)) + "." + ns.substring(with: m.range(at: 2))
+                if !found.contains(path) { found.append(path) }
+            }
+        }
+        return found.isEmpty ? nil : Array(found.prefix(128))
+    }
     func meta() async throws -> (id: String, name: String, version: String, icon: String?, configSchemaJSON: String?, capabilities: [String]?, envPaths: [String]?, readme: String?) {
         let json = try await run(entry: "__meta", params: [:])
         let obj = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any] ?? [:]
@@ -249,7 +267,8 @@ final class JSModuleHost {
                 self.installBridges(ctx: ctx, queue: queue, token: token, allowNetwork: !isMeta)
                 ctx.evaluateScript(Self.shim)
                 var envObj: [String: Any] = ["cookies": [String: Any](), "custom": [String: Any]()]
-                if !isMeta, let paths = module.envPaths {
+                let declaredPaths = module.envPaths ?? Self.inferredEnvPaths(code: module.code)
+                if !isMeta, let paths = declaredPaths {
                     // 按声明逐项读凭据（P0-2 走 CredentialStore/Keychain，get 内含旧值迁移）：
                     // 未声明的项连读都不读；cookie 名只认八家 canonical + 别名，未知名给 null，
                     // 防 cookies.<任意名> 借道读其它凭据键；无值给 null（与旧口径一致）。

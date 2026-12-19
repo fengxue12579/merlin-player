@@ -296,18 +296,38 @@ final class CatClient {
         return normalize(try JSONDecoder().decode(CatList.self, from: data))
     }
     static var lastDetailRaw = ""
+    // 迷你详情缓存：folder 下钻贵（多组多叶），5 分钟内重进直接回，不再 30-40 秒串行等
+    private static var detailCache: [String: (Date, CatItem)] = [:]
+    private static let detailCacheLock = NSLock()
     func detail(site: CatSite, id: String) async throws -> CatItem? {
-        _ = try? await post(site, "init", [:])
-        if let item = try await detailDirect(site: site, id: id) { return normalize(item) }
+        let cacheKey = base + "|" + site.key + "|" + id
+        Self.detailCacheLock.lock()
+        let hit = Self.detailCache[cacheKey]
+        Self.detailCacheLock.unlock()
+        if let hit, Date().timeIntervalSince(hit.0) < 300 { return hit.1 }
+        _ = try? await post(site, "init", [:], timeout: 15)
+        if let item = try await detailDirect(site: site, id: id) {
+            let out = normalize(item)
+            if let out { Self.storeDetail(cacheKey, out) }
+            return out
+        }
         // folder 型站（迷你影视实锤 2026-12-18）：列表条目 vod_tag=folder，
         // detail 恒回 {"list":[]}，须 category(id=vod_id) 下钻：
         // 影片 folder → 网盘分组 folder（百度/夸克）→ 资源叶子，叶子 detail 才有播放串。
-        return normalize(try await detailFolder(site: site, id: id))
+        let out = normalize(try await detailFolder(site: site, id: id))
+        if let out { Self.storeDetail(cacheKey, out) }
+        return out
+    }
+    private static func storeDetail(_ key: String, _ item: CatItem) {
+        detailCacheLock.lock()
+        if detailCache.count > 60 { detailCache.removeAll() }
+        detailCache[key] = (Date(), item)
+        detailCacheLock.unlock()
     }
     private func detailFolder(site: CatSite, id: String) async throws -> CatItem? {
         func folderList(_ fid: String) async -> [CatItem] {
             guard let data = try? await post(site, "category",
-                    ["id": fid, "page": 1, "filter": true, "filters": [:] as [String: Any]]),
+                    ["id": fid, "page": 1, "filter": true, "filters": [:] as [String: Any]], timeout: 15),
                   let list = (try? JSONDecoder().decode(CatList.self, from: data)).map { normalize($0) }?.list
             else { return [] }
             return list.filter { !$0.vod_id.isEmpty }
@@ -315,10 +335,19 @@ final class CatClient {
         let first = await folderList(id)
         guard !first.isEmpty else { return nil }
         // 一级能再下钻的是分组，不能下钻的本身就是资源（归默认组）
+        // 并行下钻一级分组（旧串行 16 组 × 最长 60s 是 30-40 秒主因），保序回填
+        let heads = Array(first.prefix(16))
+        var subs: [[CatItem]] = Array(repeating: [], count: heads.count)
+        await withTaskGroup(of: (Int, [CatItem]).self) { group in
+            for (i, g) in heads.enumerated() {
+                group.addTask { (i, await folderList(g.vod_id)) }
+            }
+            for await (i, sub) in group { subs[i] = sub }
+        }
         var groups: [(String, [CatItem])] = []
         var loose: [CatItem] = []
-        for g in first.prefix(16) {
-            let sub = await folderList(g.vod_id)
+        for (i, g) in heads.enumerated() {
+            let sub = subs[i]
             if sub.isEmpty { loose.append(g) } else { groups.append((g.vod_name, Array(sub.prefix(100)))) }
         }
         if !loose.isEmpty { groups.insert(("资源", loose), at: 0) }
@@ -326,22 +355,27 @@ final class CatClient {
         func clean(_ s: String) -> String {
             s.replacingOccurrences(of: "$", with: " ").replacingOccurrences(of: "#", with: " ")
         }
+        // 叶子真 detail 并行预取（上限 30，旧串行逐个试是卡住主因）；
+        // 失败/未登录合成资源集，详情页至少出资源列表，点播 play 报错可见
+        let leafIds = Array(groups.flatMap { $0.1 }.prefix(30)).map { $0.vod_id }
+        var leafURL: [String: String] = [:]
+        await withTaskGroup(of: (String, String?).self) { group in
+            for lid in leafIds {
+                group.addTask {
+                    let leaf = try? await self.detailDirect(site: site, id: lid, timeout: 12)
+                    return (lid, leaf?.vod_play_url)
+                }
+            }
+            for await (lid, u) in group {
+                if let u, !u.isEmpty { leafURL[lid] = u.replacingOccurrences(of: "$$$", with: "#") }
+            }
+        }
         var flags: [String] = []
         var urls: [String] = []
-        var leafTries = 0
         for (flag, resources) in groups {
             var eps: [String] = []
             for r in resources {
-                // 叶子先试真 detail（登录态下有播放串）；失败/未登录合成资源集，
-                // 详情页至少出资源列表，点播时 play 报错可见，不再整页空 list
-                if leafTries < 30 {
-                    leafTries += 1
-                    if let leaf = try? await detailDirect(site: site, id: r.vod_id),
-                       let u = leaf.vod_play_url, !u.isEmpty {
-                        eps.append(u.replacingOccurrences(of: "$$$", with: "#"))
-                        continue
-                    }
-                }
+                if let u = leafURL[r.vod_id] { eps.append(u); continue }
                 eps.append("\(clean(r.vod_name))$\(r.vod_id)")
             }
             if !eps.isEmpty { flags.append(clean(flag)); urls.append(eps.joined(separator: "#")) }
@@ -352,7 +386,7 @@ final class CatClient {
                        vod_play_from: flags.joined(separator: "$$$"),
                        vod_play_url: urls.joined(separator: "$$$"))
     }
-    private func detailDirect(site: CatSite, id: String) async throws -> CatItem? {
+    private func detailDirect(site: CatSite, id: String, timeout: TimeInterval = 20) async throws -> CatItem? {
         // 迷你影视类站 detail 入参/回包形态不一：id 字符串、id 数组各试，
         // 回包认 list/data 数组或顶层单对象
         var ids = [id]
@@ -365,8 +399,9 @@ final class CatClient {
                 else if let inner = o["id"] as? Int { ids.append(String(inner)) }
             }
         }
+        var seenIds = Set<String>(); ids = ids.filter { seenIds.insert($0).inserted }
         for body in ids.flatMap({ [["id": $0] as [String: Any], ["id": [$0]] as [String: Any]] }) {
-            guard let data = try? await post(site, "detail", body) else { continue }
+            guard let data = try? await post(site, "detail", body, timeout: timeout) else { continue }
             CatClient.lastDetailRaw = String(decoding: data.prefix(400), as: UTF8.self)
             if let item = (try? JSONDecoder().decode(CatList.self, from: data))?.list?.first,
                !(item.vod_play_url ?? "").isEmpty { return item }
