@@ -312,23 +312,25 @@ final class CatNode: ObservableObject {
     // MARK: - 启动 Node
 
     /// profile 只按 JSON 数据落文件：存量字符串先解析校验，非法/超限不拼源码、
-    /// 不静默丢弃——原文备份到 cat.profile.invalid-backup，以空对象启动并记日志。
+    /// 不静默丢弃——原文备份进 Keychain（凭证残留退修：旧版 UserDefaults 明文
+    /// 三份 cat.profile/profile.json/invalid-backup，现 profile 走 CredentialStore
+    /// 自动迁移删旧键、文件加 completeFileProtection、备份只进 Keychain）。
     private func writeProfileFile() {
-        let d = UserDefaults.standard
-        if let raw = d.string(forKey: "cat.profile"),
+        if let raw = CredentialStore.get("cat.profile"),
            let data = raw.data(using: .utf8),
            let obj = try? JSONSerialization.jsonObject(with: data),
            let normalized = Self.normalizedProfile(obj) {
-            try? normalized.write(to: profileURL, options: .atomic)
+            try? normalized.write(to: profileURL, options: [.atomic, .completeFileProtection])
             return
         }
-        if let raw = d.string(forKey: "cat.profile"), !raw.isEmpty, raw != "undefined" {
-            if d.string(forKey: "cat.profile.invalid-backup") == nil {
-                d.set(raw, forKey: "cat.profile.invalid-backup")
+        if let raw = CredentialStore.get("cat.profile"), !raw.isEmpty, raw != "undefined" {
+            if CredentialStore.get("cat.profile.invalid-backup") == nil {
+                CredentialStore.set("cat.profile.invalid-backup", raw)
             }
+            UserDefaults.standard.removeObject(forKey: "cat.profile.invalid-backup")
             NSLog("[CatNode] stored profile is not a JSON object within limits; starting with empty profile, raw backed up")
         }
-        try? Data("{}".utf8).write(to: profileURL, options: .atomic)
+        try? Data("{}".utf8).write(to: profileURL, options: [.atomic, .completeFileProtection])
     }
 
     private func startNode() {
@@ -874,8 +876,8 @@ final class CatNode: ObservableObject {
             NSLog("[CatNode] saveProfile rejected: profile is not a JSON object within limits")
             return
         }
-        UserDefaults.standard.set(s, forKey: "cat.profile")
-        try? normalized.write(to: profileURL, options: .atomic)
+        CredentialStore.set("cat.profile", s)
+        try? normalized.write(to: profileURL, options: [.atomic, .completeFileProtection])
     }
 
     /// profile 字段/大小上限校验 + 归一化序列化。顶层必须是 JSON 对象；

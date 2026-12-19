@@ -12,6 +12,8 @@ struct PersonView: View {
     @State private var directingCredits: [TMDBItem] = []
     @State private var writingCredits: [TMDBItem] = []
     @State private var loading = true
+    // 失败显错误+重试，不再 try? 静默吞错只显「没查到」（断网与真无此人分开）
+    @State private var loadError: String? = nil
     private var hasCredits: Bool {
         !castCredits.isEmpty || !directingCredits.isEmpty || !writingCredits.isEmpty
     }
@@ -80,6 +82,16 @@ struct PersonView: View {
                     creditSection("出演作品", castCredits)
                     creditSection("执导作品", directingCredits)
                     creditSection("编剧作品", writingCredits)
+                } else if !loading, let loadError {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(loadError).foregroundStyle(.secondary)
+                        Button("重试") {
+                            loading = true
+                            loadError = nil
+                            Task { await load() }
+                        }
+                        .buttonStyle(.bordered)
+                    }
                 } else if !loading, person != nil || candidates.isEmpty {
                     Text("没查到这位演员的资料").foregroundStyle(.secondary)
                 }
@@ -118,7 +130,12 @@ struct PersonView: View {
     }
 
     private func load() async {
-        guard !tmdbKey.isEmpty else { loading = false; return }
+        loadError = nil
+        guard !tmdbKey.isEmpty else {
+            loading = false
+            loadError = "未配置 TMDB Key，无法查演员资料（设置里填 Key 后重试）"
+            return
+        }
         // 详情页演员行带 TMDB person id 直达，不按名字搜（同名误配）；无 id 才走搜索
         if let personId {
             await loadPerson(TMDBPerson(id: personId, name: name, profile_path: nil,
@@ -127,10 +144,24 @@ struct PersonView: View {
             return
         }
         let q = name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? name
-        guard let url = URL(string: "https://api.themoviedb.org/3/search/person?api_key=\(tmdbKey)&language=zh-CN&query=\(q)"),
-              let (data, _) = try? await URLSession.shared.data(from: url),
-              let search = try? JSONDecoder().decode(TMDBSearchPerson.self, from: data),
-              !search.results.isEmpty else { loading = false; return }
+        guard let url = URL(string: "https://api.themoviedb.org/3/search/person?api_key=\(tmdbKey)&language=zh-CN&query=\(q)") else {
+            loading = false; loadError = "演员搜索地址无效"; return
+        }
+        let search: TMDBSearchPerson
+        do {
+            let (data, resp) = try await URLSession.shared.data(from: url)
+            if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                loading = false
+                loadError = "TMDB 搜索失败（HTTP \(http.statusCode)），检查 Key/网络后重试"
+                return
+            }
+            search = try JSONDecoder().decode(TMDBSearchPerson.self, from: data)
+        } catch {
+            loading = false
+            loadError = "TMDB 搜索失败：\(error.localizedDescription)"
+            return
+        }
+        guard !search.results.isEmpty else { loading = false; return }
         if search.results.count == 1 {
             await loadPerson(search.results[0])
         } else {
@@ -160,6 +191,9 @@ struct PersonView: View {
                 .filter { $0.department == "Writing"
                     || ["Writer", "Screenplay", "Story", "Novel"].contains($0.job ?? "") }
                 .map { $0.item })
+        } else if !hasCredits {
+            // 作品列表拉取失败不静默显空：与真无作品分开，可重试
+            loadError = "作品列表加载失败，检查网络后重试"
         }
     }
 

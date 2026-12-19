@@ -1738,8 +1738,9 @@ final class KVStore {
         clearPrefix("kv.\(module).cache.")   // 旧格式过渡清理（旧键本身有歧义，见上）
     }
     func storageGet(_ module: String, _ k: String) -> Any? {
-        guard let json = defaults.string(forKey: key(module, "storage", k))
-                ?? defaults.string(forKey: legacyKey(module, "storage", k)),
+        // storage 可能存 token：走 Keychain（get 自动迁移旧 UserDefaults 明文并删键）
+        guard let json = CredentialStore.get(key(module, "storage", k))
+                ?? CredentialStore.get(legacyKey(module, "storage", k)),
               let obj = try? JSONSerialization.jsonObject(with: Data(json.utf8), options: [.fragmentsAllowed])
         else { return nil }
         return obj
@@ -1751,13 +1752,14 @@ final class KVStore {
         guard let value,
               let data = try? JSONSerialization.data(withJSONObject: value, options: [.fragmentsAllowed]),
               let json = String(data: data, encoding: .utf8) else { return false }
-        defaults.set(json, forKey: key(module, "storage", k))
+        let ok = CredentialStore.set(key(module, "storage", k), json)
+        if !ok { NSLog("[KVStore] storage keychain write failed module=%@", module) }
         defaults.removeObject(forKey: legacyKey(module, "storage", k))
-        return true
+        return ok
     }
     func storageDelete(_ module: String, _ k: String) {
-        defaults.removeObject(forKey: key(module, "storage", k))
-        defaults.removeObject(forKey: legacyKey(module, "storage", k))
+        CredentialStore.delete(key(module, "storage", k))
+        CredentialStore.delete(legacyKey(module, "storage", k))
     }
     func storageClear(_ module: String) {
         clearPrefix("kv.\(escaped(module)).storage.")

@@ -207,7 +207,10 @@ enum BackupManager {
         let subs = modules.compactMap { m -> MerlinBackup.SubscriptionRef? in
             guard let url = m.subscriptionURL, !url.isEmpty, seenSub.insert(url).inserted
             else { return nil }
-            return .init(name: m.subscriptionName ?? m.name, url: url)
+            // 订阅 URL 可能带 token 查询串：备份只留 scheme+host+path，导入本就手动重加
+            var clean = url
+            if var c = URLComponents(string: url) { c.query = nil; c.fragment = nil; c.user = nil; c.password = nil; clean = c.string ?? url }
+            return .init(name: m.subscriptionName ?? m.name, url: clean)
         }
         return MerlinBackup(
             schemaVersion: 1,

@@ -22,6 +22,7 @@ enum CredentialStore {
         if value.isEmpty { delete(key); return true }
         let ok = keychainWrite(key, value)
         if ok { UserDefaults.standard.removeObject(forKey: key) }
+        else { NSLog("[CredentialStore] keychain write failed key=%@", key) } // 写失败可见化，不静默丢 token
         return ok
     }
 

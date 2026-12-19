@@ -522,6 +522,45 @@ final class CatClient {
         if result.url.hasPrefix("push://") {
             result.url = String(result.url.dropFirst(7))
         }
+        // 鸭鸭类站 play 回 base64(JSON{url,name}) 而非直链（测试平台 C8 实锤：
+        // 选出地址非 http eyJ1cmwiOi...）：解包取内层 url，variants 同口径；
+        // 解包后仍是网盘分享页（光鸭 /s/ 等）不是流，明确抛诊断不喂播放器
+        // 黑屏——分享页转存解析无已证 API，不编造（真机/站方口径待定）。
+        func unwrapPlayURL(_ raw: String) -> String {
+            var t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if t.hasPrefix("push://") { t = String(t.dropFirst(7)) }
+            for _ in 0..<3 {
+                if t.hasPrefix("http://") || t.hasPrefix("https://") { return t }
+                let std = t.replacingOccurrences(of: "-", with: "+")
+                    .replacingOccurrences(of: "_", with: "/")
+                guard let d = Data(base64Encoded: std + String(
+                        repeating: "=", count: (4 - std.count % 4) % 4)),
+                      let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
+                      let inner = (o["url"] as? String) ?? (o["id"] as? String),
+                      !inner.isEmpty, inner != t else { return t }
+                t = inner.trimmingCharacters(in: .whitespacesAndNewlines)
+                if t.hasPrefix("push://") { t = String(t.dropFirst(7)) }
+            }
+            return t
+        }
+        result.url = unwrapPlayURL(result.url)
+        result.variants = result.variants.map { ($0.0, unwrapPlayURL($0.1)) }
+        if let u = URL(string: result.url), let host = u.host?.lowercased(),
+           (host.hasSuffix("guangyapan.com") || host.hasSuffix("guangya.com")),
+           u.path.hasPrefix("/s/") {
+            throw JSError.message("猫源 play 返回光鸭网盘分享页（非播放流），本站需分享解析/转存后才能播")
+        }
+        // 鸭鸭解包：play 回空且集 id=base64(JSON{url:光鸭分享链,fileId}) 时，
+        // 客户端走光鸭分享解析（匿名 token→分享令牌→下载直链），不猜其它形态
+        if result.url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           result.variants.isEmpty,
+           let gy = GuangyaShare.unpack(episodeId: id) {
+            result.url = try await GuangyaShare.resolve(shareURL: gy.url, fileId: gy.fileId)
+            result.headers = ["User-Agent": GuangyaShare.ua,
+                              "Referer": "https://www.guangyapan.com/"]
+            NSLog("[Guangya] unpack resolved fileId=%@", gy.fileId)
+            return result
+        }
         // P1-宿1：JSON 里无可用 url（且无 variants）抛错，不回空/集 id 硬播
         if result.url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
            result.variants.isEmpty {
@@ -529,6 +568,80 @@ final class CatClient {
             throw JSError.message("猫源 play 未返回播放地址\(msg.map { "：\(JSModuleHost.sanitizeError($0))" } ?? "")")
         }
         return result
+    }
+}
+
+// MARK: - 光鸭分享解析（鸭鸭集 id 解包）
+// 链路（猫包 pancheck 段同口径）：匿名注册→分享令牌→分享下载直链。
+// 无需用户登录；匿名 token 缓存 30 分钟防风控。失败抛带 msg 的错进 error 态。
+enum GuangyaShare {
+    static let ua = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15"
+    private static var anonToken = ""
+    // 设备标识与匿名注册同源复用；Did/Dt 头照猫包下载兜底实读形态补齐（B9 支持）
+    private static let deviceId = UUID().uuidString
+    private static var anonExpires = Date.distantPast
+    static func unpack(episodeId: String) -> (url: String, fileId: String)? {
+        var b64 = episodeId.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        while b64.count % 4 != 0 { b64 += "=" }
+        guard let data = Data(base64Encoded: b64),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let url = obj["url"] as? String, url.contains("guangyapan.com/s/"),
+              let fileId = (obj["fileId"] as? String)
+                ?? (obj["fileId"] as? NSNumber).map({ $0.stringValue }),
+              !fileId.isEmpty else { return nil }
+        return (url, fileId)
+    }
+    private static func post(_ path: String, _ body: [String: Any],
+                             token: String) async throws -> [String: Any] {
+        var req = URLRequest(url: URL(string: "https://api.guangyapan.com" + path)!)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 15
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(ua, forHTTPHeaderField: "User-Agent")
+        req.setValue("https://www.guangyapan.com/", forHTTPHeaderField: "Referer")
+        req.setValue("https://www.guangyapan.com", forHTTPHeaderField: "Origin")
+        req.setValue(deviceId, forHTTPHeaderField: "Did")
+        req.setValue("4", forHTTPHeaderField: "Dt")
+        if !token.isEmpty { req.setValue("Bearer " + token, forHTTPHeaderField: "Authorization") }
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let (data, _) = try await URLSession.shared.data(for: req)
+        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+    }
+    private static func dataField(_ obj: [String: Any], _ key: String) -> String {
+        ((obj["data"] as? [String: Any])?[key] as? String) ?? ""
+    }
+    static func resolve(shareURL: String, fileId: String) async throws -> String {
+        guard let r = shareURL.range(of: "/s/") else {
+            throw JSError.message("光鸭分享链形态不对")
+        }
+        let shareId = String(shareURL[r.upperBound...])
+            .split(whereSeparator: { "?#/ ".contains($0) }).first.map(String.init) ?? ""
+        guard !shareId.isEmpty else { throw JSError.message("光鸭分享链缺 shareId") }
+        if anonToken.isEmpty || Date() >= anonExpires {
+            let obj = try await post("/misc/v1/anonymous_signup",
+                                     ["deviceId": deviceId], token: "")
+            anonToken = dataField(obj, "accessToken")
+            anonExpires = Date().addingTimeInterval(1800)
+            guard !anonToken.isEmpty else {
+                throw JSError.message("光鸭匿名注册失败：\(obj["msg"] as? String ?? "无 token")")
+            }
+        }
+        let shareObj = try await post("/userres/v1/get_share_access_token",
+                                      ["shareId": shareId], token: anonToken)
+        let shareToken = dataField(shareObj, "accessToken")
+        guard !shareToken.isEmpty else {
+            throw JSError.message("光鸭分享令牌失败：\(shareObj["msg"] as? String ?? "未知")")
+        }
+        let dlObj = try await post("/nd.bizuserres.s/v1/get_share_download_url",
+                                   ["fileId": fileId, "accessToken": shareToken],
+                                   token: anonToken)
+        let url = dataField(dlObj, "downloadUrl")
+        guard url.hasPrefix("http") else {
+            throw JSError.message("光鸭下载直链失败：\(dlObj["msg"] as? String ?? "空地址")")
+        }
+        return url
     }
 }
 
@@ -962,19 +1075,8 @@ struct CatDetailView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
-                ZStack(alignment: .bottom) {
-                    Color.clear.aspectRatio(16 / 9, contentMode: .fit)
-                        .overlay { PosterImage(urlString: effectivePic, baseURL: base) }
-                        .clipped()
-                    LinearGradient(colors: [.clear, Theme.bg.opacity(0.55), Theme.bg],
-                                   startPoint: .top, endPoint: .bottom)
-                    VStack(spacing: 10) {
-                        Text(item.vod_name).font(.title2.bold())
-                            .multilineTextAlignment(.center).lineLimit(3)
-                            .padding(.horizontal, 28)
-                        Text(catMetaLine).font(.subheadline).foregroundStyle(.secondary)
-                    }
-                    .padding(.bottom, 8)
+                DetailHeroHeader(title: item.vod_name, meta: catMetaLine) {
+                    PosterImage(urlString: effectivePic, baseURL: base)
                 }
                 VStack(alignment: .leading, spacing: 20) {
                 // 九段模板：头图→播放行+收藏→简介→评分行→(选季猫源无数据隐藏)→选集横滚
@@ -1013,10 +1115,12 @@ struct CatDetailView: View {
                 .padding(.bottom, 32)
             }
         }
-        .background(Theme.bg.ignoresSafeArea())
+        .background(DetailBackdrop(urlString: effectivePic, baseURL: base))
         .ignoresSafeArea(edges: .top)
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(.ultraThinMaterial, for: .navigationBar) // 沉浸头图导航毛玻璃（退修）
+        .toolbar(.hidden, for: .tabBar)
         .edgeSwipeBack()
         .task { if detail == nil { await loadDetail() } }
         .fullScreenCover(item: Binding(
@@ -1048,7 +1152,20 @@ struct CatDetailView: View {
                                  resolveEpisodeURL: { idx in
                                      let eps = groups.indices.contains(groupIndex) ? groups[groupIndex].1 : episodes
                                      guard eps.indices.contains(idx) else { return nil }
-                                     return (try? await CatClient(base: base).play(site: effSite, flag: eps[idx].1, id: eps[idx].2))?.url
+                                     guard let r = try? await CatClient(base: base).play(site: effSite, flag: eps[idx].1, id: eps[idx].2),
+                                           !r.url.isEmpty else {
+                                         // 猫源专属指证日志：与宿主 [Preload] direct 日志配对，
+                                         // 证明预载/切集确实走猫源 play 回调而非通用路冒充
+                                         NSLog("[Preload] cat resolve ep=%d site=%@ failed", idx, effSite.key)
+                                         return nil
+                                     }
+                                     NSLog("[Preload] cat resolve ep=%d site=%@ ok headers=%d variants=%d",
+                                           idx, effSite.key, r.headers.count, r.variants.count)
+                                     // headers 随集透传：预载/切集命中后宿主换新集头，
+                                     // 不再拿旧集 headers 播新集链（防盗链拒播死点）
+                                     return DirectResolvedURL(url: r.url, headers: r.headers,
+                                                             variantLabels: r.variants.map { $0.0 },
+                                                             variantURLs: r.variants.map { $0.1 })
                                  })
             }
             }
@@ -1167,8 +1284,8 @@ struct CatDetailView: View {
                           systemImage: "play.fill")
                         .font(.headline).lineLimit(1)
                         .frame(maxWidth: .infinity).padding(.vertical, 16)
-                        .background(Color.black, in: RoundedRectangle(cornerRadius: Theme.Radius.xl))
-                        .foregroundStyle(.white)
+                        .background(Color.white, in: Capsule())
+                        .foregroundStyle(.black)
                 }
                 .buttonStyle(PressableButtonStyle())
             } else {
@@ -1184,8 +1301,8 @@ struct CatDetailView: View {
                 Image(systemName: watchlist.containsModule(moduleId: favoriteModuleId, item: favoriteItem)
                       || watchlist.contains(item.vod_name) ? "bookmark.fill" : "bookmark")
                     .font(.title3)
-                    .frame(width: 58, height: 54)
-                    .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.Radius.xl))
+                    .frame(width: 54, height: 54)
+                    .background(.ultraThinMaterial, in: Circle())
                     .shadow(color: .black.opacity(0.08), radius: 6, y: 2)
             }
             .buttonStyle(PressableButtonStyle())
@@ -1245,6 +1362,7 @@ struct CatDetailView: View {
                         }
                         .padding(.trailing, 4)
                     }
+                    .detailHorizontalBleed()
                     .onAppear {
                         if let sel = selectedChoice { proxy.scrollTo(sel.key, anchor: .center) }
                     }
@@ -1259,7 +1377,7 @@ struct CatDetailView: View {
     // 同壳不同策·猫源全量：不归池留三、不截断——选中集对位资源全量按
     // 网盘大组→档位子组分组，默认只展开第一档大组、其余折叠（点组头
     // 展开/收起），组内再按画质 4K→1080P→720P→其他分组横滚。
-    // 与模块精选共用 DetailResourceCard/组头壳，策略只差全量+折叠
+    // 与模块精选共用 ResourceLineCard/组头壳，策略只差全量+折叠
     private struct CatResourceEntry: Identifiable {
         var id: String
         var groupIndex: Int
@@ -1279,7 +1397,12 @@ struct CatDetailView: View {
                         bucket: QualityBucket.bucket(g.0 + " " + ep.0))
                 }
             }
-            let driveGroups = DriveGroup.groupTwoLevel(allEntries,
+            QualityTabBar(selected: $qualityTab,
+                          counts: Dictionary(grouping: allEntries, by: \.bucket)
+                              .mapValues(\.count))
+            let tabEntries = qualityTab == "全部" ? allEntries
+                : allEntries.filter { $0.bucket == qualityTab }
+            let driveGroups = DriveGroup.groupTwoLevel(tabEntries,
                 line: { $0.line },
                 bucket: { $0.bucket },
                 size: { QualityBucket.parseSize($0.ep.0) },
@@ -1318,7 +1441,7 @@ struct CatDetailView: View {
                                 VStack(alignment: .leading, spacing: 8) {
                                     // 组头去重：单子组且子组名=大组名（如百度/百度）
                                     // 只留大组一行；多子组保留子组头区分档位池
-                                    if !(drive.subs.count == 1 && subGroup.sub == drive.major) {
+                                    if !DriveGroup.isRedundantSub(major: drive.major, sub: subGroup.sub, subCount: drive.subs.count) {
                                         ResourceGroupHeader(title: subGroup.sub, strategy: "全量",
                                                             shown: subGroup.entries.count,
                                                             total: subGroup.entries.count,
@@ -1376,6 +1499,7 @@ struct CatDetailView: View {
                                                     }
                                                     .padding(.trailing, 4)
                                                 }
+                                                .detailHorizontalBleed()
                                             }
                                         }
                                     }

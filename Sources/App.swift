@@ -151,6 +151,51 @@ struct SkeletonBlock: View {
     }
 }
 
+// 首页数据落盘：冷启动先显上次 home（6 小时内），网络回包原位替换；
+// 旧版冷启动整页转圈等模块 home 回包
+enum HomeCache {
+    private static var dir: URL {
+        let d = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("HomeCache")
+        try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        return d
+    }
+    private static func file(_ module: JSModule) -> URL {
+        dir.appendingPathComponent("\(module.id)-\(module.version).json")
+    }
+    static func load(_ module: JSModule) -> HomeResult? {
+        let f = file(module)
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: f.path),
+              let mtime = attrs[.modificationDate] as? Date,
+              Date().timeIntervalSince(mtime) < 6 * 3600,
+              let data = try? Data(contentsOf: f) else { return nil }
+        return try? JSONDecoder().decode(HomeResult.self, from: data)
+    }
+    static func save(_ module: JSModule, _ r: HomeResult) {
+        guard let data = try? JSONEncoder().encode(r) else { return }
+        try? data.write(to: file(module), options: .atomic)
+    }
+}
+
+// 首页骨架：与真实网格同列宽同间距，内容到齐原位替换不跳版
+struct HomeSkeletonView: View {
+    var body: some View {
+        ScrollView {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 12)],
+                      spacing: 16) {
+                ForEach(0..<18, id: \.self) { _ in
+                    VStack(alignment: .leading, spacing: 6) {
+                        SkeletonBlock(height: 150, radius: Theme.Radius.m)
+                        SkeletonBlock(height: 12)
+                        SkeletonBlock(height: 10).frame(width: 60)
+                    }
+                }
+            }
+            .padding(16)
+        }
+    }
+}
+
 // 详情骨架：海报位（已缓存海报直接显）+标题+简介三行+线路 chip+选集网格，与真实布局同位
 struct DetailSkeletonView: View {
     var posterURL: String? = nil
@@ -327,18 +372,35 @@ struct PlayerLoadingView: View {
 struct ExpandableText: View {
     let text: String
     var color: Color = .primary
-    @State private var expanded = false
+    @State private var showSheet = false
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(text).font(.subheadline).foregroundStyle(color)
-                .lineLimit(expanded ? nil : 3)
-            if text.count > 90 {
-                Button(expanded ? "收起" : "展开") {
-                    withAnimation(Theme.Motion.base) { expanded.toggle() }
+        // Rex：简介 2 行截断，点开底部大圆角 sheet 全文（四详情共用）
+        Button { if text.count > 60 { showSheet = true } } label: {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(text).font(.subheadline).foregroundStyle(color)
+                    .lineLimit(2).multilineTextAlignment(.leading)
+                if text.count > 60 {
+                    Text("更多").font(.subheadline.bold()).foregroundStyle(Theme.accent)
                 }
-                .font(.subheadline.bold())
-                .buttonStyle(PressableButtonStyle())
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PressableButtonStyle())
+        .sheet(isPresented: $showSheet) {
+            VStack(alignment: .leading, spacing: 16) {
+                Text("简介").font(.title3.bold())
+                ScrollView {
+                    Text(text).font(.body).lineSpacing(4)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .padding(24)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(.regularMaterial)
+            .presentationDetents([.medium, .large])
+            .presentationCornerRadius(28)
+            .presentationDragIndicator(.visible)
         }
     }
 }
@@ -375,12 +437,9 @@ struct ModuleCard: View {
         SourceRowCard(title: module.name, subtitle: module.subscriptionName.map { "Hamo 模块 · v\(module.version) · \($0)" } ?? "Hamo 模块 · v\(module.version)") {
             ZStack {
                 RoundedRectangle(cornerRadius: Theme.Radius.l).fill(Theme.gradient)
-                if let icon = module.icon, let url = URL(string: icon) {
-                    AsyncImage(url: url, transaction: Transaction(animation: Theme.Motion.fast)) { phase in
-                        if let img = phase.image {
-                            img.resizable().scaledToFill().transition(.opacity)
-                        } else { Color.clear }
-                    }
+                if let icon = module.icon, !icon.isEmpty {
+                    // 改走 PosterImage 三级缓存+命中计数（旧 AsyncImage 绕过缓存）
+                    PosterImage(urlString: icon, module: module, transparentPlaceholder: true)
                     .frame(width: 56, height: 56)
                     .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.l))
                 } else {
@@ -636,7 +695,7 @@ struct ModuleHomeView: View {
                     ProgressView().progressViewStyle(.linear).tint(Theme.accent)
                 }
                 if loading && items.isEmpty {
-                    Spacer(); ProgressView().controlSize(.large); Spacer()
+                    HomeSkeletonView()
                 } else if let error, items.isEmpty {
                     Spacer()
                     VStack(spacing: 12) {
@@ -747,9 +806,17 @@ struct ModuleHomeView: View {
     private func loadHome(forceRefresh: Bool = false) async {
         generation += 1; let gen = generation
         loading = true; error = nil; searching = false; homeMode = true
+        // 落盘先显：冷启动不等网络，骨架只在无缓存时出现
+        if items.isEmpty, !forceRefresh, let cached = HomeCache.load(module) {
+            categories = cached.categories
+            if let f = cached.filters, !f.isEmpty { topFilters = f }
+            items = dedupe(cached.items)
+            selected = cached.categories.first
+        }
         do {
             let r: HomeResult = try await host.call("home", params: ["extra": [:]], forceRefresh: forceRefresh)
             guard gen == generation else { return }
+            HomeCache.save(module, r)
             categories = r.categories
             if let f = r.filters, !f.isEmpty { topFilters = f }
             items = dedupe(r.items)
@@ -910,6 +977,25 @@ struct ItemCard: View {
     }
 }
 
+// 封面缓存命中计数（效率自查缺口：命中率无日志未证）：内存/磁盘/网络/lazy
+// 四路计数，每 100 次落一条 [CoverCache] 日志，真机滚动一轮可算命中率
+enum CoverCacheStats {
+    private static let lock = NSLock()
+    private static var mem = 0, disk = 0, net = 0, lazy = 0
+    static func hit(_ kind: String) {
+        lock.lock()
+        switch kind { case "mem": mem += 1; case "disk": disk += 1
+                      case "lazy": lazy += 1; default: net += 1 }
+        let total = mem + disk + net + lazy
+        let snapshot = (mem, disk, net, lazy)
+        lock.unlock()
+        if total % 100 == 0 {
+            NSLog("[CoverCache] total=%d mem=%d disk=%d lazy=%d net=%d hitRate=%.2f",
+                  total, snapshot.0, snapshot.1, snapshot.2, snapshot.3,
+                  Double(snapshot.0 + snapshot.1 + snapshot.2) / Double(total))
+        }
+    }
+}
 struct PosterImage: View {
     // 缓存限量：旧版无上限，全尺寸图越积越多触发内存警告整表清空，
     // 滚动中批量重解码掉帧。按解码后字节计 cost
@@ -924,6 +1010,39 @@ struct PosterImage: View {
         c.countLimit = 300
         return c
     }()
+    // 在途去重+负缓存：同图多 cell 只发一请求（旧版各拉各的）；
+    // 失败图 5 分钟内不再重试（旧版滚回去重等 15 秒超时）
+    private static let flightLock = NSLock()
+    private static var inflight: [String: Task<UIImage?, Never>] = [:]
+    private static var negativeUntil: [String: Date] = [:]
+    private static var lastPruneAt = Date.distantPast
+    static func sharedFetch(key: String,
+                            make: @escaping () async -> UIImage?) async -> UIImage? {
+        flightLock.lock()
+        if let until = negativeUntil[key], until > Date() {
+            flightLock.unlock(); return nil
+        }
+        if let t = inflight[key] { flightLock.unlock(); return await t.value }
+        let t = Task { await make() }
+        inflight[key] = t
+        flightLock.unlock()
+        let ui = await t.value
+        flightLock.lock()
+        inflight[key] = nil
+        if ui == nil { negativeUntil[key] = Date().addingTimeInterval(300) }
+        else { negativeUntil[key] = nil }
+        flightLock.unlock()
+        return ui
+    }
+    /// 缓存键归一：同图不同防盗链头顺序/相对绝对形态只存一份；
+    /// 头指纹进键防同 URL 不同头串图
+    static func cacheKey(_ s: String, baseURL: String? = nil) -> String {
+        guard let parsed = parse(s, baseURL: baseURL) else { return s }
+        let fp = parsed.headers.keys.sorted()
+            .map { "\($0)=\(parsed.headers[$0] ?? "")" }.joined(separator: "&")
+        return fp.isEmpty ? parsed.url.absoluteString
+                          : parsed.url.absoluteString + "@" + fp
+    }
     // 降采样解码（后台线程调用）：长边封顶 1280（详情头图 w1280 够用，
     // 卡片/剧照/头像更小），旧版全尺寸图主线程懒解码+GPU 缩放是滚动卡源。
     // 返回已预解码图，绘制时不再解码
@@ -946,13 +1065,91 @@ struct PosterImage: View {
     static func cacheCost(_ ui: UIImage) -> Int {
         Int(ui.size.width * ui.scale) * Int(ui.size.height * ui.scale) * 4
     }
+    // 背景取色（退修·背景随海报）：16x16 采样、跳过透明/近黑/近白像素、
+    // 按饱和度加权取主色——旧版 1x1 全图平均被黑边/白底/透明预乘拉成
+    // 灰褐，红海报也显脏（复检 FAIL）。后台线程调用，结果按图身份缓存。
+    static let tintCache: NSCache<NSString, UIColor> = {
+        let c = NSCache<NSString, UIColor>()
+        c.countLimit = 200
+        return c
+    }()
+    static func averageColor(of ui: UIImage) -> UIColor? {
+        guard let cg = ui.cgImage else { return nil }
+        let side = 16
+        var pixels = [UInt8](repeating: 0, count: side * side * 4)
+        guard let ctx = CGContext(data: &pixels, width: side, height: side,
+                                  bitsPerComponent: 8, bytesPerRow: side * 4,
+                                  space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return nil }
+        ctx.interpolationQuality = .medium
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: side, height: side))
+        var rSum = 0.0, gSum = 0.0, bSum = 0.0, wSum = 0.0
+        var rAll = 0.0, gAll = 0.0, bAll = 0.0, nAll = 0.0
+        for i in stride(from: 0, to: pixels.count, by: 4) {
+            let a = Double(pixels[i + 3]) / 255
+            guard a > 0.5 else { continue }
+            // 预乘还原：透明像素 RGB 被 alpha 压暗，不还原必偏黑
+            let r = min(Double(pixels[i]) / 255 / a, 1)
+            let g = min(Double(pixels[i + 1]) / 255 / a, 1)
+            let b = min(Double(pixels[i + 2]) / 255 / a, 1)
+            rAll += r; gAll += g; bAll += b; nAll += 1
+            let mx = max(r, g, b), mn = min(r, g, b)
+            if mx < 0.09 || mn > 0.96 { continue }  // 黑边/白底不参与主色
+            let sat = mx > 0 ? (mx - mn) / mx : 0
+            let w = 0.25 + sat * sat * 2
+            rSum += r * w; gSum += g * w; bSum += b * w; wSum += w
+        }
+        let (r, g, b): (Double, Double, Double)
+        if wSum > 0 {
+            (r, g, b) = (rSum / wSum, gSum / wSum, bSum / wSum)
+        } else if nAll > 0 {
+            (r, g, b) = (rAll / nAll, gAll / nAll, bAll / nAll)
+        } else { return nil }
+        // 过亮主色压到 0.78 亮度上限，渐变不洗白详情文字区
+        let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+        let scale = lum > 0.78 ? 0.78 / lum : 1
+        return UIColor(red: CGFloat(r * scale), green: CGFloat(g * scale),
+                       blue: CGFloat(b * scale), alpha: 1)
+    }
+    // 只读缓存取色：内存图/磁盘原图/lazyImage/data URI 四路命中才算，
+    // 不为背景色单独发网络请求（海报本体加载后自然入缓存）。
+    // 缓存键带模块/base 身份：不同模块同名 image://、不同站同相对路径
+    // 旧版共用一键串色。
+    static func cachedTint(urlString: String?, module: JSModule?,
+                           baseURL: String? = nil) -> UIColor? {
+        let t = urlString?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !t.isEmpty else { return nil }
+        let key = (module?.id ?? baseURL ?? "") + "|" + t
+        if let hit = tintCache.object(forKey: key as NSString) { return hit }
+        var ui: UIImage? = imageCache.object(forKey: t as NSString)
+        if ui == nil, t.hasPrefix("image://"), let module,
+           let data = lazyCache.object(forKey: (module.id + "|" + t) as NSString) {
+            ui = decodeDownsampled(data as Data)
+        }
+        if ui == nil, t.hasPrefix("data:image"),
+           let comma = t.firstIndex(of: ","),
+           let data = Data(base64Encoded: String(t[t.index(after: comma)...])) {
+            ui = decodeDownsampled(data)
+        }
+        if ui == nil, !t.hasPrefix("image://"), !t.hasPrefix("data:image"),
+           let disk = diskData(t) { ui = decodeDownsampled(disk) }
+        guard let ui, let tint = averageColor(of: ui) else { return nil }
+        tintCache.setObject(tint, forKey: key as NSString)
+        return tint
+    }
     static func clearCaches() {
-        lazyCache.removeAllObjects()
-        imageCache.removeAllObjects()
+        clearMemoryCaches()
         clearDiskCache()
     }
+    /// 分项清理：只清内存层（磁盘保留，重启仍命中）
+    static func clearMemoryCaches() {
+        lazyCache.removeAllObjects()
+        imageCache.removeAllObjects()
+        tintCache.removeAllObjects()
+    }
     // 磁盘层（P1-7）：重启命中海报，不再全量重拉。原图落盘、上限 200MB、
-    // 7 天过期；键为 URL 串 sha256（带防盗链后缀的串只作键不落盘明文）
+    // 30 天过期；键为 URL 串 sha256（带防盗链后缀的串只作键不落盘明文）
     static let diskLimit: Int64 = 200 * 1024 * 1024
     static var diskDir: URL {
         let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
@@ -967,16 +1164,31 @@ struct PosterImage: View {
         let f = diskFile(key)
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: f.path),
               let mtime = attrs[.modificationDate] as? Date else { return nil }
-        if Date().timeIntervalSince(mtime) > 7 * 24 * 3600 {
+        if Date().timeIntervalSince(mtime) > 30 * 24 * 3600 { // 映匣口径 30 天
             try? FileManager.default.removeItem(at: f)
             return nil
         }
+        // 命中续期：热门图不再按写入时间过期/被 prune 先删；
+        // mtime 超 1 天才 touch，防每次命中都写文件系统
+        if Date().timeIntervalSince(mtime) > 24 * 3600 {
+            try? FileManager.default.setAttributes(
+                [.modificationDate: Date()], ofItemAtPath: f.path)
+        }
         return try? Data(contentsOf: f)
+    }
+    /// 坏磁盘文件清除：解码失败的落盘图删掉，防每次命中重复解码失败
+    static func removeDisk(_ key: String) {
+        try? FileManager.default.removeItem(at: diskFile(key))
     }
     static func storeDisk(_ key: String, _ data: Data) {
         let f = diskFile(key)
         try? data.write(to: f, options: .atomic)
-        Task.detached(priority: .utility) { pruneDisk() }
+        // prune 节流：批量落盘每张全目录扫描 O(n²)，60 秒内只跑一次
+        flightLock.lock()
+        let due = Date().timeIntervalSince(lastPruneAt) > 60
+        if due { lastPruneAt = Date() }
+        flightLock.unlock()
+        if due { Task.detached(priority: .utility) { pruneDisk() } }
     }
     private static func pruneDisk() {
         guard let files = try? FileManager.default.contentsOfDirectory(
@@ -1017,6 +1229,10 @@ struct PosterImage: View {
     var fallbackEpisode: Int? = nil
     // 主图失败原因透传兜底链（BUG-25 诊断）：最终占位标明 still 空还是拉图失败
     var primaryReason: String? = nil
+    // 图标位用：占位透明，露出底下渐变+符号（模块图标 AsyncImage 残留改走缓存）
+    var transparentPlaceholder = false
+    // 图加载完成事件（背景取色用）：decodedImage 落位即回调，替代轮询等缓存
+    var onLoaded: ((UIImage) -> Void)? = nil
     private var currentReason: String {
         if normalized == nil { return "无剧照地址" }
         if failedURL == normalized { return "剧照加载失败" }
@@ -1045,7 +1261,8 @@ struct PosterImage: View {
                 PosterImage(urlString: fallbackURLStrings[idx], module: module, baseURL: baseURL,
                             fallbackURLStrings: Array(fallbackURLStrings.dropFirst(idx + 1)),
                             fallbackEpisode: fallbackEpisode,
-                            primaryReason: primaryReason ?? currentReason)
+                            primaryReason: primaryReason ?? currentReason,
+                            onLoaded: onLoaded)
             } else if let fallbackEpisode {
                 EpisodeStillPlaceholder(episode: fallbackEpisode,
                                         reason: primaryReason ?? currentReason)
@@ -1054,6 +1271,11 @@ struct PosterImage: View {
             }
         } else {
             mainBody
+                .onChange(of: decodedImage?.url) { _ in
+                    if let decodedImage, decodedImage.url == normalized {
+                        onLoaded?(decodedImage.image)
+                    }
+                }
         }
     }
     @ViewBuilder private var mainBody: some View {
@@ -1069,6 +1291,7 @@ struct PosterImage: View {
                 if decodedImage?.url != s { decodedImage = nil }
                 // 缓存键带模块 id：不同模块同名 image:// 地址不串图
                 if let cached = Self.lazyCache.object(forKey: (module.id + "|" + s) as NSString) {
+                    CoverCacheStats.hit("lazy")
                     let data = cached as Data
                     if let ui = await Task.detached(priority: .utility, operation: {
                         Self.decodeDownsampled(data)
@@ -1077,20 +1300,36 @@ struct PosterImage: View {
                     } else if Task.isCancelled == false, normalized == s { failedURL = s }
                     return
                 }
-                struct LazyResult: Codable { var mimeType: String?; var base64: String }
-                if let r: LazyResult = try? await JSModuleHost(module: module)
-                    .call("lazyImage", params: ["address": s]),
-                   let data = Data(base64Encoded: r.base64) {
+                // 落盘复用：重启先读磁盘（旧版只内存 lazyCache，重启全量重调）
+                let lazyKey = module.id + "|" + s
+                if let disk = await Task.detached(priority: .utility, operation: {
+                        Self.diskData(lazyKey)
+                    }).value {
+                    if let ui = await Task.detached(priority: .utility, operation: {
+                           Self.decodeDownsampled(disk)
+                       }).value {
+                        CoverCacheStats.hit("disk")
+                        if Task.isCancelled == false, normalized == s { decodedImage = (s, ui) }
+                        return
+                    }
+                    Self.removeDisk(lazyKey) // 坏文件删掉走 lazy 重取
+                }
+                // 在途去重+负缓存同网络路：同图多 cell 只调一次 lazyImage
+                let fetched = await Self.sharedFetch(key: lazyKey) {
+                    struct LazyResult: Codable { var mimeType: String?; var base64: String }
+                    guard let r: LazyResult = try? await JSModuleHost(module: module)
+                        .call("lazyImage", params: ["address": s]),
+                          let data = Data(base64Encoded: r.base64) else { return nil }
                     Self.lazyCache.setObject(data as NSData,
-                                            forKey: (module.id + "|" + s) as NSString,
+                                            forKey: lazyKey as NSString,
                                             cost: data.count)
-                    let ui = await Task.detached(priority: .utility) {
+                    Self.storeDisk(lazyKey, data)
+                    return await Task.detached(priority: .utility) {
                         Self.decodeDownsampled(data)
                     }.value
-                    // 旧任务迟到回写校验：url 已变或任务已取消不写
-                    if let ui, !Task.isCancelled, normalized == s { decodedImage = (s, ui) }
-                    else if ui == nil, !Task.isCancelled, normalized == s { failedURL = s }
-                } else if Task.isCancelled == false, normalized == s {
+                }
+                if let fetched, !Task.isCancelled, normalized == s { decodedImage = (s, fetched) }
+                else if fetched == nil, !Task.isCancelled, normalized == s {
                     failedURL = s // lazyImage 失败走兜底链，不停在占位
                 }
             }
@@ -1127,22 +1366,30 @@ struct PosterImage: View {
             }
             .task(id: s) {
                 if decodedImage?.url != s { decodedImage = nil }
-                if let cached = Self.imageCache.object(forKey: s as NSString) {
+                let ck = Self.cacheKey(s, baseURL: baseURL)
+                if let cached = Self.imageCache.object(forKey: ck as NSString) {
+                    CoverCacheStats.hit("mem")
                     decodedImage = (s, cached)
                     return
                 }
                 if let disk = await Task.detached(priority: .utility, operation: {
-                        Self.diskData(s)
-                    }).value,
-                   let ui = await Task.detached(priority: .utility, operation: {
-                       Self.decodeDownsampled(disk)
-                   }).value {
-                    Self.imageCache.setObject(ui, forKey: s as NSString,
-                                              cost: Self.cacheCost(ui))
-                    if Task.isCancelled == false, normalized == s { decodedImage = (s, ui) }
-                    return
+                        Self.diskData(ck)
+                    }).value {
+                    if let ui = await Task.detached(priority: .utility, operation: {
+                           Self.decodeDownsampled(disk)
+                       }).value {
+                        CoverCacheStats.hit("disk")
+                        Self.imageCache.setObject(ui, forKey: ck as NSString,
+                                                  cost: Self.cacheCost(ui))
+                        if Task.isCancelled == false, normalized == s { decodedImage = (s, ui) }
+                        return
+                    }
+                    Self.removeDisk(ck) // 坏文件删掉走网络重取
                 }
+                let fetched = await Self.sharedFetch(key: ck) {
                 var req = URLRequest(url: parsed.url)
+                // 自管磁盘缓存已落盘，关 URLCache 防双缓存占双份
+                req.cachePolicy = .reloadIgnoringLocalCacheData
                 req.timeoutInterval = 15
                 parsed.headers.forEach { req.setValue($0.value, forHTTPHeaderField: $0.key) }
                 // P0-2：Emby 图片不再拼 api_key 进 URL，请求时按服务器匹配 token 走头
@@ -1157,16 +1404,20 @@ struct PosterImage: View {
                     req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
                                  forHTTPHeaderField: "User-Agent")
                 }
-                if let (data, resp) = try? await URLSession.shared.data(for: req),
-                   (resp as? HTTPURLResponse).map({ $0.statusCode < 400 }) ?? true,
-                   let ui = await Task.detached(priority: .utility, operation: {
-                       Self.decodeDownsampled(data)
-                   }).value {
-                    Self.imageCache.setObject(ui, forKey: s as NSString,
-                                              cost: Self.cacheCost(ui))
-                    Self.storeDisk(s, data)
-                    if Task.isCancelled == false, normalized == s { decodedImage = (s, ui) }
-                } else if Task.isCancelled == false, normalized == s {
+                guard let (data, resp) = try? await URLSession.shared.data(for: req),
+                      (resp as? HTTPURLResponse).map({ $0.statusCode < 400 }) ?? true,
+                      let ui = await Task.detached(priority: .utility, operation: {
+                          Self.decodeDownsampled(data)
+                      }).value else { return nil }
+                CoverCacheStats.hit("net")
+                Self.imageCache.setObject(ui, forKey: ck as NSString,
+                                          cost: Self.cacheCost(ui))
+                Self.storeDisk(ck, data)
+                return ui
+                }
+                if let fetched, Task.isCancelled == false, normalized == s {
+                    decodedImage = (s, fetched)
+                } else if fetched == nil, Task.isCancelled == false, normalized == s {
                     failedURL = s // 网络/状态码/解码失败走兜底链，不停在破图占位
                 }
             }
@@ -1174,10 +1425,14 @@ struct PosterImage: View {
             placeholder
         }
     }
-    private var placeholder: some View {
-        ZStack {
-            Theme.card
-            Image(systemName: "photo").foregroundStyle(.secondary)
+    @ViewBuilder private var placeholder: some View {
+        if transparentPlaceholder {
+            Color.clear
+        } else {
+            ZStack {
+                Theme.card
+                Image(systemName: "photo").foregroundStyle(.secondary)
+            }
         }
     }
     /// Hamo 防盗链后缀 <url>@Referer=..&User-Agent=..，解析出头带上请求
@@ -1246,11 +1501,12 @@ struct DetailView: View {
     @State private var expandedResourceGroups: Set<String> = []
     @State private var lineSheet: ResourceLineSheetData?
     @State private var selectedResourceId: String?
+    @State private var qualityTab = "全部"
     @ObservedObject var watchlist = WatchlistStore.shared
 
     var body: some View {
         ZStack {
-            Theme.bg.ignoresSafeArea()
+            DetailBackdrop(urlString: item.backdrop ?? item.poster, module: module)
             if loading {
                 // 骨架与转场同帧：海报/标题用列表已有数据，内容到齐原位替换
                 DetailSkeletonView(posterURL: item.backdrop ?? item.poster, module: module, title: item.title)
@@ -1287,30 +1543,15 @@ struct DetailView: View {
         }
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(.ultraThinMaterial, for: .navigationBar) // 沉浸头图导航毛玻璃（退修）
         .toolbar(.hidden, for: .tabBar)
         .edgeSwipeBack()
         .task { if detail == nil { await load() } }
     }
 
     private func header(_ d: DetailResult) -> some View {
-        ZStack(alignment: .bottom) {
-            Color.clear.aspectRatio(16 / 9, contentMode: .fit)
-                .overlay {
-                    PosterImage(urlString: item.backdrop ?? d.backdrop ?? d.poster ?? item.poster, module: module)
-                }
-                .clipped()
-            LinearGradient(colors: [.clear, Theme.bg.opacity(0.55), Theme.bg],
-                           startPoint: .top, endPoint: .bottom)
-            VStack(spacing: 10) {
-                Text(d.title)
-                    .font(.title2.bold())
-                    .multilineTextAlignment(.center)
-                    .lineLimit(3)
-                    .padding(.horizontal, 28)
-                Text(metaLine(d))
-                    .font(.subheadline).foregroundStyle(.secondary)
-            }
-            .padding(.bottom, 8)
+        DetailHeroHeader(title: d.title, meta: metaLine(d)) {
+            PosterImage(urlString: item.backdrop ?? d.backdrop ?? d.poster ?? item.poster, module: module)
         }
     }
 
@@ -1319,6 +1560,7 @@ struct DetailView: View {
         if let year = d.year, !year.isEmpty { parts.append(year) }
         if let genres = d.genres, !genres.isEmpty { parts.append(genres.prefix(3).joined(separator: " / ")) }
         if let status = d.status, !status.isEmpty { parts.append(status) }
+        if let r = d.rating, r > 0 { parts.append(String(format: "★ %.1f", r)) }
         return parts.joined(separator: " · ")
     }
 
@@ -1357,16 +1599,16 @@ struct DetailView: View {
                           systemImage: "play.fill")
                         .font(.headline)
                         .frame(maxWidth: .infinity).padding(.vertical, 16)
-                        .background(Color.black, in: RoundedRectangle(cornerRadius: Theme.Radius.xl))
-                        .foregroundStyle(.white)
+                        .background(Color.white, in: Capsule())
+                        .foregroundStyle(.black)
                 }
                 .buttonStyle(PressableButtonStyle())
             }
             Button { watchlist.toggleModule(moduleId: module.id, item: item) } label: {
                 Image(systemName: watchlist.containsModule(moduleId: module.id, item: item) || watchlist.contains(d.title) ? "bookmark.fill" : "bookmark")
                     .font(.title3)
-                    .frame(width: 58, height: 54)
-                    .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.Radius.xl))
+                    .frame(width: 54, height: 54)
+                    .background(.ultraThinMaterial, in: Circle())
                     .shadow(color: .black.opacity(0.08), radius: 6, y: 2)
             }
             .buttonStyle(PressableButtonStyle())
@@ -1405,6 +1647,7 @@ struct DetailView: View {
                         }
                         .padding(.trailing, 4)
                     }
+                    .detailHorizontalBleed()
                 }
             }
         }
@@ -1470,7 +1713,10 @@ struct DetailView: View {
                         }
                     }
                     .padding(.trailing, 4)
+                    .scrollTargetLayout()
                 }
+                .detailHorizontalBleed()
+                .scrollTargetBehavior(.viewAligned) // 选集横滚吸附对齐（退修）
                 .onAppear { proxy.scrollTo(episodeIndex, anchor: .center) }
                 .onChange(of: episodeIndex) { _, newIndex in
                     withAnimation { proxy.scrollTo(newIndex, anchor: .center) }
@@ -1482,6 +1728,16 @@ struct DetailView: View {
                 }
                 // 同壳不同策·模块精选：网盘大组→档位子组全量分组，每子组
                 // 默认精选最优 3（不跨组抢名额），查看全部展开该组全量
+                QualityTabBar(selected: $qualityTab, counts: {
+                    var c: [String: Int] = [:]
+                    for source in d.sources {
+                        for ep in EpisodeMatcher.matchAll(source.episodes,
+                                                          number: selectedEpisodeNumber(d)) {
+                            c[QualityBucket.bucket(source.name + " " + ep.name), default: 0] += 1
+                        }
+                    }
+                    return c
+                }())
                 let driveGroups: [(major: String, subs: [(sub: String, entries: [(String, Int, DetailResult.Source, DetailResult.Episode)])])] = {
                     var seen = Set<String>()
                     var out: [(String, Int, DetailResult.Source, DetailResult.Episode)] = []
@@ -1493,7 +1749,9 @@ struct DetailView: View {
                             out.append((entryId, idx, source, ep))
                         }
                     }
-                    return DriveGroup.groupTwoLevel(out,
+                    let tabOut = qualityTab == "全部" ? out
+                        : out.filter { QualityBucket.bucket($0.2.name + " " + $0.3.name) == qualityTab }
+                    return DriveGroup.groupTwoLevel(tabOut,
                         line: { $0.2.name },
                         bucket: { QualityBucket.bucket($0.2.name + " " + $0.3.name) },
                         size: { QualityBucket.parseSize($0.3.name) },
@@ -1522,7 +1780,7 @@ struct DetailView: View {
                                           formatRank: { QualityBucket.formatRank($0.2.name + " " + $0.3.name) })
                                 // 组头去重：单子组且子组名=大组名（如百度/百度）
                                 // 只留大组一行；多子组（百度+百度无限）保留子组头区分档位池
-                                let showSubHeader = !(drive.subs.count == 1 && subGroup.sub == drive.major)
+                                let showSubHeader = !DriveGroup.isRedundantSub(major: drive.major, sub: subGroup.sub, subCount: drive.subs.count)
                                 VStack(alignment: .leading, spacing: 8) {
                                     if showSubHeader || subGroup.entries.count > 3 {
                                     HStack(spacing: 8) {
@@ -1594,6 +1852,7 @@ struct DetailView: View {
                                         }
                                         .padding(.trailing, 4)
                                     }
+                                    .detailHorizontalBleed()
                                 }
                             }
                         }
@@ -1650,6 +1909,7 @@ struct DetailView: View {
                             }
                         }
                     }
+                    .detailHorizontalBleed()
                 }
             }
         }
@@ -1720,19 +1980,64 @@ struct PlayerPage: View {
     // FS 自动回退状态位（按 URL 记）：FS 已失败过的 URL 不再自动进 FS，防 Aether↔FS 互踢
     @State private var fsFailedURL: String? = nil
     @State private var probeDoneURL: String? = nil
+    @State private var probeGeneration = 0
+    @State private var probeDolbyURL: String? = nil
+    @State private var probeHDRURL: String? = nil  // 流内 PQ 实锤身份（与怪流 autoFSURL 分开，失败回 Aether）
+    @State private var hdrNameRefutedURL: String? = nil  // 名称标 HDR 但流内实锤 SDR：纠回 Aether，名称只临时起始
+    @State private var lastSuccessSampleTime: Double? = nil
+    @State private var lastSuccessSampleWall: Date? = nil
     // AV 直连失败自动降档只降一次（按 URL 记，防环）
     @State private var nativeFallbackURL: String? = nil
     // 重封装失败回退状态位（按 URL 记）：压过分离音轨强制重封装条件，
     // 否则失败只改 kernel、useRemux 仍 true，停在 spinner 假出口。手动再选重封装时清除重试
     @State private var remuxFailedURL: String? = nil
     @State private var resolveGen = 0
+    // 同剧同线路内核粘性：用户是否在菜单手动选过具体内核（区别于自动降档/
+    // 卡顿记忆也置 kernelManuallySet）；手动选「自动」则抑制成功记录，不把自动
+    // 路由结果又钉成粘性。stickyLine 不含集/画质，切集/切档同偏好。
+    @State private var userManuallyChoseKernel = false
+    @State private var stickinessSuppressed = false
+    @State private var successKey: String? = nil
+    @State private var successBaselineTime: Double = 0
+    @State private var successBaselineWall: Date? = nil
+    @State private var recordedSuccessKey: String? = nil
+    // 下一集预加载：预 resolve 结果（短 TTL）+ 在途任务 + 尝试节流；
+    // 时长靠 HLS 清单 EXTINF 求和自取（App 层无时长回调），非 HLS 不预载。
+    @State private var preloadedEpisodeID: String? = nil
+    @State private var preloadedResult: ResolveResult? = nil
+    @State private var preloadedAt: Date? = nil
+    @State private var preloadTask: Task<Void, Never>? = nil
+    @State private var preloadAttemptEpisodeID: String? = nil
+    @State private var preloadAttemptAt: Date? = nil
+    @State private var currentDuration: Double? = nil
+    @State private var durationProbeURL: String? = nil
+    @State private var durationProbeFailedAt: Date? = nil
+    @State private var durationTask: Task<Void, Never>? = nil
+    @State private var lastNoteTime: Double = -1
+    @State private var lastNoteWall: Date? = nil
     @State private var showFullscreen = false
+    @State private var exitingPlayer = false
+    @Namespace private var playerShrinkNS
+    // 退出动画（Rex 真缩回）：全屏层与页内 16:9 海报区同层级 overlay +
+    // matchedGeometry，退出画面缩回海报区、控制层随形变淡出；方向等
+    // 缩回完成与退页同帧再转。旧 fullScreenCover 跨呈现层做不了 matched。
+    private func closeFullscreen() {
+        guard !exitingPlayer else { return }
+        exitingPlayer = true
+        withAnimation(Theme.Motion.base) { showFullscreen = false }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            OrientationResolver.exitPlayer()
+            exitingPlayer = false
+            if didAutoFullscreen { dismissPage() }
+        }
+    }
     @State private var didAutoFullscreen = false
     @State private var currentVariant = 0
     @Environment(\.dismiss) private var dismissPage
     // 弹幕时钟三内核共用；状态/匹配/面板收宿主 controller 一份
     @State private var aetherTime: Double = 0
     @State private var danmakuPlaying = true
+    @State private var playbackRate: Double = UserDefaults.standard.object(forKey: "settings.defaultRate") as? Double ?? 1
     @StateObject private var danmaku = DanmakuController()
     @State private var showDanmakuPanel = false
     private var danmakuInfoText: String {
@@ -1745,6 +2050,8 @@ struct PlayerPage: View {
     private var stallLine: String {
         StallMemory.lineKey(module.id, source.id, QualityBucket.bucket(source.name + " " + episode.name))
     }
+    // 内核粘性 key：模块|剧|线路（不含集/画质），同剧切集同内核
+    private var stickyLine: String { "\(module.id)|\(detail.id)|\(source.id)" }
     // 弹幕 task id 必须含剧/线路/集名/集号/resolved 到位标记：旧 id 只有 episode.id+danmaku，
     // resolved 无自带弹幕时 id 前后不变（"ep|"→"ep|"），task 不重跑、自动匹配永不触发；
     // 切到同 episode.id 的另一部剧也不重跑，旧弹幕串上屏（片A P0）
@@ -1755,16 +2062,40 @@ struct PlayerPage: View {
             + "|resolved=\(resolved != nil)|danmaku=\(resolved?.danmaku ?? "")"
     }
     // 自动路由资格：选了「自动」，或没手动切、模块没钉内核且默认 Aether 时预探怪流
+    private var formatName: String {
+        // 只认线路/集名/档位里的格式标记：剧名含 HDR/杜比字样是片名
+        // 不是格式，旧版拼 detail.title 会误路由（HDR 名称缺口）
+        source.name + " " + episode.name + " "
+            + ((resolved?.variants?.indices.contains(currentVariant) ?? false)
+               ? resolved!.variants![currentVariant].label : "")
+    }
     private var autoRouteEligible: Bool {
-        kernel == "auto" || (!kernelManuallySet && resolved?.kernel == nil && kernel == "aether")
+        // 手动选择才挡实锤路由；自动粘性/卡顿记忆/自动降档不挡 HDR/杜比/怪流
+        !userManuallyChoseKernel
+            && KernelStickiness.preferred(line: stickyLine)?.manual != true
     }
     // 预探判定怪流（HEVC-in-TS/伪装分片）直达 FS，不再绕重封装；FS 失败自动降重封装
+    // HDR10 名称标记直达 FS 正规转 SDR（杜比不进 FS、设置关不路由、
+    // 分离音轨/直播/手动与粘性由 autoRouteEligible+useRemux 守卫）
+    private var hdrRoutedFS: Bool {
+        !isLiveStream && resolved?.audio == nil && autoRouteEligible
+            && QualityBucket.hdrRouteFSEnabled
+            && QualityBucket.isHDR10Name(formatName)
+            && hdrNameRefutedURL != currentURL?.absoluteString
+            && fsFailedURL != currentURL?.absoluteString
+    }
     private var probeRoutedFS: Bool {
         autoRouteEligible && autoFSURL != nil && autoFSURL == currentURL?.absoluteString
             && fsFailedURL != currentURL?.absoluteString
     }
+    private var dolbyRoutedAether: Bool {
+        !isLiveStream && resolved?.audio == nil && autoRouteEligible
+            && (QualityBucket.isDolbyVisionName(formatName)
+                || probeDolbyURL == currentURL?.absoluteString)
+    }
     private var useFS: Bool {
-        (kernel == "fsplayer" || probeRoutedFS) && resolved?.audio == nil
+        !dolbyRoutedAether
+            && (kernel == "fsplayer" || probeRoutedFS || hdrRoutedFS) && resolved?.audio == nil
     }
     private var useRemux: Bool {
         // 重封装已失败回退的 URL 不再进重封装（压过下面分离音轨强制条件）
@@ -1779,17 +2110,34 @@ struct PlayerPage: View {
     }
     private var probePending: Bool {
         // 直播不挡预探（FLV 直播本就不路由重封装）；分离音轨已强制重封装也不探
-        !isLiveStream && resolved?.audio == nil && autoRouteEligible
+        !isLiveStream && resolved?.audio == nil && autoRouteEligible && !hdrRoutedFS
+            && !dolbyRoutedAether && (kernel == "aether" || kernel == "auto")
             && currentURL != nil && probeDoneURL != currentURL?.absoluteString
     }
     private var isLiveStream: Bool {
-        // 任一信号命中即直播：模块 type 自报 live，或标题/集名/线路名含「直播」。
-        // 旧口径 type 非 live 就不再看标题，模块回 type:"video" 的直播间全被判点播
-        // （真机：标题带「· 直播」仍出进度条/选集/跳过，2026-12-18）。
+        // 模块 type 自报 live/含「直播」是强信号，照单。名称判据已收紧
+        // （P0-2）：旧口径标题/集名/线路名任意位置含「直播」即直播，点播
+        // 片名中间带直播二字（如「直播间里的故事」）被误判，关预探/关分离
+        // 音轨合流。现只认直播形态：分隔段恰为「直播/直播间」（保留
+        // 2026-12-18 真机修复：type=video 但标题带「· 直播」仍判直播），
+        // 或名称以「直播/直播间」结尾（主播名+直播 的直播间命名）。
+        // 线路名另认以「直播」开头（直播线路/直播源是线路形态非片名）
+        // 与含「直播间」。边界：片名以直播结尾的点播仍会误判（保守保留，
+        // 漏判真直播代价更高）；「直播回放」类不判。
         let type = resolved?.type?.lowercased() ?? ""
         if type == "live" || type.contains("直播") { return true }
-        return detail.title.contains("直播") || episode.name.contains("直播")
-            || source.name.contains("直播")
+        if Self.nameIndicatesLive(detail.title) || Self.nameIndicatesLive(episode.name) {
+            return true
+        }
+        let src = source.name.trimmingCharacters(in: .whitespaces)
+        return Self.nameIndicatesLive(src) || src.hasPrefix("直播") || src.contains("直播间")
+    }
+    private static func nameIndicatesLive(_ raw: String) -> Bool {
+        let s = raw.trimmingCharacters(in: .whitespaces)
+        if s.hasSuffix("直播") || s.hasSuffix("直播间") { return true }
+        let separators = CharacterSet(charactersIn: "·•|/\\-—–:：()（）[]【】 \t")
+        return s.components(separatedBy: separators)
+            .contains { $0 == "直播" || $0 == "直播间" }
     }
     private var aetherStartAt: Double {
         guard !isLiveStream else { return 0 }
@@ -1797,7 +2145,8 @@ struct PlayerPage: View {
         let saved = (defaults.object(forKey: SettingsKey.rememberProgress) as? Bool ?? true)
             ? Double((defaults.dictionary(forKey: SettingsKey.progress) as? [String: Int] ?? [:])[progressKey] ?? 0) : 0
         // 只按本剧标记跳片头，不用全局默认秒数（用户定版）；续播位置更靠后时以续播为准
-        return max(saved, Double(defaults.integer(forKey: "skipIntro." + detail.title)))
+        let autoSkip = defaults.object(forKey: "settings.autoSkip") as? Bool ?? true
+        return autoSkip ? max(saved, Double(defaults.integer(forKey: "skipIntro." + detail.title))) : saved
     }
 
     var body: some View { AnyView(playerPageContent) }
@@ -1806,6 +2155,8 @@ struct PlayerPage: View {
         .navigationTitle(episode.name)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
+        // overlay 替代 cover 后导航栏不再被呈现层遮住：全屏时显式藏
+        .toolbar(showFullscreen ? .hidden : .visible, for: .navigationBar)
         .toolbarBackground(Theme.bg, for: .navigationBar)
         .task {
             HistoryStore.shared.record(id: "\(module.id)|\(detail.id)",
@@ -1823,18 +2174,26 @@ struct PlayerPage: View {
             }
             if !didAutoFullscreen {
                 didAutoFullscreen = true
-                // 无动画呈现全屏，避免 push＋cover 两段过渡叠着
-                var t = Transaction(); t.disablesAnimations = true
-                withTransaction(t) { showFullscreen = true }
+                // 进全屏走统一动画事务（退修·disablesAnimations 残留清除），
+                // 与退出缩回同曲线，进退同路径
+                withAnimation(Theme.Motion.base) { showFullscreen = true }
             }
         }
         .onChange(of: showFullscreen) { shown in
-            // 退出全屏直接回详情，不落回海报选集页
-            if !shown && didAutoFullscreen { dismissPage() }
+            // 退出全屏直接回详情，不落回海报选集页；退页取消预加载/时长探测
+            if !shown && didAutoFullscreen {
+                // 退页由 closeFullscreen 缩回完成后统一 dismiss，
+                // 这里同帧 dismiss 会截断 matchedGeometry 缩回动画
+                cancelPreload()
+            }
         }
-        .opacity(didAutoFullscreen && !showFullscreen ? 0 : 1)
-        .fullScreenCover(isPresented: $showFullscreen) {
-            fullscreenPlayerContent
+        .onDisappear { cancelPreload() }
+        // 缩回锚点须可见：旧版退出同帧整页 opacity 0 会让 matched 无落点闪消
+        .overlay {
+            if showFullscreen {
+                fullscreenPlayerContent
+                    .matchedGeometryEffect(id: "player-shrink", in: playerShrinkNS)
+            }
         }
     ) }
 
@@ -1849,9 +2208,10 @@ struct PlayerPage: View {
                         Color.black.aspectRatio(16 / 9, contentMode: .fit)
                             .overlay { PosterImage(urlString: detail.poster ?? sourceItem?.poster, module: module).opacity(0.55) }
                             .clipped()
+                            .matchedGeometryEffect(id: "player-shrink", in: playerShrinkNS,
+                                                   isSource: !showFullscreen)
                         Button {
-                            var t = Transaction(); t.disablesAnimations = true
-                            withTransaction(t) { showFullscreen = true }
+                            withAnimation(Theme.Motion.base) { showFullscreen = true }
                         } label: {
                             Label("继续播放", systemImage: "play.fill")
                                 .font(.headline)
@@ -1875,6 +2235,8 @@ struct PlayerPage: View {
                         }
                     }
                     .aspectRatio(16 / 9, contentMode: .fit)
+                    .matchedGeometryEffect(id: "player-shrink", in: playerShrinkNS,
+                                           isSource: !showFullscreen)
                 }
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
@@ -1890,6 +2252,7 @@ struct PlayerPage: View {
                                             currentVariant = idx
                                             currentURL = Self.playURL(v.url)
                                             currentHeaders = v.headers ?? [:]
+                                            autoFSURL = nil; probeDoneURL = nil; probeGeneration += 1; probeDolbyURL = nil; probeHDRURL = nil; hdrNameRefutedURL = nil; currentDuration = nil; durationProbeURL = nil; resetSuccessTracking()
                                         }
                                         .padding(.horizontal, 14).padding(.vertical, 7)
                                         .background(currentURL?.absoluteString == v.url
@@ -1935,7 +2298,7 @@ struct PlayerPage: View {
                     if probePending {
                         PlayerLoadingView(title: "\(detail.title) · \(episode.name)",
                                           stage: "探测流形态…", timeout: 8,
-                                          onCancel: { showFullscreen = false },
+                                          onCancel: { closeFullscreen() },
                                           extraActionLabel: "跳过探测直接播",
                                           onExtraAction: { probeDoneURL = url.absoluteString })
                     } else if useRemux {
@@ -1945,14 +2308,15 @@ struct PlayerPage: View {
                                         title: "\(detail.title) · \(episode.name)",
                                         danmakuInfoText: danmakuInfoText,
                                         onOpenDanmakuPanel: { showDanmakuPanel = true },
-                                        onTime: { aetherTime = $0 },
+                                        onTime: { aetherTime = $0; notePlaybackTime(actualKernel: "remux", time: $0, urlString: url.absoluteString) },
                                         onPlayingChange: { danmakuPlaying = $0 },
+                                        onRateChange: { playbackRate = $0 },
                                         autoRouted: fsFailedURL == url.absoluteString, isLive: isLiveStream,
                                         fallbackLabel: resolved?.audio != nil
                                             ? "无声播放（分离音轨未合流）" : "切 Aether 播放",
-                                        onClose: { OrientationResolver.exitPlayer(); showFullscreen = false },
+                                        onClose: { closeFullscreen() },
                                         onKernelChange: { k in
-                                            kernelManuallySet = true
+                                            manualKernelChosen(k)
                                             StallMemory.clear(line: stallLine, ifBadKernel: k)
                                             if k == "remux" { remuxFailedURL = nil }
                                             kernel = k
@@ -1961,6 +2325,8 @@ struct PlayerPage: View {
                                             // 记失败状态位压过分离音轨强制重封装；分离音轨降 AV 无声
                                             // （显性 notice），其余降 Aether。不记位会停 spinner 假出口
                                             remuxFailedURL = url.absoluteString
+                                            KernelStickiness.recordBad(line: stickyLine, kernel: "remux")
+                                            resetSuccessTracking()
                                             StallMemory.record(line: stallLine, badKernel: "remux")
                                             kernelManuallySet = true
                                             // 自动链 Aether→FS→重封装→AV：FS 已失败过不再回 Aether 互踢
@@ -1987,6 +2353,7 @@ struct PlayerPage: View {
                                             currentVariant = idx
                                             currentURL = Self.playURL(v[idx].url)
                                             currentHeaders = v[idx].headers ?? resolved?.headers ?? [:]
+                                            autoFSURL = nil; probeDoneURL = nil; probeGeneration += 1; probeDolbyURL = nil; probeHDRURL = nil; hdrNameRefutedURL = nil; currentDuration = nil; durationProbeURL = nil; resetSuccessTracking()
                                         },
                                         onNext: nextEpisodeAction)
                             .ignoresSafeArea()
@@ -1994,7 +2361,7 @@ struct PlayerPage: View {
                     } else if useFS {
                         makeFSPlayerTrialView(
                             url: url, headers: currentHeaders,
-                            onClose: { OrientationResolver.exitPlayer(); showFullscreen = false },
+                            onClose: { closeFullscreen() },
                             onFullscreen: { OrientationResolver.toggleFullscreen() },
                             title: "\(detail.title) · \(episode.name)",
                             episodeNames: source.episodes.map { $0.name },
@@ -2011,6 +2378,7 @@ struct PlayerPage: View {
                                 currentVariant = idx
                                 currentURL = Self.playURL(v[idx].url)
                                 currentHeaders = v[idx].headers ?? resolved?.headers ?? [:]
+                                autoFSURL = nil; probeDoneURL = nil; probeGeneration += 1; probeDolbyURL = nil; probeHDRURL = nil; hdrNameRefutedURL = nil; currentDuration = nil; durationProbeURL = nil; resetSuccessTracking()
                             },
                             onNext: nextEpisodeAction,
                             isLive: isLiveStream, currentKernel: "fsplayer",
@@ -2021,7 +2389,7 @@ struct PlayerPage: View {
                                 URL(string: sub.url).map { FSExternalSubtitle(url: $0, label: sub.label, headers: sub.headers) }
                             },
                             onKernel: { k in
-                                kernelManuallySet = true
+                                manualKernelChosen(k)
                                 StallMemory.clear(line: stallLine, ifBadKernel: k)
                                 if k == "remux" { remuxFailedURL = nil }
                                 if k == "fsplayer" { fsFailedURL = nil }
@@ -2030,12 +2398,14 @@ struct PlayerPage: View {
                             onTime: { [key = progressKey, live = isLiveStream] t in
                                 if abs(t - aetherTime) >= 1 {
                                     aetherTime = t
+                                    notePlaybackTime(actualKernel: "fsplayer", time: t, urlString: url.absoluteString)
                                     if !live && t > 5 && (UserDefaults.standard.object(forKey: SettingsKey.rememberProgress) as? Bool ?? true) {
                                         ProgressStore.save(key: key, seconds: Int(t))
                                     }
                                 }
                             },
                             onPlayingChange: { danmakuPlaying = $0 },
+                            onRateChange: { playbackRate = $0 },
                             onVideoSize: { size in
                                 OrientationResolver.autoRotateIfEnabled(videoSize: size, isLive: isLiveStream)
                             },
@@ -2051,22 +2421,29 @@ struct PlayerPage: View {
                                 UserDefaults.standard.removeObject(forKey: "skipOutro." + show)
                             },
                             skipOutro: isLiveStream ? 0 : Double(UserDefaults.standard.integer(forKey: "skipOutro." + detail.title)),
-                            onFailure: fsFailedURL == url.absoluteString ? nil : { _ in
-                                // FS 失败自动降重封装（分离音轨已强制重封装不会进 FS）；
-                                // 重封装也失败过则降 Aether，链有界不互踢
+                            onFailure: fsFailedURL == url.absoluteString ? nil : { reason in
+                                // 先捕获 HDR 身份再写失败位：hdrRoutedFS 含
+                                // fsFailedURL 守卫，写完再判恒 false 回不了 Aether
+                                let wasHDR = hdrRoutedFS || probeHDRURL == url.absoluteString
+                                let dest = (wasHDR || remuxFailedURL == url.absoluteString)
+                                    ? "aether" : "remux"
                                 fsFailedURL = url.absoluteString
+                                KernelStickiness.recordBad(line: stickyLine, kernel: "fsplayer")
+                                resetSuccessTracking()
                                 StallMemory.record(line: stallLine, badKernel: "fsplayer")
                                 kernelManuallySet = true
-                                kernel = remuxFailedURL == url.absoluteString ? "aether" : "remux"
+                                // HDR 路由进 FS 失败直接回 Aether（退修6），不经重封装再亮/黑一轮
+                                NSLog("[HDR] FS fail ep=%@ hdrRouted=%@ reason=%@ -> %@",
+                                      episode.id, wasHDR ? "yes" : "no", reason, dest)
+                                kernel = dest
                             },
                             progressKey: progressKey)
                             .ignoresSafeArea()
                             .id("fsplayer" + url.absoluteString + episode.id)
                             .onAppear { NativePiPSession.shared.takeover(except: nil) }
-                            .playerOrientation(isLive: isLiveStream)
-                    } else if (kernel == "aether" || kernel == "auto") && resolved?.audio == nil {
+                    } else if (dolbyRoutedAether || kernel == "aether" || kernel == "auto") && resolved?.audio == nil {
                         makeAetherTrialView(url: url, headers: currentHeaders,
-                                            onClose: { OrientationResolver.exitPlayer(); showFullscreen = false },
+                                            onClose: { closeFullscreen() },
                                             onFullscreen: { OrientationResolver.toggleFullscreen() },
                                             title: "\(detail.title) · \(episode.name)",
                                             episodeNames: source.episodes.map { $0.name },
@@ -2083,6 +2460,7 @@ struct PlayerPage: View {
                                                 currentVariant = idx
                                                 currentURL = Self.playURL(v[idx].url)
                                                 currentHeaders = v[idx].headers ?? resolved?.headers ?? [:]
+                                                autoFSURL = nil; probeDoneURL = nil; probeGeneration += 1; probeDolbyURL = nil; probeHDRURL = nil; hdrNameRefutedURL = nil; currentDuration = nil; durationProbeURL = nil; resetSuccessTracking()
                                             },
                                             onNext: nextEpisodeAction,
                                             isLive: isLiveStream,
@@ -2095,7 +2473,7 @@ struct PlayerPage: View {
                                                 URL(string: sub.url).map { AetherExternalSubtitle(url: $0, label: sub.label, headers: sub.headers) }
                                             },
                                             onKernel: { k in
-                                                kernelManuallySet = true
+                                                manualKernelChosen(k)
                                                 // 手动切离 Aether 记坏内核下次跳过；切回清记忆可选回
                                                 if k == "remux" || k == "fsplayer" {
                                                     StallMemory.record(line: stallLine, badKernel: "aether")
@@ -2108,13 +2486,18 @@ struct PlayerPage: View {
                                             },
                                             onAutoFailure: {
                                                 // Aether 黑屏/失败自动切 FS；FS 已失败过的 URL 改降重封装防环
+                                                KernelStickiness.recordBad(line: stickyLine, kernel: "aether")
+                                                resetSuccessTracking()
                                                 StallMemory.record(line: stallLine, badKernel: "aether")
                                                 kernelManuallySet = true
                                                 kernel = fsFailedURL == url.absoluteString ? "remux" : "fsplayer"
                                             },
+                                            autoBlackScreenSwitch: autoRouteEligible && !dolbyRoutedAether && fsFailedURL != url.absoluteString,
+                                            onRateChange: { playbackRate = $0 },
                                             onTime: { [key = progressKey, live = isLiveStream] t in
                                                 if abs(t - aetherTime) >= 1 {
                                                     aetherTime = t
+                                                    notePlaybackTime(actualKernel: "aether", time: t, urlString: url.absoluteString)
                                                     // 直播不记进度；点播按设置节流落盘（key 按值捕获，切集不串写）
                                                     if !live && t > 5 && (UserDefaults.standard.object(forKey: SettingsKey.rememberProgress) as? Bool ?? true) {
                                                         ProgressStore.save(key: key, seconds: Int(t))
@@ -2142,16 +2525,16 @@ struct PlayerPage: View {
                             .id("aether" + url.absoluteString + kernel + episode.id)
                             // Aether 页接管：停旧 Native 小窗，防跨内核双播
                             .onAppear { NativePiPSession.shared.takeover(except: nil) }
-                            .playerOrientation(isLive: isLiveStream)
                     } else {
                     MerlinPlayerView(url: url, headers: currentHeaders,
                                       title: "\(detail.title) · \(episode.name)",
                                       danmakuInfoText: danmakuInfoText,
                                       onOpenDanmakuPanel: { showDanmakuPanel = true },
-                                      onTime: { aetherTime = $0 },
+                                      onTime: { aetherTime = $0; notePlaybackTime(actualKernel: "avplayer", time: $0, urlString: url.absoluteString) },
                                         onPlayingChange: { danmakuPlaying = $0 },
+                                      onRateChange: { playbackRate = $0 },
                                       kernel: Binding(get: { kernel }, set: {
-                                          kernelManuallySet = true
+                                          manualKernelChosen($0)
                                           StallMemory.clear(line: stallLine, ifBadKernel: $0)
                                           if $0 == "remux" { remuxFailedURL = nil }
                                           kernel = $0
@@ -2161,6 +2544,8 @@ struct PlayerPage: View {
                                           // AV 直连失败自动降档一次：分离音轨降重封装合流，其余降 Aether
                                           guard nativeFallbackURL != url.absoluteString else { return }
                                           nativeFallbackURL = url.absoluteString
+                                          KernelStickiness.recordBad(line: stickyLine, kernel: "avplayer")
+                                          resetSuccessTracking()
                                           StallMemory.record(line: stallLine, badKernel: "avplayer")
                                           kernelManuallySet = true
                                           // 直播自动降档不进重封装（手动错误页出口保留）
@@ -2180,6 +2565,7 @@ struct PlayerPage: View {
                                           currentVariant = idx
                                           currentURL = Self.playURL(v[idx].url)
                                           currentHeaders = v[idx].headers ?? resolved?.headers ?? [:]
+                                          autoFSURL = nil; probeDoneURL = nil; probeGeneration += 1; probeDolbyURL = nil; probeHDRURL = nil; hdrNameRefutedURL = nil; currentDuration = nil; durationProbeURL = nil; resetSuccessTracking()
                                       },
                                       onNext: nextEpisodeAction, isLive: isLiveStream,
                                       notice: (resolved?.audio != nil && (kernel == "avplayer" || isLiveStream))
@@ -2190,7 +2576,7 @@ struct PlayerPage: View {
                                       fallbackLabel: resolved?.audio != nil
                                           ? "切重封装合流播放" : "切 Aether 播放",
                                       onErrorFallback: {
-                                          kernelManuallySet = true
+                                          manualKernelChosen(resolved?.audio != nil ? "remux" : "aether")
                                           StallMemory.clear(line: stallLine, ifBadKernel: resolved?.audio != nil ? "remux" : "aether")
                                           if resolved?.audio != nil {
                                               remuxFailedURL = nil
@@ -2198,7 +2584,8 @@ struct PlayerPage: View {
                                           } else {
                                               kernel = "aether"
                                           }
-                                      })
+                                      },
+                                      onCloseHost: { closeFullscreen() })
                         .ignoresSafeArea()
                         .id("fs" + url.absoluteString + kernel + episode.id)
                     }
@@ -2212,7 +2599,7 @@ struct PlayerPage: View {
                                 .foregroundStyle(.white)
                                 .padding(.horizontal, 20).padding(.vertical, 10)
                                 .background(.ultraThinMaterial, in: Capsule())
-                            Button("取消") { showFullscreen = false }
+                            Button("取消") { closeFullscreen() }
                                 .foregroundStyle(.white)
                                 .padding(.horizontal, 20).padding(.vertical, 10)
                                 .background(.ultraThinMaterial, in: Capsule())
@@ -2222,12 +2609,12 @@ struct PlayerPage: View {
                     // 解析不等转场：进全屏立即显阶段，>10 秒出诊断+重试（BUG-22）
                     PlayerLoadingView(title: "\(detail.title) · \(episode.name)",
                                       stage: "解析地址…", timeout: 10,
-                                      onCancel: { showFullscreen = false },
+                                      onCancel: { closeFullscreen() },
                                       onRetry: { Task { await resolve() } })
                 }
                 // 弹幕宿主层：三内核共用一份渲染+面板，切内核不丢不重下
                 if currentURL != nil {
-                    DanmakuOverlay(controller: danmaku, currentTime: aetherTime, isPlaying: danmakuPlaying)
+                    DanmakuOverlay(controller: danmaku, currentTime: aetherTime, isPlaying: danmakuPlaying, playbackRate: playbackRate)
                         .ignoresSafeArea()
                 }
                 if showDanmakuPanel {
@@ -2235,6 +2622,9 @@ struct PlayerPage: View {
                 }
             }
             .animation(Theme.Motion.drawer, value: showDanmakuPanel)
+            // 方向宿主层：挂全屏 cover 外层，切集/切内核只换内层视图，
+            // 不触发 begin/end，横屏切集不转竖再转回
+            .playerOrientation(isLive: isLiveStream)
             .statusBarHidden(true)
             .task(id: danmakuTaskID) {
                 // resolved 到位才 prepare：自带源与自动匹配一次定案，不先搜后被自带覆盖。
@@ -2246,15 +2636,36 @@ struct PlayerPage: View {
                                 isLive: isLiveStream, providedURL: resolved?.danmaku,
                                 identity: progressKey)
             }
-            .task(id: (currentURL?.absoluteString ?? "") + (autoRouteEligible ? "|probe" : "")) {
+            .task(id: (currentURL?.absoluteString ?? "") + (autoRouteEligible ? "|probe|\(probeGeneration)" : "")) {
                 guard !isLiveStream, resolved?.audio == nil, autoRouteEligible, let url = currentURL else { return }
-                let r = await StreamProbe.probe(url: url, headers: currentHeaders, isLive: isLiveStream)
-                // 期间切集/切档或用户已点「跳过探测直接播」：结果作废，不中途换内核
-                guard currentURL == url, probeDoneURL != url.absoluteString else { return }
+                let gen = probeGeneration
+                let hdrs = currentHeaders
+                let live = isLiveStream
+                let r = await StreamProbe.probe(url: url, headers: hdrs, isLive: live)
+                guard currentURL == url, probeDoneURL != url.absoluteString,
+                      gen == probeGeneration, currentHeaders == hdrs,
+                      resolved?.audio == nil, isLiveStream == live, autoRouteEligible else { return }
                 if let size = r.videoSize {
                     OrientationResolver.autoRotateIfEnabled(videoSize: size, isLive: isLiveStream)
                 }
-                if r.useRemux { autoFSURL = url.absoluteString }
+                // 怪流或流内实锤 HDR10（VIDEO-RANGE=PQ/HLG 非杜比）直达 FS；
+                // 名称判 HDR 只临时起始，流内实锤 SDR 纠回 Aether（负样本不误转）
+                NSLog("[HDR] probe basis=%@ conclusive=%@ hdr=%@ dolby=%@ nameHDR=%@",
+                      r.hdrBasis, r.hdrConclusive ? "yes" : "no",
+                      r.isHDR10 ? "yes" : "no", r.isDolbyVision ? "yes" : "no",
+                      QualityBucket.isHDR10Name(formatName) ? "yes" : "no")
+                if r.hdrConclusive, !r.isHDR10, !r.isDolbyVision {
+                    hdrNameRefutedURL = url.absoluteString
+                }
+                if r.isDolbyVision {
+                    probeDolbyURL = url.absoluteString
+                } else if r.isHDR10 && !r.useRemux
+                            && QualityBucket.hdrRouteFSEnabled {
+                    probeHDRURL = url.absoluteString
+                    autoFSURL = url.absoluteString
+                } else if r.useRemux {
+                    autoFSURL = url.absoluteString
+                }
                 probeDoneURL = url.absoluteString
             }
     }
@@ -2275,82 +2686,318 @@ struct PlayerPage: View {
               u.host != nil else { return nil }
         return u
     }
-    private func resolve() async {
-        resolveGen += 1; let gen = resolveGen
-        loading = true; error = nil; currentURL = nil; resolved = nil; aetherTime = 0
-        do {
-            var params: [String: Any] = [
-                "itemId": detail.id, "sourceId": source.id, "episodeId": episode.id,
-                "mediaTitle": detail.title, "episodeName": episode.name, "extra": [:]]
-            params["ref"] = episode.ref?.foundation ?? [:]
-            let r: ResolveResult = try await JSModuleHost(module: module).call("resolve", params: params)
-            guard gen == resolveGen else { return }
-            resolved = r
+    // MARK: 内核粘性 / 成功失败记录
+    // 手动菜单选内核：清 autoFS 让手动生效（P1-6），具体内核立即记手动粘性
+    // 跨集/重进保持；选「自动」清粘性并抑制成功记录（自动路由结果不钉死）。
+    // 直播不记粘性：直播守卫优先，手动重封装等选择不带进下一间/下一集。
+    private func manualKernelChosen(_ k: String) {
+        kernelManuallySet = true
+        autoFSURL = nil
+        resetSuccessTracking()
+        if k == "auto" {
+            // 手动回自动：清预探完成位让本 URL 重新预探路由（缓存命中快）
+            probeDoneURL = nil
+            probeGeneration += 1
+            probeDolbyURL = nil; probeHDRURL = nil; hdrNameRefutedURL = nil
+            KernelStickiness.clear(line: stickyLine)
+            userManuallyChoseKernel = false
+            stickinessSuppressed = true
+        } else {
+            userManuallyChoseKernel = true
+            stickinessSuppressed = false
+            if !isLiveStream {
+                KernelStickiness.recordGood(line: stickyLine, kernel: k, manual: true)
+            }
+        }
+    }
+    private func resetSuccessTracking() {
+        successKey = nil
+        recordedSuccessKey = nil
+        successBaselineWall = nil
+        lastSuccessSampleTime = nil
+        lastSuccessSampleWall = nil
+    }
+    // 各内核 onTime 汇合点：位置真推进 ≥2 秒且在播才算成功起播，记实际
+    // 内核粘性（预探直达 FS 记 fsplayer、分离音轨强制重封装记 remux；
+    // 手动标志只在实际内核 == 用户手动所选时为 true，强制路由不冒充手动，
+    // 已有手动偏好也不会被自动成功覆盖——API 内建保护）。同时驱动下一集
+    // 预加载的健康判定（推进间隔正常且在播才算缓冲健康，卡顿/暂停不预载）。
+    private func notePlaybackTime(actualKernel: String, time t: Double, urlString: String) {
+        guard currentURL?.absoluteString == urlString, t.isFinite, t > 0 else { return }
+        let now = Date()
+        let healthy = danmakuPlaying && lastNoteTime > 0 && t > lastNoteTime
+            && (lastNoteWall.map { now.timeIntervalSince($0) <= 4 } ?? false)
+        if t > lastNoteTime || lastNoteTime < 0 {
+            lastNoteTime = t
+            lastNoteWall = now
+        }
+        if let lt = lastSuccessSampleTime, let lw = lastSuccessSampleWall {
+            let wall = now.timeIntervalSince(lw)
+            if t < lt || t - lt > max(3, wall * 3.5 + 1) { resetSuccessTracking() }
+        }
+        lastSuccessSampleTime = t; lastSuccessSampleWall = now
+        let key = urlString + "|" + actualKernel + "|" + episode.id
+        if successKey != key {
+            successKey = key
+            successBaselineTime = t
+            successBaselineWall = now
+        } else if recordedSuccessKey != key, danmakuPlaying,
+                  t - successBaselineTime >= 2,
+                  // 墙钟也须真播 ≥1.5 秒：seek 跳 +10 秒不算成功起播证据
+                  (successBaselineWall.map { now.timeIntervalSince($0) >= 1.5 } ?? false),
+                  !isLiveStream, !stickinessSuppressed {
+            recordedSuccessKey = key
+            KernelStickiness.recordGood(line: stickyLine, kernel: actualKernel,
+                                        manual: userManuallyChoseKernel && kernel == actualKernel)
+            // 自动清粘性：本内核已实证能播，清掉它的卡顿坏记忆，
+            // 不再靠手动切回才清（旧版成功不清除，30 天内一直被跳过）
+            StallMemory.clear(line: stallLine, ifBadKernel: actualKernel)
+        }
+        startDurationProbeIfNeeded(urlString: urlString)
+        maybePreloadNext(time: t, healthy: healthy)
+    }
+
+    // MARK: 下一集预加载（只预 resolve + 预探路由，不下字节抢带宽）
+    private var nextEpisodePreloadEnabled: Bool {
+        UserDefaults.standard.object(forKey: "settings.nextEpisodePreload") as? Bool ?? true
+    }
+    private var nextEpisode: DetailResult.Episode? {
+        guard let idx = source.episodes.firstIndex(where: { $0.id == episode.id }),
+              idx + 1 < source.episodes.count else { return nil }
+        return source.episodes[idx + 1]
+    }
+    private func cancelPreload() {
+        preloadTask?.cancel(); preloadTask = nil
+        durationTask?.cancel(); durationTask = nil
+        // 退页/切集无条件清探测位（旧版 currentDuration 非 nil 时残留旧 URL，
+        // 回来同集被 durationProbeURL 挡住不再探测）；时长本身保留供复用
+        durationProbeURL = nil
+        durationProbeFailedAt = nil
+    }
+    // 功耗门：低电量/严重发热不预加载、不探时长（正片优先，省射频与 CPU）
+    private var powerSaverBlocksPreload: Bool {
+        let info = ProcessInfo.processInfo
+        return info.isLowPowerModeEnabled
+            || info.thermalState == .serious || info.thermalState == .critical
+            || PreloadNetworkGate.blocksPreload
+    }
+    // App 层无时长回调：HLS 清单 EXTINF 求和自取时长（fetchHead 限量取头
+    // 确认 #EXTM3U 后才整拉清单，复用 StreamProbe 的限长拉取，不整文件下载）。
+    // 非 HLS（MP4/FLV 直链等）探不到时长不预载，切集走正常 resolve（边界）。
+    private func startDurationProbeIfNeeded(urlString: String) {
+        guard nextEpisodePreloadEnabled, !powerSaverBlocksPreload,
+              !isLiveStream, nextEpisode != nil,
+              currentDuration == nil, durationProbeURL != urlString,
+              // 失败退避 60 秒再探（旧版失败不清除探测位，同集永不再探死路）
+              (durationProbeFailedAt.map { Date().timeIntervalSince($0) >= 60 } ?? true),
+              let url = currentURL else { return }
+        durationProbeURL = urlString
+        let headers = currentHeaders
+        durationTask = Task {
+            let dur = await Self.fetchHLSDuration(url: url, headers: headers)
+            guard !Task.isCancelled, currentURL?.absoluteString == urlString else { return }
+            if let dur {
+                currentDuration = dur
+                durationProbeFailedAt = nil
+            } else {
+                durationProbeURL = nil
+                durationProbeFailedAt = Date()
+            }
+        }
+    }
+    static func fetchHLSDuration(url: URL, headers: [String: String]) async -> Double? {
+        await StreamProbe.hlsDuration(url: url, headers: headers)
+    }
+    private func maybePreloadNext(time t: Double, healthy: Bool) {
+        guard nextEpisodePreloadEnabled, !powerSaverBlocksPreload, healthy, !isLiveStream,
+              let duration = currentDuration, duration > 60,
+              duration - t <= 180 || t / duration >= 0.9
+                || (Double(UserDefaults.standard.integer(forKey: "skipOutro." + detail.title)) > 0
+                    && Double(UserDefaults.standard.integer(forKey: "skipOutro." + detail.title)) < duration - 30
+                    && t >= duration - Double(UserDefaults.standard.integer(forKey: "skipOutro." + detail.title)) - 60),
+              let next = nextEpisode else { return }
+        // 已有未过期预结果/在途任务不重复铸链；失败或过期后 4 分钟节流重试
+        // （暂停很久再播时旧预结果过期，靠节流到期后重新预 resolve）
+        if preloadedEpisodeID == next.id, preloadedResult != nil,
+           let at = preloadedAt, Date().timeIntervalSince(at) <= 300 { return }
+        if preloadTask != nil, preloadAttemptEpisodeID == next.id { return }
+        if preloadAttemptEpisodeID == next.id, let at = preloadAttemptAt,
+           Date().timeIntervalSince(at) < 240 { return }
+        // 换目标集先取消旧预载任务（旧版只同集防重，不同集覆盖 preloadTask
+        // 旧任务仍跑、回写靠 episode 校验兜底但白拉流抢带宽）
+        if preloadAttemptEpisodeID != next.id { preloadTask?.cancel() }
+        preloadAttemptEpisodeID = next.id
+        let attemptAt = Date()
+        preloadAttemptAt = attemptAt
+        let currentEpID = episode.id
+        preloadTask = Task {
+            defer {
+                if preloadAttemptEpisodeID == next.id, preloadAttemptAt == attemptAt {
+                    preloadTask = nil
+                }
+            }
+            do {
+                let r = try await fetchResolve(for: next)
+                guard !Task.isCancelled, episode.id == currentEpID,
+                      preloadAttemptAt == attemptAt else { return }
+                preloadedEpisodeID = next.id
+                preloadedResult = r
+                preloadedAt = Date()
+                NSLog("[Preload] module ep=%@ resolved in %.1fs", next.id,
+                      Date().timeIntervalSince(attemptAt))
+                // 预探路由暖 StreamProbe 缓存（不下字节）：仅在下一集会走
+                // 自动路由时才探——已有粘性/手动选定/模块钉内核/分离音轨/
+                // 直播/网页嗅探都不需要预探结果，探了也用不上。
+                let sticky = KernelStickiness.preferred(line: stickyLine)
+                guard sticky == nil, !kernelManuallySet, r.kernel == nil,
+                      r.audio == nil, r.type != "web",
+                      !(r.type?.lowercased() ?? "").contains("live"),
+                      !(r.type ?? "").contains("直播"),
+                      !Self.nameIndicatesLive(next.name) else { return }
+                let idx = Self.bestVariantIndex(r)
+                let urlString = (r.variants?.indices.contains(idx) ?? false)
+                    ? r.variants![idx].url : r.url
+                let probeHeaders = (r.variants?.indices.contains(idx) ?? false)
+                    ? (r.variants![idx].headers ?? r.headers ?? [:]) : (r.headers ?? [:])
+                if let probeURL = Self.playURL(urlString) {
+                    _ = await StreamProbe.probe(url: probeURL, headers: probeHeaders, isLive: false)
+                }
+            } catch {
+                // 预载失败不打扰正片，但不锁死本集：节流回拨到 60 秒后可重试
+                // （旧版失败后 240 秒不重试，触发窗只剩 180 秒等于本集放弃）
+                NSLog("[Preload] module ep=%@ failed %@ retryIn=60s", next.id,
+                      String(describing: error))
+                if preloadAttemptAt == attemptAt {
+                    preloadAttemptAt = Date().addingTimeInterval(-180)
+                }
+            }
+        }
+    }
+
+    // MARK: resolve（预结果复用 + 粘性应用）
+    private func fetchResolve(for ep: DetailResult.Episode) async throws -> ResolveResult {
+        var params: [String: Any] = [
+            "itemId": detail.id, "sourceId": source.id, "episodeId": ep.id,
+            "mediaTitle": detail.title, "episodeName": ep.name, "extra": [:]]
+        params["ref"] = ep.ref?.foundation ?? [:]
+        return try await JSModuleHost(module: module).call("resolve", params: params)
+    }
+    // 画质优先选最高档 variant（旧版固定第 0 档，点 4K 线路播 1080）
+    private static func bestVariantIndex(_ r: ResolveResult) -> Int {
+        guard let variants = r.variants, variants.count > 1 else { return 0 }
+        func score(_ label: String) -> Int {
+            let s = label.lowercased()
+            if s.contains("原画") { return 4320 }
+            if s.contains("4k") || s.contains("2160") || s.contains("uhd") { return 2160 }
+            if s.contains("2k") || s.contains("1440") { return 1440 }
+            // 蓝光/原盘多为 1080，不再排到 4K 之上（与 QualityBucket 同口径）
+            if s.contains("1080") || s.contains("蓝光") || s.contains("原盘") { return 1080 }
+            if s.contains("超高清") || s.contains("超清") { return 1080 }
+            if s.contains("720") || s.contains("高清") { return 720 }
+            if s.contains("480") { return 480 }
+            return 0
+        }
+        // 同画质格式优先：杜比>HDR>SDR>无标记（分差远小于画质档差，不跨档）
+        func totalScore(_ label: String) -> Int {
+            score(label) * 10 + (3 - QualityBucket.formatRank(label))
+        }
+        return variants.indices.max { totalScore(variants[$0].label) < totalScore(variants[$1].label) } ?? 0
+    }
+    private func applyResolved(_ r: ResolveResult, gen: Int) async {
+        resolved = r
+        // 同剧同线路粘性优先：已验证能播的内核挡模块自报 kernel 与预探
+        // 直达 FS（kernelManuallySet 置位后 autoRouteEligible 为 false，
+        // 除非粘性本身不存在）。直播不应用粘性，守卫优先。粘性为
+        // avplayer 且分离音轨时仍走既有强制/notice 口径（useRemux 例外）。
+        if !isLiveStream, let pref = KernelStickiness.preferred(line: stickyLine) {
+            kernel = pref.kernel
+            kernelManuallySet = pref.manual
+            userManuallyChoseKernel = pref.manual
+            if pref.manual { stickinessSuppressed = false }
+            autoFSURL = nil
+            probeDolbyURL = nil; probeHDRURL = nil; hdrNameRefutedURL = nil
+        } else if !kernelManuallySet, let k = r.kernel?.lowercased().trimmingCharacters(in: .whitespaces) {
             // 模块自报 kernel 生效：旧模块钉的 ffmpeg 软解档映射 auto（Aether 本就是
             // FFmpeg 拆流+硬解，先 Aether、预探只拦 HEVC-in-TS/伪装分片、失败降重封装），
             // 不再映射重封装——真机好多 Aether 能播的被顶进重封装又卡（2026-12-19）。
             // 模块明钉 remux/avplayer/aether/auto 照单。
-            if !kernelManuallySet, let k = r.kernel?.lowercased().trimmingCharacters(in: .whitespaces) {
-                if isLiveStream && (k == "ffmpeg" || k == "remux") {
-                    // 直播模块钉的旧软解档不映射重封装：FLV 直播走重封装本地 EVENT
-                    // 清单只有几秒产出、贴直播边缘播一下就停且控制无反应；Aether 直开
-                    // 低延迟。用户仍可在内核菜单手动切重封装。
-                    kernel = "aether"
-                } else if k == "avplayer" || k == "aether" || k == "remux" || k == "auto" || k == "fsplayer" { kernel = k }
-                else if k == "ffmpeg" {
-                    // 看剧AI海外线（wikjdd.cn）模块钉 ffmpeg：Aether 黑屏有声、重封装卡，
-                    // FSPlayer 真机已验可播（2026-12-19），直达 FS 不再预探/降档绕圈。
-                    // 其余模块钉 ffmpeg 维持 auto（先 Aether、怪流预探、失败降重封装）。
-                    kernel = (r.url.lowercased().contains("wikjdd.cn") || source.name.contains("海外"))
-                        ? "fsplayer" : "auto"
-                }
+            if isLiveStream && (k == "ffmpeg" || k == "remux") {
+                // 直播模块钉的旧软解档不映射重封装：FLV 直播走重封装本地 EVENT
+                // 清单只有几秒产出、贴直播边缘播一下就停且控制无反应；Aether 直开
+                // 低延迟。用户仍可在内核菜单手动切重封装。
+                kernel = "aether"
+            } else if k == "avplayer" || k == "aether" || k == "remux" || k == "auto" || k == "fsplayer" { kernel = k }
+            else if k == "ffmpeg" {
+                // 看剧AI海外线（wikjdd.cn）模块钉 ffmpeg：Aether 黑屏有声、重封装卡，
+                // FSPlayer 真机已验可播（2026-12-19），直达 FS 不再预探/降档绕圈。
+                // 其余模块钉 ffmpeg 维持 auto（先 Aether、怪流预探、失败降重封装）。
+                kernel = (r.url.lowercased().contains("wikjdd.cn") || source.name.contains("海外"))
+                    ? "fsplayer" : "auto"
             }
-            // 画质优先：默认选最高档 variant（旧版固定第 0 档，点 4K 线路播 1080）
-            if let variants = r.variants, variants.count > 1 {
-                func score(_ label: String) -> Int {
-                    let s = label.lowercased()
-                    if s.contains("原画") { return 4320 }
-                    if s.contains("4k") || s.contains("2160") || s.contains("uhd") { return 2160 }
-                    if s.contains("2k") || s.contains("1440") { return 1440 }
-                    // 蓝光/原盘多为 1080，不再排到 4K 之上（与 QualityBucket 同口径）
-                    if s.contains("1080") || s.contains("蓝光") || s.contains("原盘") { return 1080 }
-                    if s.contains("超高清") || s.contains("超清") { return 1080 }
-                    if s.contains("720") || s.contains("高清") { return 720 }
-                    if s.contains("480") { return 480 }
-                    return 0
-                }
-                // 同画质格式优先：杜比>HDR>SDR>无标记（分差远小于画质档差，不跨档）
-                func totalScore(_ label: String) -> Int {
-                    score(label) * 10 + (3 - QualityBucket.formatRank(label))
-                }
-                currentVariant = variants.indices.max { totalScore(variants[$0].label) < totalScore(variants[$1].label) } ?? 0
-            } else {
-                currentVariant = 0
-            }
-            // 不预下载：整文件下载与播放抢带宽且播放器不用该缓存（PreloadCache 已下线）
-            if r.type == "web" {
-                // 嗅探是第二个 await：期间切集/重试会 bump resolveGen，旧嗅探结果不得覆盖新一轮状态
-                let found: String?
-                if let pageURL = URL(string: r.url) {
-                    found = await WebSniffer().sniff(url: pageURL, headers: r.headers ?? [:])
-                } else { found = nil }
-                guard gen == resolveGen else { return }
-                if let found, let url = Self.playURL(found) {
-                    currentURL = url
-                    currentHeaders = r.headers ?? [:]
-                } else {
-                    error = "网页嗅探未找到播放地址"
-                }
-            } else if let variants = r.variants, variants.indices.contains(currentVariant),
-                      let url = Self.playURL(variants[currentVariant].url) {
-                currentURL = url
-                currentHeaders = variants[currentVariant].headers ?? r.headers ?? [:]
-            } else if let url = Self.playURL(r.url) {
+        }
+        currentVariant = Self.bestVariantIndex(r)
+        // 不预下载：整文件下载与播放抢带宽且播放器不用该缓存（PreloadCache 已下线）
+        if r.type == "web" {
+            // 嗅探是第二个 await：期间切集/重试会 bump resolveGen，旧嗅探结果不得覆盖新一轮状态
+            let found: String?
+            if let pageURL = URL(string: r.url) {
+                found = await WebSniffer().sniff(url: pageURL, headers: r.headers ?? [:])
+            } else { found = nil }
+            guard gen == resolveGen else { return }
+            if let found, let url = Self.playURL(found) {
                 currentURL = url
                 currentHeaders = r.headers ?? [:]
             } else {
-                error = "播放地址无效"
+                error = "网页嗅探未找到播放地址"
             }
+        } else if let variants = r.variants, variants.indices.contains(currentVariant),
+                  let url = Self.playURL(variants[currentVariant].url) {
+            currentURL = url
+            currentHeaders = variants[currentVariant].headers ?? r.headers ?? [:]
+        } else if let url = Self.playURL(r.url) {
+            currentURL = url
+            currentHeaders = r.headers ?? [:]
+        } else {
+            error = "播放地址无效"
+        }
+    }
+    private func resolve() async {
+        resolveGen += 1; let gen = resolveGen
+        loading = true; error = nil; currentURL = nil; resolved = nil; aetherTime = 0
+        // 切集/切线路/重试清旧 URL 绑定的预探残留（P1-6）：防同 URL 复用
+        // 时误命中旧 autoFS/probeDone，手动切内核另在 manualKernelChosen 清
+        autoFSURL = nil; probeDoneURL = nil; probeGeneration += 1; probeDolbyURL = nil; probeHDRURL = nil; hdrNameRefutedURL = nil; currentDuration = nil; durationProbeURL = nil; resetSuccessTracking()
+        currentDuration = nil; durationProbeURL = nil; durationProbeFailedAt = nil
+        durationTask?.cancel(); durationTask = nil
+        lastNoteTime = -1; lastNoteWall = nil
+        resetSuccessTracking()
+        // 预加载复用：目标集一致且未过期（5 分钟 TTL，令牌短命）直接用；
+        // 不一致/过期丢弃并取消在途预载，走正常 resolve。预结果仍经
+        // applyResolved 走粘性/选档/嗅探与 resolveGen 代次守卫，不绕过。
+        NSLog("[Preload] module select ep=%@ hit=%@", episode.id,
+              preloadedEpisodeID == episode.id && preloadedResult != nil
+                ? ((preloadedAt.map { Date().timeIntervalSince($0) <= 300 } ?? false)
+                    ? "yes" : "expired") : "no")
+        if preloadedEpisodeID == episode.id, let cached = preloadedResult,
+           let at = preloadedAt, Date().timeIntervalSince(at) <= 300 {
+            preloadedEpisodeID = nil; preloadedResult = nil; preloadedAt = nil
+            await applyResolved(cached, gen: gen)
+            if gen == resolveGen { loading = false }
+            return
+        }
+        // 同集重试（签名过期重取链）时下一集预结果仍有效，保留不取消；
+        // 切到别的集且预载目标不再是其下一集才丢弃
+        let keepPreload = nextEpisode != nil
+            && (preloadedEpisodeID == nextEpisode?.id
+                || preloadAttemptEpisodeID == nextEpisode?.id)
+        if !keepPreload {
+            preloadTask?.cancel(); preloadTask = nil
+            preloadedEpisodeID = nil; preloadedResult = nil; preloadedAt = nil
+        }
+        do {
+            let r = try await fetchResolve(for: episode)
+            guard gen == resolveGen else { return }
+            await applyResolved(r, gen: gen)
         } catch { if gen == resolveGen { self.error = error.localizedDescription } }
         if gen == resolveGen { loading = false }
     }

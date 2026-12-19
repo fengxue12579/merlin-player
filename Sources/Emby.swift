@@ -13,7 +13,7 @@ struct EmbyItem: Codable, Identifiable, Hashable {
     var Id: String
     var Name: String
     var type: String?
-    enum CodingKeys: String, CodingKey { case Id, Name, type = "Type", ProductionYear, Overview, ImageTags, BackdropImageTags, SeriesName, IndexNumber, ParentIndexNumber, SeriesId, CommunityRating, UserData }
+    enum CodingKeys: String, CodingKey { case Id, Name, type = "Type", ProductionYear, Overview, ImageTags, BackdropImageTags, SeriesName, IndexNumber, ParentIndexNumber, SeriesId, CommunityRating, UserData, RunTimeTicks }
     var ProductionYear: Int?
     var Overview: String?
     var ImageTags: [String: String]?
@@ -25,11 +25,27 @@ struct EmbyItem: Codable, Identifiable, Hashable {
     // Emby 社区评分（TMDB/IMDb 刮削分）；UserData 带服务端收藏态
     var CommunityRating: Double?
     var UserData: EmbyUserData?
+    var RunTimeTicks: Int64?
     var id: String { Id }
+    /// 服务端续播位置（秒）；已播完不续播
+    var serverResumeSeconds: Double {
+        guard UserData?.Played != true,
+              let ticks = UserData?.PlaybackPositionTicks, ticks > 0 else { return 0 }
+        return Double(ticks) / 10_000_000
+    }
+    var runtimeSeconds: Double {
+        guard let ticks = RunTimeTicks, ticks > 0 else { return 0 }
+        return Double(ticks) / 10_000_000
+    }
 }
 
 struct EmbyUserData: Codable, Hashable {
     var IsFavorite: Bool?
+    // 服务端续播（旧版只解收藏，位置解码即丢，换设备/清本机后从头播）
+    var PlaybackPositionTicks: Int64?
+    var PlayedPercentage: Double?
+    var Played: Bool?
+    var LastPlayedDate: String?
 }
 
 struct EmbyItemsResponse: Codable {
@@ -54,8 +70,58 @@ struct EmbyMediaSource: Identifiable {
         if !container.isEmpty { parts.append(container.uppercased()) }
         return parts.isEmpty ? "默认版本" : parts.joined(separator: " · ")
     }
-    var bucketText: String { label + " " + (height.map(String.init) ?? "") + " " + container }
+    var bucketText: String {
+        label + " " + (width.map(String.init) ?? "") + "x"
+            + (height.map(String.init) ?? "") + " " + container
+    }
     var sortSize: Double { Double(bitrate ?? 0) > 0 ? Double(bitrate ?? 0) : Double(size ?? 0) }
+    /// 选档单一真源：有真实宽高按宽高判档（3840×1608 是 4K、文件名写
+    /// 4K 实 1920×1080 是 1080P），无宽高才回退标签。排序/Tab/筛选/
+    /// 卡面/切集同档策略共用此 rank，不再各认一套。
+    var qualityRank: Int {
+        let w = width ?? 0, h = height ?? 0
+        if w > 0 || h > 0 {
+            if w >= 3840 || h >= 2160 { return 0 }
+            if w >= 1920 || h >= 1080 { return 1 }
+            if w >= 1280 || h >= 720 { return 2 }
+            return 3
+        }
+        return QualityBucket.rank(QualityBucket.bucket(bucketText))
+    }
+    var qualityBucket: String {
+        QualityBucket.order[min(max(qualityRank, 0), QualityBucket.order.count - 1)]
+    }
+    /// 卡面真实规格：宽×高 · 码率 · 大小 · 容器，无字段不编造
+    var detailText: String {
+        var parts: [String] = [qualityBucket]
+        if let width, let height, width > 0, height > 0 {
+            parts.append("\(width)×\(height)")
+        }
+        if let bitrate, bitrate > 0 {
+            parts.append(String(format: "%.1f Mbps", Double(bitrate) / 1_000_000))
+        }
+        if let size, size > 0 {
+            parts.append(String(format: "%.2f GB", Double(size) / 1_000_000_000))
+        }
+        if !container.isEmpty { parts.append(container.uppercased()) }
+        return parts.joined(separator: " · ")
+    }
+}
+
+/// 取流结果：URL 之外带回会话/版本/选中候选，宿主回写对账与诊断用
+struct EmbyPlayback {
+    var url: String
+    var playSessionId: String
+    var mediaSourceId: String
+    var candidateLabel: String
+    var probeStatus: Int
+    // PlayMethod 真值（R5）：转码候选=Transcode、static 直链=DirectPlay、
+    // DirectStreamUrl=DirectStream；旧版回写恒报 DirectStream 与实际不符
+    var playMethod: String {
+        if candidateLabel.contains("Transcoding") { return "Transcode" }
+        if candidateLabel.hasPrefix("stream") { return "DirectPlay" }
+        return "DirectStream"
+    }
 }
 
 final class EmbyClient {
@@ -78,7 +144,9 @@ final class EmbyClient {
     /// 播放进度回写（P1-4）：Sessions/Playing[/Progress|/Stopped]，
     /// PositionTicks=秒×10^7。失败静默（回写不许打断播放），本机进度照常存。
     func reportPlayback(itemId: String, positionSeconds: Double,
-                        isPaused: Bool, event: PlaybackEvent) {
+                        isPaused: Bool, event: PlaybackEvent,
+                        playSessionId: String? = nil, mediaSourceId: String? = nil,
+                        playMethod: String = "DirectStream") {
         guard !itemId.isEmpty, !server.token.isEmpty else { return }
         let path: String
         switch event {
@@ -86,13 +154,16 @@ final class EmbyClient {
         case .progress: path = "/Sessions/Playing/Progress"
         case .stopped: path = "/Sessions/Playing/Stopped"
         }
-        let body: [String: Any] = [
+        var body: [String: Any] = [
             "ItemId": itemId,
             "PositionTicks": Int64(max(0, positionSeconds) * 10_000_000),
             "IsPaused": isPaused,
-            "PlayMethod": "DirectStream",
+            "PlayMethod": playMethod,
             "CanSeek": true,
         ]
+        // 与取流会话对账：旧版不带，服务端可能忽略回写（未证实，带上无害）
+        if let playSessionId, !playSessionId.isEmpty { body["PlaySessionId"] = playSessionId }
+        if let mediaSourceId, !mediaSourceId.isEmpty { body["MediaSourceId"] = mediaSourceId }
         Task { _ = try? await request(path, method: "POST", body: body) }
     }
 
@@ -170,7 +241,7 @@ final class EmbyClient {
     }
 
     func episodes(seriesId: String, seasonId: String) async throws -> [EmbyItem] {
-        let data = try await request("/Shows/\(seriesId)/Episodes?userId=\(server.userId)&seasonId=\(seasonId)&Fields=Overview")
+        let data = try await request("/Shows/\(seriesId)/Episodes?userId=\(server.userId)&seasonId=\(seasonId)&Fields=Overview,UserData,SeriesId,ParentIndexNumber,IndexNumber,RunTimeTicks")
         return try JSONDecoder().decode(EmbyItemsResponse.self, from: data).Items
     }
 
@@ -184,7 +255,7 @@ final class EmbyClient {
     }
 
     func resume(startIndex: Int = 0, limit: Int = 20) async throws -> [EmbyItem] {
-        let data = try await request("/Users/\(server.userId)/Items/Resume?StartIndex=\(startIndex)&Limit=\(limit)&Fields=Overview,ProductionYear,CommunityRating")
+        let data = try await request("/Users/\(server.userId)/Items/Resume?StartIndex=\(startIndex)&Limit=\(limit)&Fields=Overview,ProductionYear,CommunityRating,UserData,SeriesId,ParentIndexNumber,IndexNumber,RunTimeTicks")
         return try JSONDecoder().decode(EmbyItemsResponse.self, from: data).Items
     }
     func latest(limit: Int = 20) async throws -> [EmbyItem] {
@@ -258,7 +329,17 @@ final class EmbyClient {
                 s = base + rel
             }
         }
-        if !server.token.isEmpty && !s.lowercased().contains("api_key=") {
+        // api_key 只给同 origin 追加：DirectStreamUrl 若是第三方签名 URL，
+        // 无条件追加参数可能破签（未证实嫌疑，堵法无害）
+        let sameOrigin: Bool = {
+            guard let a = URLComponents(string: s), let b = URLComponents(string: base),
+                  let ah = a.host?.lowercased(), let bh = b.host?.lowercased() else { return false }
+            func port(_ c: URLComponents) -> Int {
+                c.port ?? ((c.scheme?.lowercased() == "https") ? 443 : 80)
+            }
+            return ah == bh && port(a) == port(b)
+        }()
+        if sameOrigin, !server.token.isEmpty, !s.lowercased().contains("api_key=") {
             s += (s.contains("?") ? "&" : "?") + "api_key=" + enc(server.token)
         }
         return s
@@ -329,12 +410,53 @@ final class EmbyClient {
                 size: (src["Size"] as? NSNumber)?.int64Value)
         }
     }
-    func playbackURL(itemId: String, mediaSourceId: String? = nil) async throws -> String {
+    /// preferredRank：切集/下一集/预载带首集选定档位（qualityRank 单一真源），
+    /// 同档择优（格式杜比>HDR、码率/大小），无同档取最接近的低档、再高档；
+    /// 未指定且无偏好时按画质优先选最高档，不再选首个 SupportsDirectStream
+    /// （旧版首集 4K、切集丢版本掉档）。
+    func playbackURL(itemId: String, mediaSourceId: String? = nil,
+                     preferredRank: Int? = nil) async throws -> EmbyPlayback {
         let (sources, playSession) = try await playbackInfo(itemId: itemId)
-        // 指定版本（详情资源卡点选）优先；未指定按直串支持选首个
-        let src = sources.first { ($0["Id"] as? String) == mediaSourceId }
-            ?? sources.first { ($0["SupportsDirectStream"] as? Bool) == true }
-            ?? sources.first { ($0["SupportsDirectPlay"] as? Bool) == true } ?? sources[0]
+        func sourceVariant(_ s: [String: Any]) -> EmbyMediaSource {
+            let streams = s["MediaStreams"] as? [[String: Any]] ?? []
+            let video = streams.first { ($0["Type"] as? String) == "Video" }
+            return EmbyMediaSource(
+                id: (s["Id"] as? String) ?? itemId,
+                name: (s["Name"] as? String) ?? "",
+                container: (s["Container"] as? String) ?? "",
+                width: video?["Width"] as? Int,
+                height: video?["Height"] as? Int,
+                bitrate: (s["Bitrate"] as? Int) ?? (video?["BitRate"] as? Int),
+                size: (s["Size"] as? NSNumber)?.int64Value)
+        }
+        let ranked = sources.enumerated().sorted { a, b in
+            let va = sourceVariant(a.element), vb = sourceVariant(b.element)
+            if let preferredRank {
+                // 同档最先；无同档：低档（rank 大）近者先于高档，保用户选档不擅自升
+                func distance(_ r: Int) -> Int {
+                    r == preferredRank ? 0 : (r > preferredRank ? r - preferredRank : 10 + (preferredRank - r))
+                }
+                let da = distance(va.qualityRank), db = distance(vb.qualityRank)
+                if da != db { return da < db }
+            } else if va.qualityRank != vb.qualityRank {
+                return va.qualityRank < vb.qualityRank
+            }
+            let fa = QualityBucket.formatRank(va.bucketText)
+            let fb = QualityBucket.formatRank(vb.bucketText)
+            if fa != fb { return fa < fb }
+            let ba = va.bitrate ?? 0, bb = vb.bitrate ?? 0
+            if ba > 0, bb > 0, ba != bb { return ba > bb }
+            let sa = va.size ?? 0, sb = vb.size ?? 0
+            if sa > 0, sb > 0, sa != sb { return sa > sb }
+            let directA = (a.element["SupportsDirectStream"] as? Bool) == true
+                || (a.element["SupportsDirectPlay"] as? Bool) == true
+            let directB = (b.element["SupportsDirectStream"] as? Bool) == true
+                || (b.element["SupportsDirectPlay"] as? Bool) == true
+            if directA != directB { return directA }
+            return a.offset < b.offset
+        }.map(\.element)
+        // 指定版本（详情资源卡点选）优先；否则同档/最高画质择优
+        let src = sources.first { ($0["Id"] as? String) == mediaSourceId } ?? ranked[0]
         let msId = (src["Id"] as? String) ?? itemId
         // Container 可能是逗号列表（如 "mkv,mp4"）/大写/带点，拼 stream.mkv,mp4 必坏：
         // 取首段、小写、只留字母数字；strm 是指针文件不是媒体容器，后缀必 404，按无后缀处理
@@ -371,28 +493,56 @@ final class EmbyClient {
         guard !candidates.isEmpty else {
             throw JSError.message("Emby 无可播 MediaSource（容器 \(container.isEmpty ? "未知" : container)）")
         }
-        var results: [(label: String, url: String, status: Int)] = []
-        for cand in candidates {
-            var status = await probeStatus(cand.url)
-            // 部分 Emby/反代对 Range bytes=0-0 回 404/416，地址本身可播：无 Range 复探一次
-            if status == 404 || status == 405 || status == 416 {
-                let plain = await probeStatus(cand.url, useRange: false)
-                if plain == 200 || plain == 206 { status = plain }
+        // R4：候选并行探活（旧串行最坏 6 候选×2 探×8s≈96s，加载页 15s
+        // 提示不截断干等）。并行后最坏≈16s；择优仍按候选优先级序取首个
+        // 200/206，不因谁先回谁赢改变画质/形态优先级
+        let probed: [(Int, Int)] = await withTaskGroup(of: (Int, Int).self) { group in
+            for (i, cand) in candidates.enumerated() {
+                group.addTask {
+                    var status = await self.probeStatus(cand.url)
+                    // 部分 Emby/反代对 Range bytes=0-0 回 404/416，地址本身可播：无 Range 复探一次
+                    if status == 404 || status == 405 || status == 416 {
+                        let plain = await self.probeStatus(cand.url, useRange: false)
+                        if plain == 200 || plain == 206 { status = plain }
+                    }
+                    return (i, status)
+                }
             }
-            if status == 200 || status == 206 { return cand.url }
+            var out: [(Int, Int)] = []
+            for await r in group { out.append(r) }
+            return out.sorted { $0.0 < $1.0 }
+        }
+        var results: [(label: String, url: String, status: Int)] = []
+        for (i, status) in probed {
+            let cand = candidates[i]
+            if status == 200 || status == 206 {
+                return EmbyPlayback(url: cand.url, playSessionId: playSession,
+                                    mediaSourceId: msId, candidateLabel: cand.label,
+                                    probeStatus: status)
+            }
             results.append((cand.label, cand.url, status))
         }
+        let diag = results.map { "\($0.label) HTTP\($0.status) \(Self.diagnosticForm($0.url))" }
+            .joined(separator: "；")
         // 全 404/410：形态全错，抛诊断不兜底（兜底直链同形态只会再 404 一遍）
         if results.allSatisfy({ $0.status == 404 || $0.status == 410 }) {
-            let diag = results.map { "\($0.label) HTTP\($0.status) \(Self.diagnosticForm($0.url))" }
-                .joined(separator: "；")
             throw JSError.message("Emby 取流全 404：\(diag)")
         }
-        // 探活 inconclusive（网络错/405/403 等）：优先首个非 404 候选，探活不误杀可播地址
-        if let first = results.first(where: { $0.status != 404 && $0.status != 410 }) {
-            return first.url
+        // 401/403 是鉴权实锤失败，不拿去播放器再失败一遍无诊断
+        if results.allSatisfy({ $0.status == 401 || $0.status == 403
+            || $0.status == 404 || $0.status == 410 }) {
+            throw JSError.message("Emby 取流鉴权失败：\(diag)")
         }
-        return candidates[0].url
+        // 探活 inconclusive（网络错/405 等）：优先首个非 404 候选，探活不误杀
+        // 可播地址；选中 label+状态随结果回传，播放器再失败可对照诊断
+        if let first = results.first(where: { $0.status != 404 && $0.status != 410 }) {
+            return EmbyPlayback(url: first.url, playSessionId: playSession,
+                                mediaSourceId: msId, candidateLabel: first.label,
+                                probeStatus: first.status)
+        }
+        return EmbyPlayback(url: candidates[0].url, playSessionId: playSession,
+                            mediaSourceId: msId, candidateLabel: candidates[0].label,
+                            probeStatus: results.first?.status ?? -1)
     }
 }
 

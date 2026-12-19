@@ -75,6 +75,9 @@ final class NativePlayerCoordinator: NSObject, ObservableObject, AVPictureInPict
     var progressIsLive = false
     private var failureFired = false
     private var pendingStartAt: Double = 0
+    // P0-3 续播等时长起点：总长与可 seek 范围都未知时保留 pending
+    // 的起始时刻，超时兜底 seek 一次（无时长源不无限等）
+    private var pendingStartSince: Date? = nil
     private var updateTick = 0
     // BUG-21 外界干扰续播：用户意图与系统暂停分离。play()/pause() 改意图；
     // 系统中断/切后台只改真实状态，恢复时按意图+快照补播，不从头不报错。
@@ -139,6 +142,7 @@ final class NativePlayerCoordinator: NSObject, ObservableObject, AVPictureInPict
         loadedHeaders = headers
         failureFired = false
         pendingStartAt = startAt
+        pendingStartSince = nil
         errorText = nil
         currentTime = 0
         totalTime = knownDuration > 0 ? Int(knownDuration) : 0
@@ -261,7 +265,20 @@ final class NativePlayerCoordinator: NSObject, ObservableObject, AVPictureInPict
             if total > 0 { pendingStartAt = target }
             return
         }
+        // P0-3 总长与可 seek 范围都未知（dur=0 且无 seekableRanges）：
+        // 旧版立即清 pending 硬 seek，AVPlayer 钳到已产出边缘/吞掉后
+        // 永不重试，续播回开头。现保留 pending，updateTimes 每 0.5 秒
+        // 重试，时长/范围任一出现再钳制 seek；15 秒仍全未知（无时长
+        // 源）才兜底按原点 seek 一次，不无限等。
+        if total <= 0 && end <= 0 {
+            if pendingStartSince == nil { pendingStartSince = Date() }
+            if let since = pendingStartSince,
+               Date().timeIntervalSince(since) <= 15 {
+                return
+            }
+        }
         pendingStartAt = 0
+        pendingStartSince = nil
         seek(time: target)
     }
 

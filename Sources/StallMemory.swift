@@ -1,10 +1,12 @@
 import Foundation
+import Network
 
 // 卡顿档位记忆（映匣 1.7.7(95) Smooth Motion 同思路，用户令并进 1.1.20）：
 // 某条线路在本机某内核上卡死/自动降档过，记住坏内核，下次进同一线路
 // 直接跳过该内核走替代路，不再重复试卡顿档位。手动在内核菜单切回
 // 该内核即清除记忆（可选回），再卡再记。30 天过期，上限 200 条防膨胀。
 enum StallMemory {
+    private static let lock = NSRecursiveLock()
     private static let key = "stallMemory.v1"
     private static let timeKey = "stallMemory.v1.time"
     private static let maxAge: TimeInterval = 30 * 24 * 3600
@@ -16,39 +18,47 @@ enum StallMemory {
         parts.joined(separator: "|")
     }
 
-    static func badKernel(line: String) -> String? {
+    // 单槽改多槽：同线路多个坏内核并存（逗号拼接，旧单值兼容读），
+    // 旧版 dict[line]=kernel 覆盖会 Aether 坏→FS 坏→下次又回 Aether 乒乓。
+    static func badKernels(line: String) -> Set<String> {
+        lock.lock(); defer { lock.unlock() }
         let d = UserDefaults.standard
-        guard let bad = (d.dictionary(forKey: key) as? [String: String])?[line] else { return nil }
+        guard let raw = (d.dictionary(forKey: key) as? [String: String])?[line] else { return [] }
         let t = (d.dictionary(forKey: timeKey) as? [String: Double])?[line] ?? 0
         if Date().timeIntervalSince1970 - t > maxAge {
             clear(line: line)
-            return nil
+            return []
         }
-        return bad
+        return Set(raw.split(separator: ",").map(String.init))
     }
 
-    // 记住坏内核后下次的起始内核；无记忆回 nil（走原默认/模块钉/预探）
+    static func badKernel(line: String) -> String? { badKernels(line: line).first }
+
+    // 记住坏内核后下次的起始内核：按 FS>Aether>重封装>AV 序挑第一个
+    // 没坏过的；全坏回 nil 走原默认（手动菜单仍可切回清记忆）。
     static func preferredKernel(line: String) -> String? {
-        switch badKernel(line: line) {
-        case "aether", "auto": return "fsplayer" // Aether 卡/黑屏过：直达 FS，跳过预探等待
-        case "remux": return "fsplayer"          // 重封装卡过：直达 FS（怪封装强于 Aether）
-        case "fsplayer": return "aether"         // FS 卡过：直达 Aether
-        case "avplayer": return "aether"         // AV 直连失败过：直达 Aether
-        default: return nil
+        let bad = badKernels(line: line)
+        guard !bad.isEmpty else { return nil }
+        for k in ["fsplayer", "aether", "remux", "avplayer"] where !bad.contains(k) {
+            return k
         }
+        return nil
     }
 
     static func record(line: String, badKernel kernel: String) {
+        lock.lock(); defer { lock.unlock() }
         guard ["aether", "remux", "avplayer", "fsplayer"].contains(kernel), !line.isEmpty else { return }
         let d = UserDefaults.standard
         var dict = d.dictionary(forKey: key) as? [String: String] ?? [:]
         var times = d.dictionary(forKey: timeKey) as? [String: Double] ?? [:]
-        dict[line] = kernel
+        var bad = Set((dict[line] ?? "").split(separator: ",").map(String.init))
+        bad.insert(kernel)
+        dict[line] = bad.sorted().joined(separator: ",")
         times[line] = Date().timeIntervalSince1970
         if dict.count > cap {
             // 按时间淘汰最旧，防无限膨胀
-            let sorted = times.sorted { $0.value < $1.value }
-            for (old, _) in sorted.prefix(dict.count - cap) {
+            let sorted = dict.keys.sorted { (times[$0] ?? 0) < (times[$1] ?? 0) }
+            for old in sorted.prefix(dict.count - cap) {
                 dict.removeValue(forKey: old)
                 times.removeValue(forKey: old)
             }
@@ -57,13 +67,20 @@ enum StallMemory {
         d.set(times, forKey: timeKey)
     }
 
-    // 手动切回某内核：只清该内核的坏记忆（切到别的内核不清，防误清）
+    // 手动切回某内核：只清该内核的坏记忆，其余坏内核保留（多槽）
     static func clear(line: String, ifBadKernel kernel: String) {
-        guard badKernel(line: line) == kernel else { return }
-        clear(line: line)
+        lock.lock(); defer { lock.unlock() }
+        var bad = badKernels(line: line)
+        guard bad.remove(kernel) != nil else { return }
+        if bad.isEmpty { clear(line: line); return }
+        let d = UserDefaults.standard
+        var dict = d.dictionary(forKey: key) as? [String: String] ?? [:]
+        dict[line] = bad.sorted().joined(separator: ",")
+        d.set(dict, forKey: key)
     }
 
     static func clear(line: String) {
+        lock.lock(); defer { lock.unlock() }
         let d = UserDefaults.standard
         var dict = d.dictionary(forKey: key) as? [String: String] ?? [:]
         var times = d.dictionary(forKey: timeKey) as? [String: Double] ?? [:]
@@ -71,5 +88,95 @@ enum StallMemory {
         times.removeValue(forKey: line)
         d.set(dict, forKey: key)
         d.set(times, forKey: timeKey)
+    }
+}
+
+// 同剧同线路内核粘性（2026-12-19 用户真机：模块/猫源切下一集 AE 跳 FS）：
+// 本集成功起播的内核记为本剧偏好，下一集默认同内核，预探/模块钉不得覆盖；
+// 手动选的跨集、退出重进保持。失败降档时 recordBad 清掉同内核粘性。
+enum KernelStickiness {
+    private static let lock = NSRecursiveLock()
+    private static let key = "kernelStickiness.v1"
+    private static let timeKey = "kernelStickiness.v1.time"
+    private static let manualKey = "kernelStickiness.v1.manual"
+    private static let maxAge: TimeInterval = 90 * 24 * 3600
+    private static let cap = 300
+    private static let valid = ["aether", "fsplayer", "avplayer", "remux"]
+
+    static func preferred(line: String) -> (kernel: String, manual: Bool)? {
+        lock.lock(); defer { lock.unlock() }
+        let d = UserDefaults.standard
+        guard let k = (d.dictionary(forKey: key) as? [String: String])?[line],
+              valid.contains(k) else { return nil }
+        let t = (d.dictionary(forKey: timeKey) as? [String: Double])?[line] ?? 0
+        if Date().timeIntervalSince1970 - t > maxAge { clear(line: line); return nil }
+        let manual = (d.dictionary(forKey: manualKey) as? [String: Bool])?[line] ?? false
+        return (k, manual)
+    }
+
+    static func recordGood(line: String, kernel: String, manual: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        guard valid.contains(kernel), !line.isEmpty else { return }
+        // 已有手动偏好时，自动成功不覆盖手动选择（除非本次也是手动）
+        if let cur = preferred(line: line), cur.manual, !manual { return }
+        let d = UserDefaults.standard
+        var dict = d.dictionary(forKey: key) as? [String: String] ?? [:]
+        var times = d.dictionary(forKey: timeKey) as? [String: Double] ?? [:]
+        var manuals = d.dictionary(forKey: manualKey) as? [String: Bool] ?? [:]
+        let wasManualSame = (manuals[line] ?? false) && dict[line] == kernel
+        dict[line] = kernel
+        times[line] = Date().timeIntervalSince1970
+        manuals[line] = manual || wasManualSame
+        if dict.count > cap {
+            let sorted = dict.keys.sorted { (times[$0] ?? 0) < (times[$1] ?? 0) }
+            for old in sorted.prefix(dict.count - cap) {
+                dict.removeValue(forKey: old); times.removeValue(forKey: old); manuals.removeValue(forKey: old)
+            }
+        }
+        d.set(dict, forKey: key); d.set(times, forKey: timeKey); d.set(manuals, forKey: manualKey)
+    }
+
+    // 失败降档只清自动粘性，不清手动偏好（手动最高，本次降档只作用
+    // 本会话；旧版一次失败清手动，与「手动跨集保持」口径冲突）
+    static func recordBad(line: String, kernel: String) {
+        lock.lock(); defer { lock.unlock() }
+        if let pref = preferred(line: line), pref.kernel == kernel, !pref.manual {
+            clear(line: line)
+        }
+    }
+
+    static func clear(line: String) {
+        lock.lock(); defer { lock.unlock() }
+        let d = UserDefaults.standard
+        for k in [key, timeKey, manualKey] {
+            var dict = d.dictionary(forKey: k) ?? [:]
+            dict.removeValue(forKey: line)
+            d.set(dict, forKey: k)
+        }
+    }
+}
+
+// 预加载网络门：蜂窝（isExpensive）/受限（isConstrained，低数据模式）
+// 不预加载、不探时长，省流量；Wi-Fi/有线放行。共享一个 NWPathMonitor
+// 常驻监听，路径未知（刚启动未回调）不误拦正片相关预载。
+enum PreloadNetworkGate {
+    private static let lock = NSLock()
+    private static var monitor: NWPathMonitor?
+    private static var expensive = false
+    private static var constrained = false
+    static var blocksPreload: Bool {
+        lock.lock(); defer { lock.unlock() }
+        if monitor == nil {
+            let m = NWPathMonitor()
+            m.pathUpdateHandler = { path in
+                lock.lock()
+                expensive = path.isExpensive
+                constrained = path.isConstrained
+                lock.unlock()
+            }
+            m.start(queue: DispatchQueue(label: "merlin.preload.netgate"))
+            monitor = m
+        }
+        return expensive || constrained
     }
 }

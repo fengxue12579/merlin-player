@@ -320,30 +320,52 @@ enum DanmakuTitle {
         clean(raw, truncateColon: true)
     }
 
+    /// 噪音/形态词只在词边界或尾部删：全局替换会误删剧名本体
+    /// （先行者→者、高清世界→世界、剧场物语→物语，回归实锤）。
+    /// 尾部贴字（庆余年国语版）与空格分隔（庆余年 国语版 4K）照删。
+    private static func stripBoundaryWord(_ w: String, in s: String) -> String {
+        let esc = NSRegularExpression.escapedPattern(for: w)
+        let pat = "(^|\\s)\(esc)(?=\\s|$)|\(esc)\\s*$"
+        return s.replacingOccurrences(of: pat, with: "$1 ",
+                                      options: [.regularExpression, .caseInsensitive])
+    }
+
     private static func clean(_ raw: String, truncateColon: Bool) -> String {
-        var s = raw.components(separatedBy: "·").first ?? raw
-        s = s.components(separatedBy: " - ").first ?? s
+        // truncateColon=false 为全名模式：·/-/冒号都不截（副标题/季标记可能是本体）
+        var s = raw
         if truncateColon {
-            // 只截全角冒号/带空格冒号的副标题；Re:Zero 这类无空格冒号是剧名本体不截
+            s = s.components(separatedBy: "·").first ?? s
+            s = s.components(separatedBy: " - ").first ?? s
+            // 只截全角冒号/冒号带空格的副标题；Re:Zero 这类无空格冒号是剧名本体不截
             s = s.components(separatedBy: "：").first ?? s
             s = s.components(separatedBy: " : ").first ?? s
+            s = s.components(separatedBy: ": ").first ?? s
         }
-        let bracketPairs: [(String, String)] = [("【", "】"), ("[", "]"), ("(", ")"), ("（", "）"),
-                                                ("《", "》"), ("「", "」"), ("『", "』")]
+        for ch in ["《", "》", "「", "」", "『", "』"] {
+            s = s.replacingOccurrences(of: ch, with: " ")
+        }
+        let bracketPairs: [(String, String)] = [("【", "】"), ("[", "]"), ("(", ")"), ("（", "）")]
         for pair in bracketPairs {
             while let a = s.range(of: pair.0), let b = s.range(of: pair.1),
             a.lowerBound < b.upperBound {
                 s.removeSubrange(a.lowerBound..<b.upperBound)
             }
         }
-        let noise = ["4K", "2160P", "1080P", "720P", "480P", "蓝光", "超清", "高清", "原画",
+        // 长词在前整词删，防删半截留残字（国语版→版、杜比视界→视界）
+        let noise = ["杜比视界", "导演剪辑版", "未删减版", "无删减版", "国语版", "粤语版",
+        "日语版", "韩语版", "英语版", "中字版", "高清版", "蓝光版", "修复版", "重制版",
+        "加长版", "配音版", "内地版", "大陆版", "海外版", "国际版", "港版", "台版", "日版",
+        "台配", "港配", "日配", "中配", "WEB-DL", "WEBDL", "BluRay", "BDRip", "REMUX",
+        "HDTV", "x264", "x265", "HEVC", "10bit", "60帧",
+        "4K", "2160P", "1080P", "720P", "480P", "蓝光", "超清", "高清", "原画",
         "国语", "粤语", "日语", "英语", "韩语", "双语", "中字", "字幕", "无删减", "未删减",
         "完整版", "HDR", "杜比", "简繁", "繁体", "简体", "内嵌", "外挂", "抢先", "先行"]
         for w in noise {
-            s = s.replacingOccurrences(of: w, with: " ", options: .caseInsensitive)
+            s = stripBoundaryWord(w, in: s)
         }
         s = stripEpisodeTail(s)
-        if let r = s.range(of: #"\s*(19|20)\d{2}\s*$"#, options: .regularExpression) {
+        if let r = s.range(of: #"\s*(19|20)\d{2}\s*(年|版)?\s*$"#, options: .regularExpression),
+           s[..<r.lowerBound].trimmingCharacters(in: .whitespaces).isEmpty == false {
             s.removeSubrange(r)
         }
         return s.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
@@ -354,12 +376,18 @@ enum DanmakuTitle {
     /// 不进首选关键词（剧场版与 TV 版可能是不同条目，首搜保留形态）。
     static func strongClean(_ s: String) -> String {
         var out = s
-        let suffixes = ["完结篇", "完结", "全集", "合集", "年番", "剧场版", "剧场",
-        "特别篇", "番外篇", "番外", "总集篇"]
+        let suffixes = ["已完结", "完结版", "全集版", "完结篇", "完结", "全集", "合集",
+        "年番", "剧场版", "剧场", "特别篇", "番外篇", "番外", "总集篇", "真人版",
+        "电影版", "动画版", "连载中", "更新中", "已更新", "独播", "首播", "热播",
+        "上部", "下部", "上篇", "下篇", "前半", "后半"]
         for w in suffixes {
-            out = out.replacingOccurrences(of: w, with: " ", options: .caseInsensitive)
+            out = stripBoundaryWord(w, in: out)
         }
-        for pat in [#"(?i)\b(OVA|OAD|SP)\b"#, #"更新至\s*\d+\s*[集话]?"#, #"全\s*\d+\s*[集话]"#, #"共\s*\d+\s*[集话]"#] {
+        // OVA/SP 贴汉字时无词边界，尾锚定一并删；更新至容忍「第N集」
+        for pat in [#"(?i)\b(OVA|OAD|SP)\b"#, #"(?i)(OVA|OAD|SP)\s*$"#,
+                    #"更新至\s*第?\s*\d+\s*[集话]?"#, #"全\s*\d+\s*[集话]"#,
+                    #"共\s*\d+\s*[集话]"#, #"\d+\s*[集话]全"#,
+                    #"第[一二三四五六七八九十百\d]+部分"#, #"(?i)\bpart\s*\d+\b"#] {
             while let r = RegexCache.firstRange(pat, in: out) {
                 out.removeSubrange(r)
             }
@@ -376,20 +404,44 @@ enum DanmakuTitle {
         return m as String
     }
 
-    /// 搜索多候选（有序去重）：轻清洗 → 强清洗 → 去季 → 繁简转换 → 不截冒号全名。
-    /// 首选搜不到/无精确匹配时逐个回退，不再单关键词定生死。
+    /// 搜索多候选（有序去重，封顶 8）：轻清洗 → 强清洗 → 全名强清洗 →
+    /// 去季 → 繁简转换 → 去季繁转简 → 全名。副标题/季标记可能是本体，
+    /// 全名变体排前段保位，不再被调用方上限截掉。
     static func searchKeywords(_ raw: String) -> [String] {
         let base = searchKeyword(raw)
         let strong = strongClean(base)
+        let full = clean(raw, truncateColon: false)
+        let noSeason = stripSeason(strong)
         var out: [String] = []
-        for cand in [base, strong, stripSeason(strong),
+        for cand in [base, strong, strongClean(full), noSeason,
                      converted(strong, traditionalToSimplified: true),
                      converted(strong, traditionalToSimplified: false),
-                     clean(raw, truncateColon: false)] {
+                     converted(noSeason, traditionalToSimplified: true),
+                     full] {
             let c = cand.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
             if c.isEmpty == false, out.contains(c) == false { out.append(c) }
         }
+        return Array(out.prefix(8))
+    }
+
+    /// 比对目标双轨：截断名 + 全名（冒号副标题/·后季标记可能是本体，
+    /// 只认截断名会误命中第一季）。去空去重，精确/包含/相似度任一轨命中。
+    static func normalizedTargets(_ raw: String) -> [String] {
+        var out: [String] = []
+        for t in [normalized(raw), normalizedFull(raw)]
+        where t.isEmpty == false && out.contains(t) == false { out.append(t) }
         return out
+    }
+
+    private static func normalizedFull(_ raw: String) -> String {
+        var s = strongClean(clean(raw, truncateColon: false)).lowercased()
+        s = converted(s, traditionalToSimplified: true)
+        if let season = seasonNumber(in: s) {
+            s = stripSeason(s) + "s\(season)"
+        }
+        return String(s.unicodeScalars.filter {
+            CharacterSet.alphanumerics.contains($0) || $0.value > 0x2E7F
+        })
     }
 
     /// 比对用规范形：强清洗双侧同口径、繁简统一、小写去标点，季标记统一 sN。
@@ -446,8 +498,13 @@ enum DanmakuTitle {
 
     private static func stripEpisodeTail(_ s: String) -> String {
         var out = s
-        for pat in [#"\s*第[一二三四五六七八九十百\d]+[集话回]\s*$"#,
-        #"(?i)\s*EP?\s*\d{1,4}\s*$"#] {
+        // 更新至第N集须整段先删，防只删集尾留「更新至」；EP 前禁英文字母，
+        // 防误吃英文词尾 e+年份（Subtitle 2024→Subtitl）
+        for pat in [#"\s*更新至\s*第?\s*\d+\s*[集话]?\s*$"#,
+        #"\s*第?\s*\d+\s*[-~至]\s*\d+\s*[集话]\s*$"#,
+        #"\s*\d+\s*[集话]全\s*$"#,
+        #"\s*第[一二三四五六七八九十百\d]+[集话回]\s*$"#,
+        #"(?i)(?<![A-Za-z])\s*EP?\s*\d{1,4}\s*$"#] {
             if let r = RegexCache.firstRange(pat, in: out) {
                 out.removeSubrange(r)
             }
@@ -540,15 +597,17 @@ final class DanmakuController: ObservableObject {
     ]
     func font(size: Double) -> Font {
         if fontName.isEmpty {
-            return .system(size: size, weight: bold ? .bold : .regular)
+            return .system(size: size, weight: bold ? .bold : .medium)
         }
-        return .custom(fontName, size: size).weight(bold ? .bold : .regular)
+        return .custom(fontName, size: size).weight(bold ? .bold : .medium)
     }
+    /// 默认不透明度：旧默认 1.0 全实压画面，用户反馈看得不舒服，改 0.85。
+    static let defaultOpacity = 0.85
     func resetDisplaySettings() {
-        fontSize = 14; opacity = 1; density = 1; speed = 0.8; area = 1
+        fontSize = 14; opacity = Self.defaultOpacity; density = 1; speed = 0.8; area = 1
         fixedOn = true; fixedToScroll = false; delaySeconds = 0
         laneMode = 0; laneCountManual = 12; laneSpacing = 4
-        fontName = ""; bold = true; preset = 0
+        fontName = ""; bold = false; preset = 0
         strokeSize = 1; strokeColor = 0
         shadowOffset = 1; shadowSize = 2; shadowColor = 0
     }
@@ -567,7 +626,10 @@ final class DanmakuController: ObservableObject {
         let d = UserDefaults.standard
         isOn = d.object(forKey: "danmakuOn") as? Bool ?? true
         fontSize = d.object(forKey: "danmakuSize") as? Double ?? 14
-        opacity = d.object(forKey: "danmakuOpacity") as? Double ?? 1
+        // 默认 0.85（旧默认 1.0 太实）；已存用户值不覆盖（含手动设的
+        // 1.0）：init 赋值不触发 didSet，未存过即无 key，只有用户在
+        // 面板/设置里真调过才会落盘，故无 key 才用新默认。
+        opacity = d.object(forKey: "danmakuOpacity") as? Double ?? Self.defaultOpacity
         filter = d.string(forKey: "danmakuFilter") ?? ""
         density = d.object(forKey: "danmakuDensity") as? Int ?? 1
         speed = d.object(forKey: "danmakuSpeed") as? Double ?? 0.8 // 默认中等偏稳：滚动约10秒过屏
@@ -579,7 +641,7 @@ final class DanmakuController: ObservableObject {
         laneCountManual = d.object(forKey: "danmakuLaneCount") as? Int ?? 12
         laneSpacing = d.object(forKey: "danmakuLaneSpacing") as? Double ?? 4
         fontName = d.string(forKey: "danmakuFontName") ?? ""
-        bold = d.object(forKey: "danmakuBold") as? Bool ?? true
+        bold = d.object(forKey: "danmakuBold") as? Bool ?? false // 新装默认 medium（Rex 口径），已存粗体设置不覆盖
         preset = d.object(forKey: "danmakuPreset") as? Int ?? 0
         strokeSize = d.object(forKey: "danmakuStrokeSize") as? Double ?? 1
         strokeColor = d.object(forKey: "danmakuStrokeColor") as? Int ?? 0
@@ -676,10 +738,15 @@ final class DanmakuController: ObservableObject {
                 variants.append(v)
             }
             var results: [DanmakuAnime]? = nil
-            for v in variants.prefix(5) {
+            var seen = Set<String>()
+            // 全变体都搜不截断：原词+searchKeywords 封顶 8 共至多 9 个，
+            // prefix(8) 会截掉末位全名变体（监工 FAIL 实锤），手动路全量
+            for v in variants {
                 guard let hits = await DanmakuSearch.search(keyword: v) else { break }
-                results = hits
-                if hits.isEmpty == false { break }
+                if results == nil { results = [] }
+                for hit in hits where seen.insert("\(hit.base ?? "")|\(hit.id)").inserted {
+                    results?.append(hit)
+                }
             }
             guard gen == searchGeneration else { return }
             searching = false
@@ -781,11 +848,11 @@ final class DanmakuController: ObservableObject {
             sourceText = "无"
             return
         }
-        let target = DanmakuTitle.normalized(queryTitle)
+        let targets = DanmakuTitle.normalizedTargets(queryTitle)
         var results: [DanmakuAnime] = []
         var seenKeys = Set<String>()
         var searchedAny = false
-        for variant in variants.prefix(5) {
+        for variant in variants.prefix(8) {
             guard let hits = await DanmakuSearch.search(keyword: variant) else {
                 if searchedAny == false {
                     guard gen == generation else { return }
@@ -804,8 +871,12 @@ final class DanmakuController: ObservableObject {
                 }
             }
             guard gen == generation else { return }
-            if results.contains(where: { DanmakuTitle.normalized($0.title) == target }) { break }
-            if results.count >= 30 { break }
+            if results.contains(where: { targets.contains(DanmakuTitle.normalized($0.title)) }) { break }
+            // 30 条只在已有包含命中时早停，防噪音结果挡住后续干净变体
+            if results.count >= 30, results.contains(where: {
+                let n = DanmakuTitle.normalized($0.title)
+                return n.isEmpty == false && targets.contains(where: { $0.contains(n) || n.contains($0) })
+            }) { break }
         }
         guard gen == generation else { return }
         if results.isEmpty {
@@ -813,7 +884,7 @@ final class DanmakuController: ObservableObject {
             sourceText = "无"
             return
         }
-        let exact = results.filter { DanmakuTitle.normalized($0.title) == target }
+        let exact = results.filter { targets.contains(DanmakuTitle.normalized($0.title)) }
         if exact.count == 1 {
             if await loadFromAnime(exact[0], gen: gen, manual: false) {
                 remember(exact[0])
@@ -828,7 +899,8 @@ final class DanmakuController: ObservableObject {
         }
         let contains = results.filter {
             let n = DanmakuTitle.normalized($0.title)
-            return n.contains(target) || target.contains(n)
+            return n.isEmpty == false
+                && targets.contains(where: { n.contains($0) || $0.contains(n) })
         }
         if contains.count == 1,
         (contains[0].episodeCount ?? Int.max) >= episodeNumber {
@@ -839,7 +911,11 @@ final class DanmakuController: ObservableObject {
         }
         // 相似度兜底：最佳 >= 0.80 且明显领先第二名、集数够才自动选
         let scored = results
-            .map { (anime: $0, score: DanmakuTitle.similarity(DanmakuTitle.normalized($0.title), target)) }
+            .map { anime in
+                let n = DanmakuTitle.normalized(anime.title)
+                let score = targets.map { DanmakuTitle.similarity(n, $0) }.max() ?? 0
+                return (anime: anime, score: score)
+            }
             .sorted { $0.score > $1.score }
         if let best = scored.first, best.score >= 0.80,
            scored.count == 1 || scored[1].score < best.score - 0.08,
@@ -885,6 +961,10 @@ struct DanmakuOverlay: View {
     @ObservedObject var controller: DanmakuController
     let currentTime: Double
     var isPlaying: Bool = true
+    // 宿主真实倍速直传（0=未传走估算兜底）：整秒估算切倍速滞后一周期
+    // 是抽搐/漂移源，宿主 onRateChange 同帧喂入即废估算为主路径。
+    var playbackRate: Double = 0
+    @Environment(\.scenePhase) private var scenePhase
     // 宿主时钟整秒回调，本地锚点插值+30fps节流，消除1秒一跳的卡顿感；暂停停插值防飘移。
     // seek 对应：currentTime 跳变即重置 anchorTime/anchorDate（见 onChange），
     // layout 无状态、二分窗口按新时间重算，旧弹幕不残留。
@@ -892,9 +972,17 @@ struct DanmakuOverlay: View {
     // 无封顶会按墙钟跑到目标点之后数秒、回调恢复再回跳（未来弹幕闪现+旧弹幕重现）；
     // 正常回调间隔约1秒，封顶不影响顺播。拖动 scrubbing 期宿主停发回调同理冻结在+1.6。
     @State private var anchorTime: Double = 0
+    // 连续时钟（抽搐真修）：宿主整秒回调只是校时样本，渲染位置必须是
+    // 墙钟的连续函数——旧版校时把锚点瞬间跳 30% 误差（每秒一次位置阶跃，
+    // 右侧进屏处最显眼）、插值恒按 1 倍速（倍速播放每秒硬重置/阶跃）、
+    // 1.6 秒硬封顶冻结后跳。现：倍速由宿主增量/墙钟增量估计，误差以
+    // pendingErr 指数衰减吸收（位置连续、只微调速度），封顶软衰减不冻跳。
+    @State private var rateEstimate: Double = 1
+    @State private var pendingErr: Double = 0
     // ResolvedText 缓存：每帧新建 Text+排版是卡顿大头，同一条只解析一次
     private struct TextKey: Hashable {
-        let text: String; let fontSize: Double; let fontName: String
+        // id 哈希代替全文字符串哈希：每帧每条查 2-3 次，长文本哈希是帧耗时大头
+        let id: UUID; let fontSize: Double; let fontName: String
         let bold: Bool; let variant: Int; let colorValue: Int
     }
     private final class TextCache { var map: [TextKey: GraphicsContext.ResolvedText] = [:] }
@@ -903,14 +991,53 @@ struct DanmakuOverlay: View {
     @State private var lastHostTime: Double? = nil
     @State private var lastHostDate = Date()
     @State private var laneBox = LaneBox()
+    // 发热/低电量状态必须进 @State 并订阅系统通知：旧版 body 里直读
+    // ProcessInfo，SwiftUI 不观察它——凉时进页后烧到 serious 仍不限帧、
+    // 热时进页凉下来仍钉 30fps，降帧只在进页瞬间成立（退修实锤）。
+    @State private var thermalState = ProcessInfo.processInfo.thermalState
+    @State private var isLowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+    private var frameInterval: Double? {
+        if thermalState == .critical { return 1.0 / 20.0 }
+        if isLowPower || thermalState == .serious { return 1.0 / 30.0 }
+        return nil
+    }
+    private var effectiveRate: Double {
+        playbackRate > 0 ? playbackRate : rateEstimate
+    }
     private func interpolatedTime(at date: Date) -> Double {
-        anchorTime + min(max(date.timeIntervalSince(anchorDate), 0), 1.6)
+        // 后台冻结：不拿后台墙钟插值，回前台 onChange 重锚等校时
+        if scenePhase != .active { return anchorTime }
+        let elapsed = max(date.timeIntervalSince(anchorDate), 0)
+        // 软封顶：宿主回调间隔约 1/倍速 秒，封顶随倍速缩放（0.5 倍速时
+        // 回调间隔 2 秒，固定 1.6 秒封顶会每周期冻结 0.4 秒）；超封顶后
+        // 速度指数衰减趋零（缓冲期不跑太远），不出现冻结边缘的硬停硬跳。
+        let cap = min(max(1.3 / max(effectiveRate, 0.1), 0.75), 2.6)
+        let eff = elapsed <= cap ? elapsed
+            : cap + 0.25 * (1 - exp(-(elapsed - cap) / 0.25))
+        // 误差吸收：pendingErr 在约 1 秒内指数衰减补完，导数增量
+        // |pendingErr|<=0.3 保证总速度恒正（单调不回跳）。
+        let tau = max(1.0, abs(pendingErr) / 0.3)
+        let correction = pendingErr * (1 - exp(-elapsed / tau))
+        return anchorTime + eff * effectiveRate + correction
     }
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !controller.isOn || !isPlaying)) { timeline in
+        // 功耗：低电量/serious 降 30fps、critical 降 20fps+密度减半；
+        // 常态不设上限、跟随屏幕刷新率（ProMotion 120Hz 上 60 上限本身一顿一顿）。
+        // frameInterval 读 @State，系统通知改状态即重建 TimelineView 生效。
+        TimelineView(.animation(
+            minimumInterval: frameInterval,
+            paused: !controller.isOn || !isPlaying || scenePhase != .active)) { timeline in
             GeometryReader { geo in
-                let t = isPlaying ? interpolatedTime(at: timeline.date) : anchorTime
+                // 单调钳制：顺播渲染时刻只许前进；校时/时钟抖动造成的小幅
+                // 回退（<0.75 秒）钳住不回跳，大跳变是 seek 交 onChange 处理。
+                let rawT = isPlaying ? interpolatedTime(at: timeline.date) : anchorTime
+                let t: Double = {
+                    if isPlaying, let last = laneBox.clockLast,
+                       rawT < last, last - rawT < 0.75 { return last }
+                    laneBox.clockLast = rawT
+                    return rawT
+                }()
                 let placed = layout(width: geo.size.width, height: geo.size.height, at: t)
                 // Canvas 闭包非 MainActor 隔离：先快照 controller 设置，闭包内不直读 @MainActor 属性
                 let cfgFontName = controller.fontName
@@ -926,16 +1053,27 @@ struct DanmakuOverlay: View {
                     min(max(cfgStrokeColor, 0), DanmakuController.colorChoices.count - 1)].1
                 let cfgShadowUIColor = DanmakuController.colorChoices[
                     min(max(cfgShadowColor, 0), DanmakuController.colorChoices.count - 1)].1
+                // 右上按钮区避让（弹44+间距10+更多44+边距≈120，高=首轨偏移+4）：
+                // Canvas 偶奇裁剪，弹幕滑到按钮区边缘被裁，不压钮、不整条 pop-in
+                // 裁剪高恰到首轨上沿（横 60/竖 112）：旧版 +4 切掉首轨文字
+                // 顶部 4pt，条目从右侧进屏时字顶被裁、出裁剪区又弹全，
+                // 即「右边抽搐」的一半。首轨本就在顶栏下方，无需多裁。
+                let avoidH: CGFloat = geo.size.width > geo.size.height ? 60 : 112
+                let avoidRect = CGRect(x: geo.size.width - 120, y: 0, width: 120, height: avoidH)
                 Canvas { context, _ in
+                    var clipPath = Path(CGRect(origin: .zero, size: geo.size))
+                    clipPath.addRect(avoidRect)
+                    var clipped = context
+                    clipped.clip(to: clipPath, style: FillStyle(eoFill: true))
                     if textCache.map.count > 800 { textCache.map.removeAll() }
                     for p in placed {
-                        let font: Font = cfgFontName.isEmpty ? .system(size: p.fontSize, weight: cfgBold ? .bold : .regular) : .custom(cfgFontName, size: p.fontSize).weight(cfgBold ? .bold : .regular)
+                        let font: Font = cfgFontName.isEmpty ? .system(size: p.fontSize, weight: cfgBold ? .bold : .medium) : .custom(cfgFontName, size: p.fontSize).weight(cfgBold ? .bold : .medium)
                         func resolved(_ variant: Int, _ colorValue: Int, _ make: () -> Text) -> GraphicsContext.ResolvedText {
-                            let key = TextKey(text: p.item.text, fontSize: p.fontSize,
+                            let key = TextKey(id: p.item.id, fontSize: p.fontSize,
                                               fontName: cfgFontName, bold: cfgBold,
                                               variant: variant, colorValue: colorValue)
                             if let hit = textCache.map[key] { return hit }
-                            let r = context.resolve(make())
+                            let r = clipped.resolve(make())
                             textCache.map[key] = r
                             return r
                         }
@@ -945,7 +1083,11 @@ struct DanmakuOverlay: View {
                         let darkText = resolved(1, 0) {
                             Text(p.item.text).font(font).foregroundStyle(Color.black)
                         }
-                        var main = context
+                        // 描边/阴影/黑边不透明度比正文高一档：正文调淡时
+                        // 轮廓仍立得住，不糊成一片（亮场景尤其）。
+                        var outline = clipped
+                        outline.opacity = min(0.85, cfgOpacity * 0.7)
+                        var main = clipped
                         main.opacity = cfgOpacity
                         if cfgPreset == 1, cfgStrokeSize > 0 {
                             // 描边预设：八方向偏移画描边色
@@ -953,7 +1095,7 @@ struct DanmakuOverlay: View {
                             let r = cfgStrokeSize
                             for (dx, dy) in [(-r, 0.0), (r, 0.0), (0.0, -r), (0.0, r),
                                              (-r, -r), (r, -r), (-r, r), (r, r)] {
-                                main.draw(resolved(2, cfgStrokeColor) {
+                                outline.draw(resolved(2, cfgStrokeColor) {
                                               Text(p.item.text).font(font).foregroundStyle(sc)
                                           },
                                           at: CGPoint(x: p.x + dx, y: p.y + dy),
@@ -961,23 +1103,67 @@ struct DanmakuOverlay: View {
                             }
                         } else if cfgPreset == 2 {
                             // 阴影预设：位置/大小/颜色按设置
-                            main.addFilter(.shadow(color: cfgShadowUIColor,
+                            outline.addFilter(.shadow(color: cfgShadowUIColor,
                                                    radius: cfgShadowSize,
                                                    x: cfgShadowOffset,
                                                    y: cfgShadowOffset))
                         } else {
                             // 默认预设：单层偏移黑边，省离屏渲染
-                            main.draw(darkText,
+                            outline.draw(darkText,
                                       at: CGPoint(x: p.x + 1, y: p.y + 1),
                                       anchor: .topLeading)
                         }
-                        main.draw(mainText,
-                                  at: CGPoint(x: p.x, y: p.y), anchor: .topLeading)
+                        if cfgPreset == 2 {
+                            outline.opacity = cfgOpacity
+                            outline.draw(mainText,
+                                         at: CGPoint(x: p.x, y: p.y), anchor: .topLeading)
+                        } else {
+                            main.draw(mainText,
+                                      at: CGPoint(x: p.x, y: p.y), anchor: .topLeading)
+                        }
                     }
                 }
             }
         }
         .allowsHitTesting(false)
+        .onReceive(NotificationCenter.default.publisher(
+            for: ProcessInfo.thermalStateDidChangeNotification)) { _ in
+            thermalState = ProcessInfo.processInfo.thermalState
+            NSLog("[Danmaku] thermal=%ld lowPower=%@ frameInterval=%@",
+                  thermalState.rawValue, isLowPower ? "yes" : "no",
+                  frameInterval.map { String(format: "%.3f", $0) } ?? "none")
+        }
+        .onReceive(NotificationCenter.default.publisher(
+            for: Notification.Name.NSProcessInfoPowerStateDidChange)) { _ in
+            isLowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+            NSLog("[Danmaku] thermal=%ld lowPower=%@ frameInterval=%@",
+                  thermalState.rawValue, isLowPower ? "yes" : "no",
+                  frameInterval.map { String(format: "%.3f", $0) } ?? "none")
+        }
+        .onChange(of: playbackRate) { _, _ in
+            // 切倍速同帧重锚：锚点钉当前渲染时刻、清误差，新倍速从此推进不跳
+            let now = Date()
+            anchorTime = interpolatedTime(at: now)
+            anchorDate = now
+            pendingErr = 0
+            lastHostTime = currentTime
+            lastHostDate = now
+        }
+        .onChange(of: scenePhase) { _, phase in
+            let now = Date()
+            if phase == .active {
+                // 回前台：锚到宿主最新时刻等整秒校时，不追赶后台时长
+                anchorTime = currentTime
+                laneBox.clockLast = nil
+            } else {
+                anchorTime = interpolatedTime(at: now)
+                laneBox.clockLast = anchorTime
+            }
+            anchorDate = now
+            pendingErr = 0
+            lastHostTime = currentTime
+            lastHostDate = now
+        }
         .onChange(of: currentTime) { _, newValue in
             let now = Date()
             let predicted = interpolatedTime(at: now)
@@ -986,26 +1172,62 @@ struct DanmakuOverlay: View {
             let hostDelta = lastHostTime.map { newValue - $0 } ?? wallDelta
             lastHostTime = newValue
             lastHostDate = now
+            // 倍速估计：宿主增量/墙钟增量吸附常用档位。误差大但增量比
+            // 恰是新倍速档、且误差量级与倍速差×间隔相符的，是切倍速/
+            // 起播倍速未收敛，不是 seek——平滑吸收不硬跳（小快进同理
+            // 平滑过渡）；增量比对不上任何档位的大误差才是真 seek。
+            var ratio: Double? = nil
+            var snappedRate: Double? = nil
+            if wallDelta > 0.25, wallDelta < 3, hostDelta > 0.05 {
+                let r = hostDelta / wallDelta
+                if r > 0.3, r < 3.4 {
+                    ratio = r
+                    let known = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0]
+                    if let snap = known.min(by: { abs($0 - r) < abs($1 - r) }),
+                       abs(snap - r) < 0.07 {
+                        snappedRate = snap
+                    }
+                }
+            }
+            let isRateChange = snappedRate.map {
+                abs(err) <= abs($0 - rateEstimate) * wallDelta + 0.35
+            } ?? false
             if isPlaying == false {
                 // 暂停中 seek：直接落点，不拿插值预测吸收
                 anchorTime = newValue
                 anchorDate = now
-            } else if abs(err) > 0.6 || abs(hostDelta - wallDelta) > 0.4 {
-                // 大 seek/小快进/卡顿恢复：宿主增量与墙钟增量对不上即跳变，硬重置
+                pendingErr = 0
+                laneBox.clockLast = newValue
+            } else if abs(err) > 0.65, isRateChange == false {
+                // 真 seek/长缓冲恢复：误差大到吸收会拖影，硬重置。
+                // 倍速估计保留（seek 不改变倍速），单调钳制解除。
                 anchorTime = newValue
                 anchorDate = now
+                pendingErr = 0
+                if let snappedRate { rateEstimate = snappedRate }
+                laneBox.clockLast = nil
             } else {
-                // 平滑校时吸收 30%，且锚点连日期一起推进到当前预测点，
-                // 封顶窗口随每次回调刷新，不再周期性冻跳
-                anchorTime = predicted + err * 0.3
+                // 顺播校时：锚点钉在当前预测点（位置零阶跃），误差交给
+                // pendingErr 衰减吸收——旧版插值恒 1 倍速且以
+                // hostDelta-wallDelta 判跳变，1.5 倍速每秒都被判 seek
+                // 硬重置，是抽搐主因。
+                anchorTime = predicted
                 anchorDate = now
+                pendingErr = min(max(err, -0.65), 0.65)
+                if let snappedRate {
+                    rateEstimate = snappedRate
+                } else if let ratio {
+                    rateEstimate = rateEstimate * 0.5 + ratio * 0.5
+                }
             }
         }
         .onChange(of: isPlaying) { _, playing in
             let now = Date()
             if playing == false {
                 anchorTime = interpolatedTime(at: now)
+                laneBox.clockLast = anchorTime
             }
+            pendingErr = 0
             anchorDate = now
             lastHostTime = currentTime
             lastHostDate = now
@@ -1019,6 +1241,10 @@ struct DanmakuOverlay: View {
             laneBox.laneById.removeAll()
             laneBox.lastTime = nil
             laneBox.itemsSignature = ""
+            laneBox.assigned = []
+            laneBox.layoutSignature = ""
+            laneBox.clockLast = nil
+            pendingErr = 0
         }
         .onAppear {
             anchorTime = currentTime
@@ -1037,13 +1263,43 @@ struct DanmakuOverlay: View {
         var id: UUID { item.id }
     }
 
+    /// 已定轨条目（帧间复用）：轨道/字号/真实文本宽/纵坐标定死，
+    /// 每帧只按连续时钟算 x，不再全窗口重排重测。
+    private struct Assigned {
+        let item: DanmakuItem
+        let lane: Int
+        let fs: Double
+        let textW: CGFloat
+        let y: CGFloat
+        let isFixed: Bool
+        let start: Double // 实际入轨时刻，x/过期按此算
+    }
+
     // 增量排轨（映匣口径）：条目进屏时定轨、终身不换轨；旧版每帧全窗口重排，
     // 旧条占轨挤掉新条且窗口滑动时轨道乱跳。盒子引用型，layout 内改不触发重绘。
     private final class LaneBox {
         var laneById: [UUID: Int] = [:]
+        var startById: [UUID: Double] = [:] // 实际入轨时刻（迟到条从右缘进，不按 item.time pop-in）
+        var droppedIds: Set<UUID> = [] // 同词去重/每秒上限/无轨/超上限丢弃，防每帧重判
         var lastTime: Double? = nil
         var lastLaneCount: Int = 0
         var itemsSignature: String = ""
+        var clockLast: Double? = nil
+        // 排轨结果缓存：有效期 [assignedFrom, assignedUntil)，
+        // until = 下一条进屏时刻与已排条目最早过期时刻的较小者；
+        // 期内帧只算 x（旧版每帧二分+建 Set+过滤字典+排序，帧耗时抖动）。
+        var assigned: [Assigned] = []
+        var assignedFrom: Double = 0
+        var assignedUntil: Double = -1
+        var layoutSignature: String = ""
+        var styleSignature: String = ""
+        var geometrySignature: String = ""
+        // 真实文本宽缓存（NSString 实测）：旧版按字数×字号×0.95 估宽，
+        // 英文/数字/emoji 宽估错数倍，速度与占轨全错位。
+        var widthCache: [WidthKey: CGFloat] = [:]
+        struct WidthKey: Hashable {
+            let id: UUID; let fsTenths: Int; let fontName: String; let bold: Bool
+        }
     }
 
     private func layout(width: CGFloat, height: CGFloat, at rawTime: Double) -> [Placed] {
@@ -1055,30 +1311,78 @@ struct DanmakuOverlay: View {
         let areaH = height * controller.areaFraction
         let widthScale = min(max(width / 620, 0.9), 1.08)
         let effFs = min(max(controller.fontSize * widthScale, 12), 30)
-        let laneH = max(effFs * 1.25, 16) + max(controller.laneSpacing, 5)
-        // 轨道数只按区域高算，不扣顶部避让（旧版 areaH-topPad 双重扣减，
-        // 横屏半屏只剩约 3-4 轨）；右上角按钮改右侧避让区单独处理
-        let autoLanes = max(1, Int(areaH / laneH))
+        // 行间距滑杆 0...20 全程生效（旧版 max(spacing,5) 使 <5 无效）
+        // laneH 按单条字号上限 effFs*1.15 算行高，大字号条不压相邻轨
+        let laneH = max(effFs * 1.15 * 1.25, 16) + max(controller.laneSpacing, 0)
+        // 轨道整体下移避开顶栏（标题+弹幕/更多按钮）：首轨在顶栏下方，
+        // 轨道数按扣除偏移后的区域算，仍铺满上半屏剩余空间。
+        // 顶/底固定与滚动共用同一 lane 网格（y=topOffset+lane*laneH），
+        // 旧版底固定 y 按 areaH 反推、与同索引滚动行错位约 17pt，
+        // 互斥判的不是同一行。
+        let topOffset: CGFloat = width > height ? 60 : 112 // 退修定值：横60/竖112，首轨避顶栏+灵动岛
+        let autoLanes = max(1, Int(max(areaH - topOffset, laneH) / laneH))
         let laneCount = controller.laneMode == 1
             ? min(max(controller.laneCountManual, 1), autoLanes) : autoLanes
-        let rightAvoid: CGFloat = width > height ? 132 : 84
-        let topAvoidH: CGFloat = width > height ? 44 : 28
         let words: [Substring] = controller.filter.isEmpty ? []
             : controller.filter.split(separator: ",")
                 .map { $0.trimmingCharacters(in: .whitespaces)[...] }
                 .filter { $0.isEmpty == false }
 
-        // seek/切集/换源/轨道数变：清分配全量重排；顺播只给新进屏条目定轨
+        // 排轨缓存：几何/设置/源签名不变且时刻在有效期内，直接复用
+        // 已定轨结果、每帧只算 x。有效期到下条进屏或最早过期为止，
+        // 期间无新条、无过期，复用与全量重排结果恒等。
         let signature = "\(items.count)|\(items.first?.id.uuidString ?? "")"
-        let timeJump = laneBox.lastTime.map { abs(currentTime - $0) > 1.5 } ?? true
-        let freshStart = timeJump || laneBox.lastLaneCount != laneCount
-            || laneBox.itemsSignature != signature
-        if freshStart { laneBox.laneById.removeAll() }
+        let geometrySig = "\(Int(width.rounded()))|\(Int(height.rounded()))"
+        let styleSig = "\(controller.fontSize)|\(controller.speed)|\(controller.density)"
+            + "|\(controller.area)|\(controller.fixedOn)|\(controller.fixedToScroll)"
+            + "|\(controller.laneMode)|\(controller.laneCountManual)"
+            + "|\(controller.laneSpacing)|\(controller.filter)|\(controller.fontName)"
+            + "|\(controller.bold)|\(controller.delaySeconds)"
+        let layoutSig = "\(signature)|\(geometrySig)|\(styleSig)"
+        func place(_ a: Assigned) -> Placed {
+            if a.isFixed {
+                return Placed(item: a.item, x: max((width - a.textW) / 2, 0),
+                              y: a.y, fontSize: a.fs, isFixed: true)
+            }
+            // x 按实际入轨时刻算：迟到入轨的条从右缘进，不半路 pop-in
+            let progress = (currentTime - a.start) / scrollDur
+            return Placed(item: a.item,
+                          x: width - CGFloat(progress) * (width + a.textW),
+                          y: a.y, fontSize: a.fs, isFixed: false)
+        }
+        if laneBox.layoutSignature == layoutSig,
+           currentTime >= laneBox.assignedFrom,
+           currentTime < laneBox.assignedUntil {
+            laneBox.lastTime = currentTime
+            return laneBox.assigned.map(place)
+        }
+
+        // 重建分两类：
+        // ①历史重建（seek/切集/换源/首帧）：按 item.time 位置重建在屏条目；
+        // ②样式 restart（速度/字号/区域/密度/行距/几何变化）：清 active
+        //   不重播过去，只收新到条目。旧版样式变化只失效缓存不清分配，
+        //   x 按新 scrollDur 从 item.time 重算，整批跳变/消失。
+        let timeJump = laneBox.lastTime.map { abs(currentTime - $0) > 0.65 } ?? true
+        let sourceChanged = laneBox.itemsSignature != signature
+        let styleChanged = laneBox.styleSignature.isEmpty == false
+            && laneBox.styleSignature != styleSig
+            && sourceChanged == false && timeJump == false
+        // 几何变化（旋转）走历史重建按位置还原在屏条，不清 dropped 整屏消失
+        let geometryChanged = laneBox.geometrySignature.isEmpty == false
+            && laneBox.geometrySignature != geometrySig
+        let historical = timeJump || sourceChanged || geometryChanged
+        if historical || styleChanged {
+            laneBox.laneById.removeAll()
+            laneBox.startById.removeAll()
+            laneBox.droppedIds.removeAll()
+        }
         laneBox.lastTime = currentTime
         laneBox.lastLaneCount = laneCount
         laneBox.itemsSignature = signature
 
-        let windowStart = currentTime - max(scrollDur, fixedDur)
+        // 窗口向后多留 0.6s：迟到入轨条的过期是 start+dur（start 最多
+        // 迟到 0.6s），按 item.time+dur 截窗会让它在左缘提前消失。
+        let windowStart = currentTime - max(scrollDur, fixedDur) - 0.6
         var lo = 0, hi = items.count
         while lo < hi {
             let mid = (lo + hi) / 2
@@ -1091,125 +1395,264 @@ struct DanmakuOverlay: View {
             let it = items[i]
             let isFixed = (it.mode == 4 || it.mode == 5) && controller.fixedToScroll == false
             let dur = isFixed ? fixedDur : scrollDur
-            if currentTime < it.time + dur,
+            if currentTime < it.time + dur + 0.6,
                words.isEmpty || words.contains(where: { it.text.contains($0) }) == false {
                 visible.append(it)
             }
             i += 1
         }
-        let work = Array(visible.suffix(max(controller.densityCap * 4, controller.densityCap)))
+        // 不再 suffix 截断 work：旧版 densityCap*4 截断会把已上屏旧条
+        // 挤出 work 中途消失。密度上限只拦新入轨（见第二遍）。
+        let work = visible
         let workIds = Set(work.map { $0.id })
         laneBox.laneById = laneBox.laneById.filter { workIds.contains($0.key) }
+        laneBox.startById = laneBox.startById.filter { workIds.contains($0.key) }
+        laneBox.droppedIds = laneBox.droppedIds.intersection(workIds)
 
-        // 占用表：滚动轨尾部进屏时刻 / 固定占用截止 / 两类中央区穿越区间（防固定与滚动重叠）
-        var laneFreeAt = [Double](repeating: -1, count: laneCount)
-        var fixedBusyUntil = [Double](repeating: -1, count: laneCount)
-        var scrollCenter = [[(Double, Double)]](repeating: [], count: laneCount)
-        var fixedIntervals = [[(Double, Double)]](repeating: [], count: laneCount)
+        // 占用表：每轨最后一条滚动 placement（start/width，防追尾双判据
+        // 只验最后一辆即可：离屏时刻随 start 单调，对最后一辆成立则对
+        // 更早的自动成立）；每轨固定占用（start/width，固定只避固定，
+        // 新入轨滚动按固定真实宽度绕开）。
+        var laneLast = [(start: Double, width: CGFloat)?](repeating: nil, count: laneCount)
+        var fixedOccupants = [[(start: Double, width: CGFloat)]](repeating: [], count: laneCount)
 
         func fontSize(of it: DanmakuItem) -> Double {
-            min(max(it.size * controller.fontSize / 25 * widthScale, 12), 30)
+            // 量化到 0.5pt：字号连续浮动会让文本/测宽缓存键每帧漂移全miss。
+            // 上限钳到 effFs*1.15：源 size 大字号条旧版可达 30pt，
+            // 与按 effFs 算的 laneH 不匹配、纵向压相邻轨。
+            let cap = max(effFs * 1.15, 12)
+            let raw = min(max(it.size * controller.fontSize / 25 * widthScale, 12), cap)
+            return (raw * 2).rounded() / 2
         }
         func textWidth(of it: DanmakuItem, fs: Double) -> CGFloat {
-            CGFloat(it.text.count) * CGFloat(fs) * 0.95 + 8
-        }
-        func centerWindow(of it: DanmakuItem, textW: CGFloat) -> (Double, Double) {
-            let travel = Double(width + textW)
-            let start = it.time + scrollDur * Double(width * 0.3) / travel
-            let end = it.time + scrollDur * Double(width * 0.7 + textW) / travel
-            return (start, end)
-        }
-        func overlaps(_ a: (Double, Double), _ list: [(Double, Double)]) -> Bool {
-            list.contains { a.0 < $0.1 && $0.0 < a.1 }
-        }
-        func occupy(_ it: DanmakuItem, lane: Int, fs: Double) {
-            let textW = textWidth(of: it, fs: fs)
-            if (it.mode == 4 || it.mode == 5) && controller.fixedToScroll == false {
-                fixedBusyUntil[lane] = max(fixedBusyUntil[lane], it.time + fixedDur)
-                fixedIntervals[lane].append((it.time, it.time + fixedDur))
+            // 真实测宽并缓存（进屏时测一次、终身复用）：旧版字数×字号×0.95
+            // 对英文/数字估宽近两倍，滚动速度、占轨、固定居中全错位。
+            let key = LaneBox.WidthKey(id: it.id, fsTenths: Int((fs * 10).rounded()),
+                                       fontName: controller.fontName,
+                                       bold: controller.bold)
+            if let hit = laneBox.widthCache[key] { return hit }
+            let uiFont: UIFont
+            if controller.fontName.isEmpty {
+                uiFont = .systemFont(ofSize: fs, weight: controller.bold ? .bold : .medium)
             } else {
-                let travel = Double(width + textW)
-                laneFreeAt[lane] = max(laneFreeAt[lane],
-                                       it.time + scrollDur * Double(textW) / travel + 0.3)
-                scrollCenter[lane].append(centerWindow(of: it, textW: textW))
+                uiFont = UIFont(name: controller.fontName, size: fs)
+                    ?? .systemFont(ofSize: fs, weight: controller.bold ? .bold : .medium)
+            }
+            let w = ceil((it.text as NSString)
+                .size(withAttributes: [.font: uiFont]).width) + 4
+            if laneBox.widthCache.count > 2000 { laneBox.widthCache.removeAll() }
+            laneBox.widthCache[key] = w
+            return w
+        }
+        func isFixedItem(_ it: DanmakuItem) -> Bool {
+            (it.mode == 4 || it.mode == 5) && controller.fixedToScroll == false
+        }
+        func occupy(_ it: DanmakuItem, lane: Int, start: Double, textW: CGFloat) {
+            if isFixedItem(it) {
+                fixedOccupants[lane].append((start, textW))
+            } else if laneLast[lane] == nil || start >= laneLast[lane]!.start {
+                laneLast[lane] = (start, textW)
             }
         }
-        func placedItem(_ it: DanmakuItem, lane: Int, fs: Double) -> Placed? {
-            let textW = textWidth(of: it, fs: fs)
-            if (it.mode == 4 || it.mode == 5) && controller.fixedToScroll == false {
-                let isTop = it.mode == 5
-                let y = isTop ? CGFloat(lane) * laneH
-                    : max(areaH - CGFloat(laneCount - lane) * laneH, 0)
-                var x = max((width - textW) / 2, 0)
-                if y < topAvoidH { x = min(x, max(width - rightAvoid - textW, 0)) }
-                return Placed(item: it, x: x, y: y, fontSize: fs, isFixed: true)
+        func makeAssigned(_ it: DanmakuItem, lane: Int, fs: Double,
+                          start: Double, textW: CGFloat) -> Assigned {
+            Assigned(item: it, lane: lane, fs: fs, textW: textW,
+                     y: topOffset + CGFloat(lane) * laneH,
+                     isFixed: isFixedItem(it), start: start)
+        }
+        // 防追尾双判据（gap=laneH 距离量纲，替代旧 0.3s/24pt）：
+        // ①尾距：前车尾巴进屏且留 gap，dt ≥ Dur*(wPrev+gap)/(W+wPrev)；
+        // ②追尾：新车头在前车离屏时仍留 gap，
+        //   dt ≥ Dur*(wNew+gap)/(W+wNew)（长条更快，只看前车宽度必追尾：
+        //   W=852/Dur=10 前50后600 旧版 dt≥0.854 放行、t=5 重叠180pt，
+        //   双判据要求 dt≥4.30）。
+        func tailGapOK(_ cand: Int, start: Double) -> Bool {
+            guard let last = laneLast[cand] else { return true }
+            let need = scrollDur * Double(last.width + laneH) / Double(width + last.width)
+            return start - last.start >= need
+        }
+        func scrollOK(_ cand: Int, start: Double, textW: CGFloat) -> Bool {
+            guard tailGapOK(cand, start: start) else { return false }
+            let need = scrollDur * Double(textW + laneH) / Double(width + textW)
+            if let last = laneLast[cand], start - last.start < need { return false }
+            // 绕固定：按固定真实跨度算本条与其水平重叠的时间窗，
+            // 与固定存活期相交则换轨（旧版 30%-70% 中央窗近似，
+            // 宽固定边缘仍叠、窄固定过度拒绝）。
+            let v = Double(width + textW) / scrollDur
+            for f in fixedOccupants[cand] {
+                let fx1 = max((width - f.width) / 2, 0)
+                let fx2 = fx1 + f.width
+                let overlapStart = start + Double(width - fx2) / v
+                let overlapEnd = start + Double(width + textW - fx1) / v
+                if overlapStart < f.start + fixedDur, f.start < overlapEnd {
+                    return false
+                }
             }
-            let progress = (currentTime - it.time) / scrollDur
-            let x = width - CGFloat(progress) * (width + textW)
-            let y = CGFloat(lane) * laneH
-            // 右侧避让：顶部轨条目头还在按钮区时不画，出区再进屏
-            if y < topAvoidH, x > width - rightAvoid { return nil }
-            return Placed(item: it, x: x, y: y, fontSize: fs, isFixed: false)
+            return true
         }
 
-        var placed: [Placed] = []
-        placed.reserveCapacity(work.count)
+        var placed: [Assigned] = []
+        // thermal critical 密度临时减半（不写回设置，恢复自动还原）
+        let densityCap = thermalState == .critical
+            ? max(controller.densityCap / 2, 1) : controller.densityCap
+        placed.reserveCapacity(min(work.count, densityCap))
         var assignedCount = 0
         // 第一遍：已定轨条目重建占用并出图（轨道终身不变）
         for it in work {
             guard let lane = laneBox.laneById[it.id], lane < laneCount else { continue }
-            if (it.mode == 4 || it.mode == 5) && controller.fixedToScroll == false,
-               controller.fixedOn == false { continue }
+            if isFixedItem(it), controller.fixedOn == false { continue }
+            let start = laneBox.startById[it.id] ?? it.time
+            let dur = isFixedItem(it) ? fixedDur : scrollDur
+            guard currentTime < start + dur else { continue }
             let fs = fontSize(of: it)
-            occupy(it, lane: lane, fs: fs)
+            let textW = textWidth(of: it, fs: fs)
+            occupy(it, lane: lane, start: start, textW: textW)
             assignedCount += 1
-            if let p = placedItem(it, lane: lane, fs: fs) { placed.append(p) }
+            placed.append(makeAssigned(it, lane: lane, fs: fs, start: start, textW: textW))
         }
-        // 第二遍：新进屏条目定轨。顺播只收年龄 <= 0.6s 的（错过进屏窗的
-        // 不半路 pop-in）；seek/换源首帧全量收。密度上限满则新条丢弃，
-        // 旧条过期自然腾位（不再每帧重排把新条挤掉）
-        for it in work where laneBox.laneById[it.id] == nil {
-            if assignedCount >= controller.densityCap { break }
-            if freshStart == false, currentTime - it.time > 0.6 { continue }
+        // 第二遍：新条入轨。历史重建 start=item.time 按位置还原；
+        // 顺播/样式 restart start=入轨时刻从右缘进，迟到 >0.6s 直接丢
+        // （过期不补播）。无轨/超密度上限/固定关闭一律丢弃记 dropped，
+        // 不再每帧重试。顺播每帧入轨预算 4、测宽预算 12，余下下一帧
+        // （pending 使排轨缓存只活一帧），爆发不卡帧。
+        var recentTexts: [(text: String, start: Double)] = placed.map {
+            ($0.item.text, $0.start)
+        }
+        var startsLastSecond = placed.filter { $0.start > currentTime - 1 }.count
+        var admittedThisFrame = 0
+        var measuredThisFrame = 0
+        var pendingBudget = false
+        for it in work where laneBox.laneById[it.id] == nil && laneBox.droppedIds.contains(it.id) == false {
+            let start = historical ? it.time : currentTime
+            let dur = isFixedItem(it) ? fixedDur : scrollDur
+            if historical {
+                // 历史重建只还原仍在屏的，窗口多留的 0.6s 过期条不复活
+                if currentTime >= it.time + dur {
+                    laneBox.droppedIds.insert(it.id); continue
+                }
+            } else if currentTime - it.time > 0.6 {
+                laneBox.droppedIds.insert(it.id); continue
+            }
+            if historical == false, admittedThisFrame >= 4 {
+                pendingBudget = true; break
+            }
+            // 同词去重（3 秒窗）+ 每秒起播上限 10：密集段不糊成一片
+            if recentTexts.contains(where: { $0.text == it.text && start - $0.start < 3 && $0.start <= start }) {
+                laneBox.droppedIds.insert(it.id); continue
+            }
+            // 每秒/密度上限只拦顺播新入轨；历史重建是位置还原不是起播，
+            // 按旧到新填 cap 会把刚进屏的新条挤掉，重建后统一截最新。
+            if historical == false, start > currentTime - 1, startsLastSecond >= 10 {
+                laneBox.droppedIds.insert(it.id); continue
+            }
+            if historical == false, assignedCount >= densityCap {
+                laneBox.droppedIds.insert(it.id); continue
+            }
+            if isFixedItem(it), controller.fixedOn == false {
+                laneBox.droppedIds.insert(it.id); continue
+            }
+            // 先找轨后测宽：滚动条所有轨尾距都不满足则不测宽直接丢
+            if isFixedItem(it) == false,
+               (0..<laneCount).contains(where: { tailGapOK($0, start: start) }) == false {
+                laneBox.droppedIds.insert(it.id); continue
+            }
+            if historical == false, measuredThisFrame >= 12 {
+                pendingBudget = true; break
+            }
+            measuredThisFrame += 1
             let fs = fontSize(of: it)
             let textW = textWidth(of: it, fs: fs)
             var lane: Int? = nil
-            if (it.mode == 4 || it.mode == 5) && controller.fixedToScroll == false {
-                guard controller.fixedOn else { continue }
+            if isFixedItem(it) {
+                // 固定只避固定（同轨存活期不重叠）：旧版双向互斥要求
+                // 整轨 4 秒无滚动，密集源固定几乎永不显示。已上屏滚动
+                // 从固定下方穿过（固定最后绘制压上），新入轨滚动按
+                // 真实宽度绕开（scrollOK）。
                 let order = it.mode == 5 ? Array(0..<laneCount)
                     : Array((0..<laneCount).reversed())
                 for cand in order {
-                    if fixedBusyUntil[cand] <= it.time,
-                       overlaps((it.time, it.time + fixedDur), scrollCenter[cand]) == false {
-                        lane = cand
-                        break
+                    let busyFixed = fixedOccupants[cand].contains {
+                        start < $0.start + fixedDur && $0.start < start + fixedDur
                     }
+                    // 同轨已上屏滚动与固定跨度重叠期相交也不入（旧版固定
+                    // 到达后压滚动数秒）；无空轨则丢，不叠字
+                    var busyScroll = false
+                    if let last = laneLast[cand] {
+                        let v = Double(width + last.width) / scrollDur
+                        let fx1 = Double(max((width - textW) / 2, 0))
+                        let fx2 = fx1 + Double(textW)
+                        let oStart = last.start + (Double(width) - fx2) / v
+                        let oEnd = last.start + (Double(width + last.width) - fx1) / v
+                        busyScroll = oStart < start + fixedDur && start < oEnd
+                    }
+                    if busyFixed == false && busyScroll == false { lane = cand; break }
                 }
             } else {
-                let startLane = abs(it.id.hashValue) % laneCount
+                // 稳定哈希散布起点（旧版 id.hashValue 每进程随机种子，
+                // 重启后轨位全变）：FNV-1a over UUID 字符串
+                var hash: UInt64 = 14695981039346656037
+                for byte in it.id.uuidString.utf8 {
+                    hash = (hash ^ UInt64(byte)) &* 1099511628211
+                }
+                let startLane = Int(hash % UInt64(laneCount))
                 for k in 0..<laneCount {
                     let cand = (startLane + k) % laneCount
-                    if laneFreeAt[cand] <= it.time,
-                       fixedBusyUntil[cand] <= it.time,
-                       overlaps(centerWindow(of: it, textW: textW), fixedIntervals[cand]) == false {
+                    if scrollOK(cand, start: start, textW: textW) {
                         lane = cand
                         break
                     }
                 }
             }
-            guard let lane else { continue }
+            guard let lane else {
+                laneBox.droppedIds.insert(it.id); continue
+            }
+            recentTexts.append((it.text, start))
+            if start > currentTime - 1 { startsLastSecond += 1 }
+            admittedThisFrame += 1
             laneBox.laneById[it.id] = lane
-            occupy(it, lane: lane, fs: fs)
+            laneBox.startById[it.id] = start
+            occupy(it, lane: lane, start: start, textW: textW)
             assignedCount += 1
-            if let p = placedItem(it, lane: lane, fs: fs) { placed.append(p) }
+            placed.append(makeAssigned(it, lane: lane, fs: fs, start: start, textW: textW))
         }
-        // 密度上限保留最新；固定条目最后画（压在滚动之上但已避轨不重叠）
-        let capped = Array(placed.sorted { $0.item.time < $1.item.time }
-            .suffix(controller.densityCap))
-        return capped.filter { $0.isFixed == false } + capped.filter { $0.isFixed }
+        // 历史重建超密度上限：重建瞬间保留最新 cap 条（此时尚未上屏，
+        // 不是中途驱逐）；被截条记 dropped 不再入轨。顺播 placed
+        // 本就 ≤cap（入轨时拦），已上屏条永不被截。
+        if historical, placed.count > densityCap {
+            let kept = Array(placed.sorted { $0.start < $1.start }
+                .suffix(densityCap))
+            let keptIds = Set(kept.map { $0.item.id })
+            for a in placed where keptIds.contains(a.item.id) == false {
+                laneBox.laneById.removeValue(forKey: a.item.id)
+                laneBox.startById.removeValue(forKey: a.item.id)
+                laneBox.droppedIds.insert(a.item.id)
+            }
+            placed = kept
+        }
+        // 固定条目最后画（压在滚动之上）
+        let ordered = placed.filter { $0.isFixed == false } + placed.filter { $0.isFixed }
+        // 写排轨缓存：有效期到下条进屏/最早过期（先到者），期内帧只算 x；
+        // 有预算待入轨条目时只活一帧，下一帧继续入轨不迟到过期。
+        var nlo = 0, nhi = items.count
+        while nlo < nhi {
+            let mid = (nlo + nhi) / 2
+            if items[mid].time <= currentTime { nlo = mid + 1 } else { nhi = mid }
+        }
+        let nextStart = nlo < items.count ? items[nlo].time : Double.infinity
+        let minExpiry = ordered.map {
+            $0.start + ($0.isFixed ? fixedDur : scrollDur)
+        }.min() ?? Double.infinity
+        laneBox.assigned = ordered
+        laneBox.assignedFrom = currentTime
+        laneBox.assignedUntil = pendingBudget
+            ? min(nextStart, minExpiry, currentTime + 0.017)
+            : min(nextStart, minExpiry)
+        laneBox.layoutSignature = layoutSig
+        laneBox.styleSignature = styleSig
+        laneBox.geometrySignature = geometrySig
+        return ordered.map(place)
     }
 }
-
 // MARK: - 面板（宿主一份，两页同规格同顺序）
 
 struct DanmakuPanel: View {
@@ -1247,9 +1690,9 @@ struct DanmakuPanel: View {
                             .font(.caption.monospacedDigit())
                         }
                         HStack {
-                            Text("透明度").foregroundStyle(.white)
-                            Slider(value: $controller.opacity, in: 0.3...1, step: 0.1)
-                            Text(String(format: "%.1f", controller.opacity)).foregroundStyle(.white)
+                            Text("不透明度").foregroundStyle(.white)
+                            Slider(value: $controller.opacity, in: 0.3...1, step: 0.05)
+                            Text("\(Int((controller.opacity * 100).rounded()))%").foregroundStyle(.white)
                             .font(.caption.monospacedDigit())
                         }
                         pickerRow("密度", selection: $controller.density,
@@ -1361,7 +1804,7 @@ struct DanmakuPanel: View {
             .padding(18)
             .frame(width: min(320, UIScreen.main.bounds.width - 48))
             .frame(maxHeight:.infinity)
-            .background(.ultraThinMaterial)
+            .background(.regularMaterial) // 面板层统一 regular，与播放面板同材质
         }
         .transition(.move(edge:.trailing).combined(with:.opacity))
         .onAppear {

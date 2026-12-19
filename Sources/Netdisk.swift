@@ -350,9 +350,10 @@ struct CookieLoginView: UIViewRepresentable {
     var onCapture: (String) -> Void = { _ in }
 
     func makeUIView(context: Context) -> WKWebView {
-        // 钉死默认数据仓：退出清会话清的正是这个仓，别让配置漂移成两套会话
+        // 会话只存 Keychain 一份：登录网页用非持久仓，关页即清，不与 Keychain 双份落盘
+        // （代价：每次打开登录页需重新扫码/登录，抓取后以 Keychain 为准）
         let config = WKWebViewConfiguration()
-        config.websiteDataStore = .default()
+        config.websiteDataStore = .nonPersistent()
         // 二维码登录只在桌面版页面出现：UC/迅雷/阿里/123/天翼等见移动 UA
         // 会跳 App 下载/移动页，根本不出扫码框。桌面内容模式给宽视口，
         // 配合下面桌面 UA 让站方按电脑浏览器下发登录页。
