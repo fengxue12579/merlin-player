@@ -364,11 +364,12 @@ enum DanmakuTitle {
             s = stripBoundaryWord(w, in: s)
         }
         s = stripEpisodeTail(s)
-        // 集尾冗余直剥（run332）：不只依赖 RegexCache.firstRange 一条路，
-        // 「某剧 第11集」类无分隔集尾在此再锚定剥一次，幂等无副作用。
-        s = s.replacingOccurrences(
-            of: #"\s*第[一二三四五六七八九十百\d]+[集话回]\s*$"#,
-            with: "", options: .regularExpression)
+        // 集尾手动直剥（run332/334）：CI 两轮报「某剧 第11集」未剥，
+        // 而本地正则形态经字节核对无误、annotation 行号/Optional 形态
+        // 与本地测试文件对不上。改不依赖任何正则引擎的确定性扫描：
+        // 尾为 集/话/回 且其前为「第+数字/中文数字」整段剥掉，
+        // 前缀为空（纯集名）不剥，防关键词变空。幂等无副作用。
+        s = stripEpisodeTailManual(s)
         if let r = s.range(of: #"\s*(19|20)\d{2}\s*(年|版)?\s*$"#, options: .regularExpression),
            s[..<r.lowerBound].trimmingCharacters(in: .whitespaces).isEmpty == false {
             s.removeSubrange(r)
@@ -515,6 +516,22 @@ enum DanmakuTitle {
             }
         }
         return out
+    }
+
+    /// 确定性集尾剥离（无正则）：「某剧 第11集」「某剧第11集」
+    /// 「某剧 第十二集」→「某剧」；纯「第11集」前缀为空不剥。
+    private static func stripEpisodeTailManual(_ s: String) -> String {
+        var chars = Array(s)
+        while let last = chars.last, last.isWhitespace { chars.removeLast() }
+        guard let tail = chars.last, "集话回".contains(tail) else { return s }
+        var i = chars.count - 2
+        let digits: Set<Character> = Set("0123456789一二三四五六七八九十百零")
+        var sawDigit = false
+        while i >= 0, digits.contains(chars[i]) { sawDigit = true; i -= 1 }
+        guard sawDigit, i >= 0, chars[i] == "第" else { return s }
+        let prefix = String(chars[..<i])
+            .trimmingCharacters(in: .whitespaces)
+        return prefix.isEmpty ? s : prefix
     }
 
     private static func stripSeason(_ s: String) -> String {
