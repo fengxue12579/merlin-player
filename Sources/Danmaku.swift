@@ -839,7 +839,7 @@ struct DanmakuOverlay: View {
         var bottomLaneFreeAt = [Double](repeating: -1, count: laneCount)
         for it in visible {
             if placed.count >= controller.densityCap { break}
-            let fs = min(max(it.size * controller.fontSize / 25, 11), 28)
+            let fs = min(max(it.size * controller.fontSize / 25 * min(max(width / 430, 1), 1.6), 13), 34)
             let textW = CGFloat(it.text.count) * CGFloat(fs) * 0.95 + 8
             if (it.mode == 5 || it.mode == 4) && !controller.fixedToScroll {
                 guard controller.fixedOn else { continue}
@@ -863,7 +863,8 @@ struct DanmakuOverlay: View {
                 y: CGFloat(lane) * laneH + 4, fontSize: fs))
             }
         }
-        return placed
+        // 密度上限保留最新条目：旧版取最旧 cap 条全挤左边缘退出区，新弹幕永不进屏（真机录屏）
+        return Array(placed.suffix(controller.densityCap))
     }
 }
 

@@ -1947,7 +1947,9 @@ struct EmbyHomeView: View {
                                 ScrollView(.horizontal, showsIndicators: false) {
                                     LazyHStack(alignment: .top, spacing: 12) {
                                         ForEach(section.1) { item in
-                                            NavigationLink(value: item) {
+                                            // 不用 NavigationLink(value:)：同一条目在继续观看/最新/收藏/媒体库
+                                            // 多分区重复出现时 value identity 撞车，push 后立刻弹回上一页
+                                            NavigationLink { EmbyDetailView(server: server, item: item) } label: {
                                                 VStack(alignment: .leading, spacing: 6) {
                                                     Color.clear.aspectRatio(0.72, contentMode: .fit)
                                                         .frame(width: 118)
@@ -1975,9 +1977,6 @@ struct EmbyHomeView: View {
         }
         .navigationTitle(server.name)
         .navigationBarTitleDisplayMode(.inline)
-        .navigationDestination(for: EmbyItem.self) { item in
-            EmbyDetailView(server: server, item: item)
-        }
         .task { if sections.isEmpty { await load() } }
     }
 
@@ -2006,7 +2005,10 @@ struct EmbyHomeView: View {
                 if !items.isEmpty { result.append((view, items)) }
             }
             guard gen == loadGen else { return }
-            sections = result
+            sections = result.map { section in
+                var seen = Set<String>()
+                return (section.0, section.1.filter { seen.insert($0.Id).inserted })
+            }
             if result.isEmpty { error = "没有找到媒体" }
         } catch {
             guard gen == loadGen else { return }

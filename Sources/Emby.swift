@@ -232,11 +232,11 @@ final class EmbyClient {
 
     /// 候选探活：Range bytes=0-0 拿到响应头即取消，不下整片。
     /// 返回 HTTP 状态码，网络错误/超时回 -1（探活失败不等于地址坏）。
-    private func probeStatus(_ urlString: String) async -> Int {
+    private func probeStatus(_ urlString: String, useRange: Bool = true) async -> Int {
         guard let url = URL(string: urlString) else { return -2 }
         var req = URLRequest(url: url)
         req.timeoutInterval = 8
-        req.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+        if useRange { req.setValue("bytes=0-0", forHTTPHeaderField: "Range") }
         for (k, v) in playbackHeaders { req.setValue(v, forHTTPHeaderField: k) }
         let delegate = EmbyProbeDelegate()
         let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
@@ -328,6 +328,9 @@ final class EmbyClient {
             if !container.isEmpty { candidates.append(("stream.\(container)", constructed(ext: ".\(container)"))) }
             candidates.append(("stream", constructed(ext: "")))
         }
+        // 兜底形态：MediaSourceId 作 Videos id / 无 static / Download
+        candidates.append(("stream-msId", "\(normalizedBase)/Videos/\(enc(msId))/stream?static=true&MediaSourceId=\(enc(msId))&PlaySessionId=\(enc(playSession))&api_key=\(enc(server.token))"))
+        candidates.append(("stream-nostatic", "\(normalizedBase)/Videos/\(enc(itemId))/stream?MediaSourceId=\(enc(msId))&PlaySessionId=\(enc(playSession))&api_key=\(enc(server.token))"))
         // 去重保序
         var seen = Set<String>()
         candidates = candidates.filter { seen.insert($0.url).inserted }
@@ -336,7 +339,12 @@ final class EmbyClient {
         }
         var results: [(label: String, url: String, status: Int)] = []
         for cand in candidates {
-            let status = await probeStatus(cand.url)
+            var status = await probeStatus(cand.url)
+            // 部分 Emby/反代对 Range bytes=0-0 回 404/416，地址本身可播：无 Range 复探一次
+            if status == 404 || status == 405 || status == 416 {
+                let plain = await probeStatus(cand.url, useRange: false)
+                if plain == 200 || plain == 206 { status = plain }
+            }
             if status == 200 || status == 206 { return cand.url }
             results.append((cand.label, cand.url, status))
         }
