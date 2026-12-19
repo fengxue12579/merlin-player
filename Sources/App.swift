@@ -120,7 +120,8 @@ struct FilterCollapseBar: View {
 // MARK: - 即时反馈（BUG-22）：骨架屏与阶段加载
 extension Theme {
     // 骨架灰：与 bg 有区分、与卡片同位替换不跳版
-    static let surfaceMuted = Color.black.opacity(0.10)
+    // run347 停线实锤：extension 不许存属性（static let 亦然），改计算属性
+    static var surfaceMuted: Color { Color.black.opacity(0.10) }
 }
 
 // 骨架块：微光扫过，reduce motion 时静态

@@ -3407,7 +3407,7 @@ struct DirectPlayerPage: View {
     var serverDurationSeconds: [Int: Double] = [:]
     @State private var embyPlaySessionId: String? = nil
     @State private var embyMediaSourceId: String?
-    @State private var embyPlayMethod: String? = nil = nil
+    @State private var embyPlayMethod: String? = nil
     @State private var embyStartedEp: Int? = nil
     @State private var resolveError: String? = nil
     @State private var resolvingEpisode = false  // 切集取流中：旧 URL 不以新集号重建
@@ -3667,44 +3667,7 @@ struct DirectPlayerPage: View {
             }
             .opacity(exitingPlayer ? 1 : 0)
             if let resolveError {
-                // 取流全失败诊断常驻上屏可截图，不自动兜底同形态直链再 404 一遍
-                // （旧版诊断显 1.2 秒后兜底 streamURL 同形态，定点信息一闪而过）
-                VStack(spacing: 16) {
-                    Image(systemName: "play.slash").font(.largeTitle).foregroundStyle(.orange)
-                    Text("取流失败").font(.headline).foregroundStyle(.white)
-                    ScrollView {
-                        Text(resolveError).font(.caption.monospaced())
-                            .foregroundStyle(.white.opacity(0.85))
-                            .textSelection(.enabled)
-                            .multilineTextAlignment(.leading)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .frame(maxHeight: 260)
-                    .padding(.horizontal, 32)
-                    HStack(spacing: 12) {
-                        Button("重试取流") { retryResolve() }
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 20).padding(.vertical, 10)
-                            .background(.ultraThinMaterial, in: Capsule())
-                        if !initialResolved {
-                            // 明示兜底：用户主动选才试同形态直链，不静默自动兜底
-                            Button("兜底直链试播") {
-                                resolveError = nil
-                                initialResolved = true
-                                // R1：兜底试播也报 started，否则 progress/stopped
-                                // 全被 embyStartedEp guard 挡，服务端续播永不更新
-                                reportStartedIfNeeded(ep: curEp)
-                            }
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 20).padding(.vertical, 10)
-                            .background(.ultraThinMaterial, in: Capsule())
-                        }
-                        Button("返回") { closeDirect() }
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 20).padding(.vertical, 10)
-                        .background(.ultraThinMaterial, in: Capsule())
-                    }
-                }
+                resolveErrorOverlay(resolveError)
             } else if resolvingEpisode {
                 PlayerLoadingView(title: activeTitle, stage: "切集取流中…",
                                   timeout: 15, onCancel: { closeDirect() })
@@ -3712,237 +3675,9 @@ struct DirectPlayerPage: View {
                 PlayerLoadingView(title: activeTitle, stage: initialDiag.isEmpty ? "向服务器取流…" : initialDiag,
                                   timeout: 15, onCancel: { closeDirect() })
             } else if let url = validURL {
-                if probePending {
-                    PlayerLoadingView(title: activeTitle, stage: "探测流形态…", timeout: 8,
-                                      onCancel: { closeDirect() },
-                                      extraActionLabel: "跳过探测直接播",
-                                      onExtraAction: { probeDoneURL = activeURL })
-                } else if useRemux {
-                    RemuxPlayerView(url: url, headers: activeHeaders, title: activeTitle,
-                                    danmakuInfoText: danmakuInfoText,
-                                    onOpenDanmakuPanel: { showDanmakuPanel = true },
-                                    onTime: { handlePlayerTime($0) }, onPlayingChange: { handlePlayingChange($0) },
-                                    onRateChange: { playbackRate = $0 },
-                                    autoRouted: fsFailedURL == activeURL, isLive: isLive,
-                                    onClose: { closeDirect() },
-                                    onKernelChange: { k in
-                                        StallMemory.clear(line: stallLine, ifBadKernel: k)
-                                        if k == "fsplayer" { fsFailedURL = nil }
-                                        if k == "remux" { remuxFailedURL = nil }
-                                        manualKernelChosen(k)
-                                    },
-                                    onFallback: {
-                                        remuxFailedURL = activeURL
-                                        StallMemory.record(line: stallLine, badKernel: "remux")
-                                        KernelStickiness.recordBad(line: stickinessLine, kernel: "remux")
-                                        manualKernelSelected = false  // 自动降档后的成功不冒充手动选择
-                                        // 自动链 Aether→FS→重封装→AV：FS 已失败过不再回 Aether 互踢
-                                        kernel = fsFailedURL == activeURL ? "avplayer" : "aether"
-                                    },
-                                    // P1-播13 签名过期 403/410：有取流回调才
-                                    // 重新取链，无回调走错误页明示过期
-                                    onExpiredLink: (resolveEpisodeURL != nil
-                                        || (resolveInitialURL != nil && curEp == startEpisode))
-                                        ? { reResolveCurrentLink() } : nil,
-                                    progressKey: (progressKey.isEmpty ? "direct|\(title)|\(urlString)" : progressKey) + "|\(curEp)",
-                                    episodeNames: episodeTitles, currentEpisode: curEp,
-                                    onSelectEpisode: episodeTitles.isEmpty ? nil : { idx in selectEpisode(idx) },
-                                    variantLabels: activeVariantLabels,
-                                    currentVariant: variantIndex ?? startVariant,
-                                    onSelectVariant: activeVariantURLs.count > 1 ? { idx in
-                                        variantIndex = idx
-                                        directDuration = nil; directDurationURL = nil; directDurationFailedAt = nil
-                                        goodBaselineKey = nil; recordedGoodKey = nil; lastGoodSampleTime = nil
-                                        probeDoneURL = nil; probeGeneration += 1; autoFSURL = nil; probeDolbyURL = nil; probeHDRURL = nil; hdrNameRefutedURL = nil
-                                        if activeVariantURLs.indices.contains(idx) { currentURL = activeVariantURLs[idx] }
-                                    } : nil,
-                                    onNext: (curEp + 1 < episodeTitles.count) ? { selectEpisode(curEp + 1) } : nil)
-                        .id(activeURL + "|remux|\(curEp)")
-                        .ignoresSafeArea()
-                } else if useFS {
-                    makeFSPlayerTrialView(
-                        url: url, headers: activeHeaders,
-                        onClose: { closeDirect() },
-                        onFullscreen: { OrientationResolver.toggleFullscreen() },
-                        title: activeTitle, episodeNames: episodeTitles, currentEpisode: curEp,
-                        onSelectEpisode: episodeTitles.isEmpty ? nil : { idx in selectEpisode(idx) },
-                        variantLabels: activeVariantLabels, currentVariant: variantIndex ?? startVariant,
-                        onSelectVariant: activeVariantURLs.count > 1 ? { idx in
-                            variantIndex = idx
-                            directDuration = nil; directDurationURL = nil; directDurationFailedAt = nil
-                            goodBaselineKey = nil; recordedGoodKey = nil; lastGoodSampleTime = nil
-                            probeDoneURL = nil; probeGeneration += 1; autoFSURL = nil; probeDolbyURL = nil; probeHDRURL = nil; hdrNameRefutedURL = nil
-                            if activeVariantURLs.indices.contains(idx) { currentURL = activeVariantURLs[idx] }
-                        } : nil,
-                        onNext: (curEp + 1 < episodeTitles.count) ? { selectEpisode(curEp + 1) } : nil,
-                        isLive: isLive, currentKernel: "fsplayer",
-                        danmakuOn: danmaku.isOn, danmakuCount: danmaku.items.count,
-                        onToggleDanmaku: { danmaku.isOn = $0 },
-                        onOpenDanmakuPanel: { showDanmakuPanel = true },
-                        externalSubtitles: externalSubtitles.map {
-                            FSExternalSubtitle(url: $0.url, label: $0.label, headers: $0.headers)
-                        },
-                        onKernel: { k in
-                            StallMemory.clear(line: stallLine, ifBadKernel: k)
-                            if k == "fsplayer" { fsFailedURL = nil }
-                            if k == "remux" { remuxFailedURL = nil }
-                            manualKernelChosen(k)
-                        },
-                        onTime: { handlePlayerTime($0) },
-                        onPlayingChange: { handlePlayingChange($0) },
-                        onRateChange: { playbackRate = $0 },
-                        onVideoSize: { size in
-                            OrientationResolver.autoRotateIfEnabled(videoSize: size, isLive: isLive)
-                        },
-                        startAt: aetherStartAt,
-                        onMarkIntro: { [show = showName] t in
-                            UserDefaults.standard.set(Int(t), forKey: "skipIntro." + show)
-                        },
-                        onMarkOutro: { [show = showName] remain in
-                            UserDefaults.standard.set(Int(remain), forKey: "skipOutro." + show)
-                        },
-                        onResetSkip: { [show = showName] in
-                            UserDefaults.standard.removeObject(forKey: "skipIntro." + show)
-                            UserDefaults.standard.removeObject(forKey: "skipOutro." + show)
-                        },
-                        skipOutro: isLive ? 0 : Double(UserDefaults.standard.integer(forKey: "skipOutro." + showName)),
-                        onFailure: fsFailedURL == activeURL ? nil : { reason in
-                            // 先捕获 HDR 身份再写失败位（写完 hdrRoutedFS 恒 false）
-                            let wasHDR = hdrRoutedFS || probeHDRURL == activeURL
-                            let dest = (wasHDR || remuxFailedURL == activeURL)
-                                ? "aether" : "remux"
-                            fsFailedURL = activeURL
-                            StallMemory.record(line: stallLine, badKernel: "fsplayer")
-                            KernelStickiness.recordBad(line: stickinessLine, kernel: "fsplayer")
-                            manualKernelSelected = false  // 自动降档后的成功不冒充手动选择
-                            NSLog("[HDR] FS fail ep=%d hdrRouted=%@ reason=%@ -> %@",
-                                  curEp, wasHDR ? "yes" : "no", reason, dest)
-                            kernel = dest
-                        },
-                        progressKey: (progressKey.isEmpty ? "direct|\(title)|\(urlString)" : progressKey) + "|\(curEp)")
-                        .id(activeURL + "|fsplayer|\(curEp)")
-                        .onAppear { NativePiPSession.shared.takeover(except: nil) }
-                        .ignoresSafeArea()
-                } else if dolbyRoutedAether || (kernel ?? effectiveStartKernel) == "aether" || (kernel ?? effectiveStartKernel) == "auto" {
-                    makeAetherTrialView(
-                        url: url, headers: activeHeaders,
-                        onClose: { closeDirect() },
-                        onFullscreen: { OrientationResolver.toggleFullscreen() },
-                        title: activeTitle, episodeNames: episodeTitles, currentEpisode: curEp,
-                        onSelectEpisode: episodeTitles.isEmpty ? nil : { idx in selectEpisode(idx) },
-                        variantLabels: activeVariantLabels, currentVariant: variantIndex ?? startVariant,
-                        onSelectVariant: activeVariantURLs.count > 1 ? { idx in
-                            variantIndex = idx
-                            directDuration = nil; directDurationURL = nil; directDurationFailedAt = nil
-                            goodBaselineKey = nil; recordedGoodKey = nil; lastGoodSampleTime = nil
-                            probeDoneURL = nil; probeGeneration += 1; autoFSURL = nil; probeDolbyURL = nil; probeHDRURL = nil; hdrNameRefutedURL = nil
-                            if activeVariantURLs.indices.contains(idx) { currentURL = activeVariantURLs[idx] }
-                        } : nil,
-                        onNext: (curEp + 1 < episodeTitles.count) ? { selectEpisode(curEp + 1) } : nil,
-                        isLive: isLive, currentKernel: kernel ?? effectiveStartKernel,
-                        danmakuOn: danmaku.isOn, danmakuCount: danmaku.items.count,
-                        onToggleDanmaku: { danmaku.isOn = $0 },
-                        onOpenDanmakuPanel: { showDanmakuPanel = true },
-                        externalSubtitles: externalSubtitles,
-                        onKernel: { k in
-                            if k == "remux" || k == "fsplayer" {
-                                StallMemory.record(line: stallLine, badKernel: "aether")
-                                if k == "fsplayer" { fsFailedURL = nil }
-                                if k == "remux" { remuxFailedURL = nil }
-                            } else { StallMemory.clear(line: stallLine, ifBadKernel: k) }
-                            manualKernelChosen(k)
-                        },
-                        onAutoFailure: {
-                            // Aether 黑屏/失败自动切 FS；FS 已失败过的 URL 改降重封装防环，
-                            // 重封装也失败过则落 AV，不回已失败内核互踢
-                            StallMemory.record(line: stallLine, badKernel: "aether")
-                            KernelStickiness.recordBad(line: stickinessLine, kernel: "aether")
-                            manualKernelSelected = false  // 自动降档后的成功不冒充手动选择
-                            kernel = fsFailedURL != activeURL ? "fsplayer"
-                                : (remuxFailedURL != activeURL ? "remux" : "avplayer")
-                        },
-                        autoBlackScreenSwitch: autoRouteEligible && !dolbyRoutedAether && fsFailedURL != activeURL,
-                        onRateChange: { playbackRate = $0 },
-                        onTime: { handlePlayerTime($0) }, onPlayingChange: { handlePlayingChange($0) }, onVideoSize: { size in
-                            OrientationResolver.autoRotateIfEnabled(videoSize: size, isLive: isLive)
-                        }, startAt: aetherStartAt,
-                        onMarkIntro: { [show = showName] t in
-                            UserDefaults.standard.set(Int(t), forKey: "skipIntro." + show)
-                        }, onMarkOutro: { [show = showName] remain in
-                            UserDefaults.standard.set(Int(remain), forKey: "skipOutro." + show)
-                        }, onResetSkip: { [show = showName] in
-                            UserDefaults.standard.removeObject(forKey: "skipIntro." + show)
-                            UserDefaults.standard.removeObject(forKey: "skipOutro." + show)
-                        }, skipOutro: isLive ? 0 : Double(UserDefaults.standard.integer(forKey: "skipOutro." + showName)),
-                        progressKey: (progressKey.isEmpty ? "direct|\(title)|\(urlString)" : progressKey) + "|\(curEp)")
-                        .id(activeURL + "|aether|" + (kernel ?? effectiveStartKernel) + "|\(curEp)")
-                        // Aether 页接管：停旧 Native 小窗，防跨内核双播
-                        .onAppear { NativePiPSession.shared.takeover(except: nil) }
-                        .ignoresSafeArea()
-                } else {
-                MerlinPlayerView(url: url, headers: activeHeaders,
-                                 title: activeTitle,
-                                 danmakuInfoText: danmakuInfoText,
-                                 onOpenDanmakuPanel: { showDanmakuPanel = true },
-                                 onTime: { handlePlayerTime($0) }, onPlayingChange: { handlePlayingChange($0) },
-                                 onRateChange: { playbackRate = $0 },
-                                 kernel: Binding(get: { kernel ?? effectiveStartKernel }, set: { k in
-                                     StallMemory.clear(line: stallLine, ifBadKernel: k)
-                                     if k == "fsplayer" { fsFailedURL = nil }
-                                     if k == "remux" { remuxFailedURL = nil }
-                                     manualKernelChosen(k)
-                                 }),
-                                 progressKey: (progressKey.isEmpty ? "direct|\(title)|\(urlString)" : progressKey) + "|\(curEp)",
-                                 onPlaybackFailure: {
-                                     // AV 直连失败自动降 Aether 一次，不只剩错误文字困死
-                                     guard nativeFallbackURL != activeURL else { return }
-                                     nativeFallbackURL = activeURL
-                                     StallMemory.record(line: stallLine, badKernel: "avplayer")
-                                     KernelStickiness.recordBad(line: stickinessLine, kernel: "avplayer")
-                                        manualKernelSelected = false  // 自动降档后的成功不冒充手动选择
-                                     // 链尾 AV 也失败且 FS/重封装都失败过：停错误页手动选，不回 Aether 互踢
-                                     if !(fsFailedURL == activeURL && remuxFailedURL == activeURL) {
-                                         kernel = "aether"
-                                     }
-                                 },
-                                 episodeNames: episodeTitles,
-                                 currentEpisode: curEp,
-                                 onSelectEpisode: episodeTitles.isEmpty ? nil : { idx in selectEpisode(idx) },
-                                 variantLabels: activeVariantLabels,
-                                 currentVariant: variantIndex ?? startVariant,
-                                 onSelectVariant: activeVariantURLs.count > 1 ? { idx in
-                                     variantIndex = idx
-                                     directDuration = nil; directDurationURL = nil; directDurationFailedAt = nil
-                                     goodBaselineKey = nil; recordedGoodKey = nil; lastGoodSampleTime = nil
-                                     probeDoneURL = nil; probeGeneration += 1; autoFSURL = nil; probeDolbyURL = nil; probeHDRURL = nil; hdrNameRefutedURL = nil
-                                     if activeVariantURLs.indices.contains(idx) { currentURL = activeVariantURLs[idx] }
-                                 } : nil,
-                                 onNext: (curEp + 1 < episodeTitles.count) ? { selectEpisode(curEp + 1) } : nil,
-                                 isLive: isLive,
-                                 // 直连页无分离音轨，AV 失败手动出口与自动降档同路：切 Aether
-                                 fallbackLabel: "切 Aether 播放",
-                                 onErrorFallback: {
-                                     StallMemory.clear(line: stallLine, ifBadKernel: "aether")
-                                     manualKernelSelected = true
-                                     KernelStickiness.recordGood(line: stickinessLine, kernel: "aether", manual: true)
-                                     kernel = "aether"
-                                 },
-                                 onCloseHost: { closeDirect() })
-                    .id(activeURL + (kernel ?? effectiveStartKernel) + "|\(curEp)")
-                    .ignoresSafeArea()
-                }
+                kernelBranch(url: url)
             } else {
-                // 无效 URL 错误态：有退出路，不黑屏困死（导航栏已隐藏）
-                VStack(spacing: 16) {
-                    Image(systemName: "play.slash").font(.largeTitle).foregroundStyle(.orange)
-                    Text("播放地址无效").font(.headline).foregroundStyle(.white)
-                    Text(activeURL).font(.caption).foregroundStyle(.white.opacity(0.6))
-                        .lineLimit(3).multilineTextAlignment(.center).padding(.horizontal, 32)
-                    Button("返回") { closeDirect() }
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 24).padding(.vertical, 10)
-                    .background(.ultraThinMaterial, in: Capsule())
-                }
+                invalidURLOverlay
             }
             // 弹幕宿主层：三内核共用一份渲染+面板，切内核不丢不重下
             if validURL != nil, resolveError == nil, initialResolved || resolveInitialURL == nil {
@@ -4043,6 +3778,301 @@ struct DirectPlayerPage: View {
             }
             probeDoneURL = target
         }
+    }
+
+    // run347 停线拆分：body 391 行整链 type-check 超时风险（run340 同类），
+    // 以下分支为原 body 内联代码纯搬移，逻辑零改动，各层单独 type-check。
+    @ViewBuilder private func resolveErrorOverlay(_ resolveError: String) -> some View {
+                // 取流全失败诊断常驻上屏可截图，不自动兜底同形态直链再 404 一遍
+                // （旧版诊断显 1.2 秒后兜底 streamURL 同形态，定点信息一闪而过）
+                VStack(spacing: 16) {
+                    Image(systemName: "play.slash").font(.largeTitle).foregroundStyle(.orange)
+                    Text("取流失败").font(.headline).foregroundStyle(.white)
+                    ScrollView {
+                        Text(resolveError).font(.caption.monospaced())
+                            .foregroundStyle(.white.opacity(0.85))
+                            .textSelection(.enabled)
+                            .multilineTextAlignment(.leading)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxHeight: 260)
+                    .padding(.horizontal, 32)
+                    HStack(spacing: 12) {
+                        Button("重试取流") { retryResolve() }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 20).padding(.vertical, 10)
+                            .background(.ultraThinMaterial, in: Capsule())
+                        if !initialResolved {
+                            // 明示兜底：用户主动选才试同形态直链，不静默自动兜底
+                            Button("兜底直链试播") {
+                                resolveError = nil
+                                initialResolved = true
+                                // R1：兜底试播也报 started，否则 progress/stopped
+                                // 全被 embyStartedEp guard 挡，服务端续播永不更新
+                                reportStartedIfNeeded(ep: curEp)
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 20).padding(.vertical, 10)
+                            .background(.ultraThinMaterial, in: Capsule())
+                        }
+                        Button("返回") { closeDirect() }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 20).padding(.vertical, 10)
+                        .background(.ultraThinMaterial, in: Capsule())
+                    }
+                }
+    }
+
+    @ViewBuilder private var invalidURLOverlay: some View {
+                // 无效 URL 错误态：有退出路，不黑屏困死（导航栏已隐藏）
+                VStack(spacing: 16) {
+                    Image(systemName: "play.slash").font(.largeTitle).foregroundStyle(.orange)
+                    Text("播放地址无效").font(.headline).foregroundStyle(.white)
+                    Text(activeURL).font(.caption).foregroundStyle(.white.opacity(0.6))
+                        .lineLimit(3).multilineTextAlignment(.center).padding(.horizontal, 32)
+                    Button("返回") { closeDirect() }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 24).padding(.vertical, 10)
+                    .background(.ultraThinMaterial, in: Capsule())
+                }
+    }
+
+    @ViewBuilder private func kernelBranch(url: URL) -> some View {
+        if probePending {
+                    PlayerLoadingView(title: activeTitle, stage: "探测流形态…", timeout: 8,
+                                      onCancel: { closeDirect() },
+                                      extraActionLabel: "跳过探测直接播",
+                                      onExtraAction: { probeDoneURL = activeURL })
+        } else if useRemux {
+            remuxBranch(url: url)
+        } else if useFS {
+            fsBranch(url: url)
+        } else if dolbyRoutedAether || (kernel ?? effectiveStartKernel) == "aether" || (kernel ?? effectiveStartKernel) == "auto" {
+            aetherBranch(url: url)
+        } else {
+            nativeBranch(url: url)
+        }
+    }
+
+    @ViewBuilder private func remuxBranch(url: URL) -> some View {
+                    RemuxPlayerView(url: url, headers: activeHeaders, title: activeTitle,
+                                    danmakuInfoText: danmakuInfoText,
+                                    onOpenDanmakuPanel: { showDanmakuPanel = true },
+                                    onTime: { handlePlayerTime($0) }, onPlayingChange: { handlePlayingChange($0) },
+                                    onRateChange: { playbackRate = $0 },
+                                    autoRouted: fsFailedURL == activeURL, isLive: isLive,
+                                    onClose: { closeDirect() },
+                                    onKernelChange: { k in
+                                        StallMemory.clear(line: stallLine, ifBadKernel: k)
+                                        if k == "fsplayer" { fsFailedURL = nil }
+                                        if k == "remux" { remuxFailedURL = nil }
+                                        manualKernelChosen(k)
+                                    },
+                                    onFallback: {
+                                        remuxFailedURL = activeURL
+                                        StallMemory.record(line: stallLine, badKernel: "remux")
+                                        KernelStickiness.recordBad(line: stickinessLine, kernel: "remux")
+                                        manualKernelSelected = false  // 自动降档后的成功不冒充手动选择
+                                        // 自动链 Aether→FS→重封装→AV：FS 已失败过不再回 Aether 互踢
+                                        kernel = fsFailedURL == activeURL ? "avplayer" : "aether"
+                                    },
+                                    // P1-播13 签名过期 403/410：有取流回调才
+                                    // 重新取链，无回调走错误页明示过期
+                                    onExpiredLink: (resolveEpisodeURL != nil
+                                        || (resolveInitialURL != nil && curEp == startEpisode))
+                                        ? { reResolveCurrentLink() } : nil,
+                                    progressKey: (progressKey.isEmpty ? "direct|\(title)|\(urlString)" : progressKey) + "|\(curEp)",
+                                    episodeNames: episodeTitles, currentEpisode: curEp,
+                                    onSelectEpisode: episodeTitles.isEmpty ? nil : { idx in selectEpisode(idx) },
+                                    variantLabels: activeVariantLabels,
+                                    currentVariant: variantIndex ?? startVariant,
+                                    onSelectVariant: activeVariantURLs.count > 1 ? { idx in
+                                        variantIndex = idx
+                                        directDuration = nil; directDurationURL = nil; directDurationFailedAt = nil
+                                        goodBaselineKey = nil; recordedGoodKey = nil; lastGoodSampleTime = nil
+                                        probeDoneURL = nil; probeGeneration += 1; autoFSURL = nil; probeDolbyURL = nil; probeHDRURL = nil; hdrNameRefutedURL = nil
+                                        if activeVariantURLs.indices.contains(idx) { currentURL = activeVariantURLs[idx] }
+                                    } : nil,
+                                    onNext: (curEp + 1 < episodeTitles.count) ? { selectEpisode(curEp + 1) } : nil)
+                        .id(activeURL + "|remux|\(curEp)")
+                        .ignoresSafeArea()
+    }
+
+    @ViewBuilder private func fsBranch(url: URL) -> some View {
+                    makeFSPlayerTrialView(
+                        url: url, headers: activeHeaders,
+                        onClose: { closeDirect() },
+                        onFullscreen: { OrientationResolver.toggleFullscreen() },
+                        title: activeTitle, episodeNames: episodeTitles, currentEpisode: curEp,
+                        onSelectEpisode: episodeTitles.isEmpty ? nil : { idx in selectEpisode(idx) },
+                        variantLabels: activeVariantLabels, currentVariant: variantIndex ?? startVariant,
+                        onSelectVariant: activeVariantURLs.count > 1 ? { idx in
+                            variantIndex = idx
+                            directDuration = nil; directDurationURL = nil; directDurationFailedAt = nil
+                            goodBaselineKey = nil; recordedGoodKey = nil; lastGoodSampleTime = nil
+                            probeDoneURL = nil; probeGeneration += 1; autoFSURL = nil; probeDolbyURL = nil; probeHDRURL = nil; hdrNameRefutedURL = nil
+                            if activeVariantURLs.indices.contains(idx) { currentURL = activeVariantURLs[idx] }
+                        } : nil,
+                        onNext: (curEp + 1 < episodeTitles.count) ? { selectEpisode(curEp + 1) } : nil,
+                        isLive: isLive, currentKernel: "fsplayer",
+                        danmakuOn: danmaku.isOn, danmakuCount: danmaku.items.count,
+                        onToggleDanmaku: { danmaku.isOn = $0 },
+                        onOpenDanmakuPanel: { showDanmakuPanel = true },
+                        externalSubtitles: externalSubtitles.map {
+                            FSExternalSubtitle(url: $0.url, label: $0.label, headers: $0.headers)
+                        },
+                        onKernel: { k in
+                            StallMemory.clear(line: stallLine, ifBadKernel: k)
+                            if k == "fsplayer" { fsFailedURL = nil }
+                            if k == "remux" { remuxFailedURL = nil }
+                            manualKernelChosen(k)
+                        },
+                        onTime: { handlePlayerTime($0) },
+                        onPlayingChange: { handlePlayingChange($0) },
+                        onRateChange: { playbackRate = $0 },
+                        onVideoSize: { size in
+                            OrientationResolver.autoRotateIfEnabled(videoSize: size, isLive: isLive)
+                        },
+                        startAt: aetherStartAt,
+                        onMarkIntro: { [show = showName] t in
+                            UserDefaults.standard.set(Int(t), forKey: "skipIntro." + show)
+                        },
+                        onMarkOutro: { [show = showName] remain in
+                            UserDefaults.standard.set(Int(remain), forKey: "skipOutro." + show)
+                        },
+                        onResetSkip: { [show = showName] in
+                            UserDefaults.standard.removeObject(forKey: "skipIntro." + show)
+                            UserDefaults.standard.removeObject(forKey: "skipOutro." + show)
+                        },
+                        skipOutro: isLive ? 0 : Double(UserDefaults.standard.integer(forKey: "skipOutro." + showName)),
+                        onFailure: fsFailedURL == activeURL ? nil : { reason in
+                            // 先捕获 HDR 身份再写失败位（写完 hdrRoutedFS 恒 false）
+                            let wasHDR = hdrRoutedFS || probeHDRURL == activeURL
+                            let dest = (wasHDR || remuxFailedURL == activeURL)
+                                ? "aether" : "remux"
+                            fsFailedURL = activeURL
+                            StallMemory.record(line: stallLine, badKernel: "fsplayer")
+                            KernelStickiness.recordBad(line: stickinessLine, kernel: "fsplayer")
+                            manualKernelSelected = false  // 自动降档后的成功不冒充手动选择
+                            NSLog("[HDR] FS fail ep=%d hdrRouted=%@ reason=%@ -> %@",
+                                  curEp, wasHDR ? "yes" : "no", reason, dest)
+                            kernel = dest
+                        },
+                        progressKey: (progressKey.isEmpty ? "direct|\(title)|\(urlString)" : progressKey) + "|\(curEp)")
+                        .id(activeURL + "|fsplayer|\(curEp)")
+                        .onAppear { NativePiPSession.shared.takeover(except: nil) }
+                        .ignoresSafeArea()
+    }
+
+    @ViewBuilder private func aetherBranch(url: URL) -> some View {
+                    makeAetherTrialView(
+                        url: url, headers: activeHeaders,
+                        onClose: { closeDirect() },
+                        onFullscreen: { OrientationResolver.toggleFullscreen() },
+                        title: activeTitle, episodeNames: episodeTitles, currentEpisode: curEp,
+                        onSelectEpisode: episodeTitles.isEmpty ? nil : { idx in selectEpisode(idx) },
+                        variantLabels: activeVariantLabels, currentVariant: variantIndex ?? startVariant,
+                        onSelectVariant: activeVariantURLs.count > 1 ? { idx in
+                            variantIndex = idx
+                            directDuration = nil; directDurationURL = nil; directDurationFailedAt = nil
+                            goodBaselineKey = nil; recordedGoodKey = nil; lastGoodSampleTime = nil
+                            probeDoneURL = nil; probeGeneration += 1; autoFSURL = nil; probeDolbyURL = nil; probeHDRURL = nil; hdrNameRefutedURL = nil
+                            if activeVariantURLs.indices.contains(idx) { currentURL = activeVariantURLs[idx] }
+                        } : nil,
+                        onNext: (curEp + 1 < episodeTitles.count) ? { selectEpisode(curEp + 1) } : nil,
+                        isLive: isLive, currentKernel: kernel ?? effectiveStartKernel,
+                        danmakuOn: danmaku.isOn, danmakuCount: danmaku.items.count,
+                        onToggleDanmaku: { danmaku.isOn = $0 },
+                        onOpenDanmakuPanel: { showDanmakuPanel = true },
+                        externalSubtitles: externalSubtitles,
+                        onKernel: { k in
+                            if k == "remux" || k == "fsplayer" {
+                                StallMemory.record(line: stallLine, badKernel: "aether")
+                                if k == "fsplayer" { fsFailedURL = nil }
+                                if k == "remux" { remuxFailedURL = nil }
+                            } else { StallMemory.clear(line: stallLine, ifBadKernel: k) }
+                            manualKernelChosen(k)
+                        },
+                        onAutoFailure: {
+                            // Aether 黑屏/失败自动切 FS；FS 已失败过的 URL 改降重封装防环，
+                            // 重封装也失败过则落 AV，不回已失败内核互踢
+                            StallMemory.record(line: stallLine, badKernel: "aether")
+                            KernelStickiness.recordBad(line: stickinessLine, kernel: "aether")
+                            manualKernelSelected = false  // 自动降档后的成功不冒充手动选择
+                            kernel = fsFailedURL != activeURL ? "fsplayer"
+                                : (remuxFailedURL != activeURL ? "remux" : "avplayer")
+                        },
+                        autoBlackScreenSwitch: autoRouteEligible && !dolbyRoutedAether && fsFailedURL != activeURL,
+                        onRateChange: { playbackRate = $0 },
+                        onTime: { handlePlayerTime($0) }, onPlayingChange: { handlePlayingChange($0) }, onVideoSize: { size in
+                            OrientationResolver.autoRotateIfEnabled(videoSize: size, isLive: isLive)
+                        }, startAt: aetherStartAt,
+                        onMarkIntro: { [show = showName] t in
+                            UserDefaults.standard.set(Int(t), forKey: "skipIntro." + show)
+                        }, onMarkOutro: { [show = showName] remain in
+                            UserDefaults.standard.set(Int(remain), forKey: "skipOutro." + show)
+                        }, onResetSkip: { [show = showName] in
+                            UserDefaults.standard.removeObject(forKey: "skipIntro." + show)
+                            UserDefaults.standard.removeObject(forKey: "skipOutro." + show)
+                        }, skipOutro: isLive ? 0 : Double(UserDefaults.standard.integer(forKey: "skipOutro." + showName)),
+                        progressKey: (progressKey.isEmpty ? "direct|\(title)|\(urlString)" : progressKey) + "|\(curEp)")
+                        .id(activeURL + "|aether|" + (kernel ?? effectiveStartKernel) + "|\(curEp)")
+                        // Aether 页接管：停旧 Native 小窗，防跨内核双播
+                        .onAppear { NativePiPSession.shared.takeover(except: nil) }
+                        .ignoresSafeArea()
+    }
+
+    @ViewBuilder private func nativeBranch(url: URL) -> some View {
+                MerlinPlayerView(url: url, headers: activeHeaders,
+                                 title: activeTitle,
+                                 danmakuInfoText: danmakuInfoText,
+                                 onOpenDanmakuPanel: { showDanmakuPanel = true },
+                                 onTime: { handlePlayerTime($0) }, onPlayingChange: { handlePlayingChange($0) },
+                                 onRateChange: { playbackRate = $0 },
+                                 kernel: Binding(get: { kernel ?? effectiveStartKernel }, set: { k in
+                                     StallMemory.clear(line: stallLine, ifBadKernel: k)
+                                     if k == "fsplayer" { fsFailedURL = nil }
+                                     if k == "remux" { remuxFailedURL = nil }
+                                     manualKernelChosen(k)
+                                 }),
+                                 progressKey: (progressKey.isEmpty ? "direct|\(title)|\(urlString)" : progressKey) + "|\(curEp)",
+                                 onPlaybackFailure: {
+                                     // AV 直连失败自动降 Aether 一次，不只剩错误文字困死
+                                     guard nativeFallbackURL != activeURL else { return }
+                                     nativeFallbackURL = activeURL
+                                     StallMemory.record(line: stallLine, badKernel: "avplayer")
+                                     KernelStickiness.recordBad(line: stickinessLine, kernel: "avplayer")
+                                        manualKernelSelected = false  // 自动降档后的成功不冒充手动选择
+                                     // 链尾 AV 也失败且 FS/重封装都失败过：停错误页手动选，不回 Aether 互踢
+                                     if !(fsFailedURL == activeURL && remuxFailedURL == activeURL) {
+                                         kernel = "aether"
+                                     }
+                                 },
+                                 episodeNames: episodeTitles,
+                                 currentEpisode: curEp,
+                                 onSelectEpisode: episodeTitles.isEmpty ? nil : { idx in selectEpisode(idx) },
+                                 variantLabels: activeVariantLabels,
+                                 currentVariant: variantIndex ?? startVariant,
+                                 onSelectVariant: activeVariantURLs.count > 1 ? { idx in
+                                     variantIndex = idx
+                                     directDuration = nil; directDurationURL = nil; directDurationFailedAt = nil
+                                     goodBaselineKey = nil; recordedGoodKey = nil; lastGoodSampleTime = nil
+                                     probeDoneURL = nil; probeGeneration += 1; autoFSURL = nil; probeDolbyURL = nil; probeHDRURL = nil; hdrNameRefutedURL = nil
+                                     if activeVariantURLs.indices.contains(idx) { currentURL = activeVariantURLs[idx] }
+                                 } : nil,
+                                 onNext: (curEp + 1 < episodeTitles.count) ? { selectEpisode(curEp + 1) } : nil,
+                                 isLive: isLive,
+                                 // 直连页无分离音轨，AV 失败手动出口与自动降档同路：切 Aether
+                                 fallbackLabel: "切 Aether 播放",
+                                 onErrorFallback: {
+                                     StallMemory.clear(line: stallLine, ifBadKernel: "aether")
+                                     manualKernelSelected = true
+                                     KernelStickiness.recordGood(line: stickinessLine, kernel: "aether", manual: true)
+                                     kernel = "aether"
+                                 },
+                                 onCloseHost: { closeDirect() })
+                    .id(activeURL + (kernel ?? effectiveStartKernel) + "|\(curEp)")
+                    .ignoresSafeArea()
     }
     // Emby 回写：开始/周期(10s)/暂停变化/切集与退页停止（P1-4）
     func embyReport(_ event: EmbyClient.PlaybackEvent, ep: Int? = nil,

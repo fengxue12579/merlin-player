@@ -1049,6 +1049,8 @@ struct CatDetailView: View {
     @State private var episodeRange = -2  // 选集区间，-2 未初始化定位已选集
     // 猫源全量档位折叠态：nil=默认只展开第一档大组，用户点过后以集合为准
     @State private var expandedCatDriveGroups: Set<String>?
+    // 资源画质 tab（与模块/Emby 详情同口径，QualityTabBar 绑定）
+    @State private var qualityTab = "全部"
     @State private var lineSheet: ResourceLineSheetData?
     @State private var selectedResourceId: String?
     @ObservedObject private var watchlist = WatchlistStore.shared

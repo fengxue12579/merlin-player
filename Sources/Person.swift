@@ -82,9 +82,9 @@ struct PersonView: View {
                     creditSection("出演作品", castCredits)
                     creditSection("执导作品", directingCredits)
                     creditSection("编剧作品", writingCredits)
-                } else if !loading, let loadError {
+                } else if !loading, let loadErrorText = loadError {
                     VStack(alignment: .leading, spacing: 10) {
-                        Text(loadError).foregroundStyle(.secondary)
+                        Text(loadErrorText).foregroundStyle(.secondary)
                         Button("重试") {
                             loading = true
                             loadError = nil

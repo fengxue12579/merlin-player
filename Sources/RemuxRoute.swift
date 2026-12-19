@@ -186,7 +186,6 @@ enum StreamProbe {
         if text == nil || !(text?.contains("#EXTM3U") ?? false) {
             text = await fetchText(url: url, headers: headers)
         }
-        var text = text
         if text?.contains("#EXT-X-STREAM-INF") == true,
            let whole = await fetchText(url: url, headers: headers),
            whole.contains("#EXT-X-STREAM-INF") { text = whole }

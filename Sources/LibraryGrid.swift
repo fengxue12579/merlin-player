@@ -1267,8 +1267,8 @@ alertMessage = error.localizedDescription
                         .padding(18)
                     }
                     // 定宽：形变期间卡内网格宽度恒定，不随动画帧重排跳位
-                    .frame(width: geo.size.width - 44,
-                           maxHeight: geo.size.height * 0.58)
+                    .frame(width: geo.size.width - 44)
+                    .frame(maxHeight: geo.size.height * 0.58)
                     .background(.regularMaterial,
                                 in: RoundedRectangle(cornerRadius: 28))
                     // 内容裁进圆角：形变中网格 pop 溢出圆角（监工 FAIL 子项）
