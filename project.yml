@@ -143,8 +143,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.merlin.player
-        MARKETING_VERSION: "1.1.21"
-        CURRENT_PROJECT_VERSION: "34"
+        MARKETING_VERSION: "1.1.22"
+        CURRENT_PROJECT_VERSION: "35"
         SWIFT_VERSION: "5.0"
         SWIFT_OBJC_BRIDGING_HEADER: Sources/BridgingHeader.h
         ENABLE_BITCODE: NO

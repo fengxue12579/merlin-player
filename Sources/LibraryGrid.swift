@@ -618,9 +618,10 @@ struct LibraryView: View {
                     }
                 }
                 if let folderId = openFolderId, let folder = layout.folder(id: folderId) {
+                    // 1.1.22 只留 matchedGeometry 一套动画：旧版 scale+opacity
+                    // transition 与 matchedGeometry 叠加致开合残影错位
                     folderOverlay(folder)
-                        .transition(reduceMotion ? .opacity
-                                    : .scale(scale: 0.82).combined(with: .opacity))
+                        .transition(.opacity)
                         .zIndex(10)
                 }
             }

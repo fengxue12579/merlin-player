@@ -999,9 +999,9 @@ struct ResourceLineCard: View {
     var option: ResourceLineOption
     var selected: Bool
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
-                Text(option.title).font(.subheadline.bold())
+                Text(option.title).font(.footnote.bold())
                     .lineLimit(1).truncationMode(.tail)
                 Spacer(minLength: 0)
                 Image(systemName: "chevron.up.chevron.down")
@@ -1019,8 +1019,10 @@ struct ResourceLineCard: View {
                     .foregroundStyle(selected ? Color.green : Color.secondary.opacity(0.5))
             }
         }
-        .frame(width: 300, alignment: .leading)
-        .padding(14)
+        // 1.1.22 卡宽 300→232：旧版近全宽横滚看不到下一张，缩小露边示意可滚；
+        // 计数在组头（ResourceGroupHeader shown/total），卡内不重复
+        .frame(width: 232, alignment: .leading)
+        .padding(12)
         .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.Radius.l))
         .overlay(RoundedRectangle(cornerRadius: Theme.Radius.l)
             .stroke(selected ? Color.green.opacity(0.6) : .clear, lineWidth: 1.5))

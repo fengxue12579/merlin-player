@@ -724,8 +724,9 @@ struct CatSiteView: View {
                         }
                     }
                 }.padding(16)
-                .id(searching ? "search" : (effectiveClass?.type_id ?? "home"))
-                .transition(.opacity.combined(with: .offset(y: 12)))
+                // 1.1.22 与模块路一致：去 offset 弹入，加载中旧内容压暗，回包直换
+                .opacity(loading && !items.isEmpty ? 0.35 : 1)
+                .animation(Theme.Motion.base, value: loading)
                 if loading { ProgressView().padding(.bottom, 20) }
                 else if hasMore {
                     // 页脚兜底含首页态：自动触发失效可手动续拉，不停在第一批
@@ -870,7 +871,7 @@ struct CatSiteView: View {
             if let f = r.filters, !f.isEmpty { filterDefs.merge(f) { _, new in new } }
             let list = r.list ?? []
             if reset {
-                withAnimation(Theme.Motion.base) { items = list }
+                items = list
                 hasMore = !list.isEmpty
             } else {
                 let fresh = list.filter { n in !items.contains { $0.id == n.id } }
@@ -903,7 +904,7 @@ struct CatSiteView: View {
             guard gen == listGen else { return }
             let list = r.list ?? []
             if reset {
-                withAnimation(Theme.Motion.base) { items = list }
+                items = list
                 hasMore = !list.isEmpty
             } else {
                 let fresh = list.filter { n in !items.contains { $0.id == n.id } }
