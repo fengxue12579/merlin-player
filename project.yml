@@ -159,7 +159,9 @@ targets:
   # App 依赖的 RemuxKit(真机 arm64 ffmpeg)/FSPlayer(ios-arm64 slice)/NodeMobile
   # 无已验证模拟器 slice，宿主式单测在 CI 模拟器大概率链接失败；故把依赖闭包
   # 干净的源码文件直接编进测试 bundle（Danmaku/ModuleStore 的外部符号由
-  # Tests/SupportStubs.swift 最小桩补齐，见该文件头注）。
+  # Tests/SupportStubs.swift 最小桩补齐，见该文件头注；ModuleStore 依赖的
+  # GuardedFileStore/DataGuard 在 Sources/DataGuard.swift，只依赖
+  # Foundation/os，真文件直接编入，不打桩——run328 漏加此文件致测试编译失败）。
   MerlinPlayerTests:
     type: bundle.unit-test
     platform: iOS
@@ -169,6 +171,7 @@ targets:
       - path: Sources/StallMemory.swift
       - path: Sources/HamoFile.swift
       - path: Sources/Danmaku.swift
+      - path: Sources/DataGuard.swift
       - path: Sources/ModuleStore.swift
     settings:
       base:
