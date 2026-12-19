@@ -25,7 +25,18 @@ final class StallMemoryTests: XCTestCase {
                        "mod|site|line|1080")
     }
 
-    func testPreferredKernelMapping() {
+    func testPreferredKernelOnlyWhenSelectedIsBad() {
+        // 只跳坏内核、不改选定：原本选定（默认 Aether）没坏过时，
+        // 只坏 remux/avplayer/fsplayer 都不换（回 nil 走原选定），
+        // 不得把默认顶成 FS（run330 监工 FAIL 纠正口径）。
+        for bad in ["remux", "avplayer", "fsplayer"] {
+            let line = uniqueLine("only-\(bad)")
+            StallMemory.record(line: line, badKernel: bad)
+            XCTAssertNil(StallMemory.preferredKernel(line: line, selected: "aether"),
+                         "only \(bad) bad, selected aether must stay")
+            XCTAssertNil(StallMemory.preferredKernel(line: line, selected: "auto"))
+        }
+        // 选定本身坏过才换，成对回退：Aether/重封装->FS、FS/AV->Aether
         let cases: [(bad: String, preferred: String)] = [
             ("aether", "fsplayer"),
             ("remux", "fsplayer"),
@@ -36,14 +47,37 @@ final class StallMemoryTests: XCTestCase {
             let line = uniqueLine(bad)
             StallMemory.record(line: line, badKernel: bad)
             XCTAssertEqual(StallMemory.badKernel(line: line), bad)
-            XCTAssertEqual(StallMemory.preferredKernel(line: line), preferred)
+            XCTAssertEqual(StallMemory.preferredKernel(line: line, selected: bad), preferred)
         }
+        // auto 实际起始 Aether：Aether 坏过时 auto 同样跳 FS
+        let autoLine = uniqueLine("auto")
+        StallMemory.record(line: autoLine, badKernel: "aether")
+        XCTAssertEqual(StallMemory.preferredKernel(line: autoLine, selected: "auto"),
+                       "fsplayer")
+    }
+
+    func testPreferredKernelMultiBad() {
+        // 多槽并存不乒乓：选定 FS 坏、Aether 也坏挑重封装，
+        // 再坏挑 AV，全坏回 nil 走原选定
+        let line = uniqueLine("multi")
+        StallMemory.record(line: line, badKernel: "fsplayer")
+        StallMemory.record(line: line, badKernel: "aether")
+        XCTAssertEqual(StallMemory.preferredKernel(line: line, selected: "fsplayer"), "remux")
+        StallMemory.record(line: line, badKernel: "remux")
+        XCTAssertEqual(StallMemory.preferredKernel(line: line, selected: "fsplayer"), "avplayer")
+        StallMemory.record(line: line, badKernel: "avplayer")
+        XCTAssertNil(StallMemory.preferredKernel(line: line, selected: "fsplayer"))
+        // 选定不在坏集合时多槽也不换：只坏 FS+Aether、选定 AV 不动
+        let line2 = uniqueLine("multi-keep")
+        StallMemory.record(line: line2, badKernel: "fsplayer")
+        StallMemory.record(line: line2, badKernel: "aether")
+        XCTAssertNil(StallMemory.preferredKernel(line: line2, selected: "avplayer"))
     }
 
     func testNoMemoryNoPreference() {
         let line = uniqueLine("none")
         XCTAssertNil(StallMemory.badKernel(line: line))
-        XCTAssertNil(StallMemory.preferredKernel(line: line))
+        XCTAssertNil(StallMemory.preferredKernel(line: line, selected: "aether"))
     }
 
     func testRecordRejectsUnknownKernelAndEmptyLine() {

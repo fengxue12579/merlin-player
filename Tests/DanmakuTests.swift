@@ -38,15 +38,10 @@ final class DanmakuTitleTests: XCTestCase {
         // 第二季 / S02 / Season 2 必须同形，否则同番不同写法匹配不上
         let a = DanmakuTitle.normalized("斗破苍穹 第二季")
         XCTAssertNotEqual(a, DanmakuTitle.normalized("斗破苍穹 第三季"))
-        // 已知 bug（P0-8 写用例时发现，2026-12-19）：searchKeyword 的集尾正则
-        // 中 E/P 均可选，会把 "S02"/"Season 2" 的尾数字当集号吃掉，
-        // normalized 随后取不到季号，三种写法不同形。
-        // 修法见 P0-8 报告（集尾正则要求 E/EP 前缀）；修好后此 expectFailure
-        // 会变红，届时删掉包装即可。
-        XCTExpectFailure("S02/Season 2 季标记被 searchKeyword 集尾正则吃掉") {
-            XCTAssertEqual(a, DanmakuTitle.normalized("斗破苍穹 S02"))
-            XCTAssertEqual(a, DanmakuTitle.normalized("斗破苍穹 Season 2"))
-        }
+        // 集尾正则 bug 已修（run330 实锤：原 XCTExpectFailure 无失败变红），
+        // S02/Season 2 季标记不再被吃掉，三种写法同形，直接断言防回归。
+        XCTAssertEqual(a, DanmakuTitle.normalized("斗破苍穹 S02"))
+        XCTAssertEqual(a, DanmakuTitle.normalized("斗破苍穹 Season 2"))
     }
 }
 
