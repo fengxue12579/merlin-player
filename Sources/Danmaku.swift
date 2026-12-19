@@ -794,13 +794,27 @@ struct DanmakuOverlay: View {
             GeometryReader { geo in
                 let t = isPlaying ? interpolatedTime(at: timeline.date) : anchorTime
                 let placed = layout(width: geo.size.width, height: geo.size.height, at: t)
+                // Canvas 闭包非 MainActor 隔离：先快照 controller 设置，闭包内不直读 @MainActor 属性
+                let cfgFontName = controller.fontName
+                let cfgBold = controller.bold
+                let cfgOpacity = controller.opacity
+                let cfgPreset = controller.preset
+                let cfgStrokeSize = controller.strokeSize
+                let cfgStrokeColor = controller.strokeColor
+                let cfgShadowColor = controller.shadowColor
+                let cfgShadowSize = controller.shadowSize
+                let cfgShadowOffset = controller.shadowOffset
+                let cfgStrokeUIColor = DanmakuController.colorChoices[
+                    min(max(cfgStrokeColor, 0), DanmakuController.colorChoices.count - 1)].1
+                let cfgShadowUIColor = DanmakuController.colorChoices[
+                    min(max(cfgShadowColor, 0), DanmakuController.colorChoices.count - 1)].1
                 Canvas { context, _ in
                     if textCache.map.count > 400 { textCache.map.removeAll() }
                     for p in placed {
-                        let font = controller.font(size: p.fontSize)
+                        let font: Font = cfgFontName.isEmpty ? .system(size: p.fontSize, weight: cfgBold ? .bold : .regular) : .custom(cfgFontName, size: p.fontSize).weight(cfgBold ? .bold : .regular)
                         func resolved(_ variant: Int, _ colorValue: Int, _ make: () -> Text) -> GraphicsContext.ResolvedText {
                             let key = TextKey(id: p.item.id, fontSize: p.fontSize,
-                                              fontName: controller.fontName, bold: controller.bold,
+                                              fontName: cfgFontName, bold: cfgBold,
                                               variant: variant, colorValue: colorValue)
                             if let hit = textCache.map[key] { return hit }
                             let r = context.resolve(make())
@@ -814,30 +828,25 @@ struct DanmakuOverlay: View {
                             Text(p.item.text).font(font).foregroundStyle(Color.black)
                         }
                         var main = context
-                        main.opacity = controller.opacity
-                        if controller.preset == 1, controller.strokeSize > 0 {
+                        main.opacity = cfgOpacity
+                        if cfgPreset == 1, cfgStrokeSize > 0 {
                             // 描边预设：八方向偏移画描边色
-                            let sc = DanmakuController.colorChoices[
-                                min(max(controller.strokeColor, 0),
-                                    DanmakuController.colorChoices.count - 1)].1
-                            let r = controller.strokeSize
+                            let sc = cfgStrokeUIColor
+                            let r = cfgStrokeSize
                             for (dx, dy) in [(-r, 0.0), (r, 0.0), (0.0, -r), (0.0, r),
                                              (-r, -r), (r, -r), (-r, r), (r, r)] {
-                                main.draw(resolved(2, controller.strokeColor) {
+                                main.draw(resolved(2, cfgStrokeColor) {
                                               Text(p.item.text).font(font).foregroundStyle(sc)
                                           },
                                           at: CGPoint(x: p.x + dx, y: p.y + dy),
                                           anchor: .topLeading)
                             }
-                        } else if controller.preset == 2 {
+                        } else if cfgPreset == 2 {
                             // 阴影预设：位置/大小/颜色按设置
-                            let shc = DanmakuController.colorChoices[
-                                min(max(controller.shadowColor, 0),
-                                    DanmakuController.colorChoices.count - 1)].1
-                            main.addFilter(.shadow(color: shc,
-                                                   radius: controller.shadowSize,
-                                                   x: controller.shadowOffset,
-                                                   y: controller.shadowOffset))
+                            main.addFilter(.shadow(color: cfgShadowUIColor,
+                                                   radius: cfgShadowSize,
+                                                   x: cfgShadowOffset,
+                                                   y: cfgShadowOffset))
                         } else {
                             // 默认预设：单层偏移黑边，省离屏渲染
                             main.draw(darkText,

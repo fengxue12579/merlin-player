@@ -279,14 +279,14 @@ struct TMDBHomeView: View {
                                     }
                                 }
                             }
-                        }
-                        if !failedSections.isEmpty {
-                            HStack(spacing: 10) {
-                                Text("分区加载失败：\(failedSections.joined(separator: "、"))")
-                                    .font(.footnote).foregroundStyle(.secondary)
-                                Button("重试") { Task { await load(force: true) } }
-                                    .font(.footnote.bold())
-                            }.padding(.horizontal, 16)
+                            if !failedSections.isEmpty {
+                                HStack(spacing: 10) {
+                                    Text("分区加载失败：\(failedSections.joined(separator: "、"))")
+                                        .font(.footnote).foregroundStyle(.secondary)
+                                    Button("重试") { Task { await load(force: true) } }
+                                        .font(.footnote.bold())
+                                }.padding(.horizontal, 16)
+                            }
                         }
                         .padding(.vertical, 16)
                     }
@@ -2906,12 +2906,12 @@ struct EmbyDetailView: View {
                              historyId: "emby|\(item.SeriesId ?? item.Id)", historyTitle: item.SeriesName ?? item.Name,
                              historyPoster: client.imageURL(item: item), historyModuleId: "emby|\(server.id)",
                              historyItemId: item.SeriesId ?? item.Id, historyItemRef: .string("Series"),
-                             embyServer: server,
-                             embyItemId: { idx in episodes.indices.contains(idx) ? episodes[idx].Id : nil },
                              resolveEpisodeURL: { idx in
                                  guard episodes.indices.contains(idx) else { return nil }
                                  return try? await client.playbackURL(itemId: episodes[idx].Id)
                              },
+                             embyServer: server,
+                             embyItemId: { idx in episodes.indices.contains(idx) ? episodes[idx].Id : nil },
                              resolveInitialURL: { try await client.playbackURL(itemId: ep.Id, mediaSourceId: mediaSourceId) })
         } else {
             DirectPlayerPage(title: item.Name, urlString: client.streamURL(itemId: item.Id), headers: client.playbackHeaders, startKernel: "fsplayer", progressKey: "emby|\(server.id)|\(item.Id)",

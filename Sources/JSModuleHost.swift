@@ -421,7 +421,10 @@ final class JSModuleHost {
                     // P0-9：超时/结束后异步回调直接丢弃，不再唤醒 JS；
                     // 同步桥（JS 正等返回值）回取消错误让其抛错收尾
                     if token.isCancelled && !sync { return }
-                    var args: [Any] = [token.isCancelled ? "执行已取消（超时）" : (err ?? NSNull())]
+                    var args: [Any] = []
+                    if token.isCancelled { args.append("执行已取消（超时）") }
+                    else if let err { args.append(err) }
+                    else { args.append(NSNull()) }
                     if let result,
                        let data = try? JSONSerialization.data(withJSONObject: result),
                        let s = String(data: data, encoding: .utf8) {
