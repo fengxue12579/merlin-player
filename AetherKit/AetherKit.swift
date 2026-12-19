@@ -488,65 +488,7 @@ struct AetherTrialView: View {
                         })
             }
             subtitleOverlay(width: geo.size.width, height: geo.size.height)
-            if failed {
-                // 错误页压过控制层（控制层已隐藏）：按钮不被中央键/pill 压住
-                ZStack {
-                    Color.black.opacity(0.55).ignoresSafeArea()
-                VStack(spacing: 14) {
-                    Image(systemName: "play.slash").font(.largeTitle).foregroundStyle(.orange)
-                    Text("播放失败").font(.headline).foregroundStyle(.white)
-                    if !failMsg.isEmpty {
-                        Text(failMsg).font(.footnote).foregroundStyle(.white.opacity(0.85))
-                            .multilineTextAlignment(.center).padding(.horizontal, 32)
-                    }
-                    HStack(spacing: 14) {
-                        Button("重试") {
-                            // 真重建续原位置，不从头（BUG-21）
-                            resumeStartAt = isLive ? 0 : pos
-                            resumeURL = url
-                            wantsPlayback = true
-                            failed = false; loadAttempt += 1
-                        }
-                        Button("切 FSPlayer") { switchKernel("fsplayer") }
-                        Button("切重封装") { switchKernel("remux") }
-                        Button("关闭") { close() }
-                    }
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 20).padding(.vertical, 10)
-                    .background(.ultraThinMaterial, in: Capsule())
-                }
-                }
-                .zIndex(2)
-            } else if !sawPlaying && pos == 0 {
-                if isLive {
-                    // 直播模糊加载：海报未下传到本层，用模糊 material 占位不黑屏等首帧
-                    ZStack {
-                        AetherTheme.liveBackdrop
-                            .blur(radius: 24)
-                        Rectangle().fill(.ultraThinMaterial)
-                        VStack(spacing: 10) {
-                            ProgressView().tint(.white)
-                            Text("直播加载中").font(.footnote).foregroundStyle(.white.opacity(0.9))
-                        }
-                    }
-                    .ignoresSafeArea()
-                    .allowsHitTesting(false)
-                    .transition(.opacity)
-                } else {
-                    // 点播阶段文案：连接/缓冲可见，>15 秒出诊断（控制层叉始终可点退出）
-                    VStack(spacing: 10) {
-                        ProgressView().tint(.white)
-                        Text("连接源站 · 缓冲中…").font(.footnote).foregroundStyle(.white.opacity(0.9))
-                        if loadElapsed > 15 {
-                            Text("已等待 \(loadElapsed) 秒仍无首帧：源站慢或流形态异常，可切重封装或关闭")
-                                .font(.footnote).foregroundStyle(.orange)
-                                .multilineTextAlignment(.center).padding(.horizontal, 32)
-                        }
-                    }
-                    .allowsHitTesting(false)
-                    .transition(.opacity)
-                }
-            }
+            failedOverlay
             if let seekHintText {
                 HStack(spacing: 8) {
                     Image(systemName: "forward.fill")
@@ -559,46 +501,11 @@ struct AetherTrialView: View {
                 .allowsHitTesting(false)
                 .transition(.opacity)
             }
-            if showControls && !failed {
-                VStack(spacing: 0) {
-                    topBar
-                    Spacer()
-                    centerControls
-                    Spacer()
-                    skipFloatingButton
-                    if !isLive { progressBar } else { Color.clear.frame(height: 44) }
-                    bottomBar
-                }
-                .padding(.top, max(12, geo.safeAreaInsets.top + 4))
-                .padding(.bottom, max(12, geo.safeAreaInsets.bottom + 4))
-                .padding(.leading, max(12, geo.safeAreaInsets.leading + 4))
-                .padding(.trailing, max(12, geo.safeAreaInsets.trailing + 4))
-                .background(
-                    LinearGradient(colors: [.black.opacity(0.45), .clear, .clear, .black.opacity(0.45)],
-                                   startPoint: .top, endPoint: .bottom)
-                        .allowsHitTesting(false)
-                )
-                .buttonStyle(AetherPressableButtonStyle())
-                .simultaneousGesture(TapGesture().onEnded { pokeControls() })
-            }
+            controlsOverlay(geo)
             if let panel {
                 panelView(panel, width: geo.size.width)
             }
-            if showSpeed && showControls {
-                // 点外关闭层避开顶栏区：浮层开着时叉仍可点
-                VStack(spacing: 0) {
-                    Color.clear.frame(height: max(12, geo.safeAreaInsets.top + 4) + 64)
-                        .allowsHitTesting(false)
-                    Color.black.opacity(0.001)
-                        .onTapGesture { setSpeed(false) }
-                }
-                .ignoresSafeArea()
-                speedPopover
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
-                    .padding(.trailing, 16)
-                    .padding(.bottom, 96)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
+            speedOverlay(geo)
         }
         .animation(AetherTheme.Motion.base, value: showControls)
         .onChange(of: pos) { t in
@@ -1275,6 +1182,118 @@ struct AetherTrialView: View {
         .frame(maxHeight: 330)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: AetherTheme.Radius.l))
         .shadow(color: .black.opacity(0.25), radius: 16, y: 6)
+    }
+
+
+    // run340: body:458 type-check 超时拆分——失败/控制/倍速三层抽独立 builder，
+    // 各自单独 type-check，body 只剩组装。行为与拆前逐行一致。
+    @ViewBuilder private var failedOverlay: some View {
+            if failed {
+                // 错误页压过控制层（控制层已隐藏）：按钮不被中央键/pill 压住
+                ZStack {
+                    Color.black.opacity(0.55).ignoresSafeArea()
+                VStack(spacing: 14) {
+                    Image(systemName: "play.slash").font(.largeTitle).foregroundStyle(.orange)
+                    Text("播放失败").font(.headline).foregroundStyle(.white)
+                    if !failMsg.isEmpty {
+                        Text(failMsg).font(.footnote).foregroundStyle(.white.opacity(0.85))
+                            .multilineTextAlignment(.center).padding(.horizontal, 32)
+                    }
+                    HStack(spacing: 14) {
+                        Button("重试") {
+                            // 真重建续原位置，不从头（BUG-21）
+                            resumeStartAt = isLive ? 0 : pos
+                            resumeURL = url
+                            wantsPlayback = true
+                            failed = false; loadAttempt += 1
+                        }
+                        Button("切 FSPlayer") { switchKernel("fsplayer") }
+                        Button("切重封装") { switchKernel("remux") }
+                        Button("关闭") { close() }
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 20).padding(.vertical, 10)
+                    .background(.ultraThinMaterial, in: Capsule())
+                }
+                }
+                .zIndex(2)
+            } else if !sawPlaying && pos == 0 {
+                if isLive {
+                    // 直播模糊加载：海报未下传到本层，用模糊 material 占位不黑屏等首帧
+                    ZStack {
+                        AetherTheme.liveBackdrop
+                            .blur(radius: 24)
+                        Rectangle().fill(.ultraThinMaterial)
+                        VStack(spacing: 10) {
+                            ProgressView().tint(.white)
+                            Text("直播加载中").font(.footnote).foregroundStyle(.white.opacity(0.9))
+                        }
+                    }
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+                } else {
+                    // 点播阶段文案：连接/缓冲可见，>15 秒出诊断（控制层叉始终可点退出）
+                    VStack(spacing: 10) {
+                        ProgressView().tint(.white)
+                        Text("连接源站 · 缓冲中…").font(.footnote).foregroundStyle(.white.opacity(0.9))
+                        if loadElapsed > 15 {
+                            Text("已等待 \(loadElapsed) 秒仍无首帧：源站慢或流形态异常，可切重封装或关闭")
+                                .font(.footnote).foregroundStyle(.orange)
+                                .multilineTextAlignment(.center).padding(.horizontal, 32)
+                        }
+                    }
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+                }
+            }
+    }
+    @ViewBuilder private func controlsOverlay(_ geo: GeometryProxy) -> some View {
+            if showControls && !failed {
+                VStack(spacing: 0) {
+                    topBar
+                    Spacer()
+                    centerControls
+                    Spacer()
+                    skipFloatingButton
+                    if !isLive { progressBar } else { Color.clear.frame(height: 44) }
+                    bottomBar
+                }
+                .padding(.top, max(12, geo.safeAreaInsets.top + 4))
+                .padding(.bottom, max(12, geo.safeAreaInsets.bottom + 4))
+                .padding(.leading, max(12, geo.safeAreaInsets.leading + 4))
+                .padding(.trailing, max(12, geo.safeAreaInsets.trailing + 4))
+                .background(
+                    LinearGradient(colors: [.black.opacity(0.45), .clear, .clear, .black.opacity(0.45)],
+                                   startPoint: .top, endPoint: .bottom)
+                        .allowsHitTesting(false)
+                )
+                .buttonStyle(AetherPressableButtonStyle())
+                .simultaneousGesture(TapGesture().onEnded { pokeControls() })
+            }
+    }
+    @ViewBuilder private func speedOverlay(_ geo: GeometryProxy) -> some View {
+            if showSpeed && showControls {
+                // 点外关闭层避开顶栏区：浮层开着时叉仍可点
+                VStack(spacing: 0) {
+                    Color.clear.frame(height: max(12, geo.safeAreaInsets.top + 4) + 64)
+                        .allowsHitTesting(false)
+                    Color.black.opacity(0.001)
+                        .onTapGesture { setSpeed(false) }
+                }
+                .ignoresSafeArea()
+                speedPopover
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                    .padding(.trailing, 16)
+                    .padding(.bottom, 96)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+    }
+    // run340: 三内核同构缺口——RexOverlay:446/FSKit:1347 均有 setSpeed，Aether 漏定义致
+    // 593/1198/1253 cannot find in scope。语义照 FS：动画切换，关闭后恢复自动隐藏计时。
+    @MainActor private func setSpeed(_ open: Bool) {
+        withAnimation(AetherTheme.Motion.base) { showSpeed = open }
+        if !open { scheduleHide() }
     }
 
     @MainActor private func openPanel(_ kind: String) {
