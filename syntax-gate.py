@@ -201,6 +201,171 @@ def check_text(name, s):
     return fail, warn
 
 
+# run340/run341 教训：三内核控制层同构复制（RexOverlay=Native/重封装 UI、
+# AetherTrialView、FSPlayerTrialView，宿主 MerlinPlayerView），一家漏定义
+# （setSpeed）本地 grep 只查一家就放行，CI 才报 cannot find in scope。
+# 闭包门禁：同构函数名（≥2 家定义，或下列必查名）被某家调用却未在该家
+# 定义 -> FAIL。注意门禁只验本地仓；远端选择性上传漂移（只传一家、
+# 另两家定义未同步，run341 九处调用全缺定义）须发布用
+# release-manifest.py remote 对账，三家文件同批传并核哈希。
+PLAYER_UI = (
+    ("RexOverlay", "Sources/RexOverlay.swift"),
+    ("AetherTrialView", "AetherKit/AetherKit.swift"),
+    ("FSPlayerTrialView", "FSKit/FSKit.swift"),
+    ("MerlinPlayerView", "Sources/Views2.swift"),
+)
+CLOSURE_WATCH = {
+    "setSpeed", "openPanel", "closePanel", "scheduleHide", "pokeControls",
+    "togglePlay", "switchKernel", "glassButton", "textButton",
+    "skipCapsule", "validNeedles", "fmt", "infoRow", "panelTitle",
+    "panelView", "panelRow", "pollLoop",
+}
+
+
+def mask_code(s):
+    """只留代码/插值内代码，注释与字符串字面量抹成空格（保行号）。"""
+    out = list(s)
+    i, n = 0, len(s)
+    stack = [("code",)]
+    while i < n:
+        frame = stack[-1]
+        c = s[i]
+        if frame[0] == "str":
+            _, hashes, multiline = frame
+            if c != "\n":
+                out[i] = " "
+            if c == "\\":
+                j = i + 1
+                while j < n and s[j] == "#":
+                    j += 1
+                if j - i - 1 == hashes and j < n and s[j] == "(":
+                    for k in range(i, j + 1):
+                        out[k] = " "
+                    stack.append(("interp", 1))
+                    i = j + 1
+                    continue
+                if j < n and s[j] != "\n":
+                    out[j] = " "
+                i = j + 1 if j - i - 1 == hashes else i + 1
+                continue
+            if multiline:
+                if s.startswith('"""' + "#" * hashes, i):
+                    for k in range(i, i + 3 + hashes):
+                        out[k] = " "
+                    i += 3 + hashes
+                    stack.pop()
+                    continue
+            elif c == '"' and s.startswith("#" * hashes, i + 1):
+                for k in range(i, i + 1 + hashes):
+                    out[k] = " "
+                i += 1 + hashes
+                stack.pop()
+                continue
+            if c == "\n" and not multiline:
+                stack.pop()
+            i += 1
+            continue
+        if s.startswith("//", i):
+            j = s.find("\n", i)
+            j = n if j < 0 else j
+            for k in range(i, j):
+                out[k] = " "
+            i = j
+            continue
+        if s.startswith("/*", i):
+            depth, j = 1, i + 2
+            while j < n and depth:
+                if s.startswith("/*", j):
+                    depth += 1
+                    j += 2
+                elif s.startswith("*/", j):
+                    depth -= 1
+                    j += 2
+                else:
+                    j += 1
+            for k in range(i, j):
+                if out[k] != "\n":
+                    out[k] = " "
+            i = j
+            continue
+        m = re.match(r'(#*)("""|")', s[i:])
+        if m:
+            for k in range(i, i + len(m.group(0))):
+                out[k] = " "
+            stack.append(("str", len(m.group(1)), m.group(2) == '"""'))
+            i += len(m.group(0))
+            continue
+        if frame[0] == "interp":
+            if c == "(":
+                stack[-1] = ("interp", frame[1] + 1)
+            elif c == ")":
+                if frame[1] == 1:
+                    out[i] = " "
+                    stack.pop()
+                else:
+                    stack[-1] = ("interp", frame[1] - 1)
+        i += 1
+    return "".join(out)
+
+
+def type_body(masked, type_name):
+    """返回 (body 文本, 起始行)；找不到返回 (None, 0)。"""
+    m = re.search(r"\b(?:struct|class)\s+" + type_name + r"\b[^{]*\{", masked)
+    if not m:
+        return None, 0
+    i, depth = m.end() - 1, 0
+    for j in range(i, len(masked)):
+        if masked[j] == "{":
+            depth += 1
+        elif masked[j] == "}":
+            depth -= 1
+            if depth == 0:
+                return masked[i:j + 1], masked[:i].count("\n") + 1
+    return None, 0
+
+
+def check_closure(bodies):
+    """bodies: {类型名: (文件, body, 起始行)}。返回 fail 数并打印缺口。"""
+    defs, calls = {}, {}
+    for type_name, (fname, body, start) in bodies.items():
+        defs[type_name] = set(re.findall(r"\bfunc\s+([A-Za-z_]\w*)\s*\(", body))
+        found = {}
+        for m in re.finditer(r"(?<![\w.])([a-z][A-Za-z0-9_]*)\s*\(", body):
+            if re.search(r"\bfunc\s+$", body[:m.start()]):
+                continue
+            found.setdefault(m.group(1), []).append(
+                start + body[:m.start()].count("\n"))
+        calls[type_name] = found
+    isomorphic = set(CLOSURE_WATCH)
+    for name in set().union(*defs.values()) if defs else set():
+        if sum(name in d for d in defs.values()) >= 2:
+            isomorphic.add(name)
+    fail = 0
+    for type_name, (fname, _body, _start) in bodies.items():
+        for name in sorted(isomorphic & set(calls[type_name])):
+            if name not in defs[type_name]:
+                lines = ",".join(str(x) for x in calls[type_name][name])
+                print(f"{fname} {type_name} 调用同构函数 {name} 未在本家定义"
+                      f"（调用行 {lines}，run340/341 同类）")
+                fail += 1
+    return fail
+
+
+def check_player_closure():
+    bodies = {}
+    for type_name, rel in PLAYER_UI:
+        p = ROOT / rel
+        if not p.exists():
+            print(f"CLOSURE FAIL 缺文件 {rel}")
+            return 1
+        body, start = type_body(mask_code(p.read_text()), type_name)
+        if body is None:
+            print(f"CLOSURE FAIL {rel} 找不到类型 {type_name}")
+            return 1
+        bodies[type_name] = (rel, body, start)
+    return check_closure(bodies)
+
+
 def self_test():
     cases = [
         ("ok", 'let x = f(a: "\\(b) (") // ))) \n/* /* ) */ */\n', 0),
@@ -226,6 +391,32 @@ def self_test():
         ok = (got > 0) == (want_fail > 0)
         print(f"selftest {name}: {'OK' if ok else 'WRONG'} fail={got}")
         bad += 0 if ok else 1
+    # run340/341: 同构函数一家调用未定义须 FAIL，三家齐定义须 PASS
+    closure_cases = [
+        ("closure-missing-setSpeed", {
+            "RexOverlay": ("Rex.swift", "{ func f() { setSpeed(false) } }", 1),
+            "AetherTrialView": ("A.swift",
+                                "{ func setSpeed(_ o: Bool) { } }", 1),
+        }, 1),
+        ("closure-ok", {
+            "RexOverlay": ("Rex.swift",
+                           "{ func setSpeed(_ o: Bool) { }"
+                           " func f() { setSpeed(false) } }", 1),
+            "AetherTrialView": ("A.swift",
+                                "{ func setSpeed(_ o: Bool) { } }", 1),
+        }, 0),
+        ("closure-string-not-call", {
+            "RexOverlay": ("Rex.swift",
+                           mask_code('{ let s = "setSpeed(false)" }'), 1),
+            "AetherTrialView": ("A.swift",
+                                "{ func setSpeed(_ o: Bool) { } }", 1),
+        }, 0),
+    ]
+    for name, bodies, want_fail in closure_cases:
+        got = check_closure(bodies)
+        ok = (got > 0) == (want_fail > 0)
+        print(f"selftest {name}: {'OK' if ok else 'WRONG'} fail={got}")
+        bad += 0 if ok else 1
     print("SELFTEST", "FAIL" if bad else "PASS")
     return 1 if bad else 0
 
@@ -242,6 +433,10 @@ def main():
         f, w = check_text(str(p.relative_to(ROOT)), p.read_text())
         fail += f
         warn += w
+    closure_fail = check_player_closure()
+    print(f"CLOSURE {'FAIL' if closure_fail else 'PASS'} "
+          f"types={len(PLAYER_UI)} fail={closure_fail}")
+    fail += closure_fail
     print(f"GATE {'FAIL' if fail else 'PASS'} files={len(files)} fail={fail} warning={warn}")
     return 1 if fail else 0
 
