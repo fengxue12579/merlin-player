@@ -9,6 +9,7 @@ struct ModuleImportResult {
     var removed = 0
     var skipped: [String] = []
     var failures: [String] = []
+    var notes: [String] = []
     var summary: String {
         var parts = ["\(title)：新增 \(installed) 个"]
         if updated > 0 { parts.append("更新 \(updated) 个") }
@@ -21,6 +22,9 @@ struct ModuleImportResult {
         if !failures.isEmpty {
             text += "\n失败 \(failures.count) 个（旧版保留）：\n" + failures.joined(separator: "\n")
         }
+        if !notes.isEmpty {
+            text += "\n" + notes.joined(separator: "\n")
+        }
         return text
     }
 }
@@ -29,36 +33,95 @@ struct ModuleImportResult {
 final class ModuleStore: ObservableObject {
     @Published var modules: [JSModule] = []
     @Published var importProgress: String?
+    /// P0-6 可见状态：保存失败 / 已用备份恢复 / 双槽损坏暂停保存时非空，
+    /// 界面应展示（导入结果也会带上）；保存成功后清除。禁止静默吞错。
+    @Published var dataError: String?
+    /// 双槽都不可读时为 true：暂停一切自动保存防覆盖原文件，
+    /// 直到用户确认 discardCorruptDataAndResume() 隔离损坏文件。
+    @Published private(set) var dataRecoveryBlocked = false
     private var importing = false
     private let key = "modules.v1"
-    private var fileURL: URL {
-        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("modules.json")
-    }
+    private let guarded = GuardedFileStore<[JSModule]>(name: "模块库", fileName: "modules.json")
 
     init() { load() }
 
     func load() {
-        if let data = try? Data(contentsOf: fileURL),
-           let list = try? JSONDecoder().decode([JSModule].self, from: data) {
-            modules = list; return
-        }
-        // 旧版 UserDefaults 迁移
-        if let data = UserDefaults.standard.data(forKey: key),
-           let list = try? JSONDecoder().decode([JSModule].self, from: data) {
-            modules = list; save()
+        switch guarded.load() {
+        case .loaded(let list):
+            modules = list
+            dataRecoveryBlocked = false
+            dataError = nil
+        case .recoveredFromBackup(let list, let primaryError):
+            // 恢复上一版到内存；损坏主文件保留未覆盖，下次保存时隔离留档
+            modules = list
+            dataRecoveryBlocked = false
+            dataError = "modules.json 无法读取（\(primaryError)），已恢复上一版备份（\(list.count) 个模块）；损坏文件已保留，下次保存时隔离留档。"
+        case .empty:
+            dataRecoveryBlocked = false
+            // 旧版 UserDefaults 迁移（仅双槽都不存在时；文件损坏绝不走此路覆盖）
+            guard let data = UserDefaults.standard.data(forKey: key) else { return }
+            do {
+                modules = try JSONDecoder().decode([JSModule].self, from: data)
+                if save() {
+                    // 已落双槽文件，删旧 UD 副本防日后文件被删时古董数据复活
+                    UserDefaults.standard.removeObject(forKey: key)
+                }
+            } catch {
+                // 旧数据损坏：原样保留在 UserDefaults 不删不覆盖，状态可见；
+                // 新数据写文件不销毁它，故不暂停保存
+                dataError = "旧版模块数据（UserDefaults）无法读取（\(error.localizedDescription)），已保留未删除；新导入的模块将存入 modules.json。"
+                DataGuard.logger.error("模块库旧 UserDefaults 数据解码失败，保留未动：\(error.localizedDescription, privacy: .public)")
+            }
+        case .corrupt(let primaryError, let backupError):
+            modules = []
+            dataRecoveryBlocked = true
+            dataError = "modules.json 与备份均无法读取（主文件：\(primaryError)；备份：\(backupError ?? "无")）。原文件已保留并暂停自动保存以防覆盖，确认放弃后可隔离损坏文件恢复保存。"
         }
     }
-    private func save() {
-        if let data = try? JSONEncoder().encode(modules) {
-            try? data.write(to: fileURL, options: .atomic)
+
+    /// 保存失败可见：返回 false 并置 dataError + 日志，磁盘保留上一版。
+    @discardableResult
+    private func save(allowEmptyOverwrite: Bool = false) -> Bool {
+        if dataRecoveryBlocked {
+            dataError = "模块数据文件损坏待恢复，已暂停保存以防覆盖原文件（内存中 \(modules.count) 个模块未落盘）。"
+            DataGuard.logger.error("模块库处于恢复模式，拒绝保存以防覆盖损坏原文件")
+            return false
         }
+        do {
+            try guarded.save(modules, allowEmptyOverwrite: allowEmptyOverwrite)
+            dataError = nil
+            return true
+        } catch {
+            dataError = "模块保存失败：\(error.localizedDescription)（内存中 \(modules.count) 个模块，磁盘仍为上一版）。"
+            DataGuard.logger.error("模块库保存失败：\(error.localizedDescription, privacy: .public)")
+            return false
+        }
+    }
+
+    /// 用户确认放弃损坏数据后调用：隔离双槽损坏文件（保留原字节）并恢复保存。
+    @discardableResult
+    func discardCorruptDataAndResume() -> Bool {
+        do {
+            try guarded.quarantineCorruptFiles()
+        } catch {
+            dataError = "隔离损坏模块文件失败：\(error.localizedDescription)"
+            DataGuard.logger.error("模块库隔离损坏文件失败：\(error.localizedDescription, privacy: .public)")
+            return false
+        }
+        dataRecoveryBlocked = false
+        return save(allowEmptyOverwrite: true)
     }
     enum UpsertOutcome {
         case installed
         case updated
+        /// 同版但代码哈希不同（热修）：已强制替换（P0-10）
+        case replacedSameVersion
         case skipped(existingVersion: String)
+        /// 已归属其他订阅，拒绝被接管（P0-10 冒认防护）
+        case blocked(reason: String)
     }
+
+    static func codeHash(_ code: String) -> String { HamoFile.sha256(code) }
 
     /// 版本比较：容忍 v 前缀、x.y.z、缺段补 0、非数字段按数字前缀+字符串兜底。
     /// 返回 -1（a<b）/ 0（相等）/ 1（a>b）。
@@ -103,17 +166,25 @@ final class ModuleStore: ObservableObject {
         }
     }
 
-    /// 版本择优落盘：同 id 现行版 >= 传入版时不覆盖（旧不盖新、同版不刷新代码），
-    /// 只有传入版严格更高才更新。effectiveVersion 为实际比较口径（订阅取清单/脚本两者较低者）。
+    /// 版本择优落盘：传入版严格更高才更新；同版代码哈希不同视为热修强制替换（P0-10），
+    /// 同版同码只补订阅归属；旧版不覆盖。effectiveVersion 为实际比较口径（订阅取清单/脚本两者较低者）。
     @discardableResult
     func upsertVersioned(_ m: JSModule, effectiveVersion: String? = nil) -> UpsertOutcome {
         let incoming = effectiveVersion ?? m.version
         if let i = modules.firstIndex(where: { $0.id == m.id }) {
             let existing = modules[i]
-            guard Self.compareVersions(existing.version, incoming) < 0 else {
-                // 同版订阅重导只补订阅归属（长按更新入口/同步删除），不换代码；旧版不认领
-                if Self.compareVersions(existing.version, incoming) == 0,
-                   let subId = m.subscriptionId {
+            // 冒认防护：已归属其他订阅的模块不被另一订阅认领/替换（P0-10）
+            if let existSub = existing.subscriptionId, let inSub = m.subscriptionId,
+               existSub != inSub {
+                return .blocked(reason: "已归属订阅「\(existing.subscriptionName ?? existSub)」，拒绝被其他订阅接管")
+            }
+            let cmp = Self.compareVersions(existing.version, incoming)
+            if cmp > 0 {
+                return .skipped(existingVersion: existing.version)
+            }
+            if cmp == 0 && Self.codeHash(existing.code) == Self.codeHash(m.code) {
+                // 同版同码订阅重导只补订阅归属（长按更新入口/同步删除），不换代码
+                if let subId = m.subscriptionId {
                     modules[i].subscriptionId = subId
                     modules[i].subscriptionName = m.subscriptionName
                     // 文件/粘贴重导无直链（subscriptionURL=nil）不冲掉已存订阅直链，
@@ -123,14 +194,20 @@ final class ModuleStore: ObservableObject {
                 }
                 return .skipped(existingVersion: existing.version)
             }
+            // cmp < 0 正常更新；cmp == 0 哈希不同 = 同版热修，强制替换（P0-10）
             var next = m
-            if next.subscriptionURL == nil, let subId = next.subscriptionId,
-               existing.subscriptionId == subId {
+            if next.subscriptionId == nil {
+                // 手动导入不冲掉订阅归属/直链，否则长按「更新订阅」入口丢失
+                next.subscriptionId = existing.subscriptionId
+                next.subscriptionName = existing.subscriptionName
+                next.subscriptionURL = existing.subscriptionURL
+            } else if next.subscriptionURL == nil,
+                      existing.subscriptionId == next.subscriptionId {
                 next.subscriptionURL = existing.subscriptionURL
             }
             modules[i] = next
             save()
-            return .updated
+            return cmp == 0 ? .replacedSameVersion : .updated
         }
         modules.append(m)
         save()
@@ -138,7 +215,52 @@ final class ModuleStore: ObservableObject {
     }
     func remove(_ m: JSModule) {
         modules.removeAll { $0.id == m.id }
-        save()
+        // 显式删除允许删到空落盘（否则空覆盖守卫会拒绝，删掉的模块下次复活）
+        save(allowEmptyOverwrite: true)
+        purgeModuleData(m)
+        // 该订阅模块删光后解绑来源，允许日后换源重新导入（P0-10）
+        if let subId = m.subscriptionId,
+           !modules.contains(where: { $0.subscriptionId == subId }) {
+            setSubscriptionSource(subId, nil)
+        }
+    }
+
+    /// P0-11：删模块同步清数据，同 id 重装不继承旧 token/config/文件/历史。
+    /// 桌面文件夹/顺序由 LibraryGrid reconcile 按现存条目自动修剪，不在此处理。
+    /// 已知边界：kv 键为 kv.<id>.cache./storage. 前缀式，id 恰以 .cache/.storage
+    /// 结尾的模块与短 id 模块可能前缀相撞（KVStore.clearPrefix 同口径既有问题）。
+    private func purgeModuleData(_ m: JSModule) {
+        let defaults = UserDefaults.standard
+        for k in defaults.dictionaryRepresentation().keys
+            where k.hasPrefix("kv.\(m.id).cache.") || k.hasPrefix("kv.\(m.id).storage.") {
+            defaults.removeObject(forKey: k)
+        }
+        defaults.removeObject(forKey: "moduleConfig.\(m.id)")
+        HamoFile.purge(moduleId: m.id, version: m.version)
+        HistoryStore.shared.removeModule(m.id)
+    }
+
+    // MARK: - 订阅来源绑定（P0-10：订阅 id 绑首次来源，异源同 id 清单拒绝）
+
+    private let subscriptionSourcesKey = "subscriptionSources.v1"
+    private func subscriptionSources() -> [String: String] {
+        UserDefaults.standard.dictionary(forKey: subscriptionSourcesKey) as? [String: String] ?? [:]
+    }
+    private func setSubscriptionSource(_ subId: String, _ source: String?) {
+        var all = subscriptionSources()
+        all[subId] = source
+        UserDefaults.standard.set(all, forKey: subscriptionSourcesKey)
+    }
+    /// 来源归一化：scheme/host 小写、去尾斜杠，避免同源写法差异误判冒认
+    private static func normalizeSource(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard var comps = URLComponents(string: trimmed), comps.host != nil else {
+            return trimmed.lowercased()
+        }
+        comps.scheme = comps.scheme?.lowercased()
+        comps.host = comps.host?.lowercased()
+        if comps.path.hasSuffix("/") { comps.path = String(comps.path.dropLast()) }
+        return comps.string ?? trimmed.lowercased()
     }
 
     private func probeModule(code: String, sourceURL: String?,
@@ -161,8 +283,16 @@ final class ModuleStore: ObservableObject {
         switch upsertVersioned(m) {
         case .installed: result.installed = 1
         case .updated: result.updated = 1
+        case .replacedSameVersion:
+            result.updated = 1
+            result.notes.append("同版热修：\(m.name)（\(m.id)）v\(m.version) 代码哈希不同，已强制替换现行代码")
         case .skipped(let existing):
-            result.skipped.append("\(m.name)（\(m.id)）：现行 v\(existing) ≥ 导入 v\(m.version)，跳过保留现行")
+            result.skipped.append("\(m.name)（\(m.id)）：现行 v\(existing)，导入 v\(m.version)，未覆盖保留现行")
+        case .blocked(let reason):
+            result.failures.append("\(m.name)（\(m.id)）：\(reason)")
+        }
+        if let dataError {
+            result.failures.append("落盘状态：\(dataError)")
         }
         return result
     }
@@ -282,6 +412,15 @@ final class ModuleStore: ObservableObject {
             }
         }
 
+        // P0-10 订阅 id 绑首次来源：已绑定且本次直链来源不同、且该订阅仍有模块在装，
+        // 判定冒认/换源，整单拒绝零改动；模块删光后允许换源（remove 时解绑）。
+        let existingSubCount = modules.filter { $0.subscriptionId == subId }.count
+        if let sourceURL, let bound = subscriptionSources()[subId],
+           Self.normalizeSource(bound) != Self.normalizeSource(sourceURL),
+           existingSubCount > 0 {
+            throw JSError.message("订阅「\(subName)」(id \(subId)) 已绑定来源 \(bound)，本次来源 \(sourceURL) 不一致，拒绝导入（防冒认，未做任何更改）。如确要换源，先删除该订阅的全部模块再导入。")
+        }
+
         var result = ModuleImportResult(title: subName, isSubscription: true)
         var fetched: [(module: JSModule, manifestVersion: String)] = []
         for (index, entry) in manifest.modules.enumerated() {
@@ -330,8 +469,20 @@ final class ModuleStore: ObservableObject {
             throw JSError.message(result.summary)
         }
 
+        // P0-10 同步删除阈值：清单外待删超半数且 ≥3 个，疑似残缺清单，
+        // 在任何落盘前整单取消并报删除名单（取消无损）；确要删先手动删后重导。
+        // 粘贴/文件导入无来源可核，一律不执行同步删除（只装/更新）。
+        let manifestIds = Set(manifest.modules.map { $0.id.trimmingCharacters(in: .whitespacesAndNewlines) })
+        let deletions = modules.filter { $0.subscriptionId == subId && !manifestIds.contains($0.id) }
+        let canSyncDelete = sourceURL != nil
+        if canSyncDelete && deletions.count >= 3 && deletions.count * 2 > existingSubCount {
+            throw JSError.message("订阅「\(subName)」本次清单将同步删除 \(deletions.count)/\(existingSubCount) 个模块，疑似残缺清单，已取消导入（未做任何更改）。将删除：\n"
+                + deletions.map { "\($0.name)（\($0.id)）" }.joined(separator: "\n")
+                + "\n如确要删除，请先手动删除这些模块后重新导入。")
+        }
+
         // 版本择优：比较口径取清单 version 与脚本 meta.version 较低者，
-        // 现行版 >= 该口径即跳过不覆盖（旧订阅重导不降版），逐个报明
+        // 现行版更高不覆盖（旧订阅重导不降版），同版哈希不同热修替换，逐个报明
         for item in fetched {
             let m = item.module
             let effective = Self.compareVersions(item.manifestVersion, m.version) <= 0
@@ -339,16 +490,33 @@ final class ModuleStore: ObservableObject {
             switch upsertVersioned(m, effectiveVersion: effective) {
             case .installed: result.installed += 1
             case .updated: result.updated += 1
+            case .replacedSameVersion:
+                result.updated += 1
+                result.notes.append("同版热修：\(m.name)（\(m.id)）v\(m.version) 代码哈希不同，已强制替换现行代码")
             case .skipped(let existing):
-                result.skipped.append("\(m.name)（\(m.id)）：现行 v\(existing) ≥ 订阅 v\(effective)（清单 v\(item.manifestVersion) / 脚本 v\(m.version)），跳过保留现行")
+                result.skipped.append("\(m.name)（\(m.id)）：现行 v\(existing)，订阅 v\(effective)（清单 v\(item.manifestVersion) / 脚本 v\(m.version)），未覆盖保留现行")
+            case .blocked(let reason):
+                result.failures.append("\(m.name)（\(m.id)）：\(reason)")
             }
         }
-        // 同步删除：清单里已移除的本订阅模块删掉；清单内失败/跳过项保留旧版
-        let manifestIds = Set(manifest.modules.map { $0.id.trimmingCharacters(in: .whitespacesAndNewlines) })
-        let before = modules.count
-        modules.removeAll { $0.subscriptionId == subId && !manifestIds.contains($0.id) }
-        result.removed = before - modules.count
+        // 同步删除：清单里已移除的本订阅模块删掉并清其数据（P0-11）；
+        // 清单内失败/跳过项在 manifestIds 内，保留旧版
+        if canSyncDelete {
+            for d in deletions { purgeModuleData(d) }
+            modules.removeAll { $0.subscriptionId == subId && !manifestIds.contains($0.id) }
+            result.removed = deletions.count
+        } else if !deletions.isEmpty {
+            result.notes.append("粘贴/文件导入未核来源，未执行同步删除，清单外 \(deletions.count) 个模块保留："
+                + deletions.map { "\($0.name)（\($0.id)）" }.joined(separator: "、"))
+        }
         save()
+        // 首次直链导入绑定来源；删光后换源导入在此重新绑定（P0-10）
+        if let sourceURL {
+            setSubscriptionSource(subId, sourceURL)
+        }
+        if let dataError {
+            result.failures.append("落盘状态：\(dataError)")
+        }
         return result
     }
 }

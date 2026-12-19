@@ -67,6 +67,11 @@ final class NativePlayerCoordinator: NSObject, ObservableObject, AVPictureInPict
     private var loadedURL: URL?
     private var loadedHeaders: [String: String] = [:]
     var onFailure: (() -> Void)?
+    // P1-播4 PiP 进度落盘身份：宿主视图 onAppear 下传。退页小窗续播时
+    // 视图已消失、宿主 onTime/skipTask 全停，只剩本 coordinator 的周期
+    // 观察器还在跑——落盘必须挂在这里，不能挂视图闭包。
+    var progressKey: String = ""
+    var progressIsLive = false
     private var failureFired = false
     private var pendingStartAt: Double = 0
     private var updateTick = 0
@@ -83,6 +88,13 @@ final class NativePlayerCoordinator: NSObject, ObservableObject, AVPictureInPict
     // 重建仍失败才走 onFailure。否则切个网就被降内核/错误页困死。
     private var pendingFailureDuringInterruption = false
     var isInterruptionSuppressed: Bool { interruptionMonitor.suppressesWatchdog }
+    // P1-播9 小窗暂停同步：用户在 PiP 里暂停是系统直停 player、不走 pause()，
+    // wantsPlayback 仍 true，关窗 didStop 见 paused 就按意图续播（暂停被推翻）。
+    // pipUserPaused 记「关窗前已在小窗里被暂停」，didStop 据此不续播；
+    // pipClosing 后系统顺手暂停不算用户暂停（页内关窗仍按意图续，BUG-21）。
+    private var pipUserPaused = false
+    private var pipClosing = false
+    private var timeControlObservation: NSKeyValueObservation?
 
     var pipSupported: Bool { AVPictureInPictureController.isPictureInPictureSupported() }
     // 看门狗抑制判据：小窗活跃时进度冻结多半是小窗里暂停/系统挂起，不许误判卡死切内核
@@ -187,6 +199,12 @@ final class NativePlayerCoordinator: NSObject, ObservableObject, AVPictureInPict
             forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.isPaused = true }
         }
+        if timeControlObservation == nil {
+            // 小窗暂停即时同步意图：0.5 秒轮询有「暂停后立刻关窗」竞态，KVO 补齐
+            timeControlObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] _, _ in
+                Task { @MainActor in self?.syncPiPPauseIntent() }
+            }
+        }
         if timeObserver == nil {
             timeObserver = player.addPeriodicTimeObserver(
                 forInterval: CMTime(seconds: 0.5, preferredTimescale: 600), queue: .main) { [weak self] _ in
@@ -221,9 +239,25 @@ final class NativePlayerCoordinator: NSObject, ObservableObject, AVPictureInPict
     // updateTimes 每 0.5 秒重试，追上才 seek 并清。
     private func applyPendingStartAt() {
         guard pendingStartAt > 5, player.currentItem != nil else { return }
+        // P1-播10 近尾续播：续播点在片尾 10 秒内（或已超总长）旧版只 return
+        // 不清除，永不 seek、从头播。现钳到 dur-10 重播最后一段，播完走
+        // 正常片尾/下一集；判定后清零。EVENT 清单产出未追上目标仍保留
+        // pending 等产出（重封装续播口径不变）。
+        var target = pendingStartAt
+        let itemTotal = player.currentItem?.duration.seconds ?? 0
+        let total = max(itemTotal.isFinite ? itemTotal : 0, knownDuration)
+        if total > 15 {
+            target = min(target, total - 10)
+        } else if total > 0 {
+            target = min(target, max(0, total - 1))
+        }
         let end = seekableEnd
-        if end > 0 && pendingStartAt > max(0, end - 1) { return }
-        let target = pendingStartAt
+        if end > 0 && target > max(0, end - 1) {
+            // 总长已知且目标已钳到近尾、但产出还没追上：保留钳后目标等产出，
+            // 不许拿原始近尾点反复判（产出到 dur-10 即可 seek，不必等全片）
+            if total > 0 { pendingStartAt = target }
+            return
+        }
         pendingStartAt = 0
         seek(time: target)
     }
@@ -248,6 +282,7 @@ final class NativePlayerCoordinator: NSObject, ObservableObject, AVPictureInPict
         // 不走本类 pause()，旧版 isPaused 恒 false，看门狗把小窗暂停误判冻结切内核
         let paused = player.timeControlStatus == .paused
         if paused != isPaused { isPaused = paused }
+        syncPiPPauseIntent()
         let cur = player.currentTime().seconds
         if cur.isFinite, max(0, Int(cur)) != currentTime { currentTime = max(0, Int(cur)) }
         let total = item.duration.seconds
@@ -266,20 +301,70 @@ final class NativePlayerCoordinator: NSObject, ObservableObject, AVPictureInPict
             videoBitrate = event.indicatedBitrate
         }
         applyPendingStartAt()
+        // P1-播4：小窗活跃时每约 5 秒（0.5s 观察器×10）落盘一次。
+        // 只在 PiP 时写：页内进度由宿主 skipTask/onDisappear 既有逻辑管，
+        // 不双写；小窗看 20 分钟杀 App，续播误差 ≤5 秒。
+        if updateTick % 10 == 0, isPictureInPictureActive {
+            saveProgressSnapshot()
+        }
+    }
+
+    // 进度落盘（与宿主同口径：直播不记、>5s 才记、遵 rememberProgress）。
+    // 近片尾不清除：重封装 EVENT 清单 total 是产出量/knownDuration，
+    // 播完清除只认宿主 onDisappear 的 remuxDone 判定，这里只存位置。
+    func saveProgressSnapshot() {
+        guard !progressIsLive, !progressKey.isEmpty,
+              UserDefaults.standard.object(forKey: SettingsKey.rememberProgress) as? Bool ?? true
+        else { return }
+        let cur = player.currentTime().seconds
+        let pos = cur.isFinite && cur > 0 ? Int(cur) : currentTime
+        guard pos > 5 else { return }
+        var dict = UserDefaults.standard.dictionary(forKey: SettingsKey.progress) as? [String: Int] ?? [:]
+        dict[progressKey] = pos
+        UserDefaults.standard.set(dict, forKey: SettingsKey.progress)
     }
 
     func play() {
         wantsPlayback = true
+        pipUserPaused = false
         isPaused = false
         player.playImmediately(atRate: rate)
     }
 
     func pause() {
         wantsPlayback = false
+        pipUserPaused = false
         resumeTask?.cancel(); resumeTask = nil
+        resumeSnapshot = nil   // 用户明确暂停：旧中断快照作废，不许之后抢播
         isPaused = true
         isWaiting = false
         player.pause()
+    }
+
+    // P1-播9：小窗活跃期间 player 被停（非来电/拔耳机/断网所致、非关窗
+    // 过程）即用户在小窗里暂停，同步意图 wantsPlayback=false，关窗不续播；
+    // 小窗里再点播放则恢复意图。切后台账不暂停 player，不在此排除之列
+    // （小窗正播时 App 本就在后台，排除它就永远同步不到用户暂停）。
+    private func syncPiPPauseIntent() {
+        guard isPictureInPictureActive, !pipClosing else { return }
+        let reasons = interruptionMonitor.activeReasons
+        if reasons.contains(.audioInterruption) || reasons.contains(.routeChange)
+            || reasons.contains(.networkLost) { return }
+        switch player.timeControlStatus {
+        case .paused:
+            if wantsPlayback {
+                wantsPlayback = false
+                pipUserPaused = true
+                resumeTask?.cancel(); resumeTask = nil
+                resumeSnapshot = nil
+            }
+        case .playing:
+            // 小窗里在播即意图在播（含页内暂停后进小窗再点播放）
+            pipUserPaused = false
+            wantsPlayback = true
+        default:
+            break   // waiting 是等数据，不是用户暂停
+        }
     }
 
     // MARK: 外界干扰恢复（BUG-21）
@@ -290,6 +375,11 @@ final class NativePlayerCoordinator: NSObject, ObservableObject, AVPictureInPict
         }
         interruptionMonitor.onResume = { [weak self] reason in
             self?.handleInterruptionResume(reason)
+        }
+        interruptionMonitor.onResumeVetoed = { [weak self] in
+            // 系统说不自动恢复：清快照，之后回前台/网络恢复不拿旧位置抢播
+            self?.resumeSnapshot = nil
+            self?.resumeTask?.cancel(); self?.resumeTask = nil
         }
         interruptionMonitor.start()
     }
@@ -313,11 +403,15 @@ final class NativePlayerCoordinator: NSObject, ObservableObject, AVPictureInPict
         attemptResume(reason: reason)
     }
 
-    // scenePhase 驱动（Views2 .onChange）：与通知同口径，幂等
-    func handleScenePhaseBackground() { handleInterruptionBegan(.appBackground) }
-    func handleScenePhaseActive() { attemptResume(reason: .appBackground) }
+    // scenePhase 驱动（Views2 .onChange）：走 monitor 记账与通知同口径，
+    // 回前台只清 appBackground 一笔，来电账未清不抢播（P1-播9）
+    func handleScenePhaseBackground() { interruptionMonitor.noteBackground() }
+    func handleScenePhaseActive() { interruptionMonitor.noteActive() }
 
     private func attemptResume(reason: PlaybackInterruptionReason) {
+        // 还有别的账未清（来电中关小窗/回前台等）：保留快照等全清时
+        // monitor 再报恢复，不抢播也不丢位置
+        if interruptionMonitor.suppressesWatchdog { return }
         guard wantsPlayback, let snapshot = resumeSnapshot, snapshot.wasPlaying else {
             resumeSnapshot = nil
             return
@@ -423,16 +517,48 @@ final class NativePlayerCoordinator: NSObject, ObservableObject, AVPictureInPict
     func pictureInPictureControllerWillStartPictureInPicture(_ controller: AVPictureInPictureController) {
         // 页内开小窗即登记 owner，新页接管时才停得掉（不必等退页 teardown）
         NativePiPSession.shared.activeCoordinator = self
+        pipUserPaused = false
+        pipClosing = false
+    }
+
+    func pictureInPictureControllerWillStopPictureInPicture(_ controller: AVPictureInPictureController) {
+        // 关窗过程开始：此后系统顺手暂停不算用户小窗暂停；
+        // 关窗前已同步到的 pipUserPaused 保留，didStop 据此不续播
+        pipClosing = true
+        syncPiPPauseIntentBeforeClose()
+    }
+
+    // willStop 时刻 player 已 paused 且非中断所致：用户先在小窗暂停又关窗
+    // （KVO/轮询可能还没跑到），在此补同步一次。系统关窗顺手暂停发生在
+    // willStop 之后，不会误记。
+    private func syncPiPPauseIntentBeforeClose() {
+        let reasons = interruptionMonitor.activeReasons
+        if reasons.contains(.audioInterruption) || reasons.contains(.routeChange)
+            || reasons.contains(.networkLost) { return }
+        if player.timeControlStatus == .paused, wantsPlayback {
+            wantsPlayback = false
+            pipUserPaused = true
+            resumeSnapshot = nil
+        }
     }
 
     func pictureInPictureControllerDidStopPictureInPicture(_ controller: AVPictureInPictureController) {
+        // P1-播4：关小窗再存一次（周期落盘之外的最后位置）
+        saveProgressSnapshot()
         if NativePiPSession.shared.activeCoordinator === self {
             NativePiPSession.shared.activeCoordinator = nil
         }
         // 小窗关掉且播放页已退场（被 session 持有）才真正拆；页内关小窗不拆播放
+        let userPausedInPiP = pipUserPaused
+        pipUserPaused = false
+        pipClosing = false
         if NativePiPSession.shared.coordinator === self {
             NativePiPSession.shared.coordinator = nil
             forceTeardown()
+        } else if userPausedInPiP {
+            // P1-播9：用户在小窗里暂停后关窗，保持暂停不自动续播
+            wantsPlayback = false
+            isPaused = true
         } else if wantsPlayback && player.timeControlStatus == .paused {
             // 页内关小窗系统可能顺手暂停：按意图续播原位置（BUG-21 小窗进出）
             let pos = player.currentTime().seconds
@@ -458,6 +584,8 @@ final class NativePlayerCoordinator: NSObject, ObservableObject, AVPictureInPict
     // 被新页接管时停本会话：停小窗+拆播放；先清 session owner 再拆，
     // 迟到的 didStop 回调核不到 owner 不会误拆新页。
     func stopPiPSession() {
+        // P1-播4：接管停窗前存最后位置（清 owner 后 forceTeardown 不再存）
+        saveProgressSnapshot()
         if NativePiPSession.shared.activeCoordinator === self {
             NativePiPSession.shared.activeCoordinator = nil
         }
@@ -479,6 +607,13 @@ final class NativePlayerCoordinator: NSObject, ObservableObject, AVPictureInPict
     }
 
     private func forceTeardown() {
+        // P1-播4：仅小窗 owner/退页被 session 持有时存最后位置。普通退页
+        // 宿主 onDisappear 已落盘（含近片尾清除），这里再写会把清掉的
+        // 进度写回。被新页接管走 stopPiPSession，那边清 owner 前先存。
+        if NativePiPSession.shared.coordinator === self
+            || NativePiPSession.shared.activeCoordinator === self {
+            saveProgressSnapshot()
+        }
         if NativePiPSession.shared.activeCoordinator === self {
             NativePiPSession.shared.activeCoordinator = nil
         }
@@ -494,6 +629,9 @@ final class NativePlayerCoordinator: NSObject, ObservableObject, AVPictureInPict
         pipLayer = nil
         if let timeObserver { player.removeTimeObserver(timeObserver) }
         timeObserver = nil
+        timeControlObservation?.invalidate(); timeControlObservation = nil
+        pipUserPaused = false
+        pipClosing = false
         statusObservation?.invalidate(); statusObservation = nil
         sizeObservation?.invalidate(); sizeObservation = nil
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }

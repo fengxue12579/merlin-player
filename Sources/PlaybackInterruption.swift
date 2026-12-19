@@ -18,10 +18,11 @@ import UIKit
 //   且此前因拔耳机暂停：resume
 // - willResignActive/didEnterBackground：began（只快照，不强制暂停——
 //   PiP/后台音频可能正播，强制暂停会杀小窗；恢复时查真实状态再补播）
-// - didBecomeActive：resume（播放器自查：意图在播但实际停了才 seek 回快照+play）
+// - didBecomeActive：只清 appBackground 一笔；来电/拔耳机/断网账未清完
+//   不报 resume（pending），全清才报（P1-播9 原因分开记账）
 // - NWPathMonitor 断网：networkDown=true 并 began；恢复：resume（播放器退避重建）
 
-enum PlaybackInterruptionReason {
+enum PlaybackInterruptionReason: Hashable {
     case audioInterruption
     case routeChange
     case appBackground
@@ -31,15 +32,20 @@ enum PlaybackInterruptionReason {
 // 不标 @MainActor：调用方 NativePlayerCoordinator/Remux 视图均为非隔离上下文
 // （run #277 实锤 init/onBegan/start/stop/suppressesWatchdog 全报隔离错误）。
 // 线程口径：通知观察者 queue=.main 且处理统一 hop @MainActor，NWPath 回调
-// 同样 hop，start/stop 只在主线程 UI 上下文调用；isInterrupted/isNetworkDown
+// 同样 hop，start/stop 只在主线程 UI 上下文调用；activeReasons/isNetworkDown
 // 另加锁，因为看门狗在非主线程读 suppressesWatchdog。
 final class PlaybackInterruptionMonitor: @unchecked Sendable {
+    // P1-播9：中断原因分开记账。旧版来电/拔耳机/切后台共用一旗，
+    // 来电中回前台 didBecomeActive 直接清旗并报 appBackground 恢复，
+    // 把来电中断误清、抢播。现每种原因独立入账，全部清完才报恢复；
+    // 某原因先清但还有别的在账，恢复先记 pending，等最后一笔清完再报
+    // （pending 与最后一笔原因都报，消费方按原因过滤/幂等）。
     private let flagLock = NSLock()
-    private var _isInterrupted = false
+    private var _activeReasons: Set<PlaybackInterruptionReason> = []
     private var _isNetworkDown = false
-    private var isInterrupted: Bool {
-        get { flagLock.lock(); defer { flagLock.unlock() }; return _isInterrupted }
-        set { flagLock.lock(); _isInterrupted = newValue; flagLock.unlock() }
+    private var _pendingResume: PlaybackInterruptionReason?
+    var activeReasons: Set<PlaybackInterruptionReason> {
+        flagLock.lock(); defer { flagLock.unlock() }; return _activeReasons
     }
     private var isNetworkDown: Bool {
         get { flagLock.lock(); defer { flagLock.unlock() }; return _isNetworkDown }
@@ -47,6 +53,9 @@ final class PlaybackInterruptionMonitor: @unchecked Sendable {
     }
     var onBegan: ((PlaybackInterruptionReason) -> Void)?
     var onResume: ((PlaybackInterruptionReason) -> Void)?
+    // 系统明确不让自动恢复（interruption ended 无 shouldResume）：
+    // 消费方清掉续播快照，免得之后回前台/网络恢复拿旧快照抢播。
+    var onResumeVetoed: (() -> Void)?
 
     private var pausedByRouteChange = false
     private var observers: [NSObjectProtocol] = []
@@ -54,7 +63,46 @@ final class PlaybackInterruptionMonitor: @unchecked Sendable {
     private var started = false
 
     // 看门狗抑制：干扰/断网期间进度冻结是预期行为，不许误判卡死切内核
-    var suppressesWatchdog: Bool { isInterrupted || isNetworkDown }
+    var suppressesWatchdog: Bool { !activeReasons.isEmpty || isNetworkDown }
+
+    // 入账并报 began（重复入账不重报：willResignActive+didEnterBackground 连发）
+    private func begin(_ reason: PlaybackInterruptionReason) {
+        flagLock.lock()
+        let inserted = _activeReasons.insert(reason).inserted
+        flagLock.unlock()
+        if inserted { onBegan?(reason) }
+    }
+
+    // 清一笔账。wantsResume=false 是系统否决自动恢复：取消 pending 并通知
+    // 消费方清快照。还有别的账/断网未清时只记 pending，不报恢复。
+    private func clear(_ reason: PlaybackInterruptionReason, wantsResume: Bool = true) {
+        flagLock.lock()
+        _activeReasons.remove(reason)
+        if !wantsResume {
+            _pendingResume = nil
+            flagLock.unlock()
+            onResumeVetoed?()
+            return
+        }
+        let blocked = !_activeReasons.isEmpty || _isNetworkDown
+        if blocked {
+            if _pendingResume == nil { _pendingResume = reason }
+            flagLock.unlock()
+            return
+        }
+        let pending = _pendingResume
+        _pendingResume = nil
+        flagLock.unlock()
+        if let pending, pending != reason { onResume?(pending) }
+        onResume?(reason)
+    }
+
+    // scenePhase 与通知同口径入口（Native 页 onChange 驱动时也走记账，
+    // 不许绕过 monitor 直接报恢复把来电账误清）
+    func noteBackground() { handleBackground() }
+    func noteActive() {
+        if activeReasons.contains(.appBackground) { clear(.appBackground) }
+    }
 
     func start() {
         guard !started else { return }
@@ -78,13 +126,9 @@ final class PlaybackInterruptionMonitor: @unchecked Sendable {
         })
         observers.append(center.addObserver(
             forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in
-                guard let self else { return }
-                if self.isInterrupted {
-                    self.isInterrupted = false
-                    self.onResume?(.appBackground)
-                }
-            }
+            // 只清 appBackground 这一笔；来电/拔耳机账还在时恢复记 pending，
+            // 不抢播（P1-播9）
+            Task { @MainActor in self?.noteActive() }
         })
         let monitor = NWPathMonitor()
         pathMonitor = monitor
@@ -92,11 +136,12 @@ final class PlaybackInterruptionMonitor: @unchecked Sendable {
             let down = path.status != .satisfied
             Task { @MainActor in
                 guard let self, down != self.isNetworkDown else { return }
-                self.isNetworkDown = down
                 if down {
-                    self.onBegan?(.networkLost)
+                    self.isNetworkDown = true
+                    self.begin(.networkLost)
                 } else {
-                    self.onResume?(.networkLost)
+                    self.isNetworkDown = false
+                    self.clear(.networkLost)
                 }
             }
         }
@@ -109,8 +154,11 @@ final class PlaybackInterruptionMonitor: @unchecked Sendable {
         observers = []
         pathMonitor?.cancel()
         pathMonitor = nil
-        isInterrupted = false
-        isNetworkDown = false
+        flagLock.lock()
+        _activeReasons = []
+        _isNetworkDown = false
+        _pendingResume = nil
+        flagLock.unlock()
         pausedByRouteChange = false
     }
 
@@ -119,16 +167,13 @@ final class PlaybackInterruptionMonitor: @unchecked Sendable {
               let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
         switch type {
         case .began:
-            isInterrupted = true
-            onBegan?(.audioInterruption)
+            begin(.audioInterruption)
         case .ended:
-            isInterrupted = false
             let rawOptions = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
             let options = AVAudioSession.InterruptionOptions(rawValue: rawOptions)
-            if options.contains(.shouldResume) {
-                onResume?(.audioInterruption)
-            }
-            // 无 shouldResume：系统不让自动恢复，保持暂停等用户点播（边界）
+            // 无 shouldResume：系统不让自动恢复，保持暂停等用户点播（边界）；
+            // 只清来电这一笔并否决 pending/快照，后台账清时不许顺带抢播
+            clear(.audioInterruption, wantsResume: options.contains(.shouldResume))
         @unknown default:
             break
         }
@@ -141,13 +186,11 @@ final class PlaybackInterruptionMonitor: @unchecked Sendable {
         case .oldDeviceUnavailable:
             // 耳机拔出：系统会暂停输出，快照+暂停，插回再续
             pausedByRouteChange = true
-            isInterrupted = true
-            onBegan?(.routeChange)
+            begin(.routeChange)
         case .newDeviceAvailable:
             if pausedByRouteChange {
                 pausedByRouteChange = false
-                isInterrupted = false
-                onResume?(.routeChange)
+                clear(.routeChange)
             }
         default:
             break
@@ -156,9 +199,8 @@ final class PlaybackInterruptionMonitor: @unchecked Sendable {
 
     private func handleBackground() {
         // 只快照不强制暂停：PiP/后台音频正播时不能杀；回前台 resume 时
-        // 播放器自查真实状态，停了才补播。重复通知（resign+background）只报一次。
-        guard !isInterrupted else { return }
-        isInterrupted = true
-        onBegan?(.appBackground)
+        // 播放器自查真实状态，停了才补播。重复通知（resign+background）
+        // 由 begin 入账去重只报一次；来电账在时后台账照常独立入账。
+        begin(.appBackground)
     }
 }

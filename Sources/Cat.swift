@@ -416,9 +416,18 @@ final class CatClient {
     }
     func play(site: CatSite, flag: String, id: String) async throws -> PlayResult {
         let data = try await post(site, "play", ["flag": flag, "id": id])
-        guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-        else { return PlayResult(url: id) }
-        var result = PlayResult(url: id)
+        guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            // P1-宿1：非 JSON 不再拿集 id 当 URL 硬播；纯文本 http(s) 地址容忍，
+            // 其余抛错进 error 态可重试（不回原始回包，防签名直链外泄）
+            let text = String(data: data, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if (text.hasPrefix("http://") || text.hasPrefix("https://")),
+               !text.contains(where: { $0.isWhitespace }) {
+                return PlayResult(url: text)
+            }
+            throw JSError.message("猫源 play 返回非 JSON（\(data.count) 字节），无法解析播放地址")
+        }
+        var result = PlayResult(url: "")
         if let s = obj["url"] as? String {
             result.url = s
         } else if let arr = obj["url"] as? [Any] {
@@ -477,6 +486,12 @@ final class CatClient {
         if result.subtitles.isEmpty { result.subtitles = parseSubs(obj["subtitles"]) }
         if result.url.hasPrefix("push://") {
             result.url = String(result.url.dropFirst(7))
+        }
+        // P1-宿1：JSON 里无可用 url（且无 variants）抛错，不回空/集 id 硬播
+        if result.url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           result.variants.isEmpty {
+            let msg = (obj["msg"] as? String) ?? (obj["message"] as? String)
+            throw JSError.message("猫源 play 未返回播放地址\(msg.map { "：\(JSModuleHost.sanitizeError($0))" } ?? "")")
         }
         return result
     }
@@ -851,6 +866,7 @@ struct CatDetailView: View {
     @State private var groupIndex = -1
     // 九段模板选集：选中集 key（集号优先、无集号按集名），资源区按此过滤
     @State private var selectedEpisodeKey: String?
+    @State private var episodeRange = -2  // 选集区间，-2 未初始化定位已选集
     // 猫源全量档位折叠态：nil=默认只展开第一档大组，用户点过后以集合为准
     @State private var expandedCatDriveGroups: Set<String>?
     @ObservedObject private var watchlist = WatchlistStore.shared
@@ -859,6 +875,7 @@ struct CatDetailView: View {
     // 点资源立即转场解析页（BUG-22）：不等 play 接口回来才弹播放页
     @State private var resolvingTitle: String? = nil
     @State private var resolvingEp: (String, String, String)? = nil
+    @State private var playError: String? = nil   // P1-宿1：解析失败 error 态，可重试
     @State private var resolveGen = 0
     // 继续观看旧记录的站源可能已下线/改名：loadDetail 对表或按标题搜回后，
     // 后续 play/切集/历史更新都走找回的站源与条目 id（进度 key 仍用原记录保续播）
@@ -937,13 +954,16 @@ struct CatDetailView: View {
             get: {
                 if let playURL { return PlayItem(url: playURL, title: playTitle) }
                 if let resolvingTitle { return PlayItem(url: "", title: resolvingTitle) }
+                if let playError { return PlayItem(url: "", title: playError) }
                 return nil
             },
-            set: { if $0 == nil { playURL = nil; resolvingTitle = nil; resolveGen += 1 } })) { p in
+            set: { if $0 == nil { playURL = nil; resolvingTitle = nil; playError = nil; resolveGen += 1 } })) { p in
             if p.url.isEmpty {
-                // 点击同帧转场到解析页：阶段文案+超时诊断+重试/取消，地址回来原位换播放器
-                PlayerLoadingView(title: p.title, stage: "解析地址…", timeout: 10,
-                                  onCancel: { resolvingTitle = nil; resolveGen += 1 },
+                // 点击同帧转场到解析页：阶段文案+超时诊断+重试/取消，地址回来原位换播放器；
+                // 解析失败停在 error 态（stage 显错误），重试重走 beginPlay
+                PlayerLoadingView(title: playError == nil ? p.title : playTitle,
+                                  stage: playError ?? "解析地址…", timeout: 10,
+                                  onCancel: { resolvingTitle = nil; playError = nil; resolveGen += 1 },
                                   onRetry: { if let ep = resolvingEp { beginPlay(ep, force: true) } })
             } else {
             NavigationStack {
@@ -959,7 +979,7 @@ struct CatDetailView: View {
                                  resolveEpisodeURL: { idx in
                                      let eps = groups.indices.contains(groupIndex) ? groups[groupIndex].1 : episodes
                                      guard eps.indices.contains(idx) else { return nil }
-                                     return (try? await CatClient(base: base).play(site: effSite, flag: eps[idx].1, id: eps[idx].2))?.url ?? eps[idx].2
+                                     return (try? await CatClient(base: base).play(site: effSite, flag: eps[idx].1, id: eps[idx].2))?.url
                                  })
             }
             }
@@ -1115,10 +1135,16 @@ struct CatDetailView: View {
                         Text("已选\(sel.name)").font(.caption).foregroundStyle(.secondary)
                     }
                 }
+                EpisodeRangeBar(total: choices.count,
+                                current: selectedChoice?.index ?? 0,
+                                rangeIndex: $episodeRange)
                 ScrollViewReader { proxy in
                     ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(alignment: .top, spacing: 12) {
-                            ForEach(choices) { choice in
+                        LazyHStack(alignment: .top, spacing: 12) {
+                            ForEach(choices.filter {
+                                EpisodeRange.slice(total: choices.count,
+                                                   rangeIndex: episodeRange).contains($0.index)
+                            }) { choice in
                                 Button {
                                     selectedEpisodeKey = choice.key
                                     expandedCatDriveGroups = nil
@@ -1233,7 +1259,7 @@ struct CatDetailView: View {
                                                 Text("\(bucket) · \(bucketEntries.count)")
                                                     .font(.caption.bold()).foregroundStyle(.secondary)
                                                 ScrollView(.horizontal, showsIndicators: false) {
-                                                    HStack(spacing: 10) {
+                                                    LazyHStack(spacing: 10) {
                                                         ForEach(bucketEntries) { entry in
                                                             Button {
                                                                 groupIndex = entry.groupIndex
@@ -1352,6 +1378,7 @@ struct CatDetailView: View {
         if !force { guard resolvingTitle == nil, playURL == nil else { return } }
         resolveGen += 1
         let gen = resolveGen
+        playError = nil
         resolvingEp = ep
         resolvingTitle = "\(item.vod_name) · \(ep.0)"
         Task { await play(ep, gen: gen) }
@@ -1364,14 +1391,20 @@ struct CatDetailView: View {
         HistoryStore.shared.record(id: "cat|\(site.name)|\(item.vod_id)", title: item.vod_name,
                                    poster: effectivePic, progressKey: "cat|\(site.key)|\(item.vod_id)|\(flag)|\(epIdx)",
                                    moduleId: effSite.historyModuleId(base: base), itemId: effItemId)
-        let r = try? await CatClient(base: base).play(site: effSite, flag: ep.1, id: ep.2)
-        guard gen == resolveGen, resolvingTitle != nil else { return }
-        playHeaders = r?.headers ?? [:]
-        playDanmaku = r?.danmaku
-        playSubtitles = r?.subtitles ?? []
-        playVariants = r?.variants ?? []
         playTitle = "\(item.vod_name) · \(ep.0)"
-        playURL = r?.url ?? ep.2
-        resolvingTitle = nil
+        do {
+            let r = try await CatClient(base: base).play(site: effSite, flag: ep.1, id: ep.2)
+            guard gen == resolveGen, resolvingTitle != nil else { return }
+            playHeaders = r.headers
+            playDanmaku = r.danmaku
+            playSubtitles = r.subtitles
+            playVariants = r.variants
+            playURL = r.url
+            resolvingTitle = nil
+        } catch {
+            guard gen == resolveGen, resolvingTitle != nil else { return }
+            resolvingTitle = nil
+            playError = "解析失败：\(JSModuleHost.sanitizeError(error.localizedDescription))"
+        }
     }
 }

@@ -1,12 +1,88 @@
 import Foundation
+import Darwin
 import UIKit
 import JavaScriptCore
 import CommonCrypto
+import CryptoKit
+import Security
 
 enum JSError: LocalizedError {
     case message(String)
     var errorDescription: String? {
         switch self { case .message(let m): return m }
+    }
+}
+
+/// 单次 JS 调用的取消令牌（P0-9）：超时/结束即取消，桥入口与回调投递都查它，
+/// 超时后 toast/openURL/storage/http 回调一律不再触发。同步死循环线程本身
+/// JSCore 无公开中断 API 停不掉，靠 JSRunLimiter 毒化+并发上限 bound 住。
+final class JSCallToken {
+    private let lock = NSLock()
+    private var cancelledFlag = false
+    var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return cancelledFlag }
+    func cancel() { lock.lock(); cancelledFlag = true; lock.unlock() }
+}
+
+/// JS 执行并发上限 + 超时毒化（P0-9）：全局/同模块在跑数封顶，超限排队；
+/// 某模块某入口超时后 120 秒内同入口直接拒跑，不再新起线程，连点不累积 CPU。
+/// 死循环线程占住名额不释放（诚实计数），毒化保证它最多占 1 个/入口。
+final class JSRunLimiter {
+    static let shared = JSRunLimiter()
+    private let lock = NSLock()
+    private var running = 0
+    private var perModule: [String: Int] = [:]
+    private var waiters: [(moduleId: String, cont: CheckedContinuation<Void, Never>)] = []
+    private var poisoned: [String: Date] = [:]   // "runKey|entry" -> 解毒时刻
+    private let maxGlobal = 24
+    private let maxPerModule = 8
+    private let poisonSeconds: TimeInterval = 120
+
+    func poisonRemaining(moduleId: String, entry: String) -> TimeInterval? {
+        lock.lock(); defer { lock.unlock() }
+        let key = moduleId + "|" + entry
+        guard let until = poisoned[key] else { return nil }
+        let left = until.timeIntervalSinceNow
+        if left <= 0 { poisoned[key] = nil; return nil }
+        return left
+    }
+    func poison(moduleId: String, entry: String) {
+        lock.lock()
+        poisoned[moduleId + "|" + entry] = Date().addingTimeInterval(poisonSeconds)
+        lock.unlock()
+    }
+    func acquire(moduleId: String) async {
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            lock.lock()
+            if waiters.isEmpty && running < maxGlobal && (perModule[moduleId] ?? 0) < maxPerModule {
+                running += 1
+                perModule[moduleId, default: 0] += 1
+                lock.unlock()
+                cont.resume()
+            } else {
+                waiters.append((moduleId, cont))
+                lock.unlock()
+            }
+        }
+    }
+    func release(moduleId: String) {
+        lock.lock()
+        running -= 1
+        perModule[moduleId, default: 1] -= 1
+        var wake: [CheckedContinuation<Void, Never>] = []
+        var i = 0
+        while i < waiters.count && running < maxGlobal {
+            let w = waiters[i]
+            if (perModule[w.moduleId] ?? 0) < maxPerModule {
+                waiters.remove(at: i)
+                running += 1
+                perModule[w.moduleId, default: 0] += 1
+                wake.append(w.cont)
+            } else {
+                i += 1
+            }
+        }
+        lock.unlock()
+        wake.forEach { $0.resume() }
     }
 }
 
@@ -16,12 +92,54 @@ final class JSModuleHost {
     let module: JSModule
     init(module: JSModule) { self.module = module }
 
+    // P1-宿7：toast 限频——同模块最小间隔 1 秒、每分钟最多 5 条，超限静默丢弃回 false
+    private static let toastLock = NSLock()
+    private static var toastLog: [String: [Date]] = [:]
+    static func toastAllowed(moduleId: String) -> Bool {
+        toastLock.lock(); defer { toastLock.unlock() }
+        let now = Date()
+        var log = (toastLog[moduleId] ?? []).filter { now.timeIntervalSince($0) < 60 }
+        let allowed = log.count < 5 && (log.last.map { now.timeIntervalSince($0) >= 1 } ?? true)
+        if allowed { log.append(now) }
+        toastLog[moduleId] = log
+        return allowed
+    }
+    static func topViewController() -> UIViewController? {
+        let scene = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first { $0.activationState == .foregroundActive }
+        var vc = scene?.keyWindow?.rootViewController
+        while let presented = vc?.presentedViewController { vc = presented }
+        return vc
+    }
+
     // MARK: - 对外入口
-    func call<T: Decodable>(_ entry: String, params: [String: Any]) async throws -> T {
-        let json = try await run(entry: entry, params: params)
+    func call<T: Decodable>(_ entry: String, params: [String: Any], forceRefresh: Bool = false) async throws -> T {
+        let json: String
+        do { json = try await run(entry: entry, params: params, forceRefresh: forceRefresh) }
+        catch { throw JSError.message(Self.sanitizeError(error.localizedDescription)) }
         guard let data = json.data(using: .utf8) else { throw JSError.message("返回为空") }
         do { return try JSONDecoder().decode(T.self, from: data) }
-        catch { throw JSError.message("返回格式不对: \(error.localizedDescription)\n\(String(json.prefix(300)))") }
+        catch {
+            // P1-宿1/宿7：报字段错误，不再附原始回包（可能含签名直链/token）
+            throw JSError.message("\(entry) 返回格式不对: \(Self.sanitizeError(error.localizedDescription))")
+        }
+    }
+
+    // P1-宿7：错误信息脱敏——URL 只留 scheme://host，敏感参数/Bearer 值打码
+    static func sanitizeError(_ msg: String) -> String {
+        var out = msg
+        let subs: [(String, String)] = [
+            (#"https?://([^/\s"']+)\S*"#, "https://$1/…"),
+            (#"(?i)(token|cookie|sign|signature|api[_-]?key|password|secret|authorization)(\s*[:=]\s*)[^\s&"',}]+"#, "$1$2***"),
+            (#"(?i)bearer\s+[A-Za-z0-9._~+/=-]+"#, "Bearer ***"),
+        ]
+        for (pat, tpl) in subs {
+            if let re = try? NSRegularExpression(pattern: pat) {
+                out = re.stringByReplacingMatches(in: out, range: NSRange(out.startIndex..., in: out), withTemplate: tpl)
+            }
+        }
+        return String(out.prefix(500))
     }
 
     func meta() async throws -> (id: String, name: String, version: String, icon: String?, configSchemaJSON: String?, capabilities: [String]?, envPaths: [String]?, readme: String?) {
@@ -30,6 +148,14 @@ final class JSModuleHost {
         guard let id = obj["id"] as? String, !id.isEmpty,
               let name = obj["name"] as? String, !name.isEmpty else {
             throw JSError.message("模块 meta 无效（需要 apiVersion:3 + type:source + meta.id/name）")
+        }
+        // P1-宿6：meta.id 限定字符集（字母数字 . _ -，1-128，不以点起止、无连续点），
+        // 防 id 含路径/分隔符污染 KV 键与配置键跨模块串扰
+        let idOK = id.count <= 128 && !id.hasPrefix(".") && !id.hasSuffix(".")
+            && !id.contains("..")
+            && id.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "." || $0 == "_" || $0 == "-") }
+        guard idOK else {
+            throw JSError.message("meta.id 不合法: \(id)（只许字母数字 . _ -，长度 1-128，不以点起止）")
         }
         var schemaJSON: String?
         if let schema = obj["configSchema"], !(schema is NSNull),
@@ -68,71 +194,102 @@ final class JSModuleHost {
     }
 
     // MARK: - 核心执行
-    private func run(entry: String, params: [String: Any]) async throws -> String {
+    private func run(entry: String, params: [String: Any], forceRefresh: Bool = false) async throws -> String {
         let module = self.module
+        // probe 占位 id 按代码哈希区分，毒化/限流不误伤其他模块导入（P0-9）
+        let runKey = module.id == "probe" ? "probe:" + HamoFile.sha256(module.code) : module.id
+        // lazyImage 不毒化：一张封面超时不能连坐整屏封面，靠并发上限+30 秒分档 bound
+        let poisonable = entry != "lazyImage"
+        if poisonable, let left = JSRunLimiter.shared.poisonRemaining(moduleId: runKey, entry: entry) {
+            throw JSError.message("模块上次执行超时仍未恢复，已暂停重试（约 \(Int(left.rounded())) 秒后再试）")
+        }
+        await JSRunLimiter.shared.acquire(moduleId: runKey)
+        // 排队期间同入口可能刚超时被毒化，拿到名额后再查一次（P0-9）
+        if poisonable, let left = JSRunLimiter.shared.poisonRemaining(moduleId: runKey, entry: entry) {
+            JSRunLimiter.shared.release(moduleId: runKey)
+            throw JSError.message("模块上次执行超时仍未恢复，已暂停重试（约 \(Int(left.rounded())) 秒后再试）")
+        }
+        let token = JSCallToken()
+        // 超时分档（P0-9）：meta 10 秒、封面 lazyImage 30 秒、其余入口 90 秒
+        let timeout: TimeInterval = entry == "__meta" ? 10 : (entry == "lazyImage" ? 30 : 90)
         return try await withCheckedThrowingContinuation { cont in
             let queue: DispatchQueue = DispatchQueue(label: "js.host.\(module.id)")
             queue.async(execute: DispatchWorkItem {
-                guard let ctx = JSContext() else {
-                    cont.resume(throwing: JSError.message("JS 引擎初始化失败"))
-                    return
-                }
                 let lock = NSLock()
                 var finished = false
-                let finish: (Result<String, Error>) -> Void = { r in
+                let finish2: (Result<String, Error>, Bool) -> Void = { r, timedOut in
                     lock.lock()
                     if finished { lock.unlock(); return }
                     finished = true
                     lock.unlock()
+                    // 结束/超时即取消令牌：迟到桥调用与回调投递全被拦（P0-9）
+                    token.cancel()
+                    if timedOut && poisonable { JSRunLimiter.shared.poison(moduleId: runKey, entry: entry) }
+                    JSRunLimiter.shared.release(moduleId: runKey)
                     cont.resume(with: r)
                 }
-                // 记录未捕获异常：handler 吞掉后 ctx.exception 可能为空，靠它兜底报错不挂 90 秒
+                let finish: (Result<String, Error>) -> Void = { r in finish2(r, false) }
+                guard let ctx = JSContext() else {
+                    finish2(.failure(JSError.message("JS 引擎初始化失败")), false)
+                    return
+                }
+                // 记录未捕获异常：handler 吞掉后 ctx.exception 可能为空，靠它兜底报错不挂超时
                 var recordedException: String?
                 ctx.exceptionHandler = { _, exc in
                     recordedException = exc?.toString() ?? "未知 JS 异常"
                 }
-                DispatchQueue.global().asyncAfter(deadline: .now() + 90) {
-                    finish(.failure(JSError.message("入口超时（90 秒）")))
+                DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
+                    finish2(.failure(JSError.message("入口超时（\(Int(timeout)) 秒）")), true)
                 }
-                self.installBridges(ctx: ctx, queue: queue)
+                // P0-1：__meta 是导入探针，顶层代码在 meta 校验前就执行，此时 env 声明
+                // 尚不可知（探针模块 envPaths 恒为 nil），故 meta 阶段一律不注入任何凭据、
+                // 不开放真实 $http/openURL；正式入口也只按已存声明逐项注入，未声明
+                // （envPaths == nil）给空 cookies/custom，绝不给八家全集。
+                let isMeta = entry == "__meta"
+                self.installBridges(ctx: ctx, queue: queue, token: token, allowNetwork: !isMeta)
                 ctx.evaluateScript(Self.shim)
-                // 网盘 Cookie 全集（NetdiskProvider 同口径）：canonical 名 + 常用别名
-                var panCookies: [String: String] = [:]
-                for name in ["uc", "xunlei", "quark", "baidu", "aliyun", "pan115", "pan123", "tianyi"] {
-                    panCookies[name] = UserDefaults.standard.string(forKey: "cookie.\(name)") ?? ""
-                }
-                panCookies["ali"] = panCookies["aliyun"]
-                panCookies["123"] = panCookies["pan123"]
-                panCookies["189"] = panCookies["tianyi"]
-                var envObj: [String: Any]
-                if let paths = module.envPaths {
-                    // 按声明注入：未声明不注入，无值给 null
+                var envObj: [String: Any] = ["cookies": [String: Any](), "custom": [String: Any]()]
+                if !isMeta, let paths = module.envPaths {
+                    // 按声明逐项读凭据（P0-2 走 CredentialStore/Keychain，get 内含旧值迁移）：
+                    // 未声明的项连读都不读；cookie 名只认八家 canonical + 别名，未知名给 null，
+                    // 防 cookies.<任意名> 借道读其它凭据键；无值给 null（与旧口径一致）。
+                    let canonical: [String: String] = [
+                        "uc": "uc", "xunlei": "xunlei", "quark": "quark", "baidu": "baidu",
+                        "aliyun": "aliyun", "pan115": "pan115", "pan123": "pan123", "tianyi": "tianyi",
+                        "ali": "aliyun", "123": "pan123", "189": "tianyi",
+                    ]
                     var cookies: [String: Any] = [:]
                     var custom: [String: Any] = [:]
                     for p in paths {
                         let parts = p.split(separator: ".", maxSplits: 1).map(String.init)
                         guard parts.count == 2 else { continue }
                         if parts[0] == "cookies" {
-                            let v: String? = panCookies[parts[1]]
-                            cookies[parts[1]] = (v?.isEmpty == false) ? v! : NSNull()
+                            if let name = canonical[parts[1]] {
+                                let v = CredentialStore.get("cookie.\(name)")
+                                cookies[parts[1]] = (v?.isEmpty == false) ? v! : NSNull()
+                            } else {
+                                cookies[parts[1]] = NSNull()
+                            }
                         } else {
-                            let v = UserDefaults.standard.string(forKey: "env.custom.\(parts[1])")
+                            let v = CredentialStore.get("env.custom.\(parts[1])")
                             custom[parts[1]] = (v?.isEmpty == false) ? v! : NSNull()
                         }
                     }
                     envObj = ["cookies": cookies, "custom": custom]
-                } else {
-                    envObj = ["cookies": panCookies]
                 }
                 let envJSON = (try? JSONSerialization.data(withJSONObject: envObj)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
-                var cfgObj = UserDefaults.standard.dictionary(forKey: "moduleConfig.\(module.id)") ?? [:]
-                // configSchema default 未打开配置页也注入（已保存值优先）
-                if let schemaJSON = module.configSchemaJSON,
-                   let data = schemaJSON.data(using: .utf8),
-                   let fields = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] {
-                    for f in fields {
-                        if let k = f["key"] as? String, cfgObj[k] == nil, let d = f["default"] {
-                            cfgObj[k] = d
+                // meta 阶段同样不注入已保存 config（里面可能有用户填的 token 类字段）
+                var cfgObj: [String: Any] = [:]
+                if !isMeta {
+                    cfgObj = UserDefaults.standard.dictionary(forKey: "moduleConfig.\(module.id)") ?? [:]
+                    // configSchema default 未打开配置页也注入（已保存值优先）
+                    if let schemaJSON = module.configSchemaJSON,
+                       let data = schemaJSON.data(using: .utf8),
+                       let fields = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] {
+                        for f in fields {
+                            if let k = f["key"] as? String, cfgObj[k] == nil, let d = f["default"] {
+                                cfgObj[k] = d
+                            }
                         }
                     }
                 }
@@ -194,7 +351,8 @@ final class JSModuleHost {
                   var __entry = \(entryJSON);
                   if (!h || typeof h[__entry] !== 'function') throw new Error('模块没有 ' + __entry + ' 入口');
                   var params = \(paramsJSON);
-                  var context = {config:__config, instanceId:'default', requestId:'r'+Date.now(), forceRefresh:false};
+                  globalThis.__merlinForceRefresh = \(forceRefresh ? "true" : "false");
+                  var context = {config:__config, instanceId:'default', requestId:'\(UUID().uuidString)', forceRefresh:\(forceRefresh ? "true" : "false")};
                   var r = await h[__entry](params, context);
                   return JSON.stringify(r === undefined ? null : r);
                 })()
@@ -233,7 +391,7 @@ final class JSModuleHost {
     }
 
     // MARK: - 原生桥
-    private func installBridges(ctx: JSContext, queue: DispatchQueue) {
+    private func installBridges(ctx: JSContext, queue: DispatchQueue, token: JSCallToken, allowNetwork: Bool) {
         let moduleId = module.id
         let moduleVersion = module.version
         // __native(name, payloadJSON, callback) callback(errString, resultJSON)
@@ -241,7 +399,10 @@ final class JSModuleHost {
             let obj = (try? JSONSerialization.jsonObject(with: Data(payload.utf8))) as? [String: Any] ?? [:]
             func done(_ err: String?, _ result: Any?, sync: Bool = false) {
                 let deliver = {
-                    var args: [Any] = [err ?? NSNull()]
+                    // P0-9：超时/结束后异步回调直接丢弃，不再唤醒 JS；
+                    // 同步桥（JS 正等返回值）回取消错误让其抛错收尾
+                    if token.isCancelled && !sync { return }
+                    var args: [Any] = [token.isCancelled ? "执行已取消（超时）" : (err ?? NSNull())]
                     if let result,
                        let data = try? JSONSerialization.data(withJSONObject: result),
                        let s = String(data: data, encoding: .utf8) {
@@ -253,9 +414,22 @@ final class JSModuleHost {
                 }
                 if sync { deliver() } else { queue.async(execute: deliver) }
             }
+            // P0-9 桥入口查取消令牌：超时后 storage/toast/openURL/http 等副作用全拦
+            if token.isCancelled {
+                done("执行已取消（超时）", nil, sync: true)
+                return
+            }
             switch name {
+            case "timer":
+                // setTimeout/setInterval shim 的原生一次性定时器（P0-9）；
+                // 到期经 done 异步回投，取消后被丢弃，回调不触发
+                let ms = min(max((obj["ms"] as? NSNumber)?.doubleValue ?? 0, 0), 60000)
+                let tid = (obj["id"] as? NSNumber)?.intValue ?? 0
+                queue.asyncAfter(deadline: .now() + ms / 1000) { done(nil, ["id": tid]) }
             case "http":
-                Self.http(obj) { err, res in done(err, res) }
+                // P0-1：__meta 探针阶段 $http 直接拒绝，顶层代码无法借探针外发任何数据
+                guard allowNetwork else { done("__meta 阶段禁止 $http 网络访问", nil); break }
+                Self.http(obj, moduleId: moduleId) { err, res in done(err, res) }
             case "sleep":
                 let ms = min(max((obj["ms"] as? NSNumber)?.doubleValue ?? 0, 0), 60000)
                 queue.asyncAfter(deadline: .now() + ms / 1000) { done(nil, ["ok": true]) }
@@ -291,21 +465,45 @@ final class JSModuleHost {
             case "crypto":
                 done(nil, CryptoBridge.handle(obj), sync: true)
             case "toast":
-                let msg = obj["msg"] as? String ?? ""
-                DispatchQueue.main.async {
-                    NotificationCenter.default.post(name: Notification.Name("MerlinToast"), object: msg)
+                let msg = String((obj["msg"] as? String ?? "").prefix(256))
+                let allowed = Self.toastAllowed(moduleId: moduleId)
+                if allowed {
+                    DispatchQueue.main.async {
+                        guard !token.isCancelled else { return }
+                        NotificationCenter.default.post(name: Notification.Name("MerlinToast"), object: msg)
+                    }
                 }
-                done(nil, ["ok": true], sync: true)
+                done(nil, ["ok": allowed], sync: true)
             case "openURL":
+                guard allowNetwork else { done("__meta 阶段禁止 openURL", nil); break }
                 guard let u = URL(string: obj["url"] as? String ?? ""),
                       let scheme = u.scheme?.lowercased(), scheme == "http" || scheme == "https",
                       let host = u.host, !host.isEmpty, u.user == nil, u.password == nil else {
                     done("不支持的 URL（只许带 host、无账密的 http/https）", nil, sync: true)
                     break
                 }
-                DispatchQueue.main.async { UIApplication.shared.open(u) }
-                done(nil, ["ok": true], sync: true)
+                // P1-宿7：无手势跳浏览器须用户确认域名，取消抛错（协议：打开失败抛错）
+                DispatchQueue.main.async {
+                    guard !token.isCancelled else { return }
+                    guard let vc = Self.topViewController() else {
+                        done("当前无法打开链接（无前台界面）", nil); return
+                    }
+                    let alert = UIAlertController(
+                        title: "打开外部链接？",
+                        message: "模块 \(moduleId) 请求打开 \(host)\n\(String(u.absoluteString.prefix(200)))",
+                        preferredStyle: .alert)
+                    alert.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in
+                        done("用户取消打开链接", nil)
+                    })
+                    alert.addAction(UIAlertAction(title: "打开", style: .default) { _ in
+                        UIApplication.shared.open(u) { ok in
+                            if ok { done(nil, ["ok": true]) } else { done("打开链接失败", nil) }
+                        }
+                    })
+                    vc.present(alert, animated: true)
+                }
             case "httpDownload":
+                guard allowNetwork else { done("__meta 阶段禁止 $http 网络访问", nil); break }
                 // $http.download(url, {key, ext, headers}) → {url: file://...}
                 let key = obj["key"] as? String ?? (obj["url"] as? String ?? "")
                 let ext = obj["ext"] as? String ?? "mp4"
@@ -315,7 +513,8 @@ final class JSModuleHost {
                 var dl = obj
                 dl["responseType"] = "base64"
                 dl["maxBytes"] = HamoFile.maxBytes
-                Self.http(dl) { err, res in
+                Self.http(dl, moduleId: moduleId) { err, res in
+                    if token.isCancelled { return }
                     if let err { done(err, nil); return }
                     let r = res as? [String: Any] ?? [:]
                     guard let b64 = r["dataBase64"] as? String,
@@ -382,7 +581,67 @@ final class JSModuleHost {
     }
 
     // MARK: - HTTP
-    private static func http(_ o: [String: Any], completion: @escaping (String?, Any?) -> Void) {
+    // P1-宿5：按模块隔离的 cookie jar（进程内，不落盘、不跨模块共享）。
+    // 手动实现：裸 HTTPCookieStorage() 是惰性的会静默丢 cookie，不能用；
+    // shared 又会跨模块串。存/发/重定向捕获全走这里
+    private static let jarLock = NSLock()
+    private static var jars: [String: [HTTPCookie]] = [:]
+
+    private static func jarCookies(moduleId: String, url: URL) -> [HTTPCookie] {
+        jarLock.lock(); defer { jarLock.unlock() }
+        let now = Date()
+        let host = (url.host ?? "").lowercased()
+        return (jars[moduleId] ?? []).filter { c in
+            if let exp = c.expiresDate, exp <= now { return false }
+            if c.isSecure && url.scheme?.lowercased() != "https" { return false }
+            let domain = c.domain.lowercased().hasPrefix(".")
+                ? String(c.domain.lowercased().dropFirst()) : c.domain.lowercased()
+            guard host == domain || host.hasSuffix("." + domain) else { return false }
+            return url.path.hasPrefix(c.path.isEmpty ? "/" : c.path)
+        }
+    }
+
+    private static func jarStore(moduleId: String, cookies: [HTTPCookie]) {
+        guard !cookies.isEmpty else { return }
+        jarLock.lock(); defer { jarLock.unlock() }
+        var jar = jars[moduleId] ?? []
+        for c in cookies {
+            jar.removeAll { $0.name == c.name && $0.domain == c.domain && $0.path == c.path }
+            if c.expiresDate.map({ $0 > Date() }) ?? true { jar.append(c) }
+        }
+        jars[moduleId] = Array(jar.suffix(200))   // 单模块上限防无限涨
+    }
+
+    /// 从响应头解析 Set-Cookie（多值）并入 jar，返回解析出的 cookie 列表
+    @discardableResult
+    fileprivate static func captureCookies(moduleId: String, response: HTTPURLResponse,
+                                           store: Bool) -> [HTTPCookie] {
+        guard let url = response.url else { return [] }
+        let fields = Dictionary(uniqueKeysWithValues:
+            response.allHeaderFields.map { ("\($0.key)", "\($0.value)") })
+        let cookies = HTTPCookie.cookies(withResponseHeaderFields: fields, for: url)
+        if store { jarStore(moduleId: moduleId, cookies: cookies) }
+        return cookies
+    }
+
+    /// 给请求挂 jar cookie；模块显式 Cookie 头同名优先，不覆盖
+    fileprivate static func attachCookies(moduleId: String, to req: inout URLRequest) {
+        guard let url = req.url else { return }
+        let explicit = req.value(forHTTPHeaderField: "Cookie") ?? ""
+        let explicitNames = Set(explicit.split(separator: ";").compactMap {
+            $0.split(separator: "=", maxSplits: 1).first?
+                .trimmingCharacters(in: .whitespaces)
+        })
+        let pairs = jarCookies(moduleId: moduleId, url: url)
+            .filter { !explicitNames.contains($0.name) }
+            .map { "\($0.name)=\($0.value)" }
+        guard !pairs.isEmpty else { return }
+        let merged = explicit.isEmpty ? pairs.joined(separator: "; ")
+            : explicit + "; " + pairs.joined(separator: "; ")
+        req.setValue(merged, forHTTPHeaderField: "Cookie")
+    }
+
+    private static func http(_ o: [String: Any], moduleId: String, completion: @escaping (String?, Any?) -> Void) {
         guard let urlStr = o["url"] as? String, var comps = URLComponents(string: urlStr) else {
             completion("URL 无效", nil); return
         }
@@ -402,6 +661,9 @@ final class JSModuleHost {
             comps.queryItems = items
         }
         guard let url = comps.url else { completion("URL 无效", nil); return }
+        // P0-5：只许 http/https，字面量内网/回环/链路本地/元数据 host 直接拒绝
+        let hostCheck = httpHostCheck(url)
+        if let err = hostCheck.error { completion(err, nil); return }
         var req = URLRequest(url: url)
         req.httpMethod = (o["method"] as? String ?? "GET").uppercased()
         req.timeoutInterval = min(max(((o["timeout"] as? NSNumber)?.doubleValue ?? 30000) / 1000, 1), 60)
@@ -428,45 +690,400 @@ final class JSModuleHost {
                 }
             }
         }
+        // P1-宿5：默认启用本模块 cookie jar（登录态跨请求保留）；opts.cookies=false 可关。
+        // 系统 cookie 处理全关，存/发走手动 jar，防 shared 存储跨模块串
+        let useCookies = (o["cookies"] as? Bool) != false
+        if useCookies { attachCookies(moduleId: moduleId, to: &req) }
+        req.httpShouldHandleCookies = false
         let config = URLSessionConfiguration.ephemeral
         config.httpShouldSetCookies = false
-        let session = URLSession(configuration: config)
-        session.dataTask(with: req) { data, resp, err in
-            defer { session.finishTasksAndInvalidate() }
-            if let err {
-                completion(err.localizedDescription, nil); return
-            }
-            let http = resp as? HTTPURLResponse
-            let status = http?.statusCode ?? 0
-            var headers: [String: String] = [:]
-            http?.allHeaderFields.forEach { headers["\($0.key)"] = "\($0.value)" }
-            let body = data ?? Data()
-            if let maxB = (o["maxBytes"] as? NSNumber)?.intValue, body.count > maxB {
-                completion("文件超过 \(maxB / 1024 / 1024)MiB 上限", nil); return
-            }
-            let type = o["responseType"] as? String ?? "auto"
-            var result: [String: Any] = ["status": status, "headers": headers,
-                                         "url": resp?.url?.absoluteString ?? urlStr]
-            switch type {
-            case "base64", "binary":
-                result["dataBase64"] = body.base64EncodedString()
-            case "text":
-                result["data"] = Self.decodeText(body, charset: o["charset"] as? String)
-            case "json":
-                if let j = try? JSONSerialization.jsonObject(with: body) {
-                    result["data"] = j
-                } else {
-                    completion("JSON 解析失败", nil); return
+        config.httpCookieStorage = nil
+        // P0-5 流式限长：显式 maxBytes 沿用旧语义（超限报错、文案不变，httpDownload 靠它）；
+        // 未给 maxBytes 时默认 32MiB 上限防超大响应整包入内存撑爆（旧版无上限）。
+        let limit: Int
+        let limitError: String
+        if let explicitMax = (o["maxBytes"] as? NSNumber)?.doubleValue {
+            limit = explicitMax.isFinite ? Int(min(max(explicitMax, -1), 512 * 1024 * 1024)) : 32 * 1024 * 1024
+            limitError = "文件超过 \(limit / 1024 / 1024)MiB 上限"
+        } else {
+            limit = 32 * 1024 * 1024
+            limitError = "响应超过 32MiB 上限"
+        }
+        let start = {
+            let delegate = HTTPStreamDelegate(limit: limit, limitError: limitError,
+                                              timeout: req.timeoutInterval,
+                                              moduleId: moduleId, useCookies: useCookies) { err, http, body in
+                if let err { completion(err, nil); return }
+                let status = http?.statusCode ?? 0
+                var headers: [String: Any] = [:]
+                http?.allHeaderFields.forEach { headers["\($0.key)"] = "\($0.value)" }
+                // P1-宿5：Set-Cookie 多值保留——allHeaderFields 把多条并成一串，
+                // 按 HTTPCookie 解析拆回逐条放 setCookies，headers 原串保留兼容旧模块
+                var setCookies: [String] = []
+                if let http {
+                    setCookies = Self.captureCookies(moduleId: moduleId, response: http,
+                                                     store: useCookies)
+                        .map { c in
+                            var parts = ["\(c.name)=\(c.value)", "Domain=\(c.domain)", "Path=\(c.path)"]
+                            if let exp = c.expiresDate {
+                                parts.append("Expires=\(ISO8601DateFormatter().string(from: exp))")
+                            }
+                            if c.isSecure { parts.append("Secure") }
+                            if c.isHTTPOnly { parts.append("HttpOnly") }
+                            return parts.joined(separator: "; ")
+                        }
                 }
-            default:
-                if let j = try? JSONSerialization.jsonObject(with: body) {
-                    result["data"] = j
-                } else {
+                if let maxB = (o["maxBytes"] as? NSNumber)?.intValue, body.count > maxB {
+                    completion("文件超过 \(maxB / 1024 / 1024)MiB 上限", nil); return
+                }
+                let type = o["responseType"] as? String ?? "auto"
+                var result: [String: Any] = ["status": status, "headers": headers,
+                                             "setCookies": setCookies,
+                                             "url": http?.url?.absoluteString ?? urlStr]
+                switch type {
+                case "base64", "binary":
+                    result["dataBase64"] = body.base64EncodedString()
+                case "text":
                     result["data"] = Self.decodeText(body, charset: o["charset"] as? String)
+                case "json":
+                    if let j = try? JSONSerialization.jsonObject(with: body) {
+                        result["data"] = j
+                    } else {
+                        // P1-宿5：解析失败不丢 status/body，回原文 + parseError 标记
+                        result["data"] = Self.decodeText(body, charset: o["charset"] as? String)
+                        result["parseError"] = "JSON 解析失败"
+                    }
+                default:
+                    if let j = try? JSONSerialization.jsonObject(with: body) {
+                        result["data"] = j
+                    } else {
+                        result["data"] = Self.decodeText(body, charset: o["charset"] as? String)
+                    }
+                }
+                completion(nil, result)
+            }
+            delegate.start(request: req, configuration: config)
+        }
+        // P0-5：域名先解析校验全部 A/AAAA，任一落内网/回环即拒绝，再真实出站。
+        // 预解析与 URLSession 连接时二次解析之间有 DNS rebinding 窗口（URLSession 无
+        // IP pinning API），只能缩小不能根除；字面量与重定向逐跳为硬拦。
+        if let dnsHost = hostCheck.dnsHost {
+            resolveAndCheck(host: dnsHost, deadline: req.timeoutInterval) { err in
+                if let err { completion(err, nil) } else { start() }
+            }
+        } else {
+            start()
+        }
+    }
+
+    // MARK: - P0-5 SSRF 校验与流式限长
+
+    /// 校验 scheme/host 字面量。返回 error 非空即拒绝；dnsHost 非空表示域名还需
+    /// 解析后 IP 校验（字面量公网 IP / IDN 跳过，见 resolveAndCheck 注释）。
+    static func httpHostCheck(_ url: URL) -> (error: String?, dnsHost: String?) {
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
+            return ("只许 http/https 请求", nil)
+        }
+        guard let rawHost = url.host, !rawHost.isEmpty else {
+            return ("URL 无效（须带 host）", nil)
+        }
+        var host = (rawHost.removingPercentEncoding ?? rawHost).lowercased()
+        while host.hasSuffix(".") { host.removeLast() }
+        if host.hasPrefix("["), host.hasSuffix("]") { host = String(host.dropFirst().dropLast()) }
+        if host.isEmpty { return ("URL 无效（须带 host）", nil) }
+        let blocked = "禁止访问内网/回环地址: \(host)"
+        if host == "localhost" || host.hasSuffix(".localhost")
+            || host == "metadata.google.internal" || host == "metadata.google"
+            || host.hasSuffix(".local") || host.hasSuffix(".internal") {
+            return (blocked, nil)
+        }
+        if host.contains(":") {
+            // IPv6 字面量（可带 zone id，校验时剥掉）
+            let addrPart = host.split(separator: "%", maxSplits: 1).first.map(String.init) ?? host
+            var addr = in6_addr()
+            guard inet_pton(AF_INET6, addrPart, &addr) == 1 else {
+                return ("URL 无效（IPv6 host 不合法）", nil)
+            }
+            let bytes = withUnsafeBytes(of: addr) { Array($0) }
+            return isBlockedIPv6(bytes) ? (blocked, nil) : (nil, nil)
+        }
+        let v4 = parseIPv4Literal(host)
+        if v4.looksNumeric {
+            // 异形/越界数值 host（如 127.0.0.999）失败关闭，不当域名放行
+            guard let bytes = v4.bytes else { return (blocked, nil) }
+            return isBlockedIPv4(bytes) ? (blocked, nil) : (nil, nil)
+        }
+        if !host.contains(".") {
+            // 单标签名只能靠搜索域/mDNS 解析，基本等于内网设备名
+            return (blocked, nil)
+        }
+        // 非 ASCII（IDN）host：getaddrinfo 不做 IDNA 编码，跳过解析校验免误杀公网模块；
+        // 字面量/localhost 校验已在上方完成，IDN 指向内网为已知边界。
+        if !host.allSatisfy({ $0.isASCII }) { return (nil, nil) }
+        return (nil, host)
+    }
+
+    /// inet_aton 形态 IPv4 解析：127.1 / 2130706433 / 0x7f000001 / 0177.0.0.1 全认，
+    /// 防异形字面量绕过点分十进制校验。looksNumeric=true 且 bytes=nil 表示数值形态但越界。
+    private static func parseIPv4Literal(_ host: String) -> (bytes: [UInt8]?, looksNumeric: Bool) {
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
+        var values: [UInt64] = []
+        for part in parts {
+            guard let v = parseIPNumber(part) else { return (nil, false) }
+            values.append(v)
+        }
+        guard (1...4).contains(values.count) else { return (nil, true) }
+        for v in values.dropLast() where v > 255 { return (nil, true) }
+        guard let last = values.last, last < (UInt64(1) << UInt64(8 * (5 - values.count))) else {
+            return (nil, true)
+        }
+        var bytes: [UInt8] = values.dropLast().map { UInt8($0) }
+        let tailCount = 4 - bytes.count
+        for i in stride(from: tailCount - 1, through: 0, by: -1) {
+            bytes.append(UInt8((last >> UInt64(8 * i)) & 0xff))
+        }
+        return (bytes, true)
+    }
+
+    private static func parseIPNumber(_ s: String) -> UInt64? {
+        if s.isEmpty { return nil }
+        if s.hasPrefix("0x") || s.hasPrefix("0X") {
+            let hex = String(s.dropFirst(2))
+            if hex.isEmpty || !hex.allSatisfy({ $0.isASCII && $0.isHexDigit }) { return nil }
+            return UInt64(hex, radix: 16) ?? UInt64.max
+        }
+        if !s.allSatisfy({ $0.isASCII && $0.isNumber }) { return nil }
+        if s.count > 1, s.hasPrefix("0") {
+            // inet_aton 前导零按八进制；含 8/9 的按越界处理触发拦截
+            if s.contains("8") || s.contains("9") { return UInt64.max }
+            return UInt64(s, radix: 8) ?? UInt64.max
+        }
+        return UInt64(s, radix: 10) ?? UInt64.max
+    }
+
+    private static func isBlockedIPv4(_ b: [UInt8]) -> Bool {
+        guard b.count == 4 else { return true }
+        let (a, c, d) = (b[0], b[1], b[2])
+        if a == 0 || a == 10 || a == 127 { return true }              // 本网 / 私网 / 回环
+        if a == 169, c == 254 { return true }                          // 链路本地（含云元数据 169.254.169.254）
+        if a == 172, c >= 16, c <= 31 { return true }                  // 私网 172.16/12
+        if a == 192, c == 168 { return true }                          // 私网
+        if a == 192, c == 0, d == 0 { return true }                    // IETF 特殊登记 192.0.0.0/24
+        if (a == 192 && c == 0 && d == 2) || (a == 198 && c == 51 && d == 100)
+            || (a == 203 && c == 0 && d == 113) { return true }        // 文档 TEST-NET
+        if a >= 224 { return true }                                    // 组播/保留/广播
+        if b == [100, 100, 100, 200] { return true }                   // 阿里云元数据（CGNAT 段内单点）
+        // 198.18/15（代理 fake-ip）与 100.64/10（CGNAT）不整段拦，免误杀公网模块
+        return false
+    }
+
+    private static func isBlockedIPv6(_ b: [UInt8]) -> Bool {
+        guard b.count == 16 else { return true }
+        if b.allSatisfy({ $0 == 0 }) { return true }                   // :: 未指定
+        if b[0..<15].allSatisfy({ $0 == 0 }), b[15] == 1 { return true } // ::1 回环
+        if b[0] & 0xfe == 0xfc { return true }                         // fc00::/7 唯一本地（含 fd00:ec2::254）
+        if b[0] == 0xfe, b[1] & 0xc0 == 0x80 { return true }           // fe80::/10 链路本地
+        if b[0] == 0xff { return true }                                // ff00::/8 组播
+        if b[0] == 0x01, b[1] == 0, b[2] == 0, b[3] == 0 { return true } // 100::/64 丢弃
+        if b[0] == 0x20, b[1] == 0x01, b[2] == 0x0d, b[3] == 0xb8 { return true } // 文档
+        if b[0] == 0x20, b[1] == 0x01, b[2] == 0, b[3] == 0 { return true }       // Teredo
+        // 内嵌 IPv4 的形态按内嵌地址同口径判：mapped / compatible / NAT64 / 6to4
+        if b[0..<10].allSatisfy({ $0 == 0 }), b[10] == 0xff, b[11] == 0xff {
+            return isBlockedIPv4(Array(b[12..<16]))
+        }
+        if b[0..<12].allSatisfy({ $0 == 0 }) {
+            return isBlockedIPv4(Array(b[12..<16]))
+        }
+        if Array(b[0..<4]) == [0x00, 0x64, 0xff, 0x9b] {
+            if b[4] == 0, b[5] == 0x01 { return true }                 // 64:ff9b:1::/48 本地 NAT64
+            if b[4..<12].allSatisfy({ $0 == 0 }) {
+                return isBlockedIPv4(Array(b[12..<16]))                // 64:ff9b::/96 公共 NAT64
+            }
+        }
+        if b[0] == 0x20, b[1] == 0x02 {
+            return isBlockedIPv4(Array(b[2..<6]))                      // 6to4 内嵌 v4
+        }
+        return false
+    }
+
+    /// 域名解析后校验：全部 A/AAAA 任一落内网/回环即拒绝；解析失败/超时失败关闭
+    /// （与 URLSession 自身解析失败同口径，不放行未校验域名）。
+    static func resolveAndCheck(host: String, deadline: TimeInterval,
+                                completion: @escaping (String?) -> Void) {
+        let lock = NSLock()
+        var done = false
+        let finish: (String?) -> Void = { err in
+            lock.lock()
+            if done { lock.unlock(); return }
+            done = true
+            lock.unlock()
+            completion(err)
+        }
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + max(deadline, 1)) {
+            finish("域名解析超时: \(host)")
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            var hints = addrinfo()
+            hints.ai_family = AF_UNSPEC
+            hints.ai_socktype = SOCK_STREAM
+            var result: UnsafeMutablePointer<addrinfo>?
+            let rc = getaddrinfo(host, nil, &hints, &result)
+            guard rc == 0, let first = result else {
+                finish("域名解析失败: \(host)")
+                return
+            }
+            defer { freeaddrinfo(first) }
+            var seen = false
+            var ptr: UnsafeMutablePointer<addrinfo>? = first
+            while let cur = ptr {
+                ptr = cur.pointee.ai_next
+                guard let addr = cur.pointee.ai_addr else { continue }
+                if cur.pointee.ai_family == AF_INET {
+                    seen = true
+                    let bytes: [UInt8] = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
+                        withUnsafeBytes(of: $0.pointee.sin_addr) { Array($0) }
+                    }
+                    if isBlockedIPv4(bytes) {
+                        finish("禁止访问内网/回环地址: \(host) 解析到 \(bytes.map { String($0) }.joined(separator: "."))")
+                        return
+                    }
+                } else if cur.pointee.ai_family == AF_INET6 {
+                    seen = true
+                    let bytes: [UInt8] = addr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) {
+                        withUnsafeBytes(of: $0.pointee.sin6_addr) { Array($0) }
+                    }
+                    if isBlockedIPv6(bytes) {
+                        finish("禁止访问内网/回环地址: \(host) 解析到内网 IPv6")
+                        return
+                    }
                 }
             }
-            completion(nil, result)
-        }.resume()
+            finish(seen ? nil : "域名解析失败: \(host)")
+        }
+    }
+
+    /// $http 流式接收：累计超限即取消（不整包入内存再查）；重定向逐跳同口径校验，
+    /// 拦截时以 storedError 收尾，不把 302 当成功返回给模块。
+    private final class HTTPStreamDelegate: NSObject, URLSessionDataDelegate {
+        private let limit: Int
+        private let limitError: String
+        private let timeout: TimeInterval
+        private let completion: (String?, HTTPURLResponse?, Data) -> Void
+        private var session: URLSession?
+        private var buffer = Data()
+        private var response: HTTPURLResponse?
+        private var storedError: String?
+        private var redirectCount = 0
+        private var finished = false
+        private let lock = NSLock()
+
+        private let moduleId: String
+        private let useCookies: Bool
+        init(limit: Int, limitError: String, timeout: TimeInterval,
+             moduleId: String = "", useCookies: Bool = false,
+             completion: @escaping (String?, HTTPURLResponse?, Data) -> Void) {
+            self.limit = limit
+            self.limitError = limitError
+            self.timeout = timeout
+            self.moduleId = moduleId
+            self.useCookies = useCookies
+            self.completion = completion
+            super.init()
+        }
+
+        func start(request: URLRequest, configuration: URLSessionConfiguration) {
+            let queue = OperationQueue()
+            queue.maxConcurrentOperationCount = 1
+            let session = URLSession(configuration: configuration, delegate: self, delegateQueue: queue)
+            self.session = session
+            session.dataTask(with: request).resume()
+        }
+
+        private func setStoredError(_ msg: String) {
+            lock.lock()
+            if storedError == nil { storedError = msg }
+            lock.unlock()
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest,
+                        completionHandler: @escaping (URLRequest?) -> Void) {
+            lock.lock()
+            redirectCount += 1
+            let count = redirectCount
+            lock.unlock()
+            func reject(_ msg: String) {
+                setStoredError(msg)
+                completionHandler(nil)
+                task.cancel()
+            }
+            if count > 20 { reject("重定向次数过多（超过 20 跳）"); return }
+            guard let url = request.url else { reject("重定向 URL 无效"); return }
+            // P1-宿5：重定向途中捕获 Set-Cookie 并给新请求挂 jar，登录跳转链不断
+            var next = request
+            if useCookies {
+                JSModuleHost.captureCookies(moduleId: moduleId, response: response, store: true)
+                next.httpShouldHandleCookies = false
+                JSModuleHost.attachCookies(moduleId: moduleId, to: &next)
+            }
+            let check = JSModuleHost.httpHostCheck(url)
+            if let err = check.error { reject(err); return }
+            if let dnsHost = check.dnsHost {
+                JSModuleHost.resolveAndCheck(host: dnsHost, deadline: timeout) { err in
+                    if let err { reject(err) } else { completionHandler(next) }
+                }
+            } else {
+                completionHandler(next)
+            }
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                        didReceive response: URLResponse,
+                        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+            let http = response as? HTTPURLResponse
+            lock.lock()
+            self.response = http
+            lock.unlock()
+            // Content-Length 已超限且未压缩时提前断；压缩时长度口径不同，靠累计校验
+            let encoding = http?.value(forHTTPHeaderField: "Content-Encoding")?.lowercased() ?? ""
+            let compressed = encoding.contains("gzip") || encoding.contains("deflate") || encoding.contains("br")
+            if !compressed, response.expectedContentLength > Int64(limit) {
+                setStoredError(limitError)
+                completionHandler(.cancel)
+                return
+            }
+            completionHandler(.allow)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            lock.lock()
+            if storedError != nil { lock.unlock(); return }
+            if buffer.count + data.count > limit {
+                storedError = limitError
+                lock.unlock()
+                dataTask.cancel()
+                return
+            }
+            buffer.append(data)
+            lock.unlock()
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            lock.lock()
+            if finished { lock.unlock(); return }
+            finished = true
+            let stored = storedError
+            let resp = response ?? (task.response as? HTTPURLResponse)
+            let body = buffer
+            buffer = Data()
+            lock.unlock()
+            session.finishTasksAndInvalidate()
+            self.session = nil
+            if let stored { completion(stored, nil, Data()); return }
+            if let error { completion(error.localizedDescription, nil, Data()); return }
+            completion(nil, resp, body)
+        }
     }
 
     // MARK: - JS shim
@@ -654,6 +1271,40 @@ final class JSModuleHost {
         create: function(key, data, ext){ return call('fileCreate', {key: String(key), ext: ext || 'mp4', dataBase64: toB64(data || '')}); },
         remove: function(key, ext){ return call('fileRemove', {key: String(key), ext: ext || 'mp4'}); }
       };
+      // setTimeout/setInterval shim（P0-9）：原生一次性定时器回投本 run 队列；
+      // 超时取消后回投被原生丢弃，回调不再触发。活跃定时器封顶 64。
+      var __timers = {}, __timerSeq = 0;
+      function __armTimer(id, ms){
+        call('timer', {id: id, ms: ms}).then(function(){
+          var t = __timers[id];
+          if (!t) return;
+          if (t.repeat) { __armTimer(id, t.ms); } else { delete __timers[id]; }
+          t.fn.apply(null, t.args);
+        }).catch(function(){ delete __timers[id]; });
+      }
+      globalThis.setTimeout = function(fn, ms){
+        if (typeof fn !== 'function') return 0;
+        if (Object.keys(__timers).length >= 64) return 0;
+        var id = ++__timerSeq;
+        var delay = Math.min(Math.max(Number(ms) || 0, 0), 60000);
+        __timers[id] = {fn: fn, args: Array.prototype.slice.call(arguments, 2), ms: delay, repeat: false};
+        __armTimer(id, delay);
+        return id;
+      };
+      globalThis.setInterval = function(fn, ms){
+        if (typeof fn !== 'function') return 0;
+        if (Object.keys(__timers).length >= 64) return 0;
+        var id = ++__timerSeq;
+        var delay = Math.min(Math.max(Number(ms) || 0, 50), 60000);
+        __timers[id] = {fn: fn, args: Array.prototype.slice.call(arguments, 2), ms: delay, repeat: true};
+        __armTimer(id, delay);
+        return id;
+      };
+      globalThis.clearTimeout = function(id){ delete __timers[id]; };
+      globalThis.clearInterval = function(id){ delete __timers[id]; };
+      if (typeof globalThis.queueMicrotask !== 'function') {
+        globalThis.queueMicrotask = function(fn){ Promise.resolve().then(fn); };
+      }
       globalThis.$sleep = function(ms){
         if (typeof ms !== 'number' || !isFinite(ms) || ms < 0 || ms > 60000) {
           return Promise.reject(new RangeError('$sleep ms 须为 0-60000'));
@@ -680,7 +1331,7 @@ final class JSModuleHost {
               return self.set(key, v, opts).then(function(){ return v; });
             });
           };
-          if (opts.forceRefresh) return load();
+          if (opts.forceRefresh || globalThis.__merlinForceRefresh) return load();
           return self.get(key).then(function(v){ return v !== undefined ? v : load(); });
         }
       };
@@ -707,9 +1358,9 @@ final class JSModuleHost {
       globalThis.$log = {log: logFn('log'), debug: logFn('debug'), info: logFn('info'), warn: logFn('warn'), error: logFn('error')};
       globalThis.console = globalThis.$log;
       globalThis.$toast = {
-        show: function(msg){ return call('toast', {msg: String(msg || '')}); },
-        success: function(msg){ return call('toast', {msg: String(msg || '')}); },
-        error: function(msg){ return call('toast', {msg: String(msg || '')}); }
+        show: function(msg){ return call('toast', {msg: String(msg || '')}).then(function(r){ return !!(r && r.ok); }); },
+        success: function(msg){ return call('toast', {msg: String(msg || '')}).then(function(r){ return !!(r && r.ok); }); },
+        error: function(msg){ return call('toast', {msg: String(msg || '')}).then(function(r){ return !!(r && r.ok); }); }
       };
       globalThis.$url = {
         resolve: function(rel, base){
@@ -752,9 +1403,40 @@ final class JSModuleHost {
         c.encode = function(data, opts){ return sync('encode', {data: bytesArg(data), opts: opts || {}}); };
         c.randomBytes = function(count, opts){ return sync('random', {count: count, opts: opts || {}}); };
         c.hmac = function(alg, data, key, opts){ return sync('hmac', {alg: alg, data: bytesArg(data), key: bytesArg(key), opts: opts || {}}); };
+        function aesCall(op, data, opts, defaultInput, defaultOutput){
+          opts = Object.assign({}, opts || {});
+          var wantBytes = (data instanceof Uint8Array) && opts.output === undefined &&
+                          String(opts.mode || '').toUpperCase() !== 'GCM';
+          if (typeof data === 'string') {
+            data = {value: data, encoding: opts.input || defaultInput};
+          } else {
+            data = bytesArg(data);
+          }
+          if (opts.output === undefined && !wantBytes) opts.output = defaultOutput;
+          if (wantBytes) opts.output = 'base64';
+          var r = sync(op, {data: data, opts: opts});
+          if (wantBytes && typeof r === 'string') {
+            var bin = atob(r), bytes = new Uint8Array(bin.length);
+            for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+            return bytes;
+          }
+          return r;
+        }
         c.aes = {
-          encrypt: function(data, opts){ return sync('aesEncrypt', {data: bytesArg(data), opts: opts || {}}); },
-          decrypt: function(data, opts){ return sync('aesDecrypt', {data: bytesArg(data), opts: opts || {}}); }
+          encrypt: function(data, opts){ return aesCall('aesEncrypt', data, opts, 'utf8', 'base64'); },
+          decrypt: function(data, opts){ return aesCall('aesDecrypt', data, opts, 'base64', 'utf8'); }
+        };
+        function rsaCall(op, data, opts, defaultInput){
+          opts = Object.assign({}, opts || {});
+          if (typeof data === 'string') data = {value: data, encoding: opts.input || defaultInput};
+          else data = bytesArg(data);
+          return sync(op, {data: data, opts: opts});
+        }
+        c.rsa = {
+          encrypt: function(data, opts){ return rsaCall('rsaEncrypt', data, opts, 'utf8'); },
+          decrypt: function(data, opts){ return rsaCall('rsaDecrypt', data, opts, 'base64'); },
+          sign: function(data, opts){ return rsaCall('rsaSign', data, opts, 'utf8'); },
+          verify: function(data, opts){ return rsaCall('rsaVerify', data, opts, 'utf8'); }
         };
         return c;
       })();
@@ -988,10 +1670,22 @@ final class JSModuleHost {
 final class KVStore {
     static let shared = KVStore()
     private let defaults = UserDefaults.standard
-    private func key(_ module: String, _ kind: String, _ k: String) -> String { "kv.\(module).\(kind).\(k)" }
+    // P1-宿6：键中模块段转义（. 与 % 编码），id=x 的 clear 前缀不再命中
+    // id=x.cache.y 的键。旧格式键只读兜底、写入/删除时顺带清理（过渡期）
+    private func escaped(_ module: String) -> String {
+        module.replacingOccurrences(of: "%", with: "%25")
+              .replacingOccurrences(of: ".", with: "%2E")
+    }
+    private func key(_ module: String, _ kind: String, _ k: String) -> String {
+        "kv.\(escaped(module)).\(kind).\(k)"
+    }
+    private func legacyKey(_ module: String, _ kind: String, _ k: String) -> String {
+        "kv.\(module).\(kind).\(k)"
+    }
 
     func cacheGet(_ module: String, _ k: String) -> Any? {
-        guard let raw = defaults.dictionary(forKey: key(module, "cache", k)) else { return nil }
+        guard let raw = defaults.dictionary(forKey: key(module, "cache", k))
+                ?? defaults.dictionary(forKey: legacyKey(module, "cache", k)) else { return nil }
         guard let exp = raw["exp"] as? Double, exp > Date().timeIntervalSince1970 else {
             cacheDelete(module, k)
             return nil
@@ -1010,12 +1704,20 @@ final class KVStore {
               let json = String(data: data, encoding: .utf8) else { return false }
         defaults.set(["exp": Date().timeIntervalSince1970 + ttl, "json": json],
                      forKey: key(module, "cache", k))
+        defaults.removeObject(forKey: legacyKey(module, "cache", k))
         return true
     }
-    func cacheDelete(_ module: String, _ k: String) { defaults.removeObject(forKey: key(module, "cache", k)) }
-    func cacheClear(_ module: String) { clearPrefix("kv.\(module).cache.") }
+    func cacheDelete(_ module: String, _ k: String) {
+        defaults.removeObject(forKey: key(module, "cache", k))
+        defaults.removeObject(forKey: legacyKey(module, "cache", k))
+    }
+    func cacheClear(_ module: String) {
+        clearPrefix("kv.\(escaped(module)).cache.")
+        clearPrefix("kv.\(module).cache.")   // 旧格式过渡清理（旧键本身有歧义，见上）
+    }
     func storageGet(_ module: String, _ k: String) -> Any? {
-        guard let json = defaults.string(forKey: key(module, "storage", k)),
+        guard let json = defaults.string(forKey: key(module, "storage", k))
+                ?? defaults.string(forKey: legacyKey(module, "storage", k)),
               let obj = try? JSONSerialization.jsonObject(with: Data(json.utf8), options: [.fragmentsAllowed])
         else { return nil }
         return obj
@@ -1028,10 +1730,17 @@ final class KVStore {
               let data = try? JSONSerialization.data(withJSONObject: value, options: [.fragmentsAllowed]),
               let json = String(data: data, encoding: .utf8) else { return false }
         defaults.set(json, forKey: key(module, "storage", k))
+        defaults.removeObject(forKey: legacyKey(module, "storage", k))
         return true
     }
-    func storageDelete(_ module: String, _ k: String) { defaults.removeObject(forKey: key(module, "storage", k)) }
-    func storageClear(_ module: String) { clearPrefix("kv.\(module).storage.") }
+    func storageDelete(_ module: String, _ k: String) {
+        defaults.removeObject(forKey: key(module, "storage", k))
+        defaults.removeObject(forKey: legacyKey(module, "storage", k))
+    }
+    func storageClear(_ module: String) {
+        clearPrefix("kv.\(escaped(module)).storage.")
+        clearPrefix("kv.\(module).storage.")
+    }
     private func clearPrefix(_ prefix: String) {
         for k in defaults.dictionaryRepresentation().keys where k.hasPrefix(prefix) {
             defaults.removeObject(forKey: k)
@@ -1068,8 +1777,13 @@ enum CryptoBridge {
                 return ["value": encode(try hmac(alg, key: key, data: data), opts["output"] as? String ?? "hex")]
             case "aesEncrypt", "aesDecrypt":
                 let data = try bytes(o["data"])
+                if (opts["mode"] as? String ?? "").uppercased() == "GCM" {
+                    return ["value": try aesGCM(data, opts: opts, encrypt: op == "aesEncrypt")]
+                }
                 let out = try aes(data, opts: opts, encrypt: op == "aesEncrypt")
                 return ["value": encode(out, opts["output"] as? String ?? "base64")]
+            case "rsaEncrypt", "rsaDecrypt", "rsaSign", "rsaVerify":
+                return ["value": try rsa(op, data: try bytes(o["data"]), opts: opts)]
             default:
                 return ["__error": "不支持的 crypto 操作: \(op)"]
             }
@@ -1157,12 +1871,23 @@ enum CryptoBridge {
         guard [16, 24, 32].contains(key.count) else {
             throw JSError.message("AES key 长度须为 16/24/32 字节，实际 \(key.count)")
         }
-        var iv = (try? bytes(opts["iv"])) ?? Data()
-        if iv.count < 16 { iv += Data(count: 16 - iv.count) }
-        iv = iv.prefix(16)
         let mode = (opts["mode"] as? String ?? "CBC").uppercased()
         guard ["CBC", "ECB", "CTR"].contains(mode) else {
-            throw JSError.message("不支持的 AES mode: \(mode)（只许 CBC/ECB/CTR）")
+            throw JSError.message("不支持的 AES mode: \(mode)（只许 CBC/ECB/CTR/GCM）")
+        }
+        // P1-宿4：CBC/CTR 的 IV 必须恰 16 字节，缺失/长度不对直接抛错，
+        // 不再静默补零/截断解出垃圾；ECB 不用 IV
+        let iv: Data
+        if mode == "ECB" {
+            iv = Data()
+        } else {
+            guard opts["iv"] != nil else {
+                throw JSError.message("AES-\(mode) 需要 iv（16 字节）")
+            }
+            iv = try bytes(opts["iv"])
+            guard iv.count == 16 else {
+                throw JSError.message("AES iv 长度须为 16 字节，实际 \(iv.count)")
+            }
         }
         let paddingRaw = opts["padding"] as? String ?? "PKCS7"
         let padding = paddingRaw.uppercased()
@@ -1228,5 +1953,140 @@ enum CryptoBridge {
             }
         }
         return status
+    }
+
+    // P1-宿4：AES-GCM（协议 11.5）——加密回 {ciphertext,nonce,tag,encoding}，
+    // nonce 省略自动生成 12 字节；解密须 nonce+tag，aad 可选须一致
+    static func aesGCM(_ data: Data, opts: [String: Any], encrypt: Bool) throws -> Any {
+        let keyData = try bytes(opts["key"])
+        guard [16, 24, 32].contains(keyData.count) else {
+            throw JSError.message("AES key 长度须为 16/24/32 字节，实际 \(keyData.count)")
+        }
+        let key = SymmetricKey(data: keyData)
+        let aad = opts["aad"] != nil ? try bytes(opts["aad"]) : nil
+        if encrypt {
+            let nonce: AES.GCM.Nonce
+            if opts["nonce"] != nil {
+                let n = try bytes(opts["nonce"])
+                guard n.count == 12 else {
+                    throw JSError.message("AES-GCM nonce 长度须为 12 字节，实际 \(n.count)")
+                }
+                nonce = try AES.GCM.Nonce(data: n)
+            } else {
+                nonce = AES.GCM.Nonce()
+            }
+            let sealed: AES.GCM.SealedBox
+            if let aad {
+                sealed = try AES.GCM.seal(data, using: key, nonce: nonce, authenticating: aad)
+            } else {
+                sealed = try AES.GCM.seal(data, using: key, nonce: nonce)
+            }
+            let output = opts["output"] as? String ?? "base64"
+            return ["ciphertext": encode(sealed.ciphertext, output),
+                    "nonce": encode(Data(sealed.nonce), output),
+                    "tag": encode(sealed.tag, output),
+                    "encoding": output] as [String: Any]
+        }
+        guard opts["nonce"] != nil, opts["tag"] != nil else {
+            throw JSError.message("AES-GCM 解密需要 nonce 与 tag")
+        }
+        let nonceData = try bytes(opts["nonce"])
+        guard nonceData.count == 12 else {
+            throw JSError.message("AES-GCM nonce 长度须为 12 字节，实际 \(nonceData.count)")
+        }
+        let tag = try bytes(opts["tag"])
+        guard tag.count == 16 else {
+            throw JSError.message("AES-GCM tag 长度须为 16 字节，实际 \(tag.count)")
+        }
+        let box = try AES.GCM.SealedBox(nonce: AES.GCM.Nonce(data: nonceData),
+                                        ciphertext: data, tag: tag)
+        let plain: Data
+        if let aad {
+            plain = try AES.GCM.open(box, using: key, authenticating: aad)
+        } else {
+            plain = try AES.GCM.open(box, using: key)
+        }
+        return encode(plain, opts["output"] as? String ?? "utf8")
+    }
+
+    // P1-宿4：RSA（协议 11.5）——key 为 PKCS#1 DER Base64 或 RSA PUBLIC/PRIVATE
+    // KEY PEM；padding OAEP-SHA256（默认）/OAEP-SHA1/PKCS1；sign/verify PS256（默认）/RS256
+    static func rsaKey(_ opts: [String: Any], privateKey: Bool) throws -> SecKey {
+        let raw: String
+        if let str = opts["key"] as? String {
+            raw = str
+        } else if let d = opts["key"] as? [String: Any], let v = d["value"] as? String {
+            raw = v
+        } else {
+            throw JSError.message("RSA 需要 key（PKCS#1 DER Base64 或 PEM）")
+        }
+        let b64 = raw.components(separatedBy: .newlines)
+            .filter { !$0.hasPrefix("-----") }
+            .joined()
+            .filter { !$0.isWhitespace }
+        guard let der = Data(base64Encoded: b64), !der.isEmpty else {
+            throw JSError.message("RSA key 不是有效的 Base64/PEM")
+        }
+        // SecKeyCreateWithData 需声明位数：按常见位数试，块长吻合者为准
+        for bits in [4096, 3072, 2048, 1024] {
+            let attrs: [String: Any] = [
+                kSecAttrKeyType as String: kSecAttrKeyTypeRSA,
+                kSecAttrKeyClass as String: privateKey ? kSecAttrKeyClassPrivate : kSecAttrKeyClassPublic,
+                kSecAttrKeySizeInBits as String: bits,
+            ]
+            var err: Unmanaged<CFError>?
+            if let key = SecKeyCreateWithData(der as CFData, attrs as CFDictionary, &err),
+               SecKeyGetBlockSize(key) * 8 == bits {
+                return key
+            }
+        }
+        throw JSError.message("RSA key 解析失败（须 PKCS#1 DER，不接受 PKCS#8/SPKI）")
+    }
+
+    static func rsa(_ op: String, data: Data, opts: [String: Any]) throws -> Any {
+        let output = opts["output"] as? String
+            ?? (op == "rsaDecrypt" ? "utf8" : "base64")
+        switch op {
+        case "rsaEncrypt", "rsaDecrypt":
+            let padding = (opts["padding"] as? String ?? "OAEP-SHA256").uppercased()
+            let algorithm: SecKeyAlgorithm
+            switch padding {
+            case "OAEP-SHA256": algorithm = .rsaEncryptionOAEPSHA256
+            case "OAEP-SHA1": algorithm = .rsaEncryptionOAEPSHA1
+            case "PKCS1": algorithm = .rsaEncryptionPKCS1
+            default: throw JSError.message("不支持的 RSA padding: \(padding)（只许 OAEP-SHA256/OAEP-SHA1/PKCS1）")
+            }
+            let key = try rsaKey(opts, privateKey: op == "rsaDecrypt")
+            var err: Unmanaged<CFError>?
+            let out = op == "rsaEncrypt"
+                ? SecKeyCreateEncryptedData(key, algorithm, data as CFData, &err)
+                : SecKeyCreateDecryptedData(key, algorithm, data as CFData, &err)
+            guard let out else {
+                throw JSError.message("RSA \(op == "rsaEncrypt" ? "加密" : "解密")失败: \(err?.takeRetainedValue().localizedDescription ?? "未知")")
+            }
+            return encode(out as Data, output)
+        default:   // rsaSign / rsaVerify
+            let algName = (opts["algorithm"] as? String ?? "PS256").uppercased()
+            let algorithm: SecKeyAlgorithm
+            switch algName {
+            case "PS256": algorithm = .rsaSignatureMessagePSSSHA256
+            case "RS256": algorithm = .rsaSignatureMessagePKCS1v15SHA256
+            default: throw JSError.message("不支持的 RSA 签名算法: \(algName)（只许 PS256/RS256）")
+            }
+            var err: Unmanaged<CFError>?
+            if op == "rsaSign" {
+                let key = try rsaKey(opts, privateKey: true)
+                guard let sig = SecKeyCreateSignature(key, algorithm, data as CFData, &err) else {
+                    throw JSError.message("RSA 签名失败: \(err?.takeRetainedValue().localizedDescription ?? "未知")")
+                }
+                return encode(sig as Data, output)
+            }
+            let key = try rsaKey(opts, privateKey: false)
+            guard opts["signature"] != nil else {
+                throw JSError.message("RSA verify 需要 signature 字节对象")
+            }
+            let sig = try bytes(opts["signature"])
+            return SecKeyVerifySignature(key, algorithm, data as CFData, sig as CFData, &err)
+        }
     }
 }

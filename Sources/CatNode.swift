@@ -1,11 +1,26 @@
 import Foundation
 import Network
 import CommonCrypto
+import Security
 
-/// 内嵌 Node 猫源：下载 index.js（MD5 校验）后在 App 内跑，
+/// 内嵌 Node 猫源：下载 index.js（MD5 校验 + SHA-256 钉扎）后在 App 内跑，
 /// 壳子契约经沙箱实测：注入 catDartServerPort/catServerFactory、
 /// DEV_HTTP_PORT=9988、NODE_PATH=数据目录、require 后显式 start(profile)。
 /// 脚本更新/切换须重启 App（Node 一生一次）。
+///
+/// P0-3（9989 消息服务）：只绑 127.0.0.1 + 每进程随机 token 校验。
+/// token 经 argv 传给 boot.js（不落盘），boot 在 require 猫源脚本之前
+/// 给 http.request/http.get/fetch 打补丁：凡发往 127.0.0.1:9989 的请求
+/// 自动带 x-cat-token 头，现有猫源脚本与配置页（走 Node 的 9988）零改动兼容；
+/// 新版脚本也可显式读 globalThis.catDartServerToken 自己带。
+/// profile 只按 JSON 数据传递：Swift 校验后写 profile.json，
+/// boot 用 JSON.parse 读文件，禁止把 profile 字符串拼进启动源码。
+///
+/// P0-4（远程脚本）：无公钥签名源，不假装签名——做的是哈希钉扎
+/// （首次记录 SHA-256 为基线，来源或哈希变更须用户在 10 分钟内二次点击确认）
+/// + current/previous 双槽（index.js / index.prev.js，待更新 index.pending.js）：
+/// 新版转正后探活成功才更新钉扎，启动超时/反复退出自动回滚旧版。
+/// 下载限大小/超时/重定向（≤3 跳、只许公网 HTTPS、禁降级与私网字面地址）。
 @MainActor
 final class CatNode: ObservableObject {
     static let shared = CatNode()
@@ -20,10 +35,22 @@ final class CatNode: ObservableObject {
     private var restartAttempts = 0
     private var watchdogTask: Task<Void, Never>?
     private var listener: NWListener?
+    // 来源/哈希变更的待确认项（内存态，10 分钟过期；二次点击同来源同哈希才放行）
+    private var pendingConfirm: (source: String, sha256: String, at: Date)?
+    // 新版转正后尚未探活成功的失败计数（线程退出计一次，满 2 次回滚；探活超时直接回滚）
+    private var candidateFailures = 0
 
     static let md5URL = "https://raw.githubusercontent.com/fiihxrt/cat/refs/heads/main/index.js.md5"
     static let jsURL = "https://raw.githubusercontent.com/fiihxrt/cat/refs/heads/main/index.js"
     static let base = "http://127.0.0.1:9988"
+
+    // 上限（字段/大小）：profile 归一化后 ≤256KB、深度 ≤8、总字段 ≤1024、
+    // 单字典 ≤256 键、键长 ≤128、单字符串 ≤32KB；9989 单请求 ≤1MB、头 ≤16KB；
+    // 脚本 ≤32MB、MD5 文件 ≤4KB。
+    nonisolated static let maxProfileBytes = 262_144
+    nonisolated static let maxMsgBytes = 1_048_576
+    nonisolated static let maxScriptBytes = 33_554_432
+    nonisolated static let maxMD5Bytes = 4_096
 
     private var dataDir: URL {
         let d = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -31,34 +58,72 @@ final class CatNode: ObservableObject {
         try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
         return d
     }
+    private var currentURL: URL { dataDir.appendingPathComponent("index.js") }
+    private var previousURL: URL { dataDir.appendingPathComponent("index.prev.js") }
+    private var pendingURL: URL { dataDir.appendingPathComponent("index.pending.js") }
+    private var profileURL: URL { dataDir.appendingPathComponent("profile.json") }
+
+    // MARK: - 导入（下载 + 校验 + 钉扎确认 + 双槽待转正）
 
     func importAndStart(md5Address: String) async {
         guard !importing else { return }
         importing = true
         defer { importing = false }
+        let source = md5Address.isEmpty ? Self.md5URL : md5Address
         status = "下载脚本中…"
         do {
-            let md5Text = try await fetchText(md5Address.isEmpty ? Self.md5URL : md5Address)
-            let expected = md5Text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let md5Addr = md5Address.isEmpty ? Self.md5URL : md5Address
-            let jsAddr = md5Addr.hasSuffix(".md5") ? String(md5Addr.dropLast(4)) : Self.jsURL
-            let js = try await fetchData(jsAddr)
+            let md5Text = try await fetchText(source, maxBytes: Self.maxMD5Bytes)
+            let expected = md5Text.split(whereSeparator: { $0.isWhitespace })
+                .first.map { String($0).lowercased() } ?? ""
+            guard expected.count == 32, expected.allSatisfy({ $0.isHexDigit }) else {
+                status = "MD5 文件格式无效，不启动"
+                return
+            }
+            let jsAddr = source.hasSuffix(".md5") ? String(source.dropLast(4)) : Self.jsURL
+            let js = try await fetchData(jsAddr, maxBytes: Self.maxScriptBytes)
             guard Self.md5(js) == expected else {
                 status = "MD5 校验失败，不启动"
                 return
             }
-            try js.write(to: dataDir.appendingPathComponent("index.js"), options: .atomic)
-            UserDefaults.standard.set(expected, forKey: "cat.md5")
-            if running {
-                status = "脚本已更新，重启 App 后生效（当前服务运行中）"
+            let sha = Self.sha256(js)
+            let defaults = UserDefaults.standard
+            // 钉扎基线：已记录的 pin；老版本升级无 pin 时以现装脚本哈希为基线
+            let pin = defaults.string(forKey: "cat.sha256.pin") ?? fileSHA256(currentURL)
+            let knownSource = defaults.string(forKey: "cat.sourceURL")
+                ?? (FileManager.default.fileExists(atPath: currentURL.path) ? Self.md5URL : nil)
+            let sourceChanged = knownSource != nil && knownSource != source
+            let hashChanged = pin != nil && pin != sha
+            if sourceChanged || hashChanged {
+                let confirmed = pendingConfirm.map {
+                    $0.source == source && $0.sha256 == sha
+                        && Date().timeIntervalSince($0.at) < 600
+                } ?? false
+                if !confirmed {
+                    // 先落 pending 槽但标记未确认：startNode 永不转正未确认的 pending
+                    try js.write(to: pendingURL, options: .atomic)
+                    defaults.set(sha, forKey: "cat.pendingSHA")
+                    defaults.set(source, forKey: "cat.pendingSource")
+                    defaults.set(false, forKey: "cat.pendingConfirmed")
+                    pendingConfirm = (source, sha, Date())
+                    let host = URL(string: source)?.host ?? source
+                    status = "脚本\(sourceChanged ? "来源" : "哈希")已变更（\(host)，SHA256 \(sha.prefix(12))…），确认可信后 10 分钟内再点一次「导入并启动」"
+                    return
+                }
+                pendingConfirm = nil
+            }
+            // 已确认（或与钉扎一致/首次安装）：落 pending 槽，startNode 时转正
+            try js.write(to: pendingURL, options: .atomic)
+            defaults.set(sha, forKey: "cat.pendingSHA")
+            defaults.set(source, forKey: "cat.pendingSource")
+            defaults.set(true, forKey: "cat.pendingConfirmed")
+            defaults.removeObject(forKey: "cat.failedSHA")
+            defaults.set(expected, forKey: "cat.md5")
+            if running || started {
+                status = "脚本已下载校验（SHA256 \(sha.prefix(12))…），重启 App 后生效（新版启动失败将自动回滚旧版）"
+                if started { ensureWatchdog() }
                 return
             }
-            guard !started else {
-                status = "服务启动中，保活监测中…"
-                ensureWatchdog()
-                return
-            }
-            status = "脚本已下载，启动中…（更新脚本后须重启 App 生效）"
+            status = "脚本已下载，启动中…（SHA256 \(sha.prefix(12))…）"
             restartAttempts = 0
             startNode()
         } catch {
@@ -68,12 +133,202 @@ final class CatNode: ObservableObject {
 
     func startIfDownloaded() {
         if running { ensureWatchdog(); return }
-        guard !started,
-              FileManager.default.fileExists(atPath: dataDir.appendingPathComponent("index.js").path)
+        let hasCurrent = FileManager.default.fileExists(atPath: currentURL.path)
+        let hasConfirmedPending = UserDefaults.standard.bool(forKey: "cat.pendingConfirmed")
+            && FileManager.default.fileExists(atPath: pendingURL.path)
+        // 已判定启动失败且无旧版可回滚的脚本不自动重试（防每次开 App 空转 60 秒），
+        // 用户手动重新导入才再试
+        if !hasConfirmedPending,
+           let failed = UserDefaults.standard.string(forKey: "cat.failedSHA"),
+           fileSHA256(currentURL) == failed {
+            status = "猫源脚本上次启动失败，请重新导入"
+            return
+        }
+        guard !started, hasCurrent || hasConfirmedPending
         else { if started { ensureWatchdog() }; return }
         status = "启动中…"
         restartAttempts = 0
         startNode()
+    }
+
+    // MARK: - 双槽转正 / 回滚 / 钉扎确认
+
+    private func fileSHA256(_ url: URL) -> String? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return Self.sha256(data)
+    }
+
+    private func clearPending() {
+        let d = UserDefaults.standard
+        d.removeObject(forKey: "cat.pendingSHA")
+        d.removeObject(forKey: "cat.pendingSource")
+        d.removeObject(forKey: "cat.pendingConfirmed")
+    }
+
+    /// pending 已确认才转正：current→previous、pending→current，并记候选标记待探活。
+    /// 未确认的 pending 直接丢弃，永不转正。
+    private func promotePendingIfConfirmed() {
+        let d = UserDefaults.standard
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: pendingURL.path) else { return }
+        guard d.bool(forKey: "cat.pendingConfirmed"),
+              let pendingSHA = d.string(forKey: "cat.pendingSHA") else {
+            try? fm.removeItem(at: pendingURL)
+            clearPending()
+            return
+        }
+        guard fileSHA256(pendingURL) == pendingSHA else {
+            try? fm.removeItem(at: pendingURL)
+            clearPending()
+            status = "待更新脚本哈希不一致，已丢弃，继续用旧版"
+            return
+        }
+        if fileSHA256(currentURL) == pendingSHA {
+            // 与现行版相同，无需轮换
+            try? fm.removeItem(at: pendingURL)
+            d.set(pendingSHA, forKey: "cat.sha256.current")
+            clearPending()
+            return
+        }
+        if fm.fileExists(atPath: currentURL.path) {
+            let curSHA = fileSHA256(currentURL)
+            try? fm.removeItem(at: previousURL)
+            try? fm.moveItem(at: currentURL, to: previousURL)
+            if let curSHA {
+                d.set(curSHA, forKey: "cat.sha256.prev")
+            } else {
+                d.removeObject(forKey: "cat.sha256.prev")
+            }
+        }
+        do {
+            try fm.moveItem(at: pendingURL, to: currentURL)
+        } catch {
+            // 转正失败：把旧版挪回 current，不留空槽
+            if !fm.fileExists(atPath: currentURL.path),
+               fm.fileExists(atPath: previousURL.path) {
+                try? fm.moveItem(at: previousURL, to: currentURL)
+            }
+            clearPending()
+            status = "脚本更新落盘失败，已保留旧版"
+            return
+        }
+        d.set(pendingSHA, forKey: "cat.sha256.current")
+        d.set(pendingSHA, forKey: "cat.candidateSHA")
+        if let src = d.string(forKey: "cat.pendingSource") {
+            d.set(src, forKey: "cat.candidateSource")
+        }
+        clearPending()
+        candidateFailures = 0
+    }
+
+    /// 启动前核 current 哈希：与记录不一致（损坏/被改）先试回滚旧版；
+    /// 无记录的老版本脚本以现文件哈希建基线（它已是现装可信版，属 TOFU 边界）。
+    private func verifyCurrentOrRollback() -> Bool {
+        let d = UserDefaults.standard
+        guard FileManager.default.fileExists(atPath: currentURL.path),
+              let actual = fileSHA256(currentURL) else {
+            status = "未下载脚本"
+            return false
+        }
+        if let recorded = d.string(forKey: "cat.sha256.current") {
+            if recorded != actual {
+                if rollbackToPrevious(reason: "当前脚本哈希不一致") {
+                    return FileManager.default.fileExists(atPath: currentURL.path)
+                }
+                status = "猫源脚本哈希不一致且无可用旧版，已拒绝启动，请重新导入"
+                return false
+            }
+        } else {
+            d.set(actual, forKey: "cat.sha256.current")
+            if d.string(forKey: "cat.sha256.pin") == nil {
+                d.set(actual, forKey: "cat.sha256.pin")
+            }
+            if d.string(forKey: "cat.sourceURL") == nil {
+                d.set(Self.md5URL, forKey: "cat.sourceURL")
+            }
+        }
+        return true
+    }
+
+    /// 回滚到 previous 槽（先验其哈希）。成功后钉扎回到旧版，候选标记清除。
+    @discardableResult
+    private func rollbackToPrevious(reason: String) -> Bool {
+        let d = UserDefaults.standard
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: previousURL.path),
+              let prevSHA = d.string(forKey: "cat.sha256.prev"),
+              fileSHA256(previousURL) == prevSHA else { return false }
+        try? fm.removeItem(at: currentURL)
+        do {
+            try fm.moveItem(at: previousURL, to: currentURL)
+        } catch {
+            return false
+        }
+        d.set(prevSHA, forKey: "cat.sha256.current")
+        d.set(prevSHA, forKey: "cat.sha256.pin")
+        d.removeObject(forKey: "cat.sha256.prev")
+        d.removeObject(forKey: "cat.candidateSHA")
+        d.removeObject(forKey: "cat.candidateSource")
+        candidateFailures = 0
+        status = "\(reason)，已回滚旧版脚本（SHA256 \(prevSHA.prefix(12))…）"
+        return true
+    }
+
+    /// 候选新版探活成功：更新钉扎与来源记录，清除候选标记。
+    /// 磁盘 current 已不是候选（已回滚）时不钉扎正在跑的代码。
+    private func confirmCandidateIfNeeded() {
+        let d = UserDefaults.standard
+        guard let cand = d.string(forKey: "cat.candidateSHA") else { return }
+        guard fileSHA256(currentURL) == cand else { return }
+        d.set(cand, forKey: "cat.sha256.pin")
+        d.set(cand, forKey: "cat.sha256.current")
+        if let src = d.string(forKey: "cat.candidateSource") {
+            d.set(src, forKey: "cat.sourceURL")
+        }
+        d.removeObject(forKey: "cat.candidateSHA")
+        d.removeObject(forKey: "cat.candidateSource")
+        d.removeObject(forKey: "cat.failedSHA")
+        candidateFailures = 0
+    }
+
+    /// 候选失败且无旧版可回滚：记失败哈希，下次开 App 不自动重试同一坏脚本。
+    private func markCandidateFailed() {
+        let d = UserDefaults.standard
+        if let cand = d.string(forKey: "cat.candidateSHA") {
+            d.set(cand, forKey: "cat.failedSHA")
+        }
+        d.removeObject(forKey: "cat.candidateSHA")
+        d.removeObject(forKey: "cat.candidateSource")
+        candidateFailures = 0
+    }
+
+    private func runningStatus() -> String {
+        if let sha = UserDefaults.standard.string(forKey: "cat.sha256.current") {
+            return "运行中（SHA256 \(sha.prefix(12))…）"
+        }
+        return "运行中"
+    }
+
+    // MARK: - 启动 Node
+
+    /// profile 只按 JSON 数据落文件：存量字符串先解析校验，非法/超限不拼源码、
+    /// 不静默丢弃——原文备份到 cat.profile.invalid-backup，以空对象启动并记日志。
+    private func writeProfileFile() {
+        let d = UserDefaults.standard
+        if let raw = d.string(forKey: "cat.profile"),
+           let data = raw.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data),
+           let normalized = Self.normalizedProfile(obj) {
+            try? normalized.write(to: profileURL, options: .atomic)
+            return
+        }
+        if let raw = d.string(forKey: "cat.profile"), !raw.isEmpty, raw != "undefined" {
+            if d.string(forKey: "cat.profile.invalid-backup") == nil {
+                d.set(raw, forKey: "cat.profile.invalid-backup")
+            }
+            NSLog("[CatNode] stored profile is not a JSON object within limits; starting with empty profile, raw backed up")
+        }
+        try? Data("{}".utf8).write(to: profileURL, options: .atomic)
     }
 
     private func startNode() {
@@ -85,17 +340,108 @@ final class CatNode: ObservableObject {
             ensureWatchdog()
             return
         }
+        promotePendingIfConfirmed()
+        guard verifyCurrentOrRollback() else { return }
         started = true
         generation += 1
         let gen = generation
         startMsgServer()
+        writeProfileFile()
         let dir = dataDir.path
-        let profile = UserDefaults.standard.string(forKey: "cat.profile") ?? "undefined"
         let boot = """
         process.env.DEV_HTTP_PORT = '9988';
         process.env.NODE_PATH = \(jsString(dir));
         try { process.chdir(\(jsString(dir))); } catch (e) {}
         globalThis.catDartServerPort = function(){ return 9989; };
+        // 9989 消息服务 token：经 argv 传入（不落盘），用后即从 argv 摘掉。
+        // 现有猫源脚本不知道 token，由下面的补丁对发往 9989 的请求自动带头；
+        // 新版脚本也可读 globalThis.catDartServerToken 显式带。
+        var __catMsgToken = process.argv[2] || '';
+        process.argv = process.argv.slice(0, 2);
+        globalThis.catDartServerToken = __catMsgToken;
+        (function () {
+          function isMsgHost(h) {
+            return !h || h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '[::1]';
+          }
+          function targetIsMsg(urlStr, opts) {
+            if (urlStr) {
+              try { var u = new URL(urlStr); return u.port === '9989' && isMsgHost(u.hostname); }
+              catch (e) { return false; }
+            }
+            if (opts && typeof opts === 'object') {
+              var p = opts.port;
+              var h = opts.hostname || opts.host;
+              if (typeof h === 'string' && h.indexOf(':') > 0 && h.charAt(0) !== '[') {
+                var parts = h.split(':'); h = parts[0]; if (!p) p = parts[1];
+              }
+              return String(p) === '9989' && isMsgHost(h);
+            }
+            return false;
+          }
+          function inject(opts) {
+            opts = opts || {};
+            if (Array.isArray(opts.headers)) opts.headers.push('x-cat-token', __catMsgToken);
+            else {
+              opts.headers = opts.headers || {};
+              opts.headers['x-cat-token'] = __catMsgToken;
+            }
+            return opts;
+          }
+          function wrap(orig) {
+            return function () {
+              try {
+                var args = Array.prototype.slice.call(arguments);
+                var a0 = args[0], a1 = args[1];
+                var urlStr = (typeof a0 === 'string') ? a0
+                  : (a0 && typeof a0 === 'object' && typeof a0.href === 'string' ? a0.href : null);
+                var opts = null, optsIdx = -1;
+                if (urlStr) { if (a1 && typeof a1 === 'object') { opts = a1; optsIdx = 1; } }
+                else if (a0 && typeof a0 === 'object') { opts = a0; optsIdx = 0; }
+                if (__catMsgToken && targetIsMsg(urlStr, opts)) {
+                  if (optsIdx >= 0) args[optsIdx] = inject(opts);
+                  else args.splice(1, 0, inject({}));
+                }
+                return orig.apply(this, args);
+              } catch (e) { return orig.apply(this, arguments); }
+            };
+          }
+          try {
+            var __http = require('http');
+            __http.request = wrap(__http.request);
+            __http.get = wrap(__http.get);
+          } catch (e) {}
+          try {
+            if (typeof globalThis.fetch === 'function') {
+              var __origFetch = globalThis.fetch;
+              globalThis.fetch = function (input, init) {
+                try {
+                  var urlStr = (typeof input === 'string') ? input
+                    : (input && input.url ? input.url
+                      : (input && typeof input.href === 'string' ? input.href : null));
+                  if (__catMsgToken && urlStr && targetIsMsg(urlStr, null)) {
+                    if (typeof Request !== 'undefined' && input instanceof Request) {
+                      var h = new Headers(input.headers);
+                      if (init && init.headers) {
+                        new Headers(init.headers).forEach(function (v, k) { h.set(k, v); });
+                      }
+                      h.set('x-cat-token', __catMsgToken);
+                      var merged = {};
+                      if (init) { for (var k in init) merged[k] = init[k]; }
+                      merged.headers = h;
+                      return __origFetch(new Request(input, merged));
+                    }
+                    init = init || {};
+                    var headers = new Headers(init.headers || undefined);
+                    headers.set('x-cat-token', __catMsgToken);
+                    init.headers = headers;
+                    return __origFetch(input, init);
+                  }
+                } catch (e) {}
+                return __origFetch(input, init);
+              };
+            }
+          } catch (e) {}
+        })();
         var catTries = 0;
         var catBooting = false;
         var catBootAt = 0;
@@ -110,8 +456,11 @@ final class CatNode: ObservableObject {
         process.on('uncaughtException', function(e) { console.log('cat uncaught', e); scheduleCatRestart(); });
         process.on('unhandledRejection', function(e) { console.log('cat rejection', e); scheduleCatRestart(); });
         var m = require(\(jsString(dir + "/index.js")));
+        // profile 只按 JSON 数据解析（文件 + JSON.parse），禁止拼进启动源码
         var profile;
-        try { profile = \(profile); } catch (e) { profile = undefined; }
+        try {
+          profile = JSON.parse(require('fs').readFileSync(\(jsString(dir + "/profile.json")), 'utf8'));
+        } catch (e) { profile = undefined; }
         // 用户定版：原画代理默认开（不然播不了）。配置页已设的值不覆盖，只补缺省。
         try {
           if (!profile || typeof profile !== 'object') profile = {};
@@ -192,9 +541,9 @@ final class CatNode: ObservableObject {
         nodeThreadFinished = false
         let thread = Thread {
             var args: [UnsafeMutablePointer<CChar>?] = [
-                strdup("node"), strdup(bootURL.path), nil
+                strdup("node"), strdup(bootURL.path), strdup(catMsgToken), nil
             ]
-            let rc = node_start(2, &args)
+            let rc = node_start(3, &args)
             NSLog("[CatNode] node_start returned rc=%d", rc)
             Task { @MainActor in CatNode.shared.nodeThreadDidFinish(gen: gen) }
         }
@@ -218,7 +567,8 @@ final class CatNode: ObservableObject {
                 guard gen == generation else { return }
                 running = true
                 restartAttempts = 0
-                status = "运行中"
+                confirmCandidateIfNeeded()
+                status = runningStatus()
                 ensureWatchdog()
                 return
             }
@@ -230,6 +580,21 @@ final class CatNode: ObservableObject {
         // 无论 Node 线程是否退出都复位 started，不锁死 UI/重试入口；
         // 线程仍活着时靠 startNode 的 nodeThreadFinished 守卫防双开
         started = false
+        // 候选新版 60 秒未探活成功：回滚旧版（线程还活着时磁盘先回滚，
+        // 当前进程仍是新版代码，下次启动/重启才用旧版；探活后到也不钉扎新版）
+        if UserDefaults.standard.string(forKey: "cat.candidateSHA") != nil {
+            if rollbackToPrevious(reason: "新版脚本启动超时") {
+                if !nodeThreadFinished {
+                    status += "；当前进程仍在尝试新版，重启 App 后用旧版"
+                    ensureWatchdog()
+                }
+            } else {
+                markCandidateFailed()
+                status = "新版脚本启动超时且无可用旧版，请重新导入"
+                if !nodeThreadFinished { ensureWatchdog() }
+            }
+            return
+        }
         if nodeThreadFinished {
             status = "启动超时（Node 已退出），可重新导入重试"
         } else {
@@ -244,12 +609,27 @@ final class CatNode: ObservableObject {
         nodeThreadFinished = true
         running = false
         started = false
+        // 候选新版未探活成功就退出：计一次失败，满 2 次回滚旧版再重启；
+        // 只退一次先给候选一次自愈重启机会（瞬时崩溃不误杀更新）
+        var rollbackNote = ""
+        if UserDefaults.standard.string(forKey: "cat.candidateSHA") != nil {
+            candidateFailures += 1
+            if candidateFailures >= 2 {
+                if rollbackToPrevious(reason: "新版脚本反复退出") {
+                    rollbackNote = status + "；"
+                    restartAttempts = 0
+                } else {
+                    markCandidateFailed()
+                    rollbackNote = "新版脚本反复退出且无可用旧版；"
+                }
+            }
+        }
         guard restartAttempts < 5 else {
-            status = "服务反复退出，自动重启已停止，请点「重新导入」或重启 App"
+            status = rollbackNote + "服务反复退出，自动重启已停止，请点「重新导入」或重启 App"
             return
         }
         restartAttempts += 1
-        status = "服务已退出，自动重启中（第 \(restartAttempts) 次）…"
+        status = rollbackNote + "服务已退出，自动重启中（第 \(restartAttempts) 次）…"
         let delay = UInt64(restartAttempts) * 1_000_000_000
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: delay)
@@ -276,7 +656,9 @@ final class CatNode: ObservableObject {
                     failStreak = 0
                     self.running = true
                     self.restartAttempts = 0
-                    if self.status != "运行中" { self.status = "运行中" }
+                    self.confirmCandidateIfNeeded()
+                    let s = self.runningStatus()
+                    if self.status != s { self.status = s }
                 } else {
                     failStreak += 1
                     self.running = false
@@ -292,42 +674,166 @@ final class CatNode: ObservableObject {
         }
     }
 
-    // msg 服务：收 saveProfile 持久化，其余 action 暂存日志
+    // MARK: - 9989 消息服务（只绑回环 + token 校验）
+
+    // msg 服务：收 saveProfile 持久化，其余 action 忽略。
+    // 只绑 127.0.0.1（局域网连不上）；每请求须带 x-cat-token（boot 补丁自动带，
+    // 见文件头）；带 Origin 的浏览器请求一律拒（Node 侧发请求不带 Origin）；
+    // Host 只认回环名（防 DNS rebinding）；单请求/头大小与并发、超时都有上限。
     private func startMsgServer() {
         guard listener == nil,
               let port = NWEndpoint.Port(rawValue: 9989) else { return }
-        let l = try? NWListener(using: .tcp, on: port)
+        let params = NWParameters.tcp
+        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: port)
+        params.allowLocalEndpointReuse = true
+        guard let l = try? NWListener(using: params) else {
+            status = "本地消息服务启动失败（9989 被占用？）"
+            return
+        }
         listener = l
-        l?.newConnectionHandler = { [weak self] conn in
+        l.newConnectionHandler = { [weak self] conn in
+            // 纵深防御：绑回环之外，接受时再核对端确为回环
+            if case .hostPort(let host, _) = conn.endpoint {
+                let h = "\(host)"
+                guard h == "127.0.0.1" || h == "::1" else { conn.cancel(); return }
+            }
+            guard catConnGate.acquire() else { conn.cancel(); return }
             conn.start(queue: .global())
+            var done = false
+            let doneLock = NSLock()
+            var timeout: DispatchWorkItem?
+            func finish(_ code: Int, _ body: String) {
+                doneLock.lock()
+                if done {
+                    doneLock.unlock()
+                    return
+                }
+                done = true
+                doneLock.unlock()
+                timeout?.cancel()
+                catConnGate.release()
+                let reason = [200: "OK", 400: "Bad Request", 403: "Forbidden",
+                              408: "Request Timeout", 411: "Length Required",
+                              413: "Payload Too Large", 431: "Header Too Large"][code] ?? "Error"
+                let resp = "HTTP/1.1 \(code) \(reason)\r\nContent-Type: application/json\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
+                conn.send(content: resp.data(using: .utf8),
+                          completion: .contentProcessed { _ in conn.cancel() })
+            }
+            let work = DispatchWorkItem { finish(408, "{\"error\":\"timeout\"}") }
+            timeout = work
+            DispatchQueue.global().asyncAfter(deadline: .now() + 10, execute: work)
             func recv(_ acc: Data) {
-                conn.receive(minimumIncompleteLength: 1, maximumLength: 1_048_576) { data, _, isComplete, _ in
+                conn.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { data, _, isComplete, error in
+                    if done { return }
                     var buf = acc
                     if let data { buf.append(data) }
-                    let text = String(data: buf, encoding: .utf8) ?? ""
-                    var need = -1
-                    if let r = text.range(of: "Content-Length:"),
-                       let end = text[r.upperBound...].firstIndex(of: "\r") {
-                        need = Int(text[r.upperBound..<end].trimmingCharacters(in: .whitespaces)) ?? -1
+                    if buf.count > Self.maxMsgBytes + 16_384 {
+                        finish(413, "{\"error\":\"too large\"}")
+                        return
                     }
-                    let bodyStart = text.range(of: "\r\n\r\n")?.upperBound
-                    let bodyLen = bodyStart.map { text[$0...].utf8.count } ?? 0
-                    if !isComplete && (need < 0 || bodyLen < need) && buf.count < 4_194_304 {
-                        recv(buf); return
+                    guard let headerEnd = buf.range(of: Data("\r\n\r\n".utf8)) else {
+                        if buf.count > 16_384 {
+                            finish(431, "{\"error\":\"header too large\"}")
+                        } else if isComplete || error != nil {
+                            finish(400, "{\"error\":\"bad request\"}")
+                        } else {
+                            recv(buf)
+                        }
+                        return
                     }
-                    if let brace = text.firstIndex(of: "{") {
-                        let json = String(text[brace...])
-                        Task { @MainActor in self?.handleMsg(json) }
+                    let headerData = buf[..<headerEnd.lowerBound]
+                    guard headerData.count <= 16_384 else {
+                        finish(431, "{\"error\":\"header too large\"}")
+                        return
                     }
-                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"
-                    conn.send(content: resp.data(using: .utf8), completion: .contentProcessed { _ in
-                        conn.cancel()
-                    })
+                    let headerText = String(data: headerData, encoding: .isoLatin1) ?? ""
+                    var headers: [String: String] = [:]
+                    for (i, line) in headerText.components(separatedBy: "\r\n").enumerated() {
+                        if i == 0 { continue }  // 请求行：方法不作鉴权依据，只认 token
+                        if let colon = line.firstIndex(of: ":") {
+                            let key = line[..<colon].lowercased()
+                                .trimmingCharacters(in: .whitespaces)
+                            headers[key] = line[line.index(after: colon)...]
+                                .trimmingCharacters(in: .whitespaces)
+                        }
+                    }
+                    guard let tok = headers["x-cat-token"],
+                          constantTimeEqual(tok, catMsgToken) else {
+                        finish(403, "{\"error\":\"forbidden\"}")
+                        return
+                    }
+                    if headers["origin"] != nil {
+                        finish(403, "{\"error\":\"forbidden\"}")
+                        return
+                    }
+                    if let host = headers["host"],
+                       !["127.0.0.1:9989", "localhost:9989", "[::1]:9989",
+                         "127.0.0.1", "localhost"].contains(host.lowercased()) {
+                        finish(403, "{\"error\":\"forbidden\"}")
+                        return
+                    }
+                    let bodyBytes = [UInt8](buf[headerEnd.upperBound...])
+                    let isChunked = headers["transfer-encoding"]?
+                        .lowercased().contains("chunked") == true
+                    if isChunked {
+                        // Node http.request 未设 Content-Length 时走 chunked，须兼容
+                        switch decodeChunkedBody(bodyBytes, maxBytes: Self.maxMsgBytes) {
+                        case .done(let body):
+                            Task { @MainActor in self?.handleMsg(body) }
+                            finish(200, "{}")
+                        case .invalid:
+                            finish(400, "{\"error\":\"bad chunked body\"}")
+                        case .tooLarge:
+                            finish(413, "{\"error\":\"too large\"}")
+                        case .incomplete:
+                            if isComplete || error != nil {
+                                finish(400, "{\"error\":\"incomplete body\"}")
+                            } else {
+                                recv(buf)
+                            }
+                        }
+                        return
+                    }
+                    if let clText = headers["content-length"] {
+                        guard let cl = Int(clText), cl >= 0 else {
+                            finish(400, "{\"error\":\"bad content-length\"}")
+                            return
+                        }
+                        guard cl <= Self.maxMsgBytes else {
+                            finish(413, "{\"error\":\"too large\"}")
+                            return
+                        }
+                        if bodyBytes.count < cl {
+                            if isComplete || error != nil {
+                                finish(400, "{\"error\":\"incomplete body\"}")
+                            } else {
+                                recv(buf)
+                            }
+                            return
+                        }
+                        let body = Data(bodyBytes.prefix(cl))
+                        Task { @MainActor in self?.handleMsg(body) }
+                        finish(200, "{}")
+                        return
+                    }
+                    // 无长度无 chunked：只认连接关闭时已收全的 body（HTTP/1.0 形态）
+                    if isComplete {
+                        guard bodyBytes.count <= Self.maxMsgBytes else {
+                            finish(413, "{\"error\":\"too large\"}")
+                            return
+                        }
+                        Task { @MainActor in self?.handleMsg(Data(bodyBytes)) }
+                        finish(200, "{}")
+                    } else if error != nil {
+                        finish(400, "{\"error\":\"bad request\"}")
+                    } else {
+                        recv(buf)
+                    }
                 }
             }
             recv(Data())
         }
-        l?.stateUpdateHandler = { [weak self] state in
+        l.stateUpdateHandler = { [weak self] state in
             if case .failed = state {
                 Task { @MainActor [weak self] in
                     guard let self, self.listener != nil else { return }
@@ -338,44 +844,326 @@ final class CatNode: ObservableObject {
                 }
             }
         }
-        l?.start(queue: .global())
+        l.start(queue: .global())
     }
 
-    private func handleMsg(_ json: String) {
-        guard let obj = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any]
+    private func handleMsg(_ body: Data) {
+        guard body.count <= Self.maxMsgBytes,
+              let obj = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any],
+              obj.count <= 16
         else { return }
         let action = obj["action"] as? String ?? ""
-        if action == "saveProfile", let opt = obj["opt"] {
-            // opt 可能是对象，也可能是 JSON 字符串；两种都持久化，
-            // 否则网盘（UC/夸克等）配置重启就丢、资源加载不出
-            if let s = opt as? String {
-                UserDefaults.standard.set(s, forKey: "cat.profile")
-            } else if let data = try? JSONSerialization.data(withJSONObject: opt),
-                      let s = String(data: data, encoding: .utf8) {
-                UserDefaults.standard.set(s, forKey: "cat.profile")
+        guard action == "saveProfile", let opt = obj["opt"] else { return }
+        // opt 可能是对象，也可能是 JSON 字符串；两种都只按 JSON 数据校验后持久化，
+        // 否则网盘（UC/夸克等）配置重启就丢、资源加载不出。
+        // 非 JSON 对象/超限一律拒绝且不覆盖旧 profile（防 `};evil();//` 类注入与污染）。
+        let profileObj: Any
+        if let s = opt as? String {
+            guard s.utf8.count <= Self.maxProfileBytes,
+                  let data = s.data(using: .utf8),
+                  let parsed = try? JSONSerialization.jsonObject(with: data) else {
+                NSLog("[CatNode] saveProfile rejected: opt string is not JSON within limits")
+                return
+            }
+            profileObj = parsed
+        } else {
+            profileObj = opt
+        }
+        guard let normalized = Self.normalizedProfile(profileObj),
+              let s = String(data: normalized, encoding: .utf8) else {
+            NSLog("[CatNode] saveProfile rejected: profile is not a JSON object within limits")
+            return
+        }
+        UserDefaults.standard.set(s, forKey: "cat.profile")
+        try? normalized.write(to: profileURL, options: .atomic)
+    }
+
+    /// profile 字段/大小上限校验 + 归一化序列化。顶层必须是 JSON 对象；
+    /// 深度 ≤8、总字段 ≤1024、单字典 ≤256 键、键长 1…128 且无控制字符、
+    /// 单数组 ≤1024、单字符串 ≤32KB、归一化后 ≤256KB。
+    /// 不做语义白名单：猫源 profile 字段集由脚本定义（网盘配置等），
+    /// 写死白名单会误杀正常配置；此处只封结构与体积，数据永不进源码。
+    nonisolated static func normalizedProfile(_ obj: Any) -> Data? {
+        guard obj is [String: Any] else { return nil }
+        var fields = 0
+        func check(_ value: Any, _ depth: Int) -> Bool {
+            if depth > 8 { return false }
+            switch value {
+            case let dict as [String: Any]:
+                if dict.count > 256 { return false }
+                for (key, val) in dict {
+                    fields += 1
+                    if fields > 1024 || key.isEmpty || key.count > 128
+                        || key.unicodeScalars.contains(where: {
+                            CharacterSet.controlCharacters.contains($0)
+                        }) {
+                        return false
+                    }
+                    if !check(val, depth + 1) { return false }
+                }
+                return true
+            case let arr as [Any]:
+                if arr.count > 1024 { return false }
+                return arr.allSatisfy { check($0, depth + 1) }
+            case let str as String:
+                return str.utf8.count <= 32_768
+            case is NSNumber, is NSNull:
+                return true
+            default:
+                return false
             }
         }
+        guard check(obj, 0), JSONSerialization.isValidJSONObject(obj),
+              let data = try? JSONSerialization.data(withJSONObject: obj),
+              data.count <= maxProfileBytes else { return nil }
+        return data
     }
+
+    // MARK: - 下载（限大小/超时/重定向）与哈希
 
     private func jsString(_ s: String) -> String {
         let data = (try? JSONSerialization.data(withJSONObject: [s])) ?? Data()
         let arr = String(data: data, encoding: .utf8) ?? "[\"\"]"
         return String(arr.dropFirst().dropLast())
     }
-    private func fetchText(_ u: String) async throws -> String {
-        String(data: try await fetchData(u), encoding: .utf8) ?? ""
+
+    private func fetchText(_ u: String, maxBytes: Int) async throws -> String {
+        String(data: try await fetchData(u, maxBytes: maxBytes), encoding: .utf8) ?? ""
     }
-    private func fetchData(_ u: String) async throws -> Data {
-        guard let url = URL(string: u) else { throw JSError.message("地址无效") }
-        let (data, resp) = try await URLSession.shared.data(from: url)
-        if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
-            throw JSError.message("HTTP \(http.statusCode)")
+
+    private func fetchData(_ u: String, maxBytes: Int) async throws -> Data {
+        guard let url = URL(string: u), Self.isAllowedScriptURL(url) else {
+            throw JSError.message("脚本地址必须是公网 HTTPS（不接受 http/局域网地址）")
         }
-        return data
+        return try await LimitedDownloader(maxBytes: maxBytes).download(url)
     }
+
+    /// 脚本来源只许公网 HTTPS：拒 http、localhost、.local 与私网/回环/链路本地
+    /// 字面 IP。域名解析到私网（DNS rebinding）不在此校验内，靠 HTTPS 证书兜底，
+    /// 属已知边界（无签名源时来源可信度最终由用户二次确认把关）。
+    nonisolated static func isAllowedScriptURL(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased(), !host.isEmpty else { return false }
+        if host == "localhost" || host.hasSuffix(".local") { return false }
+        let parts = host.split(separator: ".")
+        if parts.count == 4, parts.allSatisfy({ Int($0) != nil }) {
+            let o = parts.compactMap { Int($0) }
+            guard o.count == 4, o.allSatisfy({ (0...255).contains($0) }) else { return false }
+            if o[0] == 10 || o[0] == 127 || o[0] == 0
+                || (o[0] == 172 && (16...31).contains(o[1]))
+                || (o[0] == 192 && o[1] == 168)
+                || (o[0] == 169 && o[1] == 254)
+                || o[0] >= 224 {
+                return false
+            }
+        }
+        if host.contains(":") {
+            // IPv6 字面地址（URL.host 已去掉方括号）
+            if host == "::1" || host.hasPrefix("fe8") || host.hasPrefix("fe9")
+                || host.hasPrefix("fea") || host.hasPrefix("feb")
+                || host.hasPrefix("fc") || host.hasPrefix("fd") {
+                return false
+            }
+        }
+        return true
+    }
+
     static func md5(_ data: Data) -> String {
         var digest = [UInt8](repeating: 0, count: Int(CC_MD5_DIGEST_LENGTH))
         data.withUnsafeBytes { _ = CC_MD5($0.baseAddress, CC_LONG(data.count), &digest) }
         return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func sha256(_ data: Data) -> String {
+        var digest = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
+        data.withUnsafeBytes { _ = CC_SHA256($0.baseAddress, CC_LONG(data.count), &digest) }
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+// MARK: - 文件级辅助（非 MainActor，供 NWListener 回调使用）
+
+/// 9989 token：每进程随机 32 字节，只经 argv 给 boot.js，不落盘、不进日志。
+private let catMsgToken: String = {
+    var bytes = [UInt8](repeating: 0, count: 32)
+    if SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) != errSecSuccess {
+        // 系统随机源失败时退化为双 UUID（仍不可预测到可被局域网猜中）
+        let fallback = UUID().uuidString + UUID().uuidString
+        return fallback.replacingOccurrences(of: "-", with: "").lowercased()
+    }
+    return bytes.map { String(format: "%02x", $0) }.joined()
+}()
+
+private func constantTimeEqual(_ a: String, _ b: String) -> Bool {
+    let ab = [UInt8](a.utf8)
+    let bb = [UInt8](b.utf8)
+    guard ab.count == bb.count else { return false }
+    var diff: UInt8 = 0
+    for i in ab.indices { diff |= ab[i] ^ bb[i] }
+    return diff == 0
+}
+
+/// 9989 并发连接上限，防本地慢连接堆积。
+private final class ConnGate {
+    private let lock = NSLock()
+    private var count = 0
+    private let max: Int
+    init(max: Int) { self.max = max }
+    func acquire() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard count < max else { return false }
+        count += 1
+        return true
+    }
+    func release() {
+        lock.lock()
+        defer { lock.unlock() }
+        count = Swift.max(0, count - 1)
+    }
+}
+
+private let catConnGate = ConnGate(max: 8)
+
+private enum ChunkedResult {
+    case incomplete
+    case invalid
+    case tooLarge
+    case done(Data)
+}
+
+/// 解 HTTP chunked body（Node 未设 Content-Length 时的形态）。
+private func decodeChunkedBody(_ bytes: [UInt8], maxBytes: Int) -> ChunkedResult {
+    var pos = 0
+    var out = Data()
+    while true {
+        // 找 chunk-size 行尾 CRLF
+        var lineEnd: Int?
+        var i = pos
+        while i + 1 < bytes.count {
+            if bytes[i] == 0x0D, bytes[i + 1] == 0x0A { lineEnd = i; break }
+            i += 1
+        }
+        guard let end = lineEnd else {
+            return bytes.count - pos > 64 ? .invalid : .incomplete
+        }
+        let sizeText = String(bytes: bytes[pos..<end], encoding: .ascii) ?? ""
+        let sizeHex = sizeText.split(separator: ";").first?
+            .trimmingCharacters(in: .whitespaces) ?? ""
+        guard let size = Int(sizeHex, radix: 16), size >= 0 else { return .invalid }
+        let dataStart = end + 2
+        if size == 0 {
+            // 末尾须有 trailer 结束 CRLF（无 trailer 时即一个空行）
+            if bytes.count >= dataStart + 2 {
+                return .done(out)
+            }
+            return .incomplete
+        }
+        guard out.count + size <= maxBytes else { return .tooLarge }
+        guard bytes.count >= dataStart + size + 2 else { return .incomplete }
+        guard bytes[dataStart + size] == 0x0D, bytes[dataStart + size + 1] == 0x0A else {
+            return .invalid
+        }
+        out.append(contentsOf: bytes[dataStart..<(dataStart + size)])
+        pos = dataStart + size + 2
+    }
+}
+
+/// 限长下载：流式累计超限即取消（不落盘）、请求超时 30s/总超时 120s、
+/// 重定向 ≤3 跳且逐跳只许公网 HTTPS（禁降级到 http/私网）。
+private final class LimitedDownloader: NSObject, URLSessionDataDelegate {
+    private let maxBytes: Int
+    private var data = Data()
+    private var redirects = 0
+    private var continuation: CheckedContinuation<Data, Error>?
+    private var session: URLSession?
+    private let lock = NSLock()
+    private var finished = false
+
+    init(maxBytes: Int) {
+        self.maxBytes = maxBytes
+        super.init()
+    }
+
+    func download(_ url: URL) async throws -> Data {
+        try await withCheckedThrowingContinuation { cont in
+            continuation = cont
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.timeoutIntervalForRequest = 30
+            cfg.timeoutIntervalForResource = 120
+            cfg.waitsForConnectivity = false
+            cfg.httpCookieStorage = nil
+            cfg.urlCache = nil
+            cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+            let s = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
+            session = s
+            var req = URLRequest(url: url)
+            req.cachePolicy = .reloadIgnoringLocalCacheData
+            req.timeoutInterval = 30
+            s.dataTask(with: req).resume()
+        }
+    }
+
+    private func finish(_ result: Result<Data, Error>) {
+        lock.lock()
+        if finished {
+            lock.unlock()
+            return
+        }
+        finished = true
+        let cont = continuation
+        continuation = nil
+        let s = session
+        session = nil
+        lock.unlock()
+        s?.invalidateAndCancel()
+        cont?.resume(with: result)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        redirects += 1
+        guard redirects <= 3, let url = request.url,
+              CatNode.isAllowedScriptURL(url) else {
+            completionHandler(nil)
+            return
+        }
+        completionHandler(request)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+            finish(.failure(JSError.message("HTTP \(http.statusCode)")))
+            completionHandler(.cancel)
+            return
+        }
+        if response.expectedContentLength > Int64(maxBytes) {
+            finish(.failure(JSError.message("文件超过大小上限（\(maxBytes) 字节）")))
+            completionHandler(.cancel)
+            return
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive data: Data) {
+        self.data.append(data)
+        if self.data.count > maxBytes {
+            finish(.failure(JSError.message("文件超过大小上限（\(maxBytes) 字节）")))
+            dataTask.cancel()
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    didCompleteWithError error: Error?) {
+        if let error {
+            finish(.failure(error))
+        } else {
+            finish(.success(data))
+        }
     }
 }

@@ -154,3 +154,38 @@ targets:
         CODE_SIGNING_ALLOWED: NO
         CODE_SIGNING_REQUIRED: NO
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+
+  # P0-8 纯逻辑单测：logic test 形态，不设 TEST_HOST、不依赖 App target。
+  # App 依赖的 RemuxKit(真机 arm64 ffmpeg)/FSPlayer(ios-arm64 slice)/NodeMobile
+  # 无已验证模拟器 slice，宿主式单测在 CI 模拟器大概率链接失败；故把依赖闭包
+  # 干净的源码文件直接编进测试 bundle（Danmaku/ModuleStore 的外部符号由
+  # Tests/SupportStubs.swift 最小桩补齐，见该文件头注）。
+  MerlinPlayerTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - Tests
+      - path: Sources/Models.swift
+      - path: Sources/StallMemory.swift
+      - path: Sources/HamoFile.swift
+      - path: Sources/Danmaku.swift
+      - path: Sources/ModuleStore.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.merlin.player.tests
+        SWIFT_VERSION: "5.0"
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+schemes:
+  MerlinPlayer:
+    build:
+      targets:
+        MerlinPlayer: all
+  MerlinPlayerTests:
+    build:
+      targets:
+        MerlinPlayerTests: [test]
+    test:
+      targets: [MerlinPlayerTests]
+      gatherCoverageData: false

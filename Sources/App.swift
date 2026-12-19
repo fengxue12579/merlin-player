@@ -3,6 +3,7 @@ import UIKit
 import AetherKit
 import FSKit
 import UniformTypeIdentifiers
+import ImageIO
 import WebKit
 
 // MARK: - 主题
@@ -341,7 +342,14 @@ struct MerlinPlayerApp: App {
     var body: some Scene {
         WindowGroup {
             RootView()
-                .task { CatNode.shared.startIfDownloaded() }
+                .task {
+                    CatNode.shared.startIfDownloaded()
+                    // P1-播8 启动清重封装孤儿临时目录（杀 App 残留），
+                    // 后台跑不挡首屏；活跃会话目录登记在册不会误删
+                    Task.detached(priority: .background) {
+                        RemuxSession.cleanupOrphans()
+                    }
+                }
                 .environmentObject(store)
                 .environmentObject(embyStore)
                 .preferredColorScheme(.light)
@@ -625,7 +633,7 @@ struct ModuleHomeView: View {
                         Image(systemName: "exclamationmark.triangle").font(.largeTitle).foregroundStyle(.orange)
                         Text(error).font(.footnote).foregroundStyle(.secondary)
                             .multilineTextAlignment(.center).padding(.horizontal)
-                        Button("重试") { Task { await loadHome() } }
+                        Button("重试") { Task { await loadHome(forceRefresh: true) } }
                     }
                     Spacer()
                 } else {
@@ -666,7 +674,7 @@ struct ModuleHomeView: View {
                                 .padding(.bottom, 20)
                         }
                     }
-                    .refreshable { await loadHome() }
+                    .refreshable { await loadHome(forceRefresh: true) }
                     .onChange(of: selected?.id) { _ in
                         withAnimation(Theme.Motion.base) { proxy.scrollTo("top", anchor: .top) }
                     }
@@ -724,11 +732,11 @@ struct ModuleHomeView: View {
         .buttonStyle(PressableButtonStyle())
     }
 
-    private func loadHome() async {
+    private func loadHome(forceRefresh: Bool = false) async {
         generation += 1; let gen = generation
         loading = true; error = nil; searching = false; homeMode = true
         do {
-            let r: HomeResult = try await host.call("home", params: ["extra": [:]])
+            let r: HomeResult = try await host.call("home", params: ["extra": [:]], forceRefresh: forceRefresh)
             guard gen == generation else { return }
             categories = r.categories
             if let f = r.filters, !f.isEmpty { topFilters = f }
@@ -889,11 +897,101 @@ struct ItemCard: View {
 }
 
 struct PosterImage: View {
-    static let lazyCache = NSCache<NSString, NSData>()
-    static let imageCache = NSCache<NSString, UIImage>()
+    // 缓存限量：旧版无上限，全尺寸图越积越多触发内存警告整表清空，
+    // 滚动中批量重解码掉帧。按解码后字节计 cost
+    static let lazyCache: NSCache<NSString, NSData> = {
+        let c = NSCache<NSString, NSData>()
+        c.totalCostLimit = 50 * 1024 * 1024
+        return c
+    }()
+    static let imageCache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.totalCostLimit = 150 * 1024 * 1024
+        c.countLimit = 300
+        return c
+    }()
+    // 降采样解码（后台线程调用）：长边封顶 1280（详情头图 w1280 够用，
+    // 卡片/剧照/头像更小），旧版全尺寸图主线程懒解码+GPU 缩放是滚动卡源。
+    // 返回已预解码图，绘制时不再解码
+    static func decodeDownsampled(_ data: Data) -> UIImage? {
+        let options: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let src = CGImageSourceCreateWithData(data as CFData, options as CFDictionary) else {
+            return UIImage(data: data)
+        }
+        let thumbOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 1280,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOptions as CFDictionary) else {
+            return UIImage(data: data)
+        }
+        return UIImage(cgImage: cg)
+    }
+    static func cacheCost(_ ui: UIImage) -> Int {
+        Int(ui.size.width * ui.scale) * Int(ui.size.height * ui.scale) * 4
+    }
     static func clearCaches() {
         lazyCache.removeAllObjects()
         imageCache.removeAllObjects()
+        clearDiskCache()
+    }
+    // 磁盘层（P1-7）：重启命中海报，不再全量重拉。原图落盘、上限 200MB、
+    // 7 天过期；键为 URL 串 sha256（带防盗链后缀的串只作键不落盘明文）
+    static let diskLimit: Int64 = 200 * 1024 * 1024
+    static var diskDir: URL {
+        let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("PosterDiskCache")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+    private static func diskFile(_ key: String) -> URL {
+        diskDir.appendingPathComponent(HamoFile.sha256(key))
+    }
+    static func diskData(_ key: String) -> Data? {
+        let f = diskFile(key)
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: f.path),
+              let mtime = attrs[.modificationDate] as? Date else { return nil }
+        if Date().timeIntervalSince(mtime) > 7 * 24 * 3600 {
+            try? FileManager.default.removeItem(at: f)
+            return nil
+        }
+        return try? Data(contentsOf: f)
+    }
+    static func storeDisk(_ key: String, _ data: Data) {
+        let f = diskFile(key)
+        try? data.write(to: f, options: .atomic)
+        Task.detached(priority: .utility) { pruneDisk() }
+    }
+    private static func pruneDisk() {
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: diskDir, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey])
+        else { return }
+        var entries: [(URL, Int64, Date)] = []
+        var total: Int64 = 0
+        for u in files {
+            let v = try? u.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+            let size = Int64(v?.fileSize ?? 0)
+            total += size
+            entries.append((u, size, v?.contentModificationDate ?? .distantPast))
+        }
+        guard total > diskLimit else { return }
+        for e in entries.sorted(by: { $0.2 < $1.2 }) {
+            if total <= diskLimit { break }
+            try? FileManager.default.removeItem(at: e.0)
+            total -= e.1
+        }
+    }
+    static func diskUsageBytes() -> Int64 {
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: diskDir, includingPropertiesForKeys: [.fileSizeKey]) else { return 0 }
+        return files.reduce(0) { sum, u in
+            sum + Int64((try? u.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+        }
+    }
+    static func clearDiskCache() {
+        try? FileManager.default.removeItem(at: diskDir)
     }
     let urlString: String?
     var module: JSModule? = nil
@@ -915,7 +1013,6 @@ struct PosterImage: View {
         return t.isEmpty ? nil : t
     }
     // 图与 URL 绑定存放：cell 复用换 URL 时旧图不串显（只靠 task 里清 nil 会先闪一帧旧图）
-    @State private var lazyData: (url: String, data: Data)?
     @State private var decodedImage: (url: String, image: UIImage)?
     @State private var failedURL: String?
     private var unusable: Bool {
@@ -948,39 +1045,61 @@ struct PosterImage: View {
     @ViewBuilder private var mainBody: some View {
         if let s = normalized, s.hasPrefix("image://"), let module {
             Group {
-                if let lazyData, lazyData.url == s, let ui = UIImage(data: lazyData.data) {
-                    Image(uiImage: ui).resizable().scaledToFill()
+                if let decodedImage, decodedImage.url == s {
+                    Image(uiImage: decodedImage.image).resizable().scaledToFill()
                         .frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
                         .contentShape(Rectangle())
-                        .transition(.opacity)
                 } else { placeholder }
             }
             .task(id: module.id + "|" + s) {
-                if lazyData?.url != s { lazyData = nil }
+                if decodedImage?.url != s { decodedImage = nil }
                 // 缓存键带模块 id：不同模块同名 image:// 地址不串图
                 if let cached = Self.lazyCache.object(forKey: (module.id + "|" + s) as NSString) {
-                    if UIImage(data: cached as Data) != nil { lazyData = (s, cached as Data) }
-                    else if !Task.isCancelled, normalized == s { failedURL = s }
+                    let data = cached as Data
+                    if let ui = await Task.detached(priority: .utility) {
+                        Self.decodeDownsampled(data)
+                    }.value {
+                        if !Task.isCancelled, normalized == s { decodedImage = (s, ui) }
+                    } else if !Task.isCancelled, normalized == s { failedURL = s }
                     return
                 }
                 struct LazyResult: Codable { var mimeType: String?; var base64: String }
                 if let r: LazyResult = try? await JSModuleHost(module: module)
                     .call("lazyImage", params: ["address": s]),
                    let data = Data(base64Encoded: r.base64) {
-                    Self.lazyCache.setObject(data as NSData, forKey: (module.id + "|" + s) as NSString)
+                    Self.lazyCache.setObject(data as NSData,
+                                            forKey: (module.id + "|" + s) as NSString,
+                                            cost: data.count)
+                    let ui = await Task.detached(priority: .utility) {
+                        Self.decodeDownsampled(data)
+                    }.value
                     // 旧任务迟到回写校验：url 已变或任务已取消不写
-                    if !Task.isCancelled, normalized == s { withAnimation(Theme.Motion.fast) { lazyData = (s, data) } }
+                    if let ui, !Task.isCancelled, normalized == s { decodedImage = (s, ui) }
+                    else if ui == nil, !Task.isCancelled, normalized == s { failedURL = s }
                 } else if !Task.isCancelled, normalized == s {
                     failedURL = s // lazyImage 失败走兜底链，不停在占位
                 }
             }
-        } else if let s = normalized, s.hasPrefix("data:image"),
-                  let comma = s.firstIndex(of: ","),
-                  let data = Data(base64Encoded: String(s[s.index(after: comma)...])),
-                  let ui = UIImage(data: data) {
-            Image(uiImage: ui).resizable().scaledToFill()
-                .frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
-                .contentShape(Rectangle())
+        } else if let s = normalized, s.hasPrefix("data:image") {
+            // base64+解码只在 task 里做一次，旧版 body 每帧重解
+            Group {
+                if let decodedImage, decodedImage.url == s {
+                    Image(uiImage: decodedImage.image).resizable().scaledToFill()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
+                        .contentShape(Rectangle())
+                } else { placeholder }
+            }
+            .task(id: s) {
+                if decodedImage?.url != s { decodedImage = nil }
+                let ui = await Task.detached(priority: .utility) { () -> UIImage? in
+                    guard let comma = s.firstIndex(of: ","),
+                          let data = Data(base64Encoded: String(s[s.index(after: comma)...]))
+                    else { return nil }
+                    return Self.decodeDownsampled(data)
+                }.value
+                if let ui, !Task.isCancelled, normalized == s { decodedImage = (s, ui) }
+                else if ui == nil, !Task.isCancelled, normalized == s { failedURL = s }
+            }
         } else if let s = normalized, let parsed = Self.parse(s, baseURL: baseURL) {
             // 带防盗链头请求 + 内存缓存。旧版 AsyncImage 剥头直拉，防盗链封面 403，
             // 且无缓存滚动重复解码掉帧。
@@ -990,7 +1109,6 @@ struct PosterImage: View {
                     Image(uiImage: ui).resizable().scaledToFill()
                         .frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
                         .contentShape(Rectangle())
-                        .transition(.opacity)
                 } else { placeholder }
             }
             .task(id: s) {
@@ -999,18 +1117,41 @@ struct PosterImage: View {
                     decodedImage = (s, cached)
                     return
                 }
+                if let disk = await Task.detached(priority: .utility, operation: {
+                        Self.diskData(s)
+                    }).value,
+                   let ui = await Task.detached(priority: .utility, operation: {
+                       Self.decodeDownsampled(disk)
+                   }).value {
+                    Self.imageCache.setObject(ui, forKey: s as NSString,
+                                              cost: Self.cacheCost(ui))
+                    if !Task.isCancelled, normalized == s { decodedImage = (s, ui) }
+                    return
+                }
                 var req = URLRequest(url: parsed.url)
                 req.timeoutInterval = 15
                 parsed.headers.forEach { req.setValue($0.value, forHTTPHeaderField: $0.key) }
+                // P0-2：Emby 图片不再拼 api_key 进 URL，请求时按服务器匹配 token 走头
+                if parsed.url.path.contains("/Items/"), parsed.url.path.contains("/Images/"),
+                   let data = UserDefaults.standard.data(forKey: "emby.servers.v1"),
+                   let servers = try? JSONDecoder().decode([EmbyServer].self, from: data),
+                   let srv = servers.first(where: { s.hasPrefix(EmbyClient(server: $0).normalizedBase) }),
+                   let tok = CredentialStore.get("emby.token.\(srv.id)"), !tok.isEmpty {
+                    req.setValue(tok, forHTTPHeaderField: "X-Emby-Token")
+                }
                 if req.value(forHTTPHeaderField: "User-Agent") == nil {
                     req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
                                  forHTTPHeaderField: "User-Agent")
                 }
                 if let (data, resp) = try? await URLSession.shared.data(for: req),
                    (resp as? HTTPURLResponse).map({ $0.statusCode < 400 }) ?? true,
-                   let ui = UIImage(data: data) {
-                    Self.imageCache.setObject(ui, forKey: s as NSString)
-                    if !Task.isCancelled, normalized == s { withAnimation(Theme.Motion.fast) { decodedImage = (s, ui) } }
+                   let ui = await Task.detached(priority: .utility, operation: {
+                       Self.decodeDownsampled(data)
+                   }).value {
+                    Self.imageCache.setObject(ui, forKey: s as NSString,
+                                              cost: Self.cacheCost(ui))
+                    Self.storeDisk(s, data)
+                    if !Task.isCancelled, normalized == s { decodedImage = (s, ui) }
                 } else if !Task.isCancelled, normalized == s {
                     failedURL = s // 网络/状态码/解码失败走兜底链，不停在破图占位
                 }
@@ -1086,6 +1227,7 @@ struct DetailView: View {
     @State private var loading = true
     @State private var sourceIndex = 0
     @State private var episodeIndex = 0
+    @State private var episodeRange = -2  // -2 未初始化（定位当前集区间），-1 全部
     // 模块精选展开态：key=大组|档位子组，展开后该组全量、其余仍精选 3
     @State private var expandedResourceGroups: Set<String> = []
     @ObservedObject var watchlist = WatchlistStore.shared
@@ -1238,7 +1380,7 @@ struct DetailView: View {
                 VStack(alignment: .leading, spacing: 14) {
                     Text("剧照").font(.title3.bold())
                     ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 12) {
+                        LazyHStack(spacing: 12) {
                             ForEach(urls, id: \.self) { url in
                                 PosterImage(urlString: url, module: module)
                                     .frame(width: 240, height: 135)
@@ -1262,10 +1404,13 @@ struct DetailView: View {
                 Text("\(d.sources.count) 条线路").font(.subheadline).foregroundStyle(.secondary)
             }
             if epCount > 0 {
+                EpisodeRangeBar(total: epCount, current: episodeIndex,
+                                rangeIndex: $episodeRange)
                 ScrollViewReader { proxy in
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 12) {
-                        ForEach(0..<epCount, id: \.self) { i in
+                    LazyHStack(spacing: 12) {
+                        ForEach(EpisodeRange.slice(total: epCount, rangeIndex: episodeRange),
+                                id: \.self) { i in
                             let name = d.sources.first { $0.episodes.indices.contains(i) }?.episodes[i].name ?? "第\(i + 1)集"
                             Button { episodeIndex = i; expandedResourceGroups = [] } label: {
                                 VStack(alignment: .leading, spacing: 8) {
@@ -1379,7 +1524,7 @@ struct DetailView: View {
                                         }
                                     }
                                     ScrollView(.horizontal, showsIndicators: false) {
-                                        HStack(spacing: 10) {
+                                        LazyHStack(spacing: 10) {
                                             ForEach(shownEntries, id: \.0) { _, idx, source, ep in
                                                 NavigationLink {
                                                     PlayerPage(module: module, detail: d, source: source,
@@ -1414,7 +1559,7 @@ struct DetailView: View {
                 VStack(alignment: .leading, spacing: 14) {
                     Text("演职人员").font(.title3.bold())
                     ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 18) {
+                        LazyHStack(spacing: 18) {
                             ForEach(Array(names.enumerated()), id: \.offset) { idx, name in
                                 NavigationLink {
                                     if module.capabilities?.contains("person") == true,
@@ -1507,8 +1652,12 @@ struct PlayerPage: View {
     @State private var loading = false
     @State private var currentURL: URL?
     @State private var currentHeaders: [String: String] = [:]
-    // 自动切换：Aether 起始+预探怪流直达 FS，黑屏/失败自动切 FS
-    @State private var kernel: String = "aether"
+    // 自动切换：Aether 起始+预探怪流直达 FS，黑屏/失败自动切 FS；
+    // 设置默认内核（P1-5）非 auto 时以所选内核起始（模块自报 kernel 仍可覆盖）
+    @State private var kernel: String = {
+        let d = UserDefaults.standard.string(forKey: "settings.defaultKernel") ?? "auto"
+        return d == "auto" ? "aether" : d
+    }()
     // 用户手动切过（含自动回退降档）后，resolve 的模块自报 kernel 不得再覆盖；
     @State private var kernelManuallySet = false
     // 自动路由预探结果（按 URL 记，切集/切档重新探）：怪流预探直达 FSPlayer
@@ -1693,7 +1842,7 @@ struct PlayerPage: View {
             HistoryStore.shared.record(id: "\(module.id)|\(detail.id)",
                                        title: "\(detail.title) · \(episode.name)",
                                        poster: (detail.poster?.isEmpty == false ? detail.poster : sourceItem?.poster),
-                                       progressKey: "\(module.id)|\(detail.id)|\(source.id)|\(episode.id)|\(episode.name)", moduleId: module.id, itemId: sourceItem?.id ?? detail.id, itemRef: sourceItem?.ref)
+                                       progressKey: "\(module.id)|\(detail.id)|\(source.id)|\(episode.id)|\(episode.name)", moduleId: module.id, itemId: sourceItem?.id ?? detail.id, itemRef: sourceItem?.ref, moduleVersion: module.version)
             await resolve()
         }
         .onAppear {
@@ -1754,6 +1903,11 @@ struct PlayerPage: View {
                                             kernel = (resolved?.audio != nil || fsFailedURL == url.absoluteString)
                                                 ? "avplayer" : "aether"
                                         },
+                                        onExpiredLink: {
+                                            // P1-播13 签名过期 403/410：重新 resolve
+                                            // 取新链（不记卡顿记忆、不断定内核坏）
+                                            Task { await resolve() }
+                                        },
                                         progressKey: progressKey,
                                         episodeNames: source.episodes.map { $0.name },
                                         currentEpisode: source.episodes.firstIndex { $0.id == episode.id } ?? 0,
@@ -1813,9 +1967,7 @@ struct PlayerPage: View {
                                 if abs(t - aetherTime) >= 1 {
                                     aetherTime = t
                                     if !live && t > 5 && (UserDefaults.standard.object(forKey: SettingsKey.rememberProgress) as? Bool ?? true) {
-                                        var dict = UserDefaults.standard.dictionary(forKey: SettingsKey.progress) as? [String: Int] ?? [:]
-                                        dict[key] = Int(t)
-                                        UserDefaults.standard.set(dict, forKey: SettingsKey.progress)
+                                        ProgressStore.save(key: key, seconds: Int(t))
                                     }
                                 }
                             },
@@ -1842,7 +1994,8 @@ struct PlayerPage: View {
                                 StallMemory.record(line: stallLine, badKernel: "fsplayer")
                                 kernelManuallySet = true
                                 kernel = remuxFailedURL == url.absoluteString ? "aether" : "remux"
-                            })
+                            },
+                            progressKey: progressKey)
                             .ignoresSafeArea()
                             .id("fsplayer" + url.absoluteString + episode.id)
                             .onAppear { NativePiPSession.shared.takeover(except: nil) }
@@ -1900,9 +2053,7 @@ struct PlayerPage: View {
                                                     aetherTime = t
                                                     // 直播不记进度；点播按设置节流落盘（key 按值捕获，切集不串写）
                                                     if !live && t > 5 && (UserDefaults.standard.object(forKey: SettingsKey.rememberProgress) as? Bool ?? true) {
-                                                        var dict = UserDefaults.standard.dictionary(forKey: SettingsKey.progress) as? [String: Int] ?? [:]
-                                                        dict[key] = Int(t)
-                                                        UserDefaults.standard.set(dict, forKey: SettingsKey.progress)
+                                                        ProgressStore.save(key: key, seconds: Int(t))
                                                     }
                                                 }
                                             },
@@ -1921,7 +2072,8 @@ struct PlayerPage: View {
                                                 UserDefaults.standard.removeObject(forKey: "skipIntro." + show)
                                                 UserDefaults.standard.removeObject(forKey: "skipOutro." + show)
                                             },
-                                            skipOutro: isLiveStream ? 0 : Double(UserDefaults.standard.integer(forKey: "skipOutro." + detail.title)))
+                                            skipOutro: isLiveStream ? 0 : Double(UserDefaults.standard.integer(forKey: "skipOutro." + detail.title)),
+                                            progressKey: progressKey)
                             .ignoresSafeArea()
                             .id("aether" + url.absoluteString + kernel + episode.id)
                             // Aether 页接管：停旧 Native 小窗，防跨内核双播

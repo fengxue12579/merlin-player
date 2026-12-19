@@ -43,6 +43,37 @@ final class AetherPiPSession: NSObject, @preconcurrency AVPictureInPictureContro
     var pendingStart: DispatchWorkItem?
     var viewAlive = false
     var generation = 0
+    // P1-播4 PiP 进度落盘：退页后视图 pollLoop 已停、宿主 onTime 不再
+    // 回调，小窗位置只能由持有 engine 的 session 自己周期落盘。
+    // key 由宿主按与 onTime 落盘相同的口径下传（ensurePiP 时登记）。
+    var progressKey: String = ""
+    var progressIsLive = false
+    private var progressTask: Task<Void, Never>?
+
+    func saveProgressSnapshot() {
+        guard !progressIsLive, !progressKey.isEmpty, let engine,
+              UserDefaults.standard.object(forKey: "settings.rememberProgress") as? Bool ?? true
+        else { return }
+        let pos = engine.currentTime
+        guard pos.isFinite, pos > 5 else { return }
+        var dict = UserDefaults.standard.dictionary(forKey: "progress.v1") as? [String: Int] ?? [:]
+        dict[progressKey] = Int(pos)
+        UserDefaults.standard.set(dict, forKey: "progress.v1")
+    }
+    private func startProgressSaving() {
+        progressTask?.cancel()
+        progressTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                guard let self, !Task.isCancelled else { return }
+                self.saveProgressSnapshot()
+            }
+        }
+    }
+    private func stopProgressSaving(save: Bool) {
+        if save { saveProgressSnapshot() }
+        progressTask?.cancel(); progressTask = nil
+    }
     // delegate 回调在主线程（AVKit 约定）；nonisolated + assumeIsolated 是 Swift 6 下
     // @MainActor 类满足非隔离协议要求且不跨隔离访问状态的写法。
     // delegate 只认当前 owner 的 controller：旧小窗被新页接管停掉后 didStop/failed
@@ -53,7 +84,10 @@ final class AetherPiPSession: NSObject, @preconcurrency AVPictureInPictureContro
     nonisolated func pictureInPictureControllerWillStartPictureInPicture(_ c: AVPictureInPictureController) {
         let cid = ObjectIdentifier(c)
         MainActor.assumeIsolated {
-            if let controller, ObjectIdentifier(controller) == cid { engine?.pictureInPictureActive = true }
+            if let controller, ObjectIdentifier(controller) == cid {
+                engine?.pictureInPictureActive = true
+                startProgressSaving()   // P1-播4：小窗期间每 5 秒落盘
+            }
         }
     }
     nonisolated func pictureInPictureControllerDidStopPictureInPicture(_ c: AVPictureInPictureController) {
@@ -61,6 +95,8 @@ final class AetherPiPSession: NSObject, @preconcurrency AVPictureInPictureContro
         MainActor.assumeIsolated {
             // 绑定名不用 controller：同名 let 会遮蔽属性，令下方 controller = nil 赋给 let 常量编译不过
             guard let current = controller, ObjectIdentifier(current) == cid else { return }
+            // P1-播4：关小窗存最后位置再停周期落盘（页内关窗后 pollLoop 接管）
+            stopProgressSaving(save: true)
             engine?.pictureInPictureActive = false
             if !viewAlive { engine?.stop(); controller = nil; engine = nil; sourceID = nil }
         }
@@ -70,6 +106,7 @@ final class AetherPiPSession: NSObject, @preconcurrency AVPictureInPictureContro
         MainActor.assumeIsolated {
             // 绑定名不用 controller：同名 let 会遮蔽属性，令下方 controller = nil 赋给 let 常量编译不过
             guard let current = controller, ObjectIdentifier(current) == cid else { return }
+            stopProgressSaving(save: !viewAlive)   // P1-播4：退页失败停引擎前存位置
             engine?.pictureInPictureActive = false
             // 退页后自动小窗启动失败：没人看的 engine 不能留后台播，必须停并清 owner；
             // 页内手动启动失败 viewAlive=true，只清标志，页内播放照常。
@@ -80,6 +117,8 @@ final class AetherPiPSession: NSObject, @preconcurrency AVPictureInPictureContro
         }
     }
     func teardown() {
+        // P1-播4：接管/显式关闭停引擎前存最后位置（didStop 迟到时 engine 已清）
+        stopProgressSaving(save: true)
         pendingStart?.cancel(); pendingStart = nil
         controller?.stopPictureInPicture()
         engine?.pictureInPictureActive = false
@@ -175,6 +214,8 @@ struct AetherTrialView: View {
     // 弹幕面板收宿主一份（与 Native 同规格）：顶栏「弹」只回调，状态/匹配在宿主 controller
     var onOpenDanmakuPanel: (() -> Void)? = nil
     var externalSubtitles: [AetherExternalSubtitle] = []
+    // P1-播4：与宿主 onTime 落盘同 key，登记给 PiP session 退页后落盘
+    var progressKey: String = ""
     @State private var didStart = false
     @State private var didEnd = false
     @State private var didSkipOutro = false
@@ -220,8 +261,17 @@ struct AetherTrialView: View {
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var networkMonitor = AetherNetworkMonitor()
     @State private var wantsPlayback = true
-    @State private var interrupted = false
+    // P1-播9：中断原因分开记账（与主模块 PlaybackInterruptionMonitor 同口径；
+    // AetherKit 独立 target 不能引主模块）。旧版共用 interrupted 一旗，
+    // 来电中回前台 scenePhase .active 直接清旗抢播。
+    private enum InterruptReason: Hashable {
+        case audio, route, background, network
+    }
+    @State private var interruptReasons: Set<InterruptReason> = []
+    private var interrupted: Bool { !interruptReasons.isEmpty || networkMonitor.isDown }
     @State private var pausedByRouteChange = false
+    // 用户在小窗里暂停（系统直停 engine、不走 togglePlay）：关窗不续播
+    @State private var pipUserPaused = false
     @State private var resumeSnapshot: (position: Double, wasPlaying: Bool)? = nil
     @State private var resumeStartAt: Double = 0
     @State private var resumeURL: URL? = nil
@@ -415,7 +465,12 @@ struct AetherTrialView: View {
             networkMonitor.stop()
             hideTask?.cancel()
             let session = AetherPiPSession.shared
-            if myGeneration == session.generation { session.viewAlive = false }
+            // P1-播4：退页前再登记一次进度身份，防 ensurePiP 后切集 key 已变
+            if myGeneration == session.generation {
+                session.viewAlive = false
+                session.progressKey = progressKey
+                session.progressIsLive = isLive
+            }
             let gen = myGeneration
             if closedExplicitly || failed {
                 engine?.stop()
@@ -444,8 +499,8 @@ struct AetherTrialView: View {
         .onChange(of: scenePhase) { phase in
             // BUG-21：切后台/锁屏快照，回前台按意图续播原位置
             switch phase {
-            case .background, .inactive: handleInterruptionBegan(pauseNow: false)
-            case .active: attemptResume()
+            case .background, .inactive: handleInterruptionBegan(.background, pauseNow: false)
+            case .active: attemptResume(clearing: .background)
             @unknown default: break
             }
         }
@@ -455,14 +510,18 @@ struct AetherTrialView: View {
                   let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
             switch type {
             case .began:
-                handleInterruptionBegan(pauseNow: true)
+                handleInterruptionBegan(.audio, pauseNow: true)
             case .ended:
-                interrupted = false
                 let rawOptions = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
                 if AVAudioSession.InterruptionOptions(rawValue: rawOptions).contains(.shouldResume) {
-                    attemptResume()
+                    attemptResume(clearing: .audio)
+                } else {
+                    // 无 shouldResume 不自动播（系统口径，边界）：只清来电账
+                    // 并清快照，之后回前台不拿旧位置抢播
+                    interruptReasons.remove(.audio)
+                    resumeSnapshot = nil
+                    resumeTask?.cancel(); resumeTask = nil
                 }
-                // 无 shouldResume 不自动播（系统口径，边界）
             @unknown default:
                 break
             }
@@ -474,22 +533,22 @@ struct AetherTrialView: View {
             switch reason {
             case .oldDeviceUnavailable:
                 pausedByRouteChange = true
-                handleInterruptionBegan(pauseNow: true)
+                handleInterruptionBegan(.route, pauseNow: true)
             case .newDeviceAvailable:
                 if pausedByRouteChange {
                     pausedByRouteChange = false
-                    interrupted = false
-                    attemptResume()
+                    attemptResume(clearing: .route)
                 }
             default:
                 break
             }
         }
         .onChange(of: networkMonitor.isDown) { down in
-            if down { handleInterruptionBegan(pauseNow: false) }
+            if down { handleInterruptionBegan(.network, pauseNow: false) }
+            else { attemptResume(clearing: .network) }   // 与 restoredTick 双触发幂等，防 onChange 顺序丢恢复
         }
         .onChange(of: networkMonitor.restoredTick) { _ in
-            attemptResume()
+            attemptResume(clearing: .network)
         }
     }
     // 轮询整段 @MainActor：Swift 6 下 .task 闭包非隔离，直接在里面写 @State/调
@@ -501,13 +560,33 @@ struct AetherTrialView: View {
                     if e != loadElapsed { loadElapsed = e }
                 }
                 if let engine, loadingURL == url {
-                    // BUG-21 小窗进出：页内关小窗系统可能顺手暂停，按意图续播
+                    // P1-播9 小窗暂停同步：小窗活跃且 phase=paused、非来电/
+                    // 拔耳机/断网所致，即用户在小窗暂停，同步意图关窗不续播；
+                    // 小窗里再播则恢复意图。切后台账不排除（小窗正播时
+                    // App 本就在后台）。
                     let pipActive = AetherPiPSession.shared.controller?.isPictureInPictureActive == true
-                    if wasPiPActive && !pipActive && wantsPlayback
+                    if pipActive && engine.playbackPhase == .paused && wantsPlayback
+                        && !interruptReasons.contains(.audio)
+                        && !interruptReasons.contains(.route)
+                        && !interruptReasons.contains(.network) {
+                        wantsPlayback = false
+                        pipUserPaused = true
+                        playing = false
+                        resumeTask?.cancel(); resumeTask = nil
+                        resumeSnapshot = nil
+                    }
+                    if pipActive && engine.playbackPhase == .playing {
+                        pipUserPaused = false
+                        wantsPlayback = true
+                    }
+                    // BUG-21 小窗进出：页内关小窗系统可能顺手暂停，按意图续播；
+                    // 用户已在小窗暂停（pipUserPaused/wantsPlayback=false）不续
+                    if wasPiPActive && !pipActive && wantsPlayback && !pipUserPaused
                         && engine.playbackPhase == .paused && !interrupted {
                         resumeSnapshot = (position: pos, wasPlaying: true)
                         attemptResume()
                     }
+                    if wasPiPActive && !pipActive { pipUserPaused = false }
                     wasPiPActive = pipActive
                     let isReady = readyURL == url
                     if isReady && !scrubbing {
@@ -529,8 +608,13 @@ struct AetherTrialView: View {
                             // 干扰重建续播位置优先于初始 startAt（同 URL 才认，防切集串位）
                             let effectiveStart = (resumeURL == url && resumeStartAt > 5)
                                 ? resumeStartAt : startAt
-                            if effectiveStart > 5 && effectiveStart < dur - 10 {
-                                await engine.seek(to: effectiveStart)
+                            // P1-播10 近尾续播：旧版 effectiveStart<dur-10 才
+                            // seek，片尾 10 秒内续播点被丢弃从头播。现钳到
+                            // dur-10 重播最后一段，播完走片尾/下一集。
+                            if effectiveStart > 5 {
+                                let target = dur > 15 ? min(effectiveStart, dur - 10)
+                                    : min(effectiveStart, max(0, dur - 1))
+                                await engine.seek(to: target)
                             }
                             resumeStartAt = 0
                             resumeURL = nil
@@ -576,8 +660,15 @@ struct AetherTrialView: View {
                             lastWatchPos = pos; lastPosAdvance = Date()
                             if !sawPlaying { loadStart = Date() }
                         }
-                        // 超时只认零进展（dur/pos 皆0）且非用户暂停，30秒；慢网有进展不误降
-                        let timedOut = playing && !sawPlaying && dur == 0 && pos == 0
+                        // P1-播6 首帧看门狗：未 sawPlaying 超 30 秒即降，不再要求
+                        // dur/pos 皆 0——拿到 metadata（dur>0）但首帧不出、phase
+                        // 停 loading 的形态旧判据永远不触发。只认播放意图
+                        // wantsPlayback（用户暂停置 false；中断/拔耳机走
+                        // interrupted suppress 并重置 loadStart），不认 playing——
+                        // phase 异常停 paused 时 playing=false 会把看门狗堵死。
+                        // PiP/后台/断网 suppress 期间上面已重置 loadStart，
+                        // 回前台重新给满 30 秒。
+                        let timedOut = wantsPlayback && !sawPlaying
                             && Date().timeIntervalSince(loadStart) > 30
                         // stalled(false) 是引擎 reopen 自愈中，连续8秒仍如此才降；只认当前 URL 已 ready 的 phase
                         if !suppressFallback && isReady && phase == .stalled(reconnecting: false) {
@@ -1246,6 +1337,9 @@ struct AetherTrialView: View {
         failMsg = ""
         playing = true
         wantsPlayback = true
+        pipUserPaused = false
+        interruptReasons = []
+        resumeSnapshot = nil
         showControls = true
         showSpeed = false
         panel = nil
@@ -1285,20 +1379,26 @@ struct AetherTrialView: View {
         onClose()
     }
     @MainActor private func togglePlay() {
-        if playing { wantsPlayback = false; resumeTask?.cancel(); engine?.pause(); playing = false }
-        else { wantsPlayback = true; engine?.play(); playing = true; scheduleHide() }
+        if playing {
+            wantsPlayback = false; pipUserPaused = false
+            resumeTask?.cancel(); resumeTask = nil; resumeSnapshot = nil
+            engine?.pause(); playing = false
+        } else { wantsPlayback = true; pipUserPaused = false; engine?.play(); playing = true; scheduleHide() }
     }
     // MARK: 外界干扰恢复（BUG-21）
-    @MainActor private func handleInterruptionBegan(pauseNow: Bool) {
-        interrupted = true
+    @MainActor private func handleInterruptionBegan(_ reason: InterruptReason, pauseNow: Bool) {
+        interruptReasons.insert(reason)
         if resumeSnapshot == nil {
             resumeSnapshot = (position: pos, wasPlaying: wantsPlayback && playing)
         }
         // 来电/拔耳机真暂停；切后台/断网不强制停（PiP/后台音频不能杀）
         if pauseNow { engine?.pause(); playing = false }
     }
-    @MainActor private func attemptResume() {
-        interrupted = false
+    // clearing 为本次清掉的一笔账（nil=小窗关闭等非中断恢复）；
+    // 还有别的账/断网未清时保留快照等全清，不抢播（P1-播9）
+    @MainActor private func attemptResume(clearing reason: InterruptReason? = nil) {
+        if let reason { interruptReasons.remove(reason) }
+        if interrupted { return }
         guard wantsPlayback, let snapshot = resumeSnapshot, snapshot.wasPlaying else {
             resumeSnapshot = nil
             return
@@ -1378,6 +1478,9 @@ struct AetherTrialView: View {
         // 活跃小窗属于别的 engine（旧页）不能当本页 PiP 就绪直接返回：先接管停旧，
         // 再为本页 engine 重建 controller；同 engine 活跃小窗照常保留。
         if let owner = session.engine, owner !== engine { session.teardown() }
+        // P1-播4：登记进度身份（teardown 旧 owner 已按旧 key 存完再覆盖）
+        session.progressKey = progressKey
+        session.progressIsLive = isLive
         if session.controller?.isPictureInPictureActive == true { pipReady = true; return }
         if let source = engine.softwarePiPSource {
             let id = ObjectIdentifier(source)
@@ -1428,7 +1531,8 @@ public func stopAetherPiPSession() {
                                 onOpenDanmakuPanel: (() -> Void)? = nil,
                                 externalSubtitles: [AetherExternalSubtitle] = [],
                                 onKernel: ((String) -> Void)? = nil, onAutoFailure: (() -> Void)? = nil, onTime: ((Double) -> Void)? = nil, onPlayingChange: ((Bool) -> Void)? = nil, onVideoSize: ((CGSize) -> Void)? = nil, startAt: Double = 0,
-                                onMarkIntro: ((Double) -> Void)? = nil, onMarkOutro: ((Double) -> Void)? = nil, onResetSkip: (() -> Void)? = nil, skipOutro: Double = 0) -> AnyView {
+                                onMarkIntro: ((Double) -> Void)? = nil, onMarkOutro: ((Double) -> Void)? = nil, onResetSkip: (() -> Void)? = nil, skipOutro: Double = 0,
+                                progressKey: String = "") -> AnyView {
     var v = AetherTrialView(url: url, headers: headers)
     v.onClose = onClose
     v.onFullscreen = onFullscreen
@@ -1457,5 +1561,6 @@ public func stopAetherPiPSession() {
     v.onMarkOutro = onMarkOutro
     v.onResetSkip = onResetSkip
     v.skipOutro = skipOutro
+    v.progressKey = progressKey
     return AnyView(v)
 }

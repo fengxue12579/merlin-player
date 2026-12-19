@@ -413,23 +413,82 @@ enum StreamProbe {
         return req
     }
 
+    // P1-播13：取流错误带 statusCode/网络错误描述落诊断，403 与超时可区分；
+    // 旧版失败一律回 nil，重试只能盲重试同 URL、令牌过期无从触发重新 resolve。
+    struct FetchResult {
+        var data: Data? = nil
+        var statusCode: Int = 0        // HTTP 状态码，0=没拿到响应（网络层失败）
+        var errorText: String = ""     // 网络错误描述（超时/DNS/断连等）
+        var isExpiredLink: Bool { statusCode == 403 || statusCode == 410 }
+        // 确定性拒绝不盲重试同 URL（403/410 过期、404 不存在、401 未授权）
+        var isDefinitiveHTTPError: Bool { [401, 403, 404, 410].contains(statusCode) }
+        var diagnostic: String {
+            if statusCode > 0 {
+                return isExpiredLink
+                    ? "HTTP \(statusCode)（链接可能已过期）"
+                    : "HTTP \(statusCode)"
+            }
+            return errorText.isEmpty ? "网络请求失败" : errorText
+        }
+    }
+
     static func fetchHead(url: URL, headers: [String: String], limit: Int) async -> Data? {
+        await fetchHeadResult(url: url, headers: headers, limit: limit).data
+    }
+
+    static func fetchHeadResult(url: URL, headers: [String: String], limit: Int) async -> FetchResult {
         let req = makeRequest(url: url, headers: headers, range: "bytes=0-\(limit - 1)")
-        if let data = await HeadFetcher.fetch(request: req, limit: limit) { return data }
-        // 部分 CDN 拒 Range（403/416）：无 Range 重试，HeadFetcher 够 limit 即取消
+        let first = await HeadFetcher.fetch(request: req, limit: limit)
+        if first.data != nil { return first }
+        // 部分 CDN 拒 Range（403/416）：无 Range 重试，HeadFetcher 够 limit 即取消；
+        // 两次都失败回第二次结果（状态码以无 Range 的为准）
         return await HeadFetcher.fetch(request: makeRequest(url: url, headers: headers), limit: limit)
     }
 
+    // P1-播7 清单全量限长拉取：旧版 fetchHead 1MB 截断，长 VOD 清单丢尾部
+    // 分片与 ENDLIST 且无检测（播到截断处当直播等新片/提前结束）。现整拉
+    // 上限 16MB（约数万分片），超限/超时/HTTP 错误一律回 nil 报错，
+    // 不把截断清单当完整清单解析。
     static func fetchText(url: URL, headers: [String: String]) async -> String? {
-        guard let data = await fetchHead(url: url, headers: headers, limit: 1_048_576) else { return nil }
-        return String(data: data, encoding: .utf8)
+        await fetchTextResult(url: url, headers: headers).text
     }
 
-    static func fetchData(url: URL, headers: [String: String]) async -> Data? {
-        let req = makeRequest(url: url, headers: headers)
-        guard let (data, resp) = try? await URLSession.shared.data(for: req) else { return nil }
-        if let http = resp as? HTTPURLResponse, http.statusCode >= 400 { return nil }
-        return data
+    struct TextResult {
+        var text: String? = nil
+        var fetch = FetchResult()
+    }
+
+    static func fetchTextResult(url: URL, headers: [String: String]) async -> TextResult {
+        switch await SegmentFetcher.fetch(url: url, headers: headers,
+                                          cap: 16 * 1024 * 1024, deadline: 15) {
+        case .ok(let data):
+            return TextResult(text: String(data: data, encoding: .utf8),
+                              fetch: FetchResult(data: data))
+        case .oversize:
+            return TextResult(fetch: FetchResult(errorText: "清单超过 16MB 上限"))
+        case .http(let code):
+            return TextResult(fetch: FetchResult(statusCode: code))
+        case .failed(let msg):
+            return TextResult(fetch: FetchResult(errorText: msg))
+        }
+    }
+
+    // 小对象（AES key 等）限长拉取：旧版 URLSession.data 无上限，伪装大
+    // 响应整块进内存。超 cap 回 nil，调用方按取不到处理。
+    static func fetchData(url: URL, headers: [String: String],
+                          cap: Int = 1_048_576) async -> Data? {
+        await fetchDataResult(url: url, headers: headers, cap: cap).data
+    }
+
+    static func fetchDataResult(url: URL, headers: [String: String],
+                                cap: Int = 1_048_576) async -> FetchResult {
+        switch await SegmentFetcher.fetch(url: url, headers: headers,
+                                          cap: cap, deadline: 15) {
+        case .ok(let data): return FetchResult(data: data)
+        case .oversize: return FetchResult(errorText: "响应超过上限 \(cap) 字节")
+        case .http(let code): return FetchResult(statusCode: code)
+        case .failed(let msg): return FetchResult(errorText: msg)
+        }
     }
 
     // seek 门控预探（片A P0）：Range bytes=0-0 实测，206 且 Content-Range 总长可解析
@@ -490,16 +549,18 @@ private final class RangeGateFetcher: NSObject, URLSessionDataDelegate {
 }
 
 // 分片限量下载：Content-Length 或实收字节超 cap 立即取消报 oversize，
-// 调用方改串行直取；HTTP>=400/网络错报 failed 走重试。
+// 调用方改串行直取；HTTP>=400 报 http(状态码)（P1-播13 诊断/过期判定），
+// 网络错报 failed(描述) 走重试。
 private final class SegmentFetcher: NSObject, URLSessionDataDelegate {
-    enum Result { case ok(Data), oversize, failed }
+    enum Result { case ok(Data), oversize, http(Int), failed(String) }
     private var data = Data()
     private let cap: Int
     private var cont: CheckedContinuation<Result, Never>?
     private var session: URLSession?
     private let lock = NSLock()
     private init(cap: Int) { self.cap = cap }
-    static func fetch(url: URL, headers: [String: String], cap: Int) async -> Result {
+    static func fetch(url: URL, headers: [String: String], cap: Int,
+                      deadline: TimeInterval? = nil) async -> Result {
         let fetcher = SegmentFetcher(cap: cap)
         return await withCheckedContinuation { cont in
             fetcher.cont = cont
@@ -508,6 +569,13 @@ private final class SegmentFetcher: NSObject, URLSessionDataDelegate {
             var req = StreamProbe.makeRequest(url: url, headers: headers)
             req.timeoutInterval = 30
             session.dataTask(with: req).resume()
+            // 总时限（清单/key 用）：timeoutInterval 只是无数据间隔，
+            // 慢滴响应能挂远超预期；分片拉取不传 deadline，慢大片不误杀。
+            if let deadline {
+                DispatchQueue.global().asyncAfter(deadline: .now() + deadline) {
+                    fetcher.finish(.failed("请求超时（\(Int(deadline))s）"))
+                }
+            }
         }
     }
     private func finish(_ result: Result) {
@@ -519,7 +587,7 @@ private final class SegmentFetcher: NSObject, URLSessionDataDelegate {
                     didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
         if let http = response as? HTTPURLResponse, http.statusCode >= 400 {
-            completionHandler(.cancel); finish(.failed); return
+            completionHandler(.cancel); finish(.http(http.statusCode)); return
         }
         if response.expectedContentLength > Int64(cap) {
             completionHandler(.cancel); finish(.oversize); return
@@ -532,7 +600,13 @@ private final class SegmentFetcher: NSObject, URLSessionDataDelegate {
     }
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         lock.lock(); let result = data; lock.unlock()
-        if error != nil || result.isEmpty { finish(.failed) } else { finish(.ok(result)) }
+        if let error {
+            finish(.failed("网络错误 \((error as NSError).code) \(error.localizedDescription)"))
+        } else if result.isEmpty {
+            finish(.failed("响应为空"))
+        } else {
+            finish(.ok(result))
+        }
     }
 }
 
@@ -540,13 +614,15 @@ private final class SegmentFetcher: NSObject, URLSessionDataDelegate {
 private final class HeadFetcher: NSObject, URLSessionDataDelegate {
     private var data = Data()
     private let limit: Int
-    private var cont: CheckedContinuation<Data?, Never>?
+    private var cont: CheckedContinuation<StreamProbe.FetchResult, Never>?
     private var session: URLSession?
     private let lock = NSLock()
+    private var statusCode = 0
+    private var errorText = ""
 
     private init(limit: Int) { self.limit = limit }
 
-    static func fetch(request: URLRequest, limit: Int) async -> Data? {
+    static func fetch(request: URLRequest, limit: Int) async -> StreamProbe.FetchResult {
         let fetcher = HeadFetcher(limit: limit)
         return await withCheckedContinuation { cont in
             fetcher.cont = cont
@@ -563,7 +639,9 @@ private final class HeadFetcher: NSObject, URLSessionDataDelegate {
         lock.lock()
         let c = cont
         cont = nil
-        let result = data.isEmpty ? nil : Data(data.prefix(limit))
+        let result = StreamProbe.FetchResult(
+            data: data.isEmpty ? nil : Data(data.prefix(limit)),
+            statusCode: statusCode, errorText: errorText)
         lock.unlock()
         session?.invalidateAndCancel()
         session = nil
@@ -573,10 +651,13 @@ private final class HeadFetcher: NSObject, URLSessionDataDelegate {
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
                     didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-        if let http = response as? HTTPURLResponse, http.statusCode >= 400 {
-            completionHandler(.cancel)
-            finish()
-            return
+        if let http = response as? HTTPURLResponse {
+            lock.lock(); statusCode = http.statusCode; lock.unlock()
+            if http.statusCode >= 400 {
+                completionHandler(.cancel)
+                finish()
+                return
+            }
         }
         completionHandler(.allow)
     }
@@ -590,6 +671,13 @@ private final class HeadFetcher: NSObject, URLSessionDataDelegate {
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let error, (error as NSError).code != NSURLErrorCancelled {
+            lock.lock()
+            if errorText.isEmpty {
+                errorText = "网络错误 \((error as NSError).code) \(error.localizedDescription)"
+            }
+            lock.unlock()
+        }
         finish()
     }
 }
@@ -601,6 +689,9 @@ struct HLSPlaylist {
         var url: URL; var duration: Double; var sequence: Int
         var keyMethod: String? = nil; var keyURI: String? = nil; var keyIV: String? = nil
         var discontinuity = false
+        // 本片生效的 EXT-X-MAP（P1-播12：MAP 中途变更时供字节侧发新 init，
+        // 旧版只记清单首个 mapURL，变更后新 period 分片配旧 init 花屏）
+        var mapURL: URL? = nil
     }
     var segments: [Segment] = []
     var mapURL: URL? = nil
@@ -619,6 +710,7 @@ struct HLSPlaylist {
         var curKeyMethod: String? = nil
         var curKeyURI: String? = nil
         var curKeyIV: String? = nil
+        var curMapURL: URL? = nil
         var pendingDiscontinuity = false
         for rawLine in text.components(separatedBy: .newlines) {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
@@ -629,7 +721,10 @@ struct HLSPlaylist {
                 pl.targetDuration = Double(line.dropFirst("#EXT-X-TARGETDURATION:".count)) ?? 6
             } else if line.hasPrefix("#EXT-X-MAP:") {
                 let attrs = StreamProbe.parseAttrs(String(line.dropFirst("#EXT-X-MAP:".count)))
-                if let uri = attrs["URI"] { pl.mapURL = URL(string: uri, relativeTo: base)?.absoluteURL }
+                if let uri = attrs["URI"] {
+                    curMapURL = URL(string: uri, relativeTo: base)?.absoluteURL
+                    if pl.mapURL == nil { pl.mapURL = curMapURL }
+                }
             } else if line.hasPrefix("#EXT-X-KEY:") {
                 let attrs = StreamProbe.parseAttrs(String(line.dropFirst("#EXT-X-KEY:".count)))
                 pl.keyMethod = attrs["METHOD"]
@@ -650,7 +745,8 @@ struct HLSPlaylist {
                     let seq = sequence ?? pl.mediaSequence + pl.segments.count
                     pl.segments.append(Segment(url: u, duration: pendingDuration, sequence: seq,
                                                keyMethod: curKeyMethod, keyURI: curKeyURI, keyIV: curKeyIV,
-                                               discontinuity: pendingDiscontinuity))
+                                               discontinuity: pendingDiscontinuity,
+                                               mapURL: curMapURL))
                     pendingDiscontinuity = false
                     sequence = seq + 1
                 }
@@ -688,17 +784,44 @@ final class RemuxByteSource {
     private var feederError = ""
     private var bytesServed: Int64 = 0
     var gateDiag = ""
-    func noteHTTPStatus(_ code: Int) { cond.lock(); httpStatus = code; cond.unlock() }
+    func noteHTTPStatus(_ code: Int) {
+        cond.lock()
+        httpStatus = code
+        if code == 403 || code == 410 { sawExpiredLink = true }
+        cond.unlock()
+    }
     func noteFeederError(_ msg: String) { cond.lock(); if feederError.isEmpty { feederError = msg }; cond.unlock() }
+    // P1-播13：403/410 过期嫌疑单独记账，宿主据此重新 resolve 取新链
+    private var sawExpiredLink = false
+    var expiredLink: Bool { cond.lock(); defer { cond.unlock() }; return sawExpiredLink }
+    // P1-播12：discontinuity/MAP 变更计数进诊断，真机音画错位可定位
+    private var discontinuityCount = 0
+    private var mapChangeCount = 0
+    func noteDiscontinuity() { cond.lock(); discontinuityCount += 1; cond.unlock() }
+    func noteMapChange() { cond.lock(); mapChangeCount += 1; cond.unlock() }
     var lastHTTPStatus: Int { cond.lock(); defer { cond.unlock() }; return httpStatus }
     var totalServed: Int64 { cond.lock(); defer { cond.unlock() }; return bytesServed }
+    // 已入队字节的绝对末端（下一字节偏移）：直链断流 Range 续拉的起点。
+    // queueStart 随压实推进、head 随消费推进，但 queueStart+queue.count
+    // 恒为已下载末端，续拉不重不漏；seek 跳出缓冲清队列后等于 restartOffset。
+    var appendedEnd: Int64 {
+        cond.lock(); defer { cond.unlock() }
+        return queueStart + Int64(queue.count)
+    }
+    var knownTotalLength: Int64 { cond.lock(); defer { cond.unlock() }; return totalLength }
     var httpDiag: String { diagnostic }
     // open 失败诊断：阶段由 C 侧 err 带，源站状态/已供字节/门控/供字节错误在这里拼，
     // 真机截图一图定位（rc=-1 EPERM 旧文案什么都看不出）
     var diagnostic: String {
         cond.lock(); defer { cond.unlock() }
         var parts: [String] = []
-        if httpStatus > 0 { parts.append("源站 HTTP \(httpStatus)") }
+        if httpStatus > 0 {
+            parts.append(sawExpiredLink
+                ? "源站 HTTP \(httpStatus)（链接可能已过期）"
+                : "源站 HTTP \(httpStatus)")
+        }
+        if discontinuityCount > 0 { parts.append("discontinuity \(discontinuityCount) 次") }
+        if mapChangeCount > 0 { parts.append("MAP 变更 \(mapChangeCount) 次") }
         parts.append("已供 \(bytesServed) 字节")
         if !gateDiag.isEmpty { parts.append(gateDiag) }
         if !feederError.isEmpty { parts.append(feederError) }
@@ -890,22 +1013,37 @@ enum RemuxFeeder {
         var offset: Int64 = 0
         while !source.isCancelled {
             let gen = source.currentGeneration
-            let req = StreamProbe.makeRequest(url: url, headers: headers,
-                                              range: offset > 0 ? "bytes=\(offset)-" : nil)
-            var ok = await DirectStreamer.stream(request: req, source: source,
-                                                 generation: gen, startOffset: offset)
-            // 零字节网络失败（非 HTTP 错误码）重试一次：Emby 会话/连接瞬断不该整集死，
-            // HTTP>=400 是确定性拒绝不重试。重试前 read 仍阻塞等，不回错误码。
-            if !ok && source.currentGeneration == gen && !source.isCancelled
-                && source.totalServed == 0 && source.lastHTTPStatus < 400 {
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            var resumeOffset = offset
+            var ok = false
+            // P1-播1：瞬时断流不整集判死。失败后按已入队字节末端 Range 续拉
+            // 最多 3 次（退避 1/2/4s，覆盖飞行模式 5 秒量级瞬断）；零字节失败
+            // 同路（resumeOffset=起点）。HTTP>=400 是确定性拒绝（令牌过期/不存在）
+            // 不盲重试；续拉期间 read 仍阻塞等，不回错误码。服务器忽略 Range
+            // 回 200 时 DirectStreamer 按 startOffset 丢弃前缀（既有逻辑）。
+            for attempt in 0...3 {
+                if attempt > 0 {
+                    try? await Task.sleep(nanoseconds: UInt64(1 << (attempt - 1)) * 1_000_000_000)
+                    if source.isCancelled || source.currentGeneration != gen { break }
+                    resumeOffset = max(offset, source.appendedEnd)
+                }
+                // 已收满总长却以网络错误收尾：字节齐了按完成算，不再续拉
+                // （续拉 bytes=<total>- 只会吃 416 把好集判死）
+                let total = source.knownTotalLength
+                if total > 0 && resumeOffset >= total { ok = true; break }
+                let req = StreamProbe.makeRequest(url: url, headers: headers,
+                                                  range: resumeOffset > 0 ? "bytes=\(resumeOffset)-" : nil)
+                // 清上一轮状态：重试判定只认本轮响应，不被旧 403 误杀
+                source.noteHTTPStatus(0)
                 ok = await DirectStreamer.stream(request: req, source: source,
-                                                 generation: gen, startOffset: offset)
+                                                 generation: gen, startOffset: resumeOffset)
+                if ok || source.isCancelled || source.currentGeneration != gen { break }
+                if source.lastHTTPStatus >= 400 { break }
             }
             if source.currentGeneration != gen {
                 offset = source.restartOffset
                 continue
             }
+            if source.isCancelled { return }
             source.finish(failed: !ok, generation: gen)
             return
         }
@@ -914,11 +1052,32 @@ enum RemuxFeeder {
     private static func feedHLS(source: RemuxByteSource, playlistURL: URL, headers: [String: String]) async {
         var sentSequences = Set<Int>()
         var minSequence: Int? = nil
-        var sentMap = false
+        // P1-播12：已发 init 的 MAP 地址；分片 MAP 与之不同即变更，
+        // 按序消费侧在该片前补发新 init（旧版 sentMap 一次性，变更被吞）
+        var sentMapURL: URL? = nil
         var keyCache: [String: Data] = [:]
         var firstLoad = true
         while !source.isCancelled {
-            guard let text = await StreamProbe.fetchText(url: playlistURL, headers: headers) else {
+            // P1-播1：清单一次瞬时失败不整集判死，退避 1/2/4s 重试
+            // （直播刷新轮同样适用，网络恢复后下一轮自然续上已发序列之后）
+            var fetchedText: String? = nil
+            var lastFetch = StreamProbe.FetchResult()
+            for attempt in 0...3 {
+                if attempt > 0 {
+                    try? await Task.sleep(nanoseconds: UInt64(1 << (attempt - 1)) * 1_000_000_000)
+                    if source.isCancelled { return }
+                }
+                let r = await StreamProbe.fetchTextResult(url: playlistURL, headers: headers)
+                fetchedText = r.text
+                lastFetch = r.fetch
+                if fetchedText != nil { break }
+                // P1-播13：403/410/404/401 确定性拒绝不盲重试同 URL，
+                // 带状态码落诊断，宿主据 expiredLink 重新 resolve
+                if lastFetch.isDefinitiveHTTPError { break }
+            }
+            guard let text = fetchedText else {
+                if lastFetch.statusCode > 0 { source.noteHTTPStatus(lastFetch.statusCode) }
+                source.noteFeederError("清单拉取失败：\(lastFetch.diagnostic)")
                 source.finish(failed: true); return
             }
             // 供字节途中清单变 master（重定向档位）：解析最高档再拉
@@ -931,16 +1090,13 @@ enum RemuxFeeder {
                 source.finish(failed: true); return
             }
             let pl = HLSPlaylist.parse(text, base: playlistURL)
-            if pl.hasByteRange { source.finish(failed: true); return }
-            if let method = pl.keyMethod, method != "NONE", method != "AES-128" {
+            if pl.hasByteRange {
+                source.noteFeederError("清单含 EXT-X-BYTERANGE，供字节不支持")
                 source.finish(failed: true); return
             }
-            if !sentMap, let mapURL = pl.mapURL {
-                guard let data = await fetchWithRetry(url: mapURL, headers: headers) else {
-                    source.finish(failed: true); return
-                }
-                source.append(data)
-                sentMap = true
+            if let method = pl.keyMethod, method != "NONE", method != "AES-128" {
+                source.noteFeederError("清单加密方式 \(method) 不支持")
+                source.finish(failed: true); return
             }
             var segments = pl.segments
             if firstLoad && !pl.isEndList && segments.count > 3 {
@@ -960,7 +1116,7 @@ enum RemuxFeeder {
             let pendingSegs = segments.filter { !sentSequences.contains($0.sequence) }
             var nextLaunch = 0
             var nextAppend = 0
-            var inFlight: [Int: Task<Data?, Never>] = [:]
+            var inFlight: [Int: Task<SegmentFetch, Never>] = [:]
             while nextAppend < pendingSegs.count {
                 if source.isCancelled {
                     inFlight.values.forEach { $0.cancel() }
@@ -979,27 +1135,86 @@ enum RemuxFeeder {
                     continue
                 }
                 let seg = pendingSegs[nextAppend]
-                guard var data = await task.value else {
-                    inFlight.values.forEach { $0.cancel() }
-                    source.finish(failed: true); return
-                }
+                let fetched = await task.value
                 inFlight[nextAppend] = nil
                 nextAppend += 1
-                if seg.keyMethod == "AES-128", let keyURI = seg.keyURI,
-                   let keyURL = URL(string: keyURI, relativeTo: playlistURL)?.absoluteURL {
-                    var key = keyCache[keyURI]
-                    if key == nil {
-                        key = await StreamProbe.fetchData(url: keyURL, headers: headers)
-                        if let key { keyCache[keyURI] = key }
+                if case .failed(let f) = fetched {
+                    inFlight.values.forEach { $0.cancel() }
+                    if f.statusCode > 0 { source.noteHTTPStatus(f.statusCode) }
+                    source.noteFeederError("分片拉取失败：\(f.diagnostic)")
+                    source.finish(failed: true); return
+                }
+                // P1-播12 discontinuity：时间戳重置由 C 桥单调化平移接住
+                // （MRDemuxer write_packet：回退整流平移、前跳大间隔压缩），
+                // 供字节侧记账进诊断；首片前的 discontinuity 不算变更
+                if seg.discontinuity && !sentSequences.isEmpty {
+                    source.noteDiscontinuity()
+                }
+                // P1-播12 MAP 变更：在本片字节前补发新 init。边界：编码
+                // 参数真变（分辨率/codec）时 mov demuxer 未必认中途新
+                // moov，失败走泵包诊断/回退链，真机待验。
+                if let mapURL = seg.mapURL, mapURL != sentMapURL {
+                    let isChange = sentMapURL != nil
+                    switch await fetchWithRetry(url: mapURL, headers: headers) {
+                    case .data(let data):
+                        source.append(data)
+                    case .oversize:
+                        // P1-播7 init 段超限同样流式，不整块进内存
+                        guard await streamOversize(url: mapURL, headers: headers,
+                                                   source: source, key: nil,
+                                                   ivHex: nil, sequence: 0) else {
+                            inFlight.values.forEach { $0.cancel() }
+                            source.finish(failed: true); return
+                        }
+                    case .failed(let f):
+                        inFlight.values.forEach { $0.cancel() }
+                        if f.statusCode > 0 { source.noteHTTPStatus(f.statusCode) }
+                        source.noteFeederError("init(MAP) 拉取失败：\(f.diagnostic)")
+                        source.finish(failed: true); return
                     }
-                    guard let key, key.count == 16,
-                          let plain = aes128Decrypt(data, key: key, ivHex: seg.keyIV, sequence: seg.sequence) else {
+                    sentMapURL = mapURL
+                    if isChange { source.noteMapChange() }
+                }
+                // AES key 先解析（整片/流式两路共用），取不到判失败不喂密文
+                let (keyNeeded, segKey, keyFetch) = await segmentKey(seg, playlistURL: playlistURL,
+                                                                     headers: headers,
+                                                                     keyCache: &keyCache)
+                if keyNeeded, segKey?.count != 16 {
+                    inFlight.values.forEach { $0.cancel() }
+                    if let keyFetch {
+                        if keyFetch.statusCode > 0 { source.noteHTTPStatus(keyFetch.statusCode) }
+                        source.noteFeederError("AES key 拉取失败：\(keyFetch.diagnostic)")
+                    } else {
+                        source.noteFeederError("AES key 无效（非 16 字节）")
+                    }
+                    source.finish(failed: true); return
+                }
+                switch fetched {
+                case .failed(_):
+                    break // 上面已判失败返回，此处不可达（穷尽 switch 占位）
+                case .data(var data):
+                    if keyNeeded, let segKey {
+                        guard let plain = aes128Decrypt(data, key: segKey,
+                                                        ivHex: seg.keyIV,
+                                                        sequence: seg.sequence) else {
+                            inFlight.values.forEach { $0.cancel() }
+                            source.finish(failed: true); return
+                        }
+                        data = plain
+                    }
+                    source.append(data)
+                case .oversize:
+                    // P1-播7 按序消费侧串行流式供字节（在飞的后片仍并行
+                    // 下载、各自 ≤64MB，内存有界；本片不整块持有）
+                    guard await streamOversize(url: seg.url, headers: headers,
+                                               source: source,
+                                               key: keyNeeded ? segKey : nil,
+                                               ivHex: seg.keyIV,
+                                               sequence: seg.sequence) else {
                         inFlight.values.forEach { $0.cancel() }
                         source.finish(failed: true); return
                     }
-                    data = plain
                 }
-                source.append(data)
                 sentSequences.insert(seg.sequence)
             }
             if pl.isEndList {
@@ -1011,25 +1226,114 @@ enum RemuxFeeder {
     }
 
     // 单片字节上限：4 路并发整片入内存，单片无界则字节层面无界
-    // （异常大分片/伪装整文件可冲爆内存）。超限取消并发下载、改串行
-    // 单片直取（同一时刻只持有一片），仍失败才报供字节失败。
+    // （异常大分片/伪装整文件可冲爆内存）。
     static let maxSegmentBytes = 64 * 1024 * 1024
 
-    private static func fetchWithRetry(url: URL, headers: [String: String]) async -> Data? {
-        for attempt in 0..<3 {
-            switch await SegmentFetcher.fetch(url: url, headers: headers, cap: maxSegmentBytes) {
-            case .ok(let data): return data
-            case .oversize:
-                // 超限不重试并发路：串行整片取一次，内存只多这一片
-                return await StreamProbe.fetchData(url: url, headers: headers)
-            case .failed: break
-            }
-            if attempt < 2 { try? await Task.sleep(nanoseconds: 500_000_000) }
-        }
-        return nil
+    // P1-播7 超限分片不再串行整片直取（旧路 fetchData 无上限整块进内存），
+    // 只回 oversize 标记，由按序消费侧 streamOversize 分块流式供字节
+    // （并行任务里直接流式会与前片 append 交错乱序，故必须消费侧串行流）。
+    enum SegmentFetch {
+        case data(Data)
+        case oversize
+        case failed(StreamProbe.FetchResult)   // P1-播13 带状态码/错误描述
     }
 
-    private static func aes128Decrypt(_ data: Data, key: Data, ivHex: String?, sequence: Int) -> Data? {
+    private static func fetchWithRetry(url: URL, headers: [String: String]) async -> SegmentFetch {
+        // P1-播1：旧版 3 次×0.5s 间隔，飞行模式 5 秒内就判死整集；
+        // 改退避 1/2/4s 共 4 次尝试，瞬断恢复后分片续上下一片不跳集。
+        // P1-播13：403/410/404/401 确定性拒绝不盲重试同 URL，立即带码回。
+        var last = StreamProbe.FetchResult(errorText: "分片拉取失败")
+        for attempt in 0...3 {
+            if Task.isCancelled { return .failed(last) }
+            switch await SegmentFetcher.fetch(url: url, headers: headers, cap: maxSegmentBytes) {
+            case .ok(let data): return .data(data)
+            case .oversize: return .oversize
+            case .http(let code):
+                last = StreamProbe.FetchResult(statusCode: code)
+                if last.isDefinitiveHTTPError { return .failed(last) }
+            case .failed(let msg):
+                last = StreamProbe.FetchResult(errorText: msg)
+            }
+            if attempt < 3 {
+                try? await Task.sleep(nanoseconds: UInt64(1 << attempt) * 1_000_000_000)
+            }
+        }
+        return .failed(last)
+    }
+
+    // 超限分片流式供字节：delegate 分块 append（队列 48MB 背压同直链路），
+    // AES-128 走 CCCryptor 流式解密不整片持有。已有字节进 demuxer 后失败
+    // 不能重试（重复喂必坏），只零字节失败退避重试。
+    private static func streamOversize(url: URL, headers: [String: String],
+                                       source: RemuxByteSource,
+                                       key: Data?, ivHex: String?,
+                                       sequence: Int) async -> Bool {
+        for attempt in 0...3 {
+            if source.isCancelled { return false }
+            var decryptor: AESStreamDecryptor? = nil
+            if let key {
+                decryptor = AESStreamDecryptor(key: key,
+                                               iv: aesIV(ivHex: ivHex, sequence: sequence))
+                if decryptor == nil { return false }
+            }
+            let result = await SegmentStreamer.stream(url: url, headers: headers) { chunk in
+                if source.isCancelled { return false }
+                if let decryptor {
+                    guard let plain = decryptor.update(chunk) else { return false }
+                    if !plain.isEmpty { source.append(plain) }
+                } else {
+                    source.append(chunk)
+                }
+                return true
+            }
+            if result.ok {
+                if let decryptor {
+                    guard let tail = decryptor.finalize() else { return false }
+                    if !tail.isEmpty { source.append(tail) }
+                }
+                return true
+            }
+            // P1-播13 超限流式失败同样带码落诊断；403/410/404/401 不盲重试
+            if result.statusCode > 0 { source.noteHTTPStatus(result.statusCode) }
+            if !result.errorText.isEmpty {
+                source.noteFeederError("超限分片流式失败：\(result.errorText)")
+            } else if result.statusCode >= 400 {
+                source.noteFeederError("超限分片流式失败：HTTP \(result.statusCode)")
+            }
+            if result.delivered > 0 || source.isCancelled { return false }
+            if [401, 403, 404, 410].contains(result.statusCode) { return false }
+            if attempt < 3 {
+                try? await Task.sleep(nanoseconds: UInt64(1 << attempt) * 1_000_000_000)
+            }
+        }
+        return false
+    }
+
+    // 分片 AES key 解析（整片路与流式路共用）：needed=true 但 key=nil/非
+    // 16 字节即取不到，调用方判失败不喂密文。
+    private static func segmentKey(_ seg: HLSPlaylist.Segment, playlistURL: URL,
+                                   headers: [String: String],
+                                   keyCache: inout [String: Data])
+        async -> (needed: Bool, key: Data?, fetch: StreamProbe.FetchResult?) {
+        guard seg.keyMethod == "AES-128" else { return (false, nil, nil) }
+        guard let keyURI = seg.keyURI,
+              let keyURL = URL(string: keyURI, relativeTo: playlistURL)?.absoluteURL else {
+            return (true, nil, StreamProbe.FetchResult(errorText: "key URI 无效"))
+        }
+        if let cached = keyCache[keyURI] { return (true, cached, nil) }
+        // key 与分片同退避重试：瞬断时 key 一次失败同样不整集判死
+        switch await fetchWithRetry(url: keyURL, headers: headers) {
+        case .data(let key):
+            keyCache[keyURI] = key
+            return (true, key, nil)
+        case .failed(let f):
+            return (true, nil, f)
+        case .oversize:
+            return (true, nil, StreamProbe.FetchResult(errorText: "key 响应超限"))
+        }
+    }
+
+    static func aesIV(ivHex: String?, sequence: Int) -> Data {
         var iv = Data(count: 16)
         if let ivHex {
             let hex = ivHex.hasPrefix("0x") || ivHex.hasPrefix("0X") ? String(ivHex.dropFirst(2)) : ivHex
@@ -1049,6 +1353,11 @@ enum RemuxFeeder {
                 seq >>= 8
             }
         }
+        return iv
+    }
+
+    private static func aes128Decrypt(_ data: Data, key: Data, ivHex: String?, sequence: Int) -> Data? {
+        let iv = aesIV(ivHex: ivHex, sequence: sequence)
         var out = Data(count: data.count + kCCBlockSizeAES128)
         var moved = 0
         let status = out.withUnsafeMutableBytes { outBuf in
@@ -1064,6 +1373,126 @@ enum RemuxFeeder {
                     }
                 }
             }
+        }
+        guard status == kCCSuccess else { return nil }
+        out.count = moved
+        return out
+    }
+}
+
+// P1-播7 超限分片流式下载：delegate 分块交给 handler（append 背压阻塞
+// delegate 队列即 TCP 背压），不整片持有。handler 回 false 立即取消。
+// delivered=已交 handler 字节数，调用方据此判能否重试（>0 已喂 demuxer）。
+private final class SegmentStreamer: NSObject, URLSessionDataDelegate {
+    private let handler: (Data) -> Bool
+    private var cont: CheckedContinuation<(ok: Bool, delivered: Int, statusCode: Int, errorText: String), Never>?
+    private var session: URLSession?
+    private var delivered = 0
+    private var statusCode = 0
+    private var errorText = ""
+    private let lock = NSLock()
+
+    private init(handler: @escaping (Data) -> Bool) { self.handler = handler }
+
+    static func stream(url: URL, headers: [String: String],
+                       handler: @escaping (Data) -> Bool)
+        async -> (ok: Bool, delivered: Int, statusCode: Int, errorText: String) {
+        let streamer = SegmentStreamer(handler: handler)
+        return await withCheckedContinuation { cont in
+            streamer.cont = cont
+            let session = URLSession(configuration: .ephemeral, delegate: streamer, delegateQueue: nil)
+            streamer.session = session
+            var req = StreamProbe.makeRequest(url: url, headers: headers)
+            req.timeoutInterval = 30 // 无数据间隔上限，总时长不限（大片慢拉合法）
+            session.dataTask(with: req).resume()
+        }
+    }
+
+    private func finish(ok: Bool) {
+        lock.lock()
+        let c = cont; cont = nil
+        let d = delivered
+        let code = statusCode
+        let err = errorText
+        lock.unlock()
+        session?.invalidateAndCancel(); session = nil
+        c?.resume(returning: (ok: ok, delivered: d, statusCode: code, errorText: err))
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        if let http = response as? HTTPURLResponse {
+            lock.lock(); statusCode = http.statusCode; lock.unlock()
+            if http.statusCode >= 400 {
+                completionHandler(.cancel); finish(ok: false); return
+            }
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
+        lock.lock(); delivered += chunk.count; lock.unlock()
+        if !handler(chunk) {
+            dataTask.cancel()
+            finish(ok: false)
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let error, (error as NSError).code != NSURLErrorCancelled {
+            lock.lock()
+            if errorText.isEmpty {
+                errorText = "网络错误 \((error as NSError).code) \(error.localizedDescription)"
+            }
+            lock.unlock()
+        }
+        lock.lock(); let d = delivered; lock.unlock()
+        finish(ok: error == nil && d > 0)
+    }
+}
+
+// P1-播7 AES-128-CBC 流式解密（PKCS7）：CCCryptor 分块 update，finalize
+// 验填充。只在 SegmentStreamer delegate 队列串行调用，无并发。
+private final class AESStreamDecryptor {
+    private var cryptor: CCCryptorRef?
+
+    init?(key: Data, iv: Data) {
+        var c: CCCryptorRef?
+        let status = key.withUnsafeBytes { k in
+            iv.withUnsafeBytes { v in
+                CCCryptorCreate(CCOperation(kCCDecrypt), CCAlgorithm(kCCAlgorithmAES),
+                                CCOptions(kCCOptionPKCS7Padding),
+                                k.baseAddress, key.count, v.baseAddress, &c)
+            }
+        }
+        guard status == kCCSuccess, let c else { return nil }
+        cryptor = c
+    }
+
+    deinit { if let cryptor { CCCryptorRelease(cryptor) } }
+
+    func update(_ data: Data) -> Data? {
+        guard let cryptor else { return nil }
+        var out = Data(count: data.count + kCCBlockSizeAES128)
+        var moved = 0
+        let status = out.withUnsafeMutableBytes { o in
+            data.withUnsafeBytes { i in
+                CCCryptorUpdate(cryptor, i.baseAddress, data.count,
+                                o.baseAddress, out.count, &moved)
+            }
+        }
+        guard status == kCCSuccess else { return nil }
+        out.count = moved
+        return out
+    }
+
+    func finalize() -> Data? {
+        guard let cryptor else { return nil }
+        var out = Data(count: kCCBlockSizeAES128)
+        var moved = 0
+        let status = out.withUnsafeMutableBytes { o in
+            CCCryptorFinal(cryptor, o.baseAddress, out.count, &moved)
         }
         guard status == kCCSuccess else { return nil }
         out.count = moved
@@ -1133,6 +1562,9 @@ private final class DirectStreamer: NSObject, URLSessionDataDelegate {
             source.noteHTTPStatus(http.statusCode)
             if http.statusCode >= 400 {
                 sawError = true
+                source.noteFeederError(http.statusCode == 403 || http.statusCode == 410
+                    ? "直链 HTTP \(http.statusCode)（链接可能已过期）"
+                    : "直链 HTTP \(http.statusCode)")
                 completionHandler(.cancel)
                 finish(ok: false)
                 return
@@ -1263,6 +1695,11 @@ final class RemuxSession {
         return parts.joined(separator: "，")
     }
 
+    // P1-播13：任一供字节源吃到 403/410 即链接过期嫌疑，宿主重新 resolve
+    var expiredLink: Bool {
+        (videoSource?.expiredLink ?? false) || (audioSource?.expiredLink ?? false)
+    }
+
     // 分片存储
     private let tmpDir: URL
     private var initData: Data?
@@ -1270,6 +1707,38 @@ final class RemuxSession {
     private var finished = false
     private var highestServed = -1
     private var timescale: Double = 90000
+    // P1-播11：每轨 timescale（track_ID -> mdhd timescale）。音轨 timescale
+    // 常 44100/48000 与视频 90000 不同，只用首轨 timescale 算音轨 traf
+    // 时长必错；分片时长取各 traf 按自轨 timescale 换算后的最大值。
+    private var trackTimescales: [UInt32: Double] = [:]
+    // P1-播8 存储配额与滚动删：旧版整集分片只写不删，4K 长片占几 GB。
+    // 落后已供窗口 keepBehindServed 片的已播分片滚动删；总量超配额时
+    // 从最旧删到只留 served 后 10 片。未供出的 ahead 分片永不删（背压
+    // 上限 40 片），故配额为软上限。清单仍列全部片（时长/时间轴不变），
+    // 回拖到已删窗口外会 404——滚动删的固有取舍，窗口约 2-4 分钟。
+    private var segmentSizes: [Int64] = []
+    private var storedBytes: Int64 = 0
+    private var prunedUpTo = 0 // [0..<prunedUpTo) 分片文件已删
+    static let maxStoredBytes: Int64 = 512 * 1024 * 1024
+    static let keepBehindServed = 60
+
+    // P1-播8 孤儿清理：杀 App 后 merlin-remux-* 目录无人删。活跃会话
+    // 目录登记在册，启动清理跳过在册的（防 .task 重跑误删正在播的）。
+    private static let registryLock = NSLock()
+    private static var activeDirs: Set<String> = []
+
+    static func cleanupOrphans() {
+        let fm = FileManager.default
+        guard let items = try? fm.contentsOfDirectory(
+            at: fm.temporaryDirectory, includingPropertiesForKeys: nil) else { return }
+        registryLock.lock()
+        let active = activeDirs
+        registryLock.unlock()
+        for item in items where item.lastPathComponent.hasPrefix("merlin-remux-") {
+            if active.contains(item.path) { continue }
+            try? fm.removeItem(at: item)
+        }
+    }
 
     // fMP4 box 切分状态
     private var pending = Data()
@@ -1290,6 +1759,9 @@ final class RemuxSession {
         self.prerollSeconds = prerollSeconds
         self.tmpDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("merlin-remux-" + UUID().uuidString, isDirectory: true)
+        Self.registryLock.lock()
+        Self.activeDirs.insert(tmpDir.path)
+        Self.registryLock.unlock()
     }
 
     func start() async throws -> URL {
@@ -1456,10 +1928,14 @@ final class RemuxSession {
         if let session { mr_cancel(session) }
         listener?.cancel()
         listener = nil
-        // 临时分片延迟删：播放器可能还在读最后一片
+        // 临时分片延迟删：播放器可能还在读最后一片；删完才注销，
+        // 期间启动清理不会抢删
         let dir = tmpDir
         DispatchQueue.global().asyncAfter(deadline: .now() + 5) {
             try? FileManager.default.removeItem(at: dir)
+            Self.registryLock.lock()
+            Self.activeDirs.remove(dir.path)
+            Self.registryLock.unlock()
         }
     }
 
@@ -1508,7 +1984,11 @@ final class RemuxSession {
             var initD = initData ?? Data()
             initD.append(data)
             initData = initD
-            if type == "moov", let ts = Self.parseTimescale(moov: data) { timescale = ts }
+            if type == "moov" {
+                if let ts = Self.parseTimescale(moov: data) { timescale = ts }
+                let all = Self.parseTrackTimescales(moov: data)
+                if !all.isEmpty { trackTimescales = all }
+            }
             lock.unlock()
         case "styp", "moof":
             flushSegment()
@@ -1541,7 +2021,8 @@ final class RemuxSession {
         currentSegment.removeAll()
         currentHasMoof = false
         let index = segmentDurations.count
-        let duration = Self.parseSegmentDuration(segment, timescale: timescale)
+        let duration = Self.parseSegmentDuration(segment, timescale: timescale,
+                                                 trackTimescales: trackTimescales)
         lock.unlock()
         // 先落盘再进清单，防播放器按清单请求到还没写完的分片 404
         let file = tmpDir.appendingPathComponent("seg\(index).m4s")
@@ -1557,14 +2038,44 @@ final class RemuxSession {
         }
         lock.lock()
         segmentDurations.append(duration)
+        segmentSizes.append(Int64(segment.count))
+        storedBytes += Int64(segment.count)
         lock.unlock()
-        // 背压：产出领先播放器请求太多就停泵，防整集先下完占磁盘/带宽
+        pruneSegments()
+        // 背压：产出领先播放器请求太多就停泵，防整集先下完占磁盘/带宽。
+        // P1-播8 再加字节门：存量超配额且 ahead>8 片也停泵（大分片时
+        // 40 片可达 GB 级）；播放推进后 prune 释放存量自动续泵，
+        // ahead≤8 保底不饿死播放器。
         while !isStopped {
             lock.lock()
             let ahead = segmentDurations.count - 1 - highestServed
+            let overQuota = storedBytes > Self.maxStoredBytes
             lock.unlock()
-            if ahead <= 40 { break }
+            if ahead <= 40 && !(ahead > 8 && overQuota) { break }
             Thread.sleep(forTimeInterval: 0.1)
+        }
+    }
+
+    // P1-播8 滚动删+配额（见字段处口径）。记账在锁内、删文件在锁外；
+    // flushSegment（泵线程）与 response（供片线程）都可触发，prunedUpTo
+    // 单调推进保证同一片只删一次。泵完后靠 response 触发继续滚动。
+    private func pruneSegments() {
+        var toDelete: [URL] = []
+        lock.lock()
+        while prunedUpTo < segmentSizes.count {
+            let idx = prunedUpTo
+            let behindWindow = idx < highestServed - Self.keepBehindServed
+            let overQuota = storedBytes > Self.maxStoredBytes
+                && idx < highestServed - 10
+            guard behindWindow || overQuota else { break }
+            storedBytes -= segmentSizes[idx]
+            segmentSizes[idx] = 0
+            prunedUpTo += 1
+            toDelete.append(tmpDir.appendingPathComponent("seg\(idx).m4s"))
+        }
+        lock.unlock()
+        for file in toDelete {
+            try? FileManager.default.removeItem(at: file)
         }
     }
 
@@ -1624,7 +2135,40 @@ final class RemuxSession {
         return nil
     }
 
-    static func parseSegmentDuration(_ segment: Data, timescale: Double) -> Double {
+    // moov 各 trak 的 track_ID(tkhd) -> timescale(mdhd)，供 traf 按轨换算
+    static func parseTrackTimescales(moov: Data) -> [UInt32: Double] {
+        let bytes = [UInt8](moov)
+        func u32(_ off: Int) -> UInt32? {
+            guard off >= 0, off + 4 <= bytes.count else { return nil }
+            return (UInt32(bytes[off]) << 24) | (UInt32(bytes[off + 1]) << 16)
+                | (UInt32(bytes[off + 2]) << 8) | UInt32(bytes[off + 3])
+        }
+        var out: [UInt32: Double] = [:]
+        for (type, range) in childBoxes(moov, range: 8..<moov.count) where type == "trak" {
+            var trackID: UInt32? = nil
+            var ts: Double? = nil
+            for (t2, r2) in childBoxes(moov, range: range) {
+                if t2 == "tkhd", r2.lowerBound < bytes.count {
+                    // tkhd: version/flags(4) + creation/modification(v1 各8/v0 各4) + track_ID
+                    let version = bytes[r2.lowerBound]
+                    trackID = u32(r2.lowerBound + (version == 1 ? 20 : 12))
+                } else if t2 == "mdia" {
+                    for (t3, r3) in childBoxes(moov, range: r2) where t3 == "mdhd" {
+                        guard r3.lowerBound < bytes.count else { continue }
+                        let version = bytes[r3.lowerBound]
+                        if let v = u32(r3.lowerBound + (version == 1 ? 20 : 12)), v > 0 {
+                            ts = Double(v)
+                        }
+                    }
+                }
+            }
+            if let trackID, let ts { out[trackID] = ts }
+        }
+        return out
+    }
+
+    static func parseSegmentDuration(_ segment: Data, timescale: Double,
+                                     trackTimescales: [UInt32: Double] = [:]) -> Double {
         // 只切 moof 头部解析：旧版整片（4K 可达数 MB）拷 [UInt8] 再 childBoxes
         // 又拷一遍，泵线程每片白搬两遍。先按 box 头定位 moof 范围再切。
         var moofData = segment
@@ -1643,15 +2187,26 @@ final class RemuxSession {
         }
         let segment = moofData
         let bytes = [UInt8](segment)
+        // P1-播11：遍历全部 traf 取最大时长（旧版首个 traf 即 return，
+        // 音轨在前/视频 traf 更长时分片时长偏小，时间轴压缩错位）；
+        // 每 traf 按 tfhd track_ID 查自轨 timescale 换算，查不到用首轨兜底。
+        // 钳制上限 15->60s：30s 长分片源旧版被钳成 15s，进度/拖动全错位；
+        // 60s 以上仍钳（防解析垃圾值把清单 TARGETDURATION 撑爆）。
+        var best: Double = 0
         for (type, range) in childBoxes(segment, range: 0..<segment.count) where type == "moof" {
             for (t2, r2) in childBoxes(segment, range: range) where t2 == "traf" {
                 var defaultDuration: UInt32 = 0
                 var total: UInt64 = 0
-                var sampleCount: UInt32 = 0
+                var sampleCount: UInt64 = 0
+                var trackID: UInt32 = 0
                 for (t3, r3) in childBoxes(segment, range: r2) {
                     if t3 == "tfhd", r3.lowerBound + 8 <= bytes.count {
                         let flags = (UInt32(bytes[r3.lowerBound + 1]) << 16)
                             | (UInt32(bytes[r3.lowerBound + 2]) << 8) | UInt32(bytes[r3.lowerBound + 3])
+                        trackID = (UInt32(bytes[r3.lowerBound + 4]) << 24)
+                            | (UInt32(bytes[r3.lowerBound + 5]) << 16)
+                            | (UInt32(bytes[r3.lowerBound + 6]) << 8)
+                            | UInt32(bytes[r3.lowerBound + 7])
                         var off = r3.lowerBound + 8 // version/flags + track_ID
                         if flags & 0x1 != 0 { off += 8 }
                         if flags & 0x2 != 0 { off += 4 }
@@ -1662,9 +2217,10 @@ final class RemuxSession {
                     } else if t3 == "trun", r3.lowerBound + 8 <= bytes.count {
                         let flags = (UInt32(bytes[r3.lowerBound + 1]) << 16)
                             | (UInt32(bytes[r3.lowerBound + 2]) << 8) | UInt32(bytes[r3.lowerBound + 3])
-                        sampleCount = (UInt32(bytes[r3.lowerBound + 4]) << 24)
+                        let count = (UInt32(bytes[r3.lowerBound + 4]) << 24)
                             | (UInt32(bytes[r3.lowerBound + 5]) << 16)
                             | (UInt32(bytes[r3.lowerBound + 6]) << 8) | UInt32(bytes[r3.lowerBound + 7])
+                        sampleCount += UInt64(count)   // 多 trun 累加，旧版覆盖只算最后一个
                         var off = r3.lowerBound + 8
                         if flags & 0x1 != 0 { off += 4 }
                         if flags & 0x4 != 0 { off += 4 }
@@ -1672,7 +2228,7 @@ final class RemuxSession {
                         let fieldSize = (hasDuration ? 4 : 0) + (flags & 0x200 != 0 ? 4 : 0)
                             + (flags & 0x400 != 0 ? 4 : 0) + (flags & 0x800 != 0 ? 4 : 0)
                         if hasDuration {
-                            for _ in 0..<sampleCount {
+                            for _ in 0..<count {
                                 guard off + 4 <= bytes.count else { break }
                                 total += UInt64((UInt32(bytes[off]) << 24) | (UInt32(bytes[off + 1]) << 16)
                                     | (UInt32(bytes[off + 2]) << 8) | UInt32(bytes[off + 3]))
@@ -1682,14 +2238,15 @@ final class RemuxSession {
                     }
                 }
                 if total == 0, defaultDuration > 0 {
-                    total = UInt64(defaultDuration) * UInt64(sampleCount)
+                    total = UInt64(defaultDuration) * sampleCount
                 }
-                if total > 0, timescale > 0 {
-                    return min(max(Double(total) / timescale, 0.5), 15)
+                let ts = trackTimescales[trackID] ?? timescale
+                if total > 0, ts > 0 {
+                    best = max(best, Double(total) / ts)
                 }
-                return 2.0
             }
         }
+        if best > 0 { return min(max(best, 0.5), 60) }
         return 2.0
     }
 
@@ -1780,6 +2337,7 @@ final class RemuxSession {
                 lock.lock()
                 if idx > highestServed { highestServed = idx }
                 lock.unlock()
+                pruneSegments() // P1-播8 供片推进即滚动删（泵完后也靠这里）
             }
             let file = tmpDir.appendingPathComponent(name)
             if let data = try? Data(contentsOf: file) {
@@ -1834,6 +2392,9 @@ struct RemuxPlayerView: View {
     var onClose: () -> Void = {}
     var onKernelChange: (String) -> Void = { _ in }
     var onFallback: () -> Void = {}
+    // P1-播13：源站 403/410（签名过期）时请宿主重新 resolve 取新链；
+    // 同 URL 只触发一次（宿主回同链不循环），无回调时错误页明示过期。
+    var onExpiredLink: (() -> Void)? = nil
     var progressKey: String = ""
     var episodeNames: [String] = []
     var currentEpisode: Int = 0
@@ -1854,6 +2415,30 @@ struct RemuxPlayerView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var interruptionMonitor = PlaybackInterruptionMonitor()
     @State private var rebuildAttempts = 0
+    // P1-播2：内层播放器真实暂停态（区别于 waiting 等数据）。贴边缘手动
+    // 暂停时产出停滞是预期，看门狗必须认暂停清零计数，不切内核/不弹错。
+    @State private var playerPaused = false
+    // P1-播3：本轮会话起播基线（重建续播位置）；播放推进越过基线+1s
+    // 才算首帧后真播起来，清零重建计数。nil=本轮尚未起播。
+    @State private var rebuildResetBaseline: Double? = nil
+    @State private var expiredHandledForURL: String? = nil
+
+    // 过期链处理：有宿主回调且本 URL 未处理过 -> 触发重新取链并返回 true
+    // （调用方不再降档/弹错）；否则 false，错误文案带 403/410 明示。
+    private func handleExpiredLinkIfNeeded(_ s: RemuxSession?) -> Bool {
+        guard let s, s.expiredLink, let onExpiredLink,
+              expiredHandledForURL != url.absoluteString else { return false }
+        expiredHandledForURL = url.absoluteString
+        statusText = "链接已过期，重新取链…"
+        onExpiredLink()
+        return true
+    }
+
+    private func expiredHint(_ s: RemuxSession?) -> String {
+        (s?.expiredLink ?? false)
+            ? "；源站返回 403/410，链接可能已过期，请重试重新取链或切内核"
+            : ""
+    }
 
     // body 拆小：原先三分支+MerlinPlayerView 21 参数+双 task 挤在一个表达式，
     // Swift type-check 超时（1360 行报错）。子视图/闭包全部拆出并显式标注类型。
@@ -1944,8 +2529,17 @@ struct RemuxPlayerView: View {
             title: title,
             danmakuInfoText: danmakuInfoText,
             onOpenDanmakuPanel: onOpenDanmakuPanel,
-            onTime: { t in lastPlayerTime = t; onTime?(t) },
+            onTime: { t in
+                // P1-播3：推进越过本轮基线+1s=真播起来，重建计数清零，
+                // 长播多次断网每次都能自动重建（旧版只增不减满 3 次永不再建）
+                if let baseline = rebuildResetBaseline, t > baseline + 1 {
+                    rebuildResetBaseline = nil
+                    rebuildAttempts = 0
+                }
+                lastPlayerTime = t; onTime?(t)
+            },
             onPlayingChange: onPlayingChange,
+            onPausedChange: { playerPaused = $0 },
             kernel: kernelBinding,
             progressKey: progressKey,
             onPlaybackFailure: failureHandler,
@@ -1974,7 +2568,8 @@ struct RemuxPlayerView: View {
                 .multilineTextAlignment(.center).padding(.horizontal, 32)
             HStack(spacing: 14) {
                 capsuleButton(fallbackLabel) { onFallback() }
-                capsuleButton("重试") { errorText = nil; attempt += 1 }
+                // P1-播3：手动重试清零重建计数，用户主动重试不该被旧账拦
+                capsuleButton("重试") { errorText = nil; rebuildAttempts = 0; attempt += 1 }
                 capsuleButton("关闭") { onClose() }
             }
         }
@@ -2012,6 +2607,14 @@ struct RemuxPlayerView: View {
                 lastProduced = session?.producedDuration ?? lastProduced
                 continue
             }
+            // P1-播2：手动暂停（含小窗里暂停，coordinator 同步真实状态）
+            // 期间产出贴边缘停滞是预期：清零停滞计数且不判 pumpFailed，
+            // 恢复播放后看门狗重新计时（真死了恢复后仍会触发回退）。
+            if playerPaused {
+                producedStall = 0
+                lastProduced = session?.producedDuration ?? lastProduced
+                continue
+            }
             // 产出停滞看门狗：泵没死但不出新片（供字节挂住/直播源断流），
             // 播放贴产出边缘 10 秒走回退/错误页，不冻在最后一帧点不动。
             // 背压暂停产出时产出领先播放远，不触发；已 finished 不触发。
@@ -2024,12 +2627,15 @@ struct RemuxPlayerView: View {
                     producedStall += 1
                     if producedStall >= 10 {
                         let diag = session.pumpFailureText
+                        let hint = expiredHint(session)
                         session.stop()
-                        if autoRouted {
+                        if handleExpiredLinkIfNeeded(session) {
+                            // 宿主重新取链中，不降档不弹错
+                        } else if autoRouted {
                             onFallback()
                         } else {
                             localURL = nil
-                            errorText = diag + "，产出停滞 10s 播放位 \(String(format: "%.1f", lastPlayerTime))s"
+                            errorText = diag + "，产出停滞 10s 播放位 \(String(format: "%.1f", lastPlayerTime))s" + hint
                         }
                         return
                     }
@@ -2039,12 +2645,16 @@ struct RemuxPlayerView: View {
             }
             if session?.pumpFailed == true {
                 let diag = session?.pumpFailureText ?? "重封装供流中断"
+                let hint = expiredHint(session)
+                let dead = session
                 session?.stop()
-                if autoRouted {
+                if handleExpiredLinkIfNeeded(dead) {
+                    // 宿主重新取链中，不降档不弹错
+                } else if autoRouted {
                     onFallback()
                 } else {
                     localURL = nil
-                    errorText = diag
+                    errorText = diag + hint
                 }
                 return
             }
@@ -2084,15 +2694,22 @@ struct RemuxPlayerView: View {
                 s.stop()
                 return
             }
+            // P1-播3 基线：续播位置（直播 0）；onTime 推进越过后清零重建计数
+            rebuildResetBaseline = isLive ? 0 : lastPlayerTime
+            playerPaused = false
             localURL = local
         } catch {
+            let hint = expiredHint(s)
             s.stop()
             if Task.isCancelled { return }
-            if autoRouted {
+            if handleExpiredLinkIfNeeded(s) {
+                // 宿主重新取链中，不降档不弹错
+            } else if autoRouted {
                 // 自动路由失败不困死：降 Aether（能播优先），手动选才显错误
                 onFallback()
             } else {
-                errorText = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                errorText = ((error as? LocalizedError)?.errorDescription
+                    ?? error.localizedDescription) + hint
             }
         }
     }

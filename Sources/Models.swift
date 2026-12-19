@@ -1,16 +1,48 @@
 import Foundation
 
+// 正则编译缓存：集号/大小/徽标/分组在详情 body 与排序比较器里被反复调用，
+// 旧版每次现编译 NSRegularExpression（单次几十~上百微秒），滚动+匹配期
+// body 重算时成千次编译是详情页轻微卡的主因。编译结果按 pattern 缓存复用
+enum RegexCache {
+    private static var cache: [String: NSRegularExpression] = [:]
+    private static let lock = NSLock()
+    static func regex(_ pattern: String) -> NSRegularExpression? {
+        lock.lock(); defer { lock.unlock() }
+        if let hit = cache[pattern] { return hit }
+        guard let re = try? NSRegularExpression(pattern: pattern) else { return nil }
+        cache[pattern] = re
+        return re
+    }
+    static func matches(_ pattern: String, in text: String) -> Bool {
+        guard let re = regex(pattern) else { return false }
+        return re.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
+    }
+    static func firstRange(_ pattern: String, in text: String) -> Range<String.Index>? {
+        guard let re = regex(pattern),
+              let m = re.firstMatch(in: text, range: NSRange(text.startIndex..., in: text))
+        else { return nil }
+        return Range(m.range, in: text)
+    }
+}
+
 // 容错字符串：数字/布尔自动转字符串
+// P0-13：整数先走 Int64/UInt64 精确转串（大整数 id 不丢精度）；
+// 超出整数范围的数值（如模块回 id:1e30）只格式化 Double，
+// 绝不 Int(n) 强转——旧版 1e30 直接 trap 崩 App
 struct FlexString: Codable, Hashable {
     var value: String
     init(_ v: String) { value = v }
     init(from decoder: Decoder) throws {
         let c = try decoder.singleValueContainer()
         if let s = try? c.decode(String.self) { value = s }
+        else if let b = try? c.decode(Bool.self) { value = String(b) }
+        else if let n = try? c.decode(Int64.self) { value = String(n) }
+        else if let n = try? c.decode(UInt64.self) { value = String(n) }
         else if let n = try? c.decode(Double.self) {
-            value = n == n.rounded() ? String(Int(n)) : String(n)
-        } else if let b = try? c.decode(Bool.self) { value = String(b) }
-        else { value = "" }
+            if !n.isFinite { value = "" }
+            else if n == n.rounded() { value = String(format: "%.0f", n) }
+            else { value = String(n) }
+        } else { value = "" }
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.singleValueContainer(); try c.encode(value)
@@ -18,6 +50,17 @@ struct FlexString: Codable, Hashable {
 }
 
 extension KeyedDecodingContainer {
+    // P1-宿1：字段缺失/null 回空数组（协议容忍），字段存在但形态错误抛带字段名
+    // 的错误，不再吞成空列表让界面误报「无内容」
+    func strictArray<T: Decodable>(_ type: [T].Type, _ key: Key) throws -> [T] {
+        guard contains(key), try !decodeNil(forKey: key) else { return [] }
+        do { return try decode(type, forKey: key) }
+        catch {
+            throw DecodingError.dataCorruptedError(
+                forKey: key, in: self,
+                debugDescription: "\(key.stringValue) 字段形态错误（期望数组）: \(error.localizedDescription)")
+        }
+    }
     func flexString(_ key: Key) -> String? {
         (try? decodeIfPresent(FlexString.self, forKey: key))??.value
     }
@@ -25,6 +68,28 @@ extension KeyedDecodingContainer {
         guard let raw = (try? decodeIfPresent([String: FlexString].self, forKey: key)) ?? nil
         else { return nil }
         return raw.mapValues { $0.value }
+    }
+}
+
+// P0-13 id 校验：空/纯空白 id 视为缺失走兜底（空 id 会让 ForEach 身份全撞、
+// 详情/取流键互相覆盖）；列表按 id 去重保首条，与 App 层 dedupe 同口径
+func nonEmptyId(_ raw: String?, fallback: @autoclosure () -> String) -> String {
+    guard let raw, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    else { return fallback() }
+    return raw
+}
+extension Array where Element: Identifiable, Element.ID == String {
+    func dedupedById() -> [Element] {
+        var seen = Set<String>()
+        return filter { seen.insert($0.id).inserted }
+    }
+}
+extension Array where Element: Hashable {
+    // 线路/集数 id 是 resolve 回传键：同 id 不同内容不删（删了丢可播集），
+    // 只去完全相同的重复条目
+    func dedupedExact() -> [Element] {
+        var seen = Set<Element>()
+        return filter { seen.insert($0).inserted }
     }
 }
 
@@ -55,12 +120,15 @@ struct Category: Codable, Identifiable, Hashable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         name = c.flexString(.name) ?? ""
-        id = c.flexString(.id) ?? name
-        filters = (try? c.decodeIfPresent([Filter].self, forKey: .filters)) ?? nil
-            ?? (try? c.decodeIfPresent([Filter].self, forKey: .filter)) ?? nil
+        id = nonEmptyId(c.flexString(.id),
+                        fallback: nonEmptyId(name, fallback: UUID().uuidString))
+        filters = ((try? c.decodeIfPresent([Filter].self, forKey: .filters)) ?? nil
+            ?? (try? c.decodeIfPresent([Filter].self, forKey: .filter)) ?? nil)?
+            .dedupedById()
         if filters?.isEmpty == true { filters = nil }
-        children = (try? c.decodeIfPresent([Category].self, forKey: .children)) ?? nil
-            ?? (try? c.decodeIfPresent([Category].self, forKey: .subcategories)) ?? nil
+        children = ((try? c.decodeIfPresent([Category].self, forKey: .children)) ?? nil
+            ?? (try? c.decodeIfPresent([Category].self, forKey: .subcategories)) ?? nil)?
+            .dedupedById()
         if children?.isEmpty == true { children = nil }
     }
     // 手写 encode 只编 canonical 键：CodingKeys 含别名 case（filter/subcategories）
@@ -79,11 +147,14 @@ struct Category: Codable, Identifiable, Hashable {
         enum CodingKeys: String, CodingKey { case key, name, options, value }
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
-            key = c.flexString(.key) ?? ""
-            name = c.flexString(.name) ?? key
+            name = c.flexString(.name) ?? ""
+            key = nonEmptyId(c.flexString(.key),
+                             fallback: nonEmptyId(name, fallback: UUID().uuidString))
+            if name.isEmpty { name = key }
             // 官方 options:[{value,name}]；容忍猫源式 value:[{n,v}]
-            options = (try? c.decodeIfPresent([Option].self, forKey: .options)) ?? nil
-                ?? (try? c.decodeIfPresent([Option].self, forKey: .value)) ?? nil ?? []
+            options = ((try? c.decodeIfPresent([Option].self, forKey: .options)) ?? nil
+                ?? (try? c.decodeIfPresent([Option].self, forKey: .value)) ?? nil ?? [])
+                .dedupedById()
         }
         func encode(to encoder: Encoder) throws {
             var c = encoder.container(keyedBy: CodingKeys.self)
@@ -114,7 +185,7 @@ struct Item: Codable, Identifiable, Hashable {
     enum CodingKeys: String, CodingKey { case id, title, poster, backdrop, summary, status, genres, ref, aspectRatio }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = c.flexString(.id) ?? UUID().uuidString
+        id = nonEmptyId(c.flexString(.id), fallback: UUID().uuidString)
         title = c.flexString(.title) ?? ""
         poster = c.flexString(.poster); backdrop = c.flexString(.backdrop)
         summary = c.flexString(.summary); status = c.flexString(.status)
@@ -152,9 +223,10 @@ struct HomeResult: Codable {
     enum CodingKeys: String, CodingKey { case categories, items, filters }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        categories = try c.decodeIfPresent([Category].self, forKey: .categories) ?? []
-        items = try c.decodeIfPresent([Item].self, forKey: .items) ?? []
-        filters = try? c.decodeIfPresent([Category.Filter].self, forKey: .filters) ?? nil
+        categories = try c.strictArray([Category].self, .categories).dedupedById()
+        items = try c.strictArray([Item].self, .items).dedupedById()
+        filters = (try? c.decodeIfPresent([Category.Filter].self, forKey: .filters) ?? nil)?
+            .dedupedById()
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -172,10 +244,13 @@ struct ListResult: Codable {
     enum CodingKeys: String, CodingKey { case items, page, categories, filters }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        items = (try? c.decodeIfPresent([Item].self, forKey: .items)) ?? nil ?? []
-        page = Int(c.flexString(.page) ?? "") ?? 1
-        categories = try? c.decodeIfPresent([Category].self, forKey: .categories) ?? nil
-        filters = try? c.decodeIfPresent([Category.Filter].self, forKey: .filters) ?? nil
+        items = try c.strictArray([Item].self, .items).dedupedById()
+        // 页码钳制：模块回 0/负数/超大数不进分页状态机（Int 解析失败已回 1）
+        page = max(1, Int(c.flexString(.page) ?? "") ?? 1)
+        categories = (try? c.decodeIfPresent([Category].self, forKey: .categories) ?? nil)?
+            .dedupedById()
+        filters = (try? c.decodeIfPresent([Category.Filter].self, forKey: .filters) ?? nil)?
+            .dedupedById()
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -200,7 +275,26 @@ struct DetailResult: Codable {
     var doubanRating: Double?
     var actors: [String]?
     var cast: [CastMember]?
-    struct CastMember: Codable, Hashable { var id: String?; var name: String; var avatar: String?; var character: String?; var ref: JSONValue? }
+    // id/name 走 FlexString：模块回数值 id 不整表解码失败（P0-13 同类）
+    struct CastMember: Codable, Hashable {
+        var id: String?; var name: String; var avatar: String?; var character: String?; var ref: JSONValue?
+        enum CodingKeys: String, CodingKey { case id, name, avatar, character, ref }
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            id = c.flexString(.id)
+            if id?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true { id = nil }
+            name = c.flexString(.name) ?? ""
+            avatar = c.flexString(.avatar); character = c.flexString(.character)
+            ref = try? c.decodeIfPresent(JSONValue.self, forKey: .ref) ?? nil
+        }
+        func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encodeIfPresent(id, forKey: .id); try c.encode(name, forKey: .name)
+            try c.encodeIfPresent(avatar, forKey: .avatar)
+            try c.encodeIfPresent(character, forKey: .character)
+            try c.encodeIfPresent(ref, forKey: .ref)
+        }
+    }
     var sources: [Source]
     enum CodingKeys: String, CodingKey {
         case id, title, poster, backdrop, previewPoster, summary, year, status, genres, actors, cast, sources
@@ -208,8 +302,9 @@ struct DetailResult: Codable {
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = c.flexString(.id) ?? ""
         title = c.flexString(.title) ?? ""
+        id = nonEmptyId(c.flexString(.id),
+                        fallback: nonEmptyId(title, fallback: UUID().uuidString))
         poster = c.flexString(.poster); backdrop = c.flexString(.backdrop)
         previewPoster = c.flexString(.previewPoster); summary = c.flexString(.summary)
         year = c.flexString(.year); status = c.flexString(.status)
@@ -220,7 +315,7 @@ struct DetailResult: Codable {
             .compactMap { $0.flatMap(Double.init) }.first { $0 > 0 }
         actors = try? c.decodeIfPresent([String].self, forKey: .actors) ?? nil
         cast = try? c.decodeIfPresent([CastMember].self, forKey: .cast) ?? nil
-        sources = (try? c.decodeIfPresent([Source].self, forKey: .sources)) ?? nil ?? []
+        sources = try c.strictArray([Source].self, .sources).dedupedExact()
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -245,9 +340,9 @@ struct DetailResult: Codable {
         enum CodingKeys: String, CodingKey { case id, name, episodes }
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
-            name = c.flexString(.name) ?? "线路"
-            id = c.flexString(.id) ?? name
-            episodes = (try? c.decodeIfPresent([Episode].self, forKey: .episodes)) ?? nil ?? []
+            name = nonEmptyId(c.flexString(.name), fallback: "线路")
+            id = nonEmptyId(c.flexString(.id), fallback: name)
+            episodes = try c.strictArray([Episode].self, .episodes).dedupedExact()
         }
         func encode(to encoder: Encoder) throws {
             var c = encoder.container(keyedBy: CodingKeys.self)
@@ -264,7 +359,8 @@ struct DetailResult: Codable {
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             name = c.flexString(.name) ?? ""
-            id = c.flexString(.id) ?? name
+            id = nonEmptyId(c.flexString(.id),
+                            fallback: nonEmptyId(name, fallback: UUID().uuidString))
             ref = try? c.decodeIfPresent(JSONValue.self, forKey: .ref) ?? nil
             still = [c.flexString(.still), c.flexString(.still_path), c.flexString(.poster),
                      c.flexString(.thumbnail), c.flexString(.previewPoster), c.flexString(.image)]
@@ -288,7 +384,8 @@ struct ResolveResult: Codable {
         url = c.flexString(.url) ?? ""
         headers = c.flexStringDict(.headers)
         type = c.flexString(.type); kernel = c.flexString(.kernel); format = c.flexString(.format)
-        variants = try? c.decodeIfPresent([Variant].self, forKey: .variants) ?? nil
+        variants = (try? c.decodeIfPresent([Variant].self, forKey: .variants) ?? nil)?
+            .dedupedById()
         audio = try? c.decodeIfPresent(AudioTrack.self, forKey: .audio) ?? nil
         // danmaku 形态：字符串 / [字符串] / [{url|api}] / {url|api}
         if let s = c.flexString(.danmaku), s.hasPrefix("http") { danmaku = s }
@@ -300,7 +397,15 @@ struct ResolveResult: Codable {
         } else if let d = (try? c.decodeIfPresent([String: FlexString].self, forKey: .danmaku)) ?? nil {
             danmaku = d["url"]?.value ?? d["api"]?.value
         } else { danmaku = nil }
-        subtitles = try? c.decodeIfPresent([Subtitle].self, forKey: .subtitles) ?? nil
+        subtitles = (try? c.decodeIfPresent([Subtitle].self, forKey: .subtitles) ?? nil)?
+            .dedupedById()
+        // P1-宿1：resolve 无 url 不再回空串硬播；有 variants/audio 兜底才放行
+        if url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           (variants?.isEmpty ?? true), audio == nil {
+            throw DecodingError.dataCorruptedError(
+                forKey: .url, in: c,
+                debugDescription: "resolve.url 缺失或为空（且无 variants/audio 兜底）")
+        }
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -320,6 +425,18 @@ struct ResolveResult: Codable {
         var label: String?
         var url: String
         var headers: [String: String]?
+        enum CodingKeys: String, CodingKey { case label, url, headers }
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            label = c.flexString(.label)
+            url = c.flexString(.url) ?? ""
+            headers = c.flexStringDict(.headers)
+        }
+        func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encodeIfPresent(label, forKey: .label); try c.encode(url, forKey: .url)
+            try c.encodeIfPresent(headers, forKey: .headers)
+        }
     }
     var headers: [String: String]?
     var type: String?
@@ -328,21 +445,54 @@ struct ResolveResult: Codable {
     var variants: [Variant]?
     var danmaku: String?
     var audio: AudioTrack?
+    // id/label/url 走 FlexString：数值 id（如 1080）不整表解码失败（P0-13 同类）
     struct Variant: Codable, Identifiable, Hashable {
         var id: String
         var label: String
         var url: String
         var headers: [String: String]?
+        enum CodingKeys: String, CodingKey { case id, label, url, headers }
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            url = c.flexString(.url) ?? ""
+            label = c.flexString(.label) ?? ""
+            id = nonEmptyId(c.flexString(.id),
+                            fallback: nonEmptyId(label, fallback: url))
+            headers = c.flexStringDict(.headers)
+        }
+        func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encode(id, forKey: .id); try c.encode(label, forKey: .label)
+            try c.encode(url, forKey: .url)
+            try c.encodeIfPresent(headers, forKey: .headers)
+        }
     }
     struct AudioTrack: Codable, Hashable {
         var url: String
         var headers: [String: String]?
+        enum CodingKeys: String, CodingKey { case url, headers }
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            url = c.flexString(.url) ?? ""
+            headers = c.flexStringDict(.headers)
+        }
+        func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encode(url, forKey: .url)
+            try c.encodeIfPresent(headers, forKey: .headers)
+        }
     }
 }
 
+// P0-13：整数走 int/uint 分支原样保存回传（ref 大整数 >2^53 旧版全走
+// Double 丢精度，如 9007199254740993 变 …992）；只有小数/超 UInt64
+// 范围（如 1e30）才落 Double。foundation 回 NSNumber 保整数形态进
+// JSONSerialization，不被桥成 Double
 enum JSONValue: Codable, Hashable {
     case null
     case bool(Bool)
+    case int(Int64)
+    case uint(UInt64)
     case number(Double)
     case string(String)
     case array([JSONValue])
@@ -352,6 +502,8 @@ enum JSONValue: Codable, Hashable {
         let c = try decoder.singleValueContainer()
         if c.decodeNil() { self = .null }
         else if let v = try? c.decode(Bool.self) { self = .bool(v) }
+        else if let v = try? c.decode(Int64.self) { self = .int(v) }
+        else if let v = try? c.decode(UInt64.self) { self = .uint(v) }
         else if let v = try? c.decode(Double.self) { self = .number(v) }
         else if let v = try? c.decode(String.self) { self = .string(v) }
         else if let v = try? c.decode([JSONValue].self) { self = .array(v) }
@@ -363,7 +515,9 @@ enum JSONValue: Codable, Hashable {
         switch self {
         case .null: try c.encodeNil()
         case .bool(let v): try c.encode(v)
-        case .number(let v): try c.encode(v)
+        case .int(let v): try c.encode(v)
+        case .uint(let v): try c.encode(v)
+        case .number(let v): try c.encode(v.isFinite ? v : 0)
         case .string(let v): try c.encode(v)
         case .array(let v): try c.encode(v)
         case .object(let v): try c.encode(v)
@@ -373,7 +527,9 @@ enum JSONValue: Codable, Hashable {
         switch self {
         case .null: return NSNull()
         case .bool(let v): return v
-        case .number(let v): return v
+        case .int(let v): return NSNumber(value: v)
+        case .uint(let v): return NSNumber(value: v)
+        case .number(let v): return v.isFinite ? v : 0
         case .string(let v): return v
         case .array(let v): return v.map { $0.foundation }
         case .object(let v): return v.mapValues { $0.foundation }

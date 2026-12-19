@@ -37,7 +37,7 @@ enum DanmakuLoader {
         var items: [DanmakuItem] = []
         // Bilibili/danmu_api XML: <d p="time,mode,size,color,...">text</d>
         let pattern = #"<d p="([\d.]+),(\d+),([\d.]+),(\d+)[^"]*">([^<]*)</d>"#
-        if let regex = try? NSRegularExpression(pattern: pattern) {
+        if let regex = RegexCache.regex(pattern) {
             let ns = text as NSString
             for m in regex.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
                 let t = Double(ns.substring(with: m.range(at: 1))) ?? 0
@@ -103,7 +103,7 @@ enum DanmakuLoader {
         .replacingOccurrences(of: "&quot;", with: "\"")
         .replacingOccurrences(of: "&apos;", with: "'")
         // 数值实体 &#123; / &#x1F600;
-        if out.contains("&#"), let regex = try? NSRegularExpression(pattern: #"&#(x[0-9a-fA-F]+|\d+);"#) {
+        if out.contains("&#"), let regex = RegexCache.regex(#"&#(x[0-9a-fA-F]+|\d+);"#) {
             let ns = out as NSString
             var result = ""
             var last = 0
@@ -161,9 +161,50 @@ enum DanmakuSearch {
         return s
     }
 
+    /// 设置页手填基址（P1-9）：可填多个，逗号/分号/换行分隔。
+    /// 填了就只用手填的（不装猫源也能匹配、也不等猫 Node 探测）；
+    /// 留空才走猫源弹幕设置。非法项（非 http、/fe 前端页）丢弃。
+    static func userBases() -> [String] {
+        let raw = UserDefaults.standard.string(forKey: SettingsKey.danmakuBase) ?? ""
+        var out: [String] = []
+        for part in raw.components(separatedBy: CharacterSet(charactersIn: ",;，；\n")) {
+            if let b = normalizeBase(part), !out.contains(b) { out.append(b) }
+        }
+        return out
+    }
+
+    /// 设置页连通测试：真打一次搜索接口，区分连不上/HTTP 错/回包不对。
+    static func probe(base raw: String) async -> String {
+        guard let base = normalizeBase(raw) else {
+            return "地址不合法：须 http(s):// 开头的 danmu_api 基址（不要填 /website/danmu/fe 前端页）"
+        }
+        var comps = URLComponents(string: "\(base)/api/v2/search/anime")
+        comps?.queryItems = [URLQueryItem(name: "keyword", value: "test")]
+        guard let url = comps?.url else { return "地址不合法：拼不出搜索接口" }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 8
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
+            guard code == 200 else { return "连通但接口返回 HTTP \(code)，基址可能不对" }
+            guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  obj["animes"] is [Any] else {
+                return "连通但回包不是 danmu_api 搜索格式，基址可能不对"
+            }
+            return "连通正常（\(base)）"
+        } catch {
+            return "连不上：\(error.localizedDescription)"
+        }
+    }
+
     /// 全部弹幕 API 基址（面板顺序：用户 API 在前、内置弹幕在后），去重。
     /// 猫 Node 刚起时 setting 可能还没好，失败隔 1.5 秒重试一次。
     static func bases() async -> [String] {
+        let user = userBases()
+        if !user.isEmpty {
+            lastSourceDescription = "设置页手填基址 " + user.joined(separator: "；")
+            return user
+        }
         for attempt in 0...1 {
             if attempt > 0 { try? await Task.sleep(nanoseconds: 1_500_000_000) }
             var found: [String] = []
@@ -332,7 +373,7 @@ enum DanmakuTitle {
         var out = s
         for pat in [#"\s*第[一二三四五六七八九十百\d]+[集话回]\s*$"#,
         #"(?i)\s*EP?\s*\d{1,4}\s*$"#] {
-            if let r = out.range(of: pat, options:.regularExpression) {
+            if let r = RegexCache.firstRange(pat, in: out) {
                 out.removeSubrange(r)
             }
         }
@@ -344,7 +385,7 @@ enum DanmakuTitle {
         for pat in [#"第[一二三四五六七八九十\d]+季"#,
         #"(?i)\bseason\s*\d{1,2}\b"#,
         #"(?i)\bs\d{1,2}\b"#] {
-            while let r = out.range(of: pat, options:.regularExpression) {
+            while let r = RegexCache.firstRange(pat, in: out) {
                 out.removeSubrange(r)
             }
         }
@@ -352,7 +393,7 @@ enum DanmakuTitle {
     }
 
     private static func firstMatch(_ pattern: String, in s: String) -> String? {
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil}
+        guard let regex = RegexCache.regex(pattern) else { return nil}
         let ns = s as NSString
         guard let m = regex.firstMatch(in: s, range: NSRange(location: 0, length: ns.length)),
         m.numberOfRanges > 1 else { return nil}
@@ -483,6 +524,16 @@ final class DanmakuController: ObservableObject {
         let key = "\(identity)|\(title)|\(episodeIndex)|\(isLive)|\(providedURL ?? "")"
         guard key != lastKey else { return}
         lastKey = key
+        // P1-播5 手动选番只属于选番时那部剧：换剧（规范化剧名变）清掉，
+        // 否则 B 剧 loadChain 优先拿 A 剧 manualAnimeId 串弹幕。
+        // 不用 identity 判换剧：两宿主 identity 都含集号（App progressKey 含
+        // episode、Views2 拼 curEp），切集必变，拿它清会误杀切集沿用。
+        // 同名异剧规范化后相同、仍会沿用，与 memoryKey 同口径（已知边界）。
+        if manualAnimeId != nil,
+           DanmakuTitle.normalized(title) != DanmakuTitle.normalized(queryTitle) {
+            manualAnimeId = nil
+            manualBase = nil
+        }
         queryTitle = title
         self.episodeIndex = episodeIndex
         self.isLive = isLive

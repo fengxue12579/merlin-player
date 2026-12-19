@@ -4,15 +4,56 @@ import SwiftUI
 struct PersonView: View {
     let name: String
     var personId: Int? = nil
-    @AppStorage(SettingsKey.tmdbKey) private var tmdbKey = ""
+    @State private var tmdbKey = CredentialStore.get(SettingsKey.tmdbKey) ?? ""
     @State private var person: TMDBPerson?
-    @State private var credits: [TMDBItem] = []
+    // P1-12：无 id 按名搜多候选先选人，不再取第一个同名误配
+    @State private var candidates: [TMDBPerson] = []
+    @State private var castCredits: [TMDBItem] = []
+    @State private var directingCredits: [TMDBItem] = []
+    @State private var writingCredits: [TMDBItem] = []
     @State private var loading = true
+    private var hasCredits: Bool {
+        !castCredits.isEmpty || !directingCredits.isEmpty || !writingCredits.isEmpty
+    }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 if loading { ProgressView().frame(maxWidth: .infinity) }
+                if person == nil, !candidates.isEmpty {
+                    Text("找到多位「\(name)」，选一位").font(.title3.bold())
+                    ForEach(candidates) { c in
+                        Button {
+                            candidates = []
+                            loading = true
+                            Task { await loadPerson(c) }
+                        } label: {
+                            HStack(spacing: 12) {
+                                PosterImage(urlString: c.profile_path.map { "https://image.tmdb.org/t/p/w185" + $0 })
+                                    .frame(width: 46, height: 64)
+                                    .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.s))
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(c.name).font(.headline).foregroundStyle(.primary)
+                                    if let known = c.known_for_department {
+                                        Text(known).font(.caption).foregroundStyle(.secondary)
+                                    }
+                                    let works = (c.known_for ?? []).map { $0.displayTitle }
+                                        .filter { !$0.isEmpty }.prefix(3).joined(separator: "、")
+                                    if !works.isEmpty {
+                                        Text(works).font(.caption).foregroundStyle(.secondary)
+                                            .lineLimit(2)
+                                    }
+                                }
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.bold()).foregroundStyle(.secondary)
+                            }
+                            .padding(12)
+                            .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.Radius.m))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
                 if let person {
                     HStack(alignment: .top, spacing: 16) {
                         PosterImage(urlString: person.profile_path.map { "https://image.tmdb.org/t/p/w185" + $0 })
@@ -35,26 +76,11 @@ struct PersonView: View {
                         Text(bio).font(.subheadline).foregroundStyle(.secondary)
                     }
                 }
-                if !credits.isEmpty {
-                    Text("出演作品").font(.title3.bold())
-                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 12),
-                                        GridItem(.flexible(), spacing: 12),
-                                        GridItem(.flexible(), spacing: 12)], spacing: 16) {
-                        ForEach(credits) { item in
-                            NavigationLink { TMDBDetailView(item: item) } label: {
-                                VStack(alignment: .leading, spacing: 6) {
-                                    PosterImage(urlString: item.posterURL)
-                                        .aspectRatio(2 / 3, contentMode: .fit)
-                                        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.m))
-                                    Text(item.displayTitle).font(.caption.bold())
-                                        .lineLimit(1).foregroundStyle(.primary)
-                                    Text(item.year).font(.caption2).foregroundStyle(.secondary)
-                                }
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                } else if !loading {
+                if hasCredits {
+                    creditSection("出演作品", castCredits)
+                    creditSection("执导作品", directingCredits)
+                    creditSection("编剧作品", writingCredits)
+                } else if !loading, person != nil || candidates.isEmpty {
                     Text("没查到这位演员的资料").foregroundStyle(.secondary)
                 }
             }
@@ -67,34 +93,87 @@ struct PersonView: View {
         .task { await load() }
     }
 
-    private func load() async {
-        defer { loading = false }
-        guard !tmdbKey.isEmpty else { return }
-        // 详情页演员行带 TMDB person id 直达，不按名字搜（同名误配）；无 id 才走搜索
-        let first: TMDBPerson
-        if let personId {
-            first = TMDBPerson(id: personId, name: name, profile_path: nil,
-                               known_for_department: nil, birthday: nil,
-                               place_of_birth: nil, biography: nil)
-        } else {
-            let q = name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? name
-            guard let url = URL(string: "https://api.themoviedb.org/3/search/person?api_key=\(tmdbKey)&language=zh-CN&query=\(q)"),
-                  let (data, _) = try? await URLSession.shared.data(from: url),
-                  let search = try? JSONDecoder().decode(TMDBSearchPerson.self, from: data),
-                  let hit = search.results.first else { return }
-            first = hit
+    @ViewBuilder private func creditSection(_ title: String, _ items: [TMDBItem]) -> some View {
+        if !items.isEmpty {
+            Text(title).font(.title3.bold())
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 12),
+                                GridItem(.flexible(), spacing: 12),
+                                GridItem(.flexible(), spacing: 12)], spacing: 16) {
+                // 同号电影/剧集 id 可撞，ForEach 身份带 media_type 防串格
+                ForEach(items, id: \.personCreditKey) { item in
+                    NavigationLink { TMDBDetailView(item: item) } label: {
+                        VStack(alignment: .leading, spacing: 6) {
+                            PosterImage(urlString: item.posterURL)
+                                .aspectRatio(2 / 3, contentMode: .fit)
+                                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.m))
+                            Text(item.displayTitle).font(.caption.bold())
+                                .lineLimit(1).foregroundStyle(.primary)
+                            Text(item.year).font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
         }
+    }
+
+    private func load() async {
+        guard !tmdbKey.isEmpty else { loading = false; return }
+        // 详情页演员行带 TMDB person id 直达，不按名字搜（同名误配）；无 id 才走搜索
+        if let personId {
+            await loadPerson(TMDBPerson(id: personId, name: name, profile_path: nil,
+                                        known_for_department: nil, birthday: nil,
+                                        place_of_birth: nil, biography: nil, known_for: nil))
+            return
+        }
+        let q = name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? name
+        guard let url = URL(string: "https://api.themoviedb.org/3/search/person?api_key=\(tmdbKey)&language=zh-CN&query=\(q)"),
+              let (data, _) = try? await URLSession.shared.data(from: url),
+              let search = try? JSONDecoder().decode(TMDBSearchPerson.self, from: data),
+              !search.results.isEmpty else { loading = false; return }
+        if search.results.count == 1 {
+            await loadPerson(search.results[0])
+        } else {
+            // 多候选先选人：同名精确匹配排前，其余按搜索原序
+            candidates = search.results.sorted {
+                ($0.name == name) && ($1.name != name)
+            }
+            loading = false
+        }
+    }
+
+    private func loadPerson(_ first: TMDBPerson) async {
+        defer { loading = false }
         if let detailURL = URL(string: "https://api.themoviedb.org/3/person/\(first.id)?api_key=\(tmdbKey)&language=zh-CN"),
-           let (d, _) = try? await URLSession.shared.data(from: detailURL) {
-            person = try? JSONDecoder().decode(TMDBPerson.self, from: d)
+           let (d, _) = try? await URLSession.shared.data(from: detailURL),
+           let decoded = try? JSONDecoder().decode(TMDBPerson.self, from: d) {
+            person = decoded
         } else { person = first }
         if let creditsURL = URL(string: "https://api.themoviedb.org/3/person/\(first.id)/combined_credits?api_key=\(tmdbKey)&language=zh-CN"),
            let (d, _) = try? await URLSession.shared.data(from: creditsURL),
            let decoded = try? JSONDecoder().decode(TMDBCredits.self, from: d) {
-            credits = decoded.cast
-                .sorted { ($0.popularity ?? 0) > ($1.popularity ?? 0) }
+            // P1-12：cast 之外补 crew，按 job/department 分执导/编剧，各区去重
+            castCredits = Self.dedupSorted(decoded.cast.map { $0.item })
+            directingCredits = Self.dedupSorted(decoded.crew
+                .filter { $0.job == "Director" }.map { $0.item })
+            writingCredits = Self.dedupSorted(decoded.crew
+                .filter { $0.department == "Writing"
+                    || ["Writer", "Screenplay", "Story", "Novel"].contains($0.job ?? "") }
+                .map { $0.item })
         }
     }
+
+    private static func dedupSorted(_ items: [TMDBItem]) -> [TMDBItem] {
+        var seen = Set<String>()
+        return items
+            .filter { seen.insert($0.personCreditKey).inserted }
+            .sorted { ($0.popularity ?? 0) > ($1.popularity ?? 0) }
+    }
+}
+
+extension TMDBItem {
+    /// 人物作品去重/身份键：电影与剧集同数字 id 不撞（media_type 缺失按 isTV 兜底）
+    var personCreditKey: String { id }  // TMDBItem.id 已是 movie:/tv: 复合键
 }
 
 struct TMDBSearchPerson: Codable { var results: [TMDBPerson] }
@@ -106,8 +185,43 @@ struct TMDBPerson: Codable, Identifiable {
     var birthday: String?
     var place_of_birth: String?
     var biography: String?
+    var known_for: [TMDBItem]?
 }
-struct TMDBCredits: Codable { var cast: [TMDBItem] }
+/// combined_credits 单条：TMDBItem 字段 + crew 的 job/department。
+/// 不往 TMDBItem 本体加字段，免得待看落盘格式跟着变。
+struct TMDBCreditEntry: Codable {
+    var item: TMDBItem
+    var job: String?
+    var department: String?
+    init(from decoder: Decoder) throws {
+        item = try TMDBItem(from: decoder)
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        job = try c.decodeIfPresent(String.self, forKey: .job)
+        department = try c.decodeIfPresent(String.self, forKey: .department)
+    }
+    func encode(to encoder: Encoder) throws {
+        try item.encode(to: encoder)
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(job, forKey: .job)
+        try c.encodeIfPresent(department, forKey: .department)
+    }
+    private enum CodingKeys: String, CodingKey { case job, department }
+}
+struct TMDBCredits: Codable {
+    var cast: [TMDBCreditEntry]
+    var crew: [TMDBCreditEntry]
+    enum CodingKeys: String, CodingKey { case cast, crew }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        cast = (try? c.decodeIfPresent([TMDBCreditEntry].self, forKey: .cast)) ?? nil ?? []
+        crew = (try? c.decodeIfPresent([TMDBCreditEntry].self, forKey: .crew)) ?? nil ?? []
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(cast, forKey: .cast)
+        try c.encode(crew, forKey: .crew)
+    }
+}
 
 // MARK: - Hamo person / personCredits
 struct PersonResult: Codable {

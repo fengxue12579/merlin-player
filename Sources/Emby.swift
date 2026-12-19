@@ -62,6 +62,40 @@ final class EmbyClient {
     let server: EmbyServer
     init(server: EmbyServer) { self.server = server }
 
+    /// DeviceId 首生成持久化（P1-4）：旧版写死 merlin-player，所有设备在
+    /// Emby 后台是同一台，Sessions 上报互相覆盖。
+    static let deviceId: String = {
+        let key = "emby.deviceId"
+        if let saved = UserDefaults.standard.string(forKey: key), !saved.isEmpty {
+            return saved
+        }
+        let fresh = "merlin-" + UUID().uuidString
+        UserDefaults.standard.set(fresh, forKey: key)
+        return fresh
+    }()
+
+    enum PlaybackEvent { case started, progress, stopped }
+    /// 播放进度回写（P1-4）：Sessions/Playing[/Progress|/Stopped]，
+    /// PositionTicks=秒×10^7。失败静默（回写不许打断播放），本机进度照常存。
+    func reportPlayback(itemId: String, positionSeconds: Double,
+                        isPaused: Bool, event: PlaybackEvent) {
+        guard !itemId.isEmpty, !server.token.isEmpty else { return }
+        let path: String
+        switch event {
+        case .started: path = "/Sessions/Playing"
+        case .progress: path = "/Sessions/Playing/Progress"
+        case .stopped: path = "/Sessions/Playing/Stopped"
+        }
+        let body: [String: Any] = [
+            "ItemId": itemId,
+            "PositionTicks": Int64(max(0, positionSeconds) * 10_000_000),
+            "IsPaused": isPaused,
+            "PlayMethod": "DirectStream",
+            "CanSeek": true,
+        ]
+        Task { _ = try? await request(path, method: "POST", body: body) }
+    }
+
     /// 存量服务器 baseURL 可能带尾斜杠，拼路径会出双斜杠（部分反代直接 404），统一剥掉
     var normalizedBase: String {
         var b = server.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -75,7 +109,7 @@ final class EmbyClient {
         req.httpMethod = method
         req.timeoutInterval = 30
         let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
-        req.setValue("MediaBrowser Client=\"MerlinPlayer\", Device=\"iPhone\", DeviceId=\"merlin-player\", Version=\"\(appVersion)\"", forHTTPHeaderField: "X-Emby-Authorization")
+        req.setValue("MediaBrowser Client=\"MerlinPlayer\", Device=\"iPhone\", DeviceId=\"\(Self.deviceId)\", Version=\"\(appVersion)\"", forHTTPHeaderField: "X-Emby-Authorization")
         if !server.token.isEmpty {
             req.setValue(server.token, forHTTPHeaderField: "X-Emby-Token")
         }
@@ -143,10 +177,10 @@ final class EmbyClient {
     func imageURL(item: EmbyItem, type: String = "Primary", maxWidth: Int = 400) -> String? {
         if type == "Backdrop" {
             guard let tag = item.BackdropImageTags?.first else { return nil }
-            return "\(normalizedBase)/Items/\(item.Id)/Images/Backdrop/0?maxWidth=900&tag=\(tag)&api_key=\(server.token)"
+            return "\(normalizedBase)/Items/\(item.Id)/Images/Backdrop/0?maxWidth=900&tag=\(tag)"
         }
         guard let tag = item.ImageTags?["Primary"] else { return nil }
-        return "\(normalizedBase)/Items/\(item.Id)/Images/Primary?maxWidth=\(maxWidth)&tag=\(tag)&api_key=\(server.token)"
+        return "\(normalizedBase)/Items/\(item.Id)/Images/Primary?maxWidth=\(maxWidth)&tag=\(tag)"
     }
 
     func resume(startIndex: Int = 0, limit: Int = 20) async throws -> [EmbyItem] {
@@ -390,7 +424,18 @@ final class EmbyStore: ObservableObject {
     init() {
         if let data = UserDefaults.standard.data(forKey: key),
            let list = try? JSONDecoder().decode([EmbyServer].self, from: data) {
-            servers = list
+            // P0-2：token 只存 Keychain；旧包明文 token 迁移后 save() 会以空 token 重写
+            var migrated = false
+            servers = list.map { s in
+                var s = s
+                if let t = CredentialStore.get("emby.token.\(s.id)"), !t.isEmpty {
+                    s.token = t
+                } else if !s.token.isEmpty {
+                    CredentialStore.set("emby.token.\(s.id)", s.token); migrated = true
+                }
+                return s
+            }
+            if migrated { save() }
         }
     }
     func add(_ s: EmbyServer) {
@@ -400,10 +445,15 @@ final class EmbyStore: ObservableObject {
     }
     func remove(_ s: EmbyServer) {
         servers.removeAll { $0.id == s.id }
+        CredentialStore.delete("emby.token.\(s.id)")
         save()
     }
     private func save() {
-        if let data = try? JSONEncoder().encode(servers) {
+        for s in servers where !s.token.isEmpty {
+            CredentialStore.set("emby.token.\(s.id)", s.token)
+        }
+        let stripped = servers.map { s -> EmbyServer in var c = s; c.token = ""; return c }
+        if let data = try? JSONEncoder().encode(stripped) {
             UserDefaults.standard.set(data, forKey: key)
         }
     }

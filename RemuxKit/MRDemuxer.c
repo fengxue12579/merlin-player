@@ -366,6 +366,20 @@ static int write_packet(MRSession *s, AVFormatContext *out, int k, int i, AVPack
             s->ts_shift[oi] += delta;
             pkt->pts += delta;
             pkt->dts += delta;
+        } else if (s->last_dts[oi] != AV_NOPTS_VALUE) {
+            // P1-播12 discontinuity 前跳：广告插入/多 period 拼接时间戳
+            // 向前跳大间隔，输出时间轴留空洞 AVPlayer 贴空洞卡死/音画错位。
+            // 跳幅 >5s 整流回移压缩到 floor 接续（与回退平移同口径，
+            // 音视频各按自轨 floor 接续保相对偏移）；≤5s 的正常间隔
+            // （低帧率/稀疏轨）不动。
+            double tb = av_q2d(os->time_base);
+            int64_t max_gap = tb > 0 ? (int64_t)(5.0 / tb) : 0;
+            if (max_gap > 0 && pkt->dts > floor_dts + max_gap) {
+                int64_t back = pkt->dts - floor_dts;
+                s->ts_shift[oi] -= back;
+                pkt->pts -= back;
+                pkt->dts -= back;
+            }
         }
     }
     if (pkt->pts < pkt->dts) pkt->pts = pkt->dts;

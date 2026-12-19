@@ -43,7 +43,9 @@ public struct FSExternalSubtitle {
     onResetSkip: (() -> Void)? = nil,
     skipOutro: Double = 0,
     // 自动回退出口：宿主按 URL 防环后才传入；nil 时失败落错误页手动选，不静默换内核
-    onFailure: ((String) -> Void)? = nil
+    onFailure: ((String) -> Void)? = nil,
+    // P1-播4：与宿主 onTime 落盘同 key，PiP session 退页后周期落盘
+    progressKey: String = ""
 ) -> AnyView {
     var v = FSPlayerTrialView(url: url, headers: headers, title: title, isLive: isLive,
                               startAt: startAt, onClose: onClose, onKernel: onKernel, onTime: onTime,
@@ -60,6 +62,7 @@ public struct FSExternalSubtitle {
     v.onVideoSize = onVideoSize
     v.onMarkIntro = onMarkIntro; v.onMarkOutro = onMarkOutro; v.onResetSkip = onResetSkip
     v.skipOutro = skipOutro; v.onFailure = onFailure
+    v.progressKey = progressKey
     return AnyView(v)
 }
 
@@ -102,6 +105,44 @@ private final class FSPlayerHolder {
 // PiP 期间视图消失不杀播放器：静态持有，退出 PiP/关闭时释放
 private enum FSPiPSession {
     static var holder: FSPlayerHolder?
+    // 代次：切集/切档新视图出现即递增，旧视图退场待起的小窗作废，防双播
+    static var generation = 0
+    // P1-播4 PiP 进度落盘：退页后视图 pollLoop 已停、宿主 onTime 不再
+    // 回调（Emby 默认 FS，小窗续播同样丢进度），由 session 周期落盘。
+    // FS 无 PiP delegate 出口：周期任务查 isPictureInPictureActive，
+    // 关窗后存最后位置自停（不 shutdown 播放器，保持既有持有行为）。
+    static var progressKey: String = ""
+    static var progressIsLive = false
+    private static var progressTask: Task<Void, Never>?
+
+    static func saveProgressSnapshot() {
+        guard !progressIsLive, !progressKey.isEmpty, let p = holder?.player,
+              UserDefaults.standard.object(forKey: "settings.rememberProgress") as? Bool ?? true
+        else { return }
+        let pos = p.currentPlaybackTime
+        guard pos.isFinite, pos > 5 else { return }
+        var dict = UserDefaults.standard.dictionary(forKey: "progress.v1") as? [String: Int] ?? [:]
+        dict[progressKey] = Int(pos)
+        UserDefaults.standard.set(dict, forKey: "progress.v1")
+    }
+    static func startProgressSaving() {
+        progressTask?.cancel()
+        progressTask = Task { @MainActor in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                guard !Task.isCancelled else { return }
+                saveProgressSnapshot()
+                if holder?.player?.isPictureInPictureActive != true {
+                    progressTask = nil   // 关小窗：已存最后位置，自停
+                    return
+                }
+            }
+        }
+    }
+    static func stopProgressSaving(save: Bool) {
+        if save { saveProgressSnapshot() }
+        progressTask?.cancel(); progressTask = nil
+    }
 }
 
 private struct FSPlayerTrialView: View {
@@ -134,10 +175,14 @@ private struct FSPlayerTrialView: View {
     var onResetSkip: (() -> Void)? = nil
     var skipOutro: Double = 0
     var onFailure: ((String) -> Void)? = nil
+    var progressKey: String = ""   // P1-播4 PiP 落盘身份（同宿主 onTime key）
 
     @State private var holder = FSPlayerHolder()
     @State private var playing = true
     @State private var wantsPlayback = true
+    // P1-播9 同款：用户在小窗暂停系统直停播放器、不走 togglePlay，
+    // 不同步意图看门狗会把小窗暂停误判冻结自动回退杀小窗
+    @State private var pipUserPaused = false
     @State private var pos: Double = 0
     @State private var dur: Double = 0
     @State private var showControls = true
@@ -170,6 +215,26 @@ private struct FSPlayerTrialView: View {
     @State private var mountedExternal = false
     @AppStorage("showShortcuts") private var showShortcuts = false
     @AppStorage("seekSeconds") private var seekSeconds = 15
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var myGeneration = 0
+    // 自动画中画（P1-6）：与 Native/Aether 同开关 settings.autoPiP，默认开
+    private var autoPiPEnabled: Bool {
+        UserDefaults.standard.object(forKey: "settings.autoPiP") as? Bool ?? true
+    }
+    private func tryAutoPiP() {
+        guard autoPiPEnabled, !closedExplicitly, !failed, sawPlaying,
+              wantsPlayback, playing,
+              let p = holder.player, !p.isPictureInPictureActive,
+              p.isPictureInPictureSupported() else { return }
+        _ = p.preparePictureInPictureController()
+        if p.startPictureInPicture() {
+            // P1-播4：切后台小窗期间 pollLoop 可能被挂起，session 周期落盘
+            FSPiPSession.holder = holder
+            FSPiPSession.progressKey = progressKey
+            FSPiPSession.progressIsLive = isLive
+            FSPiPSession.startProgressSaving()
+        }
+    }
 
     init(url: URL, headers: [String: String], title: String, isLive: Bool, startAt: Double,
          onClose: @escaping () -> Void, onKernel: @escaping (String) -> Void,
@@ -202,16 +267,67 @@ private struct FSPlayerTrialView: View {
             .animation(FSTheme.Motion.fast, value: seekHintText)
             .ignoresSafeArea()
         }
-        .onAppear { scheduleHide() }
+        .onAppear {
+            scheduleHide()
+            FSPiPSession.generation += 1
+            myGeneration = FSPiPSession.generation
+            // 新页接管：旧小窗/待起小窗先停，防跨集双播
+            if let old = FSPiPSession.holder, old !== holder {
+                // P1-播4：停旧窗前按旧 key 存最后位置，再登记本页 key
+                FSPiPSession.stopProgressSaving(save: true)
+                if old.player?.isPictureInPictureActive == true {
+                    old.player?.stopPictureInPicture()
+                }
+                old.shutdown()
+                FSPiPSession.holder = nil
+            }
+            FSPiPSession.progressKey = progressKey
+            FSPiPSession.progressIsLive = isLive
+        }
         .onDisappear {
             hideTask?.cancel()
-            // PiP 活跃时保留播放器（静态持有），其余退出即停，防退页双播/后台出声
             if holder.player?.isPictureInPictureActive == true && !closedExplicitly {
                 FSPiPSession.holder = holder
+                // P1-播4：退页小窗续播，session 每 5 秒落盘+关窗存最后位置
+                FSPiPSession.progressKey = progressKey
+                FSPiPSession.progressIsLive = isLive
+                FSPiPSession.startProgressSaving()
+            } else if autoPiPEnabled && sawPlaying && wantsPlayback && playing
+                        && !closedExplicitly && !failed {
+                // 自动 PiP（P1-6）：延迟 0.8s 起窗，切集/切档新视图出现（代次变化）
+                // 即作废并停旧播放器；起窗后 1.2s 复查未活跃则停，防后台出声
+                FSPiPSession.holder = holder
+                // P1-播4：自动小窗同样周期落盘（起窗失败时首 tick 存后自停）
+                FSPiPSession.progressKey = progressKey
+                FSPiPSession.progressIsLive = isLive
+                FSPiPSession.startProgressSaving()
+                let held = holder
+                let gen = myGeneration
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                    guard FSPiPSession.holder === held else { return }
+                    if FSPiPSession.generation != gen {
+                        held.shutdown(); FSPiPSession.holder = nil; return
+                    }
+                    if let p = held.player, p.isPictureInPictureSupported() {
+                        _ = p.preparePictureInPictureController()
+                        _ = p.startPictureInPicture()
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                        if FSPiPSession.holder === held,
+                           held.player?.isPictureInPictureActive != true {
+                            held.shutdown()
+                            FSPiPSession.holder = nil
+                        }
+                    }
+                }
             } else {
                 holder.shutdown()
                 if FSPiPSession.holder === holder { FSPiPSession.holder = nil }
             }
+        }
+        .onChange(of: scenePhase) { phase in
+            // 切后台/锁屏自动小窗（与 Native canStartAutomatically 同口径）
+            if phase == .background { tryAutoPiP() }
         }
         .task { await pollLoop() }
         .onReceive(NotificationCenter.default.publisher(
@@ -904,8 +1020,12 @@ private struct FSPlayerTrialView: View {
         // 时长未知时先等轮询拿到 dur 再 seek，避免 seek 到未就绪被吞
         if dur > 0 || p.isPreparedToPlay {
             didSeekStart = true
-            p.currentPlaybackTime = startAt
-            pos = startAt
+            // P1-播10 近尾续播钳到 dur-10，不丢弃续播点从头播
+            // （dur 未知时无从钳制，按原点 seek，边界）
+            let target = dur > 15 ? min(startAt, dur - 10)
+                : (dur > 0 ? min(startAt, max(0, dur - 1)) : startAt)
+            p.currentPlaybackTime = target
+            pos = target
         }
     }
 
@@ -1007,6 +1127,18 @@ private struct FSPlayerTrialView: View {
             if d > 0 { dur = d }
             if !scrubbing { pos = p.currentPlaybackTime }
             let nowPlaying = p.isPlaying()
+            // P1-播9 小窗暂停同步意图：小窗活跃且停播且已起播过，
+            // 即用户在小窗暂停（缓冲停播 isPlaying 同样 false，靠
+            // sawPlaying+小窗活跃收窄；误同步时小窗再播即恢复意图）
+            if p.isPictureInPictureActive {
+                if !nowPlaying && wantsPlayback && sawPlaying {
+                    wantsPlayback = false
+                    pipUserPaused = true
+                } else if nowPlaying {
+                    pipUserPaused = false
+                    wantsPlayback = true
+                }
+            }
             if nowPlaying != playing {
                 playing = nowPlaying
                 onPlayingChange(nowPlaying)
@@ -1026,7 +1158,7 @@ private struct FSPlayerTrialView: View {
                 if let onNext { onNext() } else { seek(to: dur) }
             }
             // 看门狗：首帧 30 秒零进展 / 起播后进度冻结（点播 15 秒、直播 8 秒）自动回退
-            if wantsPlayback && !scrubbing {
+            if wantsPlayback && !pipUserPaused && !scrubbing {
                 if !sawPlaying && loadElapsed > 30 {
                     autoFail("FSPlayer 30 秒无首帧，可重试或切内核")
                     return

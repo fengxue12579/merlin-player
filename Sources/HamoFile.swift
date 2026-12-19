@@ -19,6 +19,11 @@ enum HamoFile {
             .appendingPathComponent("HamoFileCache")
             .appendingPathComponent(sha256("\(moduleId)|\(version)"))
         try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        // owner 标记：目录名是 id|version 哈希不可逆，删模块时靠它扫出全部版本目录（P0-11）
+        let owner = base.appendingPathComponent("owner.txt")
+        if !FileManager.default.fileExists(atPath: owner.path) {
+            try? moduleId.write(to: owner, atomically: true, encoding: .utf8)
+        }
         return base
     }
 
@@ -56,9 +61,46 @@ enum HamoFile {
         return try? Data(contentsOf: u)
     }
 
+    /// P0-11 删模块清文件：当前版本目录直删 + owner 标记扫全部版本目录。
+    /// 标记上线前建的旧版本目录无标记，只能清当前版本（已知边界）。
+    static func purge(moduleId: String, version: String) {
+        let fm = FileManager.default
+        let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("HamoFileCache")
+        try? fm.removeItem(at: base.appendingPathComponent(sha256("\(moduleId)|\(version)")))
+        guard let dirs = try? fm.contentsOfDirectory(at: base, includingPropertiesForKeys: nil)
+        else { return }
+        for d in dirs {
+            let owner = d.appendingPathComponent("owner.txt")
+            if let text = try? String(contentsOf: owner, encoding: .utf8),
+               text == moduleId {
+                try? fm.removeItem(at: d)
+            }
+        }
+    }
+
     static func remove(moduleId: String, version: String, key: String, ext: String) {
         guard let u = fileURL(moduleId: moduleId, version: version, key: key, ext: ext) else { return }
         try? FileManager.default.removeItem(at: u)
+    }
+
+    private static var cacheBase: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("HamoFileCache")
+    }
+    /// 分项清理用（P1-7）：占用统计与整清
+    static func usageBytes() -> Int64 {
+        guard let en = FileManager.default.enumerator(at: cacheBase,
+                includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey]) else { return 0 }
+        var total: Int64 = 0
+        for case let u as URL in en {
+            let v = try? u.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+            if v?.isRegularFile == true { total += Int64(v?.fileSize ?? 0) }
+        }
+        return total
+    }
+    static func clearAll() {
+        try? FileManager.default.removeItem(at: cacheBase)
     }
 
     static func pruneLRU() {
