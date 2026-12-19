@@ -923,6 +923,7 @@ struct AetherTrialView: View {
                     Button {
                         rate = r
                         UserDefaults.standard.set(Double(r), forKey: "aether.rate")
+                        UserDefaults.standard.set(Double(r), forKey: "settings.defaultRate") // P2-8 跨内核统一
                         engine?.setRate(r)
                         setSpeed(false)
                         pokeControls()

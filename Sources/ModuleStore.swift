@@ -434,6 +434,10 @@ final class ModuleStore: ObservableObject {
                 result.failures.append("\(entry.name)：apiVersion \(api) 不支持（只认 3），已跳过")
                 continue
             }
+            // P2-4 音乐/有声书无专门 UI：允许导入但结果明示按影视展示，不假装支持
+            if let cat = entry.category, cat == "music" || cat == "audiobook" {
+                result.failures.append("\(entry.name)：category \(cat) 暂无专门音频界面，将按影视列表展示")
+            }
             if let cat = entry.category, !["video", "music", "audiobook"].contains(cat) {
                 result.failures.append("\(entry.name)：category \(cat) 不合法，已跳过")
                 continue

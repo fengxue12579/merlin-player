@@ -119,7 +119,7 @@ enum StreamProbe {
         if text.contains("#EXT-X-STREAM-INF") {
             // master：画质优先选最高码率档（与选档口径一致），记它的 CODECS
             let variants = parseMaster(text, base: url)
-            guard let best = variants.max(by: { $0.bandwidth < $1.bandwidth }) else { return result }
+            guard let best = pickVariant(variants) else { return result }
             codecs = best.codecs.lowercased()
             playlistURL = best.url
             result.audioPlaylistURL = parseAudioRendition(text, base: url)
@@ -257,16 +257,35 @@ enum StreamProbe {
         return out
     }
 
+    // P2-8 码率上限选档：设置 settings.remuxMaxBitrate（Mbps，0=不限最高画质）；
+    // 取不超上限的最高档，全超取最低档（省流档真生效，不恒选最高）
+    static func pickVariant(_ variants: [MasterVariant]) -> MasterVariant? {
+        guard !variants.isEmpty else { return nil }
+        let capMbps = UserDefaults.standard.double(forKey: "settings.remuxMaxBitrate")
+        guard capMbps > 0 else { return variants.max(by: { $0.bandwidth < $1.bandwidth }) }
+        let cap = Int(capMbps * 1_000_000)
+        let under = variants.filter { $0.bandwidth <= cap }
+        return under.max(by: { $0.bandwidth < $1.bandwidth })
+            ?? variants.min(by: { $0.bandwidth < $1.bandwidth })
+    }
+
+    // P2-8 音轨优选：多条 AUDIO rendition 不再盲取第一条——
+    // DEFAULT=YES 优先，其次 AUTOSELECT=YES，再退第一条。
+    // 面板逐轨可选需宿主透传 rendition 列表，属下一刀（见报告边界）。
     static func parseAudioRendition(_ text: String, base: URL) -> URL? {
+        var first: URL?
+        var autoSelect: URL?
         for rawLine in text.components(separatedBy: .newlines) {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
             guard line.hasPrefix("#EXT-X-MEDIA:") else { continue }
             let attrs = parseAttrs(String(line.dropFirst("#EXT-X-MEDIA:".count)))
-            if attrs["TYPE"] == "AUDIO", let uri = attrs["URI"], !uri.isEmpty {
-                return URL(string: uri, relativeTo: base)?.absoluteURL
-            }
+            guard attrs["TYPE"] == "AUDIO", let uri = attrs["URI"], !uri.isEmpty,
+                  let u = URL(string: uri, relativeTo: base)?.absoluteURL else { continue }
+            if attrs["DEFAULT"] == "YES" { return u }
+            if first == nil { first = u }
+            if autoSelect == nil, attrs["AUTOSELECT"] == "YES" { autoSelect = u }
         }
-        return nil
+        return autoSelect ?? first
     }
 
     static func parseAttrs(_ s: String) -> [String: String] {
@@ -1083,7 +1102,7 @@ enum RemuxFeeder {
             // 供字节途中清单变 master（重定向档位）：解析最高档再拉
             if text.contains("#EXT-X-STREAM-INF") {
                 let variants = StreamProbe.parseMaster(text, base: playlistURL)
-                if let best = variants.max(by: { $0.bandwidth < $1.bandwidth }) {
+                if let best = StreamProbe.pickVariant(variants) {
                     await feedHLS(source: source, playlistURL: best.url, headers: headers)
                     return
                 }

@@ -1,4 +1,5 @@
 import SwiftUI
+import AVKit
 
 struct RexOverlay: View {
     @ObservedObject var coordinator: NativePlayerCoordinator
@@ -219,6 +220,9 @@ struct RexOverlay: View {
     private var bottomBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 10) {
+                // P2-3 AirPlay 投屏（AVPlayer/重封装呈现路支持；Aether/FS 页无此钮）
+                AirPlayButton().frame(width: 44, height: 32)
+                    .accessibilityLabel("AirPlay 投屏")
                 Button { onInteract(); onPanel("kernel") } label: {
                     pill(kernel == "auto" ? "自动" : kernel == "aether" ? "Aether" : kernel == "fsplayer" ? "FSPlayer" : kernel == "remux" ? "重封装" : kernel == "avplayer" ? "AV" : (kernel.isEmpty ? "内核" : kernel))
                 }
@@ -262,7 +266,9 @@ struct RexOverlay: View {
                     Button {
                         onInteract()
                         coordinator.rate = r
+                        // P2-8 倍速跨内核统一：双写默认倍速与 aether.rate，四内核读同一值
                         UserDefaults.standard.set(Double(r), forKey: "aether.rate")
+                        UserDefaults.standard.set(Double(r), forKey: "settings.defaultRate")
                         setSpeed(false)
                     } label: {
                         HStack(spacing: 2) {
@@ -338,4 +344,16 @@ struct RexOverlay: View {
                 .contentShape(Rectangle())
         }
     }
+}
+
+// P2-3 AVRoutePickerView 包装：系统投屏选择器，白图标适配深色控制层
+struct AirPlayButton: UIViewRepresentable {
+    func makeUIView(context: Context) -> AVRoutePickerView {
+        let v = AVRoutePickerView()
+        v.tintColor = .white
+        v.activeTintColor = .systemPurple
+        v.prioritizesVideoDevices = true
+        return v
+    }
+    func updateUIView(_ uiView: AVRoutePickerView, context: Context) {}
 }

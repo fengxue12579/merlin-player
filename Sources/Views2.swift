@@ -37,6 +37,7 @@ enum SettingsKey {
     static let watchlist = "watchlist.v1"
     static let progress = "progress.v1"
     static let danmakuBase = "settings.danmakuBase"
+    static let remuxMaxBitrate = "settings.remuxMaxBitrate" // Mbps，0=不限（P2-8 省流档）
 }
 
 // MARK: - 根标签栏
@@ -451,9 +452,7 @@ struct TMDBGridView: View {
                 }.padding(.horizontal, 16).padding(.bottom, 8)
             }
         ScrollView {
-            LazyVGrid(columns: [GridItem(.flexible(), spacing: 12),
-                                GridItem(.flexible(), spacing: 12),
-                                GridItem(.flexible(), spacing: 12)], spacing: 16) {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 12)], spacing: 16) {
                 ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
                     NavigationLink { TMDBDetailView(item: item) } label: {
                         VStack(alignment: .leading, spacing: 6) {
@@ -873,6 +872,8 @@ struct DetailResourceCard: View {
         .frame(width: isLongName ? 340 : 200, alignment: .leading)
         .padding(14)
         .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.Radius.l))
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel([title, subtitle, detail].filter { !$0.isEmpty }.joined(separator: "，"))
     }
 }
 
@@ -1853,7 +1854,7 @@ struct EnvValueRow: View {
     var body: some View {
         HStack {
             Text(envKey).font(.subheadline)
-            TextField("值", text: $value)
+            SecureField("值（遮罩）", text: $value)
                 .multilineTextAlignment(.trailing)
                 .onAppear { value = CredentialStore.get("env.custom.\(envKey)") ?? "" }
                 .onChange(of: value) { CredentialStore.set("env.custom.\(envKey)", $0) }
@@ -1898,6 +1899,7 @@ struct SettingsView: View {
     @AppStorage(SettingsKey.bufferSeconds) private var bufferSeconds = 60.0
     @AppStorage(SettingsKey.autoPiP) private var autoPiP = true
     @AppStorage(SettingsKey.defaultKernel) private var defaultKernel = "auto"
+    @AppStorage(SettingsKey.remuxMaxBitrate) private var remuxMaxBitrate = 0.0
     @State private var cacheSizes: [String: Int64] = [:]
     private func fmtBytes(_ n: Int64?) -> String {
         guard let n else { return "统计中…" }
@@ -1955,15 +1957,25 @@ struct SettingsView: View {
                     Slider(value: $bufferSeconds, in: 5...120, step: 5)
                     Text("缓冲秒数作用于 Aether 与 AVPlayer；FSPlayer 与重封装不读此设置（各自内部缓冲）。")
                         .font(.footnote).foregroundStyle(.secondary)
+                    Picker("重封装码率上限", selection: $remuxMaxBitrate) {
+                        Text("不限（最高画质）").tag(0.0)
+                        Text("省流 ≤4 Mbps").tag(4.0)
+                        Text("均衡 ≤10 Mbps").tag(10.0)
+                        Text("高清 ≤25 Mbps").tag(25.0)
+                    }
+                    Text("只作用于重封装选档：取不超上限的最高档，全超则取最低档。")
+                        .font(.footnote).foregroundStyle(.secondary)
                 }
-                Section("后台播放") {
-                    Toggle("弹幕", isOn: $danmakuOn)
+                Section("播放控制") {
                     Toggle("显示快捷按钮", isOn: $showShortcuts)
                     Stepper("快进/快退 \(seekSeconds) 秒", value: $seekSeconds, in: 5...60, step: 5)
                     Stepper("控制栏自动隐藏 \(controlHide) 秒", value: $controlHide, in: 2...15)
                     Toggle("自动画中画", isOn: $autoPiP)
+                    Text("自动画中画作用于 Aether / FSPlayer / AVPlayer / 重封装四内核；改动下次进播放页生效。")
+                        .font(.footnote).foregroundStyle(.secondary)
                 }
                 Section("弹幕") {
+                    Toggle("弹幕开关", isOn: $danmakuOn)
                     TextField("danmu_api 基址（留空走猫源）", text: $danmakuBase)
                         .textInputAutocapitalization(.never).autocorrectionDisabled()
                         .keyboardType(.URL)
@@ -2291,9 +2303,7 @@ struct EmbyGridView: View {
     private var client: EmbyClient { EmbyClient(server: server) }
     var body: some View {
         ScrollView {
-            LazyVGrid(columns: [GridItem(.flexible(), spacing: 12),
-                                GridItem(.flexible(), spacing: 12),
-                                GridItem(.flexible(), spacing: 12)], spacing: 16) {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 12)], spacing: 16) {
                 ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
                     NavigationLink { EmbyDetailView(server: server, item: item) } label: {
                         VStack(alignment: .leading, spacing: 6) {
@@ -3493,7 +3503,10 @@ struct MerlinPlayerView: View {
         }
         .onAppear {
             scheduleHide()
-            coordinator.rate = Float(UserDefaults.standard.object(forKey: SettingsKey.defaultRate) as? Double ?? 1.0)
+            // P2-8 倍速跨内核统一：默认倍速优先，旧 aether.rate 兜底
+            coordinator.rate = Float(UserDefaults.standard.object(forKey: SettingsKey.defaultRate) as? Double
+                ?? UserDefaults.standard.object(forKey: "aether.rate") as? Double ?? 1.0)
+            coordinator.nowPlayingTitle = title // P2-3 锁屏信息标题
             coordinator.aspectFill = UserDefaults.standard.bool(forKey: SettingsKey.aspectFill)
             coordinator.onFailure = onPlaybackFailure
             // P1-播4：进度身份下传 coordinator。退页进小窗后本视图消失、
@@ -4069,9 +4082,7 @@ struct GlobalSearchView: View {
                         if !tmdbResults.isEmpty {
                             VStack(alignment: .leading, spacing: 10) {
                                 Text("TMDB").font(.headline)
-                                LazyVGrid(columns: [GridItem(.flexible(), spacing: 12),
-                                                    GridItem(.flexible(), spacing: 12),
-                                                    GridItem(.flexible(), spacing: 12)], spacing: 14) {
+                                LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 12)], spacing: 14) {
                                     ForEach(tmdbResults) { item in
                                         NavigationLink { TMDBDetailView(item: item) } label: {
                                             VStack(alignment: .leading, spacing: 6) {
@@ -4099,9 +4110,7 @@ struct GlobalSearchView: View {
                         ForEach(catResults, id: \.0.id) { pair in
                             VStack(alignment: .leading, spacing: 10) {
                                 Text("猫源 · \(pair.0.name)").font(.headline)
-                                LazyVGrid(columns: [GridItem(.flexible(), spacing: 12),
-                                                    GridItem(.flexible(), spacing: 12),
-                                                    GridItem(.flexible(), spacing: 12)], spacing: 14) {
+                                LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 12)], spacing: 14) {
                                     ForEach(pair.1) { item in
                                         NavigationLink {
                                             CatDetailView(base: catBase, site: pair.0, item: item)
@@ -4129,9 +4138,7 @@ struct GlobalSearchView: View {
                                     }
                                     .font(.subheadline)
                                 }
-                                LazyVGrid(columns: [GridItem(.flexible(), spacing: 12),
-                                                    GridItem(.flexible(), spacing: 12),
-                                                    GridItem(.flexible(), spacing: 12)], spacing: 14) {
+                                LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 12)], spacing: 14) {
                                     ForEach(pair.1) { item in
                                         NavigationLink { DetailView(module: pair.0, item: item) } label: {
                                             ItemCard(item: item, module: pair.0)

@@ -1,6 +1,7 @@
 import SwiftUI
 import AVFoundation
 import AVKit
+import MediaPlayer
 import AetherKit
 
 // MARK: - 原生 AVPlayer 协调器（替代旧软解内核的 AVPlayer 档与重封装本地 HLS 呈现）
@@ -149,8 +150,10 @@ final class NativePlayerCoordinator: NSObject, ObservableObject, AVPictureInPict
             asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
         }
         let item = AVPlayerItem(asset: asset)
-        item.preferredForwardBufferDuration = max(0, min(bufferSeconds, 120))
-        item.canUseNetworkResourcesForLiveStreamingWhilePaused = true
+        // P2-8 直播缓冲封顶 10 秒防延迟越积越大；点播才用设置秒数（上限 120）
+        item.preferredForwardBufferDuration = isLive ? min(max(bufferSeconds, 0), 10)
+                                                     : max(0, min(bufferSeconds, 120))
+        item.canUseNetworkResourcesForLiveStreamingWhilePaused = !isLive
         // PiP/后台音频前提：playback 类别（Info.plist 已有 UIBackgroundModes audio）
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
         try? AVAudioSession.sharedInstance().setActive(true)
@@ -324,11 +327,59 @@ final class NativePlayerCoordinator: NSObject, ObservableObject, AVPictureInPict
         UserDefaults.standard.set(dict, forKey: SettingsKey.progress)
     }
 
+    // P2-3 锁屏信息+远程控制：当前 coordinator 弱引用供 MPRemoteCommandCenter 回调
+    private static weak var remoteTarget: NativePlayerCoordinator?
+    var nowPlayingTitle: String = "" {
+        didSet { updateNowPlaying() }
+    }
+    func updateNowPlaying() {
+        guard !nowPlayingTitle.isEmpty else { return }
+        Self.remoteTarget = self
+        Self.registerRemoteCommands()
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: nowPlayingTitle,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: Double(currentTime),
+            MPNowPlayingInfoPropertyPlaybackRate: isPaused ? 0 : Double(rate),
+            MPNowPlayingInfoPropertyIsLiveStream: progressIsLive,
+        ]
+        if totalTime > 0 { info[MPMediaItemPropertyPlaybackDuration] = Double(totalTime) }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        MPNowPlayingInfoCenter.default().playbackState = isPaused ? .paused : .playing
+    }
+    private static var remoteRegistered = false
+    private static func registerRemoteCommands() {
+        guard !remoteRegistered else { return }
+        remoteRegistered = true
+        let center = MPRemoteCommandCenter.shared()
+        center.playCommand.addTarget { _ in remoteTarget?.play(); return .success }
+        center.pauseCommand.addTarget { _ in remoteTarget?.pause(); return .success }
+        center.togglePlayPauseCommand.addTarget { _ in
+            guard let t = remoteTarget else { return .commandFailed }
+            if t.isPaused { t.play() } else { t.pause() }
+            return .success
+        }
+        center.skipForwardCommand.preferredIntervals = [15]
+        center.skipForwardCommand.addTarget { _ in
+            guard let t = remoteTarget else { return .commandFailed }
+            t.seek(time: Double(t.currentTime) + 15); return .success
+        }
+        center.skipBackwardCommand.preferredIntervals = [15]
+        center.skipBackwardCommand.addTarget { _ in
+            guard let t = remoteTarget else { return .commandFailed }
+            t.seek(time: Double(t.currentTime) - 15); return .success
+        }
+        center.changePlaybackPositionCommand.addTarget { event in
+            guard let t = remoteTarget,
+                  let e = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
+            t.seek(time: e.positionTime); return .success
+        }
+    }
     func play() {
         wantsPlayback = true
         pipUserPaused = false
         isPaused = false
         player.playImmediately(atRate: rate)
+        updateNowPlaying()
     }
 
     func pause() {
@@ -339,6 +390,7 @@ final class NativePlayerCoordinator: NSObject, ObservableObject, AVPictureInPict
         isPaused = true
         isWaiting = false
         player.pause()
+        updateNowPlaying()
     }
 
     // P1-播9：小窗活跃期间 player 被停（非来电/拔耳机/断网所致、非关窗
