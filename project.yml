@@ -97,6 +97,10 @@ targets:
       - target: FSKit
         embed: true
         codeSign: true
+      - package: FSPlayer
+        product: FSPlayer
+        embed: true
+        codeSign: true
       - framework: Vendor/NodeMobile.xcframework
         embed: true
         codeSign: true
