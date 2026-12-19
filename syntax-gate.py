@@ -17,9 +17,108 @@ STICKY = re.compile(
 )
 
 
+def check_strings(name, s):
+    """字符串词法扫描（run337 教训）：插值 \\(...) 内回到代码上下文，
+    嵌套字符串须写裸引号 "--:--"，写 \\"--:--\\" 是 Unterminated string literal；
+    旧扫描把整串跳过、把 \\" 当转义，假绿放行。另查单行串跨行/未终止。
+    支持原始串 #"..."#、多行串、嵌套插值与块注释。返回 fail 数。"""
+    fail = 0
+    i, ln, n = 0, 1, len(s)
+    # 帧: ("code",) / ("interp", 括号深度) / ("str", 井号数, 多行, 起始行)
+    stack = [("code",)]
+    while i < n:
+        frame = stack[-1]
+        c = s[i]
+        if frame[0] == "str":
+            _, hashes, multiline, start_ln = frame
+            if c == "\n" and not multiline:
+                print(f"{name}:{start_ln} 单行字符串未终止（跨行）")
+                fail += 1
+                stack.pop()
+                ln += 1
+                i += 1
+                continue
+            if c == "\\":
+                j = i + 1
+                while j < n and s[j] == "#":
+                    j += 1
+                if j - i - 1 == hashes and j < n:
+                    if s[j] == "(":
+                        stack.append(("interp", 1))
+                        i = j + 1
+                        continue
+                    if s[j] == "\n":  # 多行串续行转义
+                        ln += 1
+                    i = j + 1  # 跳过转义字符（含 \\" \" \\( 以外形态）
+                    continue
+                i += 1  # 原始串内井号数不符的反斜杠是字面量
+                continue
+            if multiline:
+                if s.startswith('"""' + "#" * hashes, i):
+                    i += 3 + hashes
+                    stack.pop()
+                    continue
+            elif c == '"' and s.startswith("#" * hashes, i + 1):
+                i += 1 + hashes
+                stack.pop()
+                continue
+            if c == "\n":
+                ln += 1
+            i += 1
+            continue
+        # code / interp 上下文
+        if c == "\n":
+            ln += 1
+            i += 1
+            continue
+        if s.startswith("//", i):
+            j = s.find("\n", i)
+            i = n if j < 0 else j
+            continue
+        if s.startswith("/*", i):
+            depth, j = 1, i + 2
+            while j < n and depth:
+                if s.startswith("/*", j):
+                    depth += 1
+                    j += 2
+                elif s.startswith("*/", j):
+                    depth -= 1
+                    j += 2
+                else:
+                    j += 1
+            ln += s[i:j].count("\n")
+            i = j
+            continue
+        if c == "\\" and i + 1 < n and s[i + 1] == '"':
+            print(f"{name}:{ln} 插值/代码内转义引号 \\\"（run337 同类，嵌套串须裸引号）")
+            fail += 1
+            i += 2
+            continue
+        m = re.match(r'(#*)("""|")', s[i:])
+        if m:
+            stack.append(("str", len(m.group(1)), m.group(2) == '"""', ln))
+            i += len(m.group(0))
+            continue
+        if frame[0] == "interp":
+            if c == "(":
+                stack[-1] = ("interp", frame[1] + 1)
+            elif c == ")":
+                if frame[1] == 1:
+                    stack.pop()
+                else:
+                    stack[-1] = ("interp", frame[1] - 1)
+        i += 1
+    for frame in stack[1:]:
+        if frame[0] == "str":
+            print(f"{name}:{frame[3]} 字符串未终止（EOF）")
+            fail += 1
+    return fail
+
+
 def check_text(name, s):
     """返回 (fail 数, warning 数)，并打印命中行。"""
-    fail = warn = 0
+    fail = check_strings(name, s)
+    warn = 0
     for n, line in enumerate(s.splitlines(), 1):
         code = line.split("//")[0]
         if STICKY.search(code) and '"' not in code and "function(" not in code:
@@ -112,6 +211,14 @@ def self_test():
         ("nested-top", "struct A {\nstruct B { }\n}\n", 1),
         ("top-ok", "struct A { }\nstruct B { }\n", 0),
         ("print", 'print("x")\n', 1),
+        # run337: 插值内嵌套串写转义引号 = Unterminated string literal，须 FAIL
+        ("interp-escaped-quote", 'let x = "\\(a ? b : \\"--:--\\")"\n', 1),
+        ("interp-nested-quote-ok", 'let x = "\\(a ? b : "--:--")"\n', 0),
+        ("plain-escaped-quote-ok", 'let x = "{\\"k\\":1}"\n', 0),
+        ("raw-string-ok", 'let x = #"a "b" \\d"#\n', 0),
+        ("multiline-ok", 'let x = """\na "b" \\(c)\n"""\n', 0),
+        ("unterminated", 'let x = "abc\n', 1),
+        ("nested-interp-ok", 'let x = "\\(f("\\(g)"))"\n', 0),
     ]
     bad = 0
     for name, src, want_fail in cases:
