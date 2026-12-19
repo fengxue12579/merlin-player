@@ -34,12 +34,20 @@ enum StallMemory {
 
     static func badKernel(line: String) -> String? { badKernels(line: line).first }
 
-    // 记住坏内核后下次的起始内核：按 FS>Aether>重封装>AV 序挑第一个
-    // 没坏过的；全坏回 nil 走原默认（手动菜单仍可切回清记忆）。
-    static func preferredKernel(line: String) -> String? {
+    // 记住坏内核后下次的起始内核：只跳过坏内核，不改选定本身——
+    // 原本选定（用户默认/模块钉/粘性等上层已定结果）不在坏集合时
+    // 回 nil 不换（只坏 AV/remux 不得把默认 Aether 顶成 FS）；选定
+    // 本身坏过才按成对回退（Aether/重封装->FS、FS/AV->Aether），
+    // 首选也坏则按 FS>Aether>重封装>AV 序挑下一个没坏过的；
+    // 全坏回 nil 走原选定（手动菜单仍可切回清记忆）。
+    // selected="auto" 的实际起始是 Aether，按 aether 判。
+    static func preferredKernel(line: String, selected: String) -> String? {
         let bad = badKernels(line: line)
-        guard !bad.isEmpty else { return nil }
-        for k in ["fsplayer", "aether", "remux", "avplayer"] where !bad.contains(k) {
+        let sel = selected.lowercased() == "auto" ? "aether" : selected.lowercased()
+        guard bad.contains(sel) else { return nil }
+        let primary = (sel == "aether" || sel == "remux") ? "fsplayer" : "aether"
+        for k in [primary, "fsplayer", "aether", "remux", "avplayer"]
+        where k != sel && !bad.contains(k) {
             return k
         }
         return nil

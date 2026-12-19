@@ -3522,10 +3522,15 @@ struct DirectPlayerPage: View {
         if let sticky = KernelStickiness.preferred(line: stickinessLine) { return sticky.kernel }
         // Emby 直达 FS（用户拍板不再猜取流形态）：卡顿记忆不压过 FS 起始，手动切走仍可
         if startKernel == "fsplayer" { return "fsplayer" }
-        if let stall = StallMemory.preferredKernel(line: stallLine) { return stall }
         // 设置默认内核（P1-5）：auto=Aether 起始+预探路由，其余直达所选内核
         let userDefault = UserDefaults.standard.string(forKey: SettingsKey.defaultKernel) ?? "auto"
-        return userDefault == "auto" ? startKernel : userDefault
+        let base = userDefault == "auto" ? startKernel : userDefault
+        // 卡顿记忆只跳坏内核：原本选定没坏过不换（只坏 AV/remux
+        // 不得把默认顶成 FS），选定坏过才回退替代路。
+        if let stall = StallMemory.preferredKernel(line: stallLine, selected: base) {
+            return stall
+        }
+        return base
     }
     private var autoRouteEligible: Bool {
         // 手动粘性才挡预探；自动粘性不挡 HDR10/杜比/怪流实锤路由

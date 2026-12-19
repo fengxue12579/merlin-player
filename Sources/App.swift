@@ -2166,11 +2166,12 @@ struct PlayerPage: View {
             await resolve()
         }
         .onAppear {
-            // 卡顿记忆：本线路某内核卡过，下次直达替代内核跳过卡顿档；
-            // kernelManuallySet 置位防 resolve 模块钉内核覆盖（手动菜单切回清除记忆）
-            if !kernelManuallySet, let pref = StallMemory.preferredKernel(line: stallLine) {
+            // 卡顿记忆：只在原本选定内核（设置默认）坏过时才换替代路；
+            // 不置 kernelManuallySet 伪装手动——resolve 的模块钉/粘性
+            // 仍可覆盖，钉的内核若也坏过由 applyResolved 再跳过。
+            if !kernelManuallySet,
+               let pref = StallMemory.preferredKernel(line: stallLine, selected: kernel) {
                 kernel = pref
-                kernelManuallySet = true
             }
             if !didAutoFullscreen {
                 didAutoFullscreen = true
@@ -2934,6 +2935,12 @@ struct PlayerPage: View {
                 kernel = (r.url.lowercased().contains("wikjdd.cn") || source.name.contains("海外"))
                     ? "fsplayer" : "auto"
             }
+        }
+        // 卡顿记忆在模块钉/粘性定案后判：选定内核坏过才跳替代路，
+        // 选定没坏过不换、不压模块钉；用户手动选的不跳（切回清记忆）。
+        if !userManuallyChoseKernel,
+           let pref = StallMemory.preferredKernel(line: stallLine, selected: kernel) {
+            kernel = pref
         }
         currentVariant = Self.bestVariantIndex(r)
         // 不预下载：整文件下载与播放抢带宽且播放器不用该缓存（PreloadCache 已下线）
