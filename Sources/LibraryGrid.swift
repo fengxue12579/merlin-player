@@ -600,7 +600,8 @@ struct LibraryView: View {
     var body: some View {
         NavigationStack { libraryContent }
     }
-    private var libraryContent: AnyView { AnyView(
+    private var libraryContent: AnyView { libraryStage4 }
+    private var libraryStage1: AnyView { AnyView(
             ZStack {
                 Theme.bg.ignoresSafeArea()
                 if entries.isEmpty {
@@ -645,6 +646,8 @@ struct LibraryView: View {
                     }
                 }
             }
+    ) }
+    private var libraryStage2: AnyView { AnyView(libraryStage1
             .navigationDestination(item: $navEntry) { entry in
                 libraryEntryDestination(entry)
             }
@@ -661,6 +664,8 @@ struct LibraryView: View {
                 }
             }
             .sheet(isPresented: $showCreateFolder) { createFolderSheet }
+    ) }
+    private var libraryStage3: AnyView { AnyView(libraryStage2
             .alert("订阅更新", isPresented: Binding(get: { alertMessage != nil },
                                                     set: { if !$0 { alertMessage = nil } })) {
                 Button("好", role: .cancel) { alertMessage = nil }
@@ -680,6 +685,8 @@ struct LibraryView: View {
             } message: {
                 Text("空名称将恢复为「文件夹」")
             }
+    ) }
+    private var libraryStage4: AnyView { AnyView(libraryStage3
             .confirmationDialog(pendingDeleteEntry.map { "删除「\($0.title)」？" } ?? "删除？",
                                 isPresented: Binding(get: { pendingDeleteEntry != nil && openFolderId == nil },
                                                      set: { if !$0 { pendingDeleteEntry = nil } }),

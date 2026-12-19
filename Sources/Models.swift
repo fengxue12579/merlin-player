@@ -119,10 +119,6 @@ struct Item: Codable, Identifiable, Hashable {
         poster = c.flexString(.poster); backdrop = c.flexString(.backdrop)
         summary = c.flexString(.summary); status = c.flexString(.status)
         genres = try? c.decodeIfPresent([String].self, forKey: .genres) ?? nil
-        rating = [c.flexString(.rating), c.flexString(.score), c.flexString(.vote_average)]
-            .compactMap { $0.flatMap(Double.init) }.first { $0 > 0 }
-        doubanRating = [c.flexString(.doubanRating), c.flexString(.douban_score)]
-            .compactMap { $0.flatMap(Double.init) }.first { $0 > 0 }
         ref = try? c.decodeIfPresent(JSONValue.self, forKey: .ref) ?? nil
         aspectRatio = try? c.decodeIfPresent(Double.self, forKey: .aspectRatio) ?? nil
     }
@@ -134,8 +130,6 @@ struct Item: Codable, Identifiable, Hashable {
         try c.encodeIfPresent(summary, forKey: .summary)
         try c.encodeIfPresent(status, forKey: .status)
         try c.encodeIfPresent(genres, forKey: .genres)
-        try c.encodeIfPresent(rating, forKey: .rating)
-        try c.encodeIfPresent(doubanRating, forKey: .doubanRating)
         try c.encodeIfPresent(ref, forKey: .ref)
         try c.encodeIfPresent(aspectRatio, forKey: .aspectRatio)
     }
@@ -220,6 +214,10 @@ struct DetailResult: Codable {
         previewPoster = c.flexString(.previewPoster); summary = c.flexString(.summary)
         year = c.flexString(.year); status = c.flexString(.status)
         genres = try? c.decodeIfPresent([String].self, forKey: .genres) ?? nil
+        rating = [c.flexString(.rating), c.flexString(.score), c.flexString(.vote_average)]
+            .compactMap { $0.flatMap(Double.init) }.first { $0 > 0 }
+        doubanRating = [c.flexString(.doubanRating), c.flexString(.douban_score)]
+            .compactMap { $0.flatMap(Double.init) }.first { $0 > 0 }
         actors = try? c.decodeIfPresent([String].self, forKey: .actors) ?? nil
         cast = try? c.decodeIfPresent([CastMember].self, forKey: .cast) ?? nil
         sources = (try? c.decodeIfPresent([Source].self, forKey: .sources)) ?? nil ?? []
@@ -234,6 +232,8 @@ struct DetailResult: Codable {
         try c.encodeIfPresent(year, forKey: .year)
         try c.encodeIfPresent(status, forKey: .status)
         try c.encodeIfPresent(genres, forKey: .genres)
+        try c.encodeIfPresent(rating, forKey: .rating)
+        try c.encodeIfPresent(doubanRating, forKey: .doubanRating)
         try c.encodeIfPresent(actors, forKey: .actors)
         try c.encodeIfPresent(cast, forKey: .cast)
         try c.encode(sources, forKey: .sources)
