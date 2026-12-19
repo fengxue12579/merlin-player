@@ -1072,8 +1072,8 @@ struct PosterImage: View {
                     if let ui = await Task.detached(priority: .utility) {
                         Self.decodeDownsampled(data)
                     }.value {
-                        if !Task.isCancelled, normalized == s { decodedImage = (s, ui) }
-                    } else if !Task.isCancelled, normalized == s { failedURL = s }
+                        if Task.isCancelled == false, normalized == s { decodedImage = (s, ui) }
+                    } else if Task.isCancelled == false, normalized == s { failedURL = s }
                     return
                 }
                 struct LazyResult: Codable { var mimeType: String?; var base64: String }
@@ -1089,7 +1089,7 @@ struct PosterImage: View {
                     // 旧任务迟到回写校验：url 已变或任务已取消不写
                     if let ui, !Task.isCancelled, normalized == s { decodedImage = (s, ui) }
                     else if ui == nil, !Task.isCancelled, normalized == s { failedURL = s }
-                } else if !Task.isCancelled, normalized == s {
+                } else if Task.isCancelled == false, normalized == s {
                     failedURL = s // lazyImage 失败走兜底链，不停在占位
                 }
             }
@@ -1138,7 +1138,7 @@ struct PosterImage: View {
                    }).value {
                     Self.imageCache.setObject(ui, forKey: s as NSString,
                                               cost: Self.cacheCost(ui))
-                    if !Task.isCancelled, normalized == s { decodedImage = (s, ui) }
+                    if Task.isCancelled == false, normalized == s { decodedImage = (s, ui) }
                     return
                 }
                 var req = URLRequest(url: parsed.url)
@@ -1164,8 +1164,8 @@ struct PosterImage: View {
                     Self.imageCache.setObject(ui, forKey: s as NSString,
                                               cost: Self.cacheCost(ui))
                     Self.storeDisk(s, data)
-                    if !Task.isCancelled, normalized == s { decodedImage = (s, ui) }
-                } else if !Task.isCancelled, normalized == s {
+                    if Task.isCancelled == false, normalized == s { decodedImage = (s, ui) }
+                } else if Task.isCancelled == false, normalized == s {
                     failedURL = s // 网络/状态码/解码失败走兜底链，不停在破图占位
                 }
             }
