@@ -1498,7 +1498,7 @@ private final class AESStreamDecryptor {
         let status = out.withUnsafeMutableBytes { o in
             data.withUnsafeBytes { i in
                 CCCryptorUpdate(cryptor, i.baseAddress, data.count,
-                                o.baseAddress, out.count, &moved)
+                                o.baseAddress, o.count, &moved)
             }
         }
         guard status == kCCSuccess else { return nil }
@@ -1511,7 +1511,7 @@ private final class AESStreamDecryptor {
         var out = Data(count: kCCBlockSizeAES128)
         var moved = 0
         let status = out.withUnsafeMutableBytes { o in
-            CCCryptorFinal(cryptor, o.baseAddress, out.count, &moved)
+            CCCryptorFinal(cryptor, o.baseAddress, o.count, &moved)
         }
         guard status == kCCSuccess else { return nil }
         out.count = moved
