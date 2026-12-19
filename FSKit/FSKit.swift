@@ -215,15 +215,15 @@ private struct FSPlayerTrialView: View {
         }
         .task { await pollLoop() }
         .onReceive(NotificationCenter.default.publisher(
-            for: Notification.Name(rawValue: FSPlayerDidFinishNotification))) { note in
+            for: Notification.Name(rawValue: FSPlayerDidFinishNotification.rawValue))) { note in
             handleFinish(note)
         }
         .onReceive(NotificationCenter.default.publisher(
-            for: Notification.Name(rawValue: FSPlayerIsPreparedToPlayNotification))) { _ in
+            for: Notification.Name(rawValue: FSPlayerIsPreparedToPlayNotification.rawValue))) { _ in
             onPrepared()
         }
         .onReceive(NotificationCenter.default.publisher(
-            for: Notification.Name(rawValue: FSPlayerFirstVideoFrameRenderedNotification))) { _ in
+            for: Notification.Name(rawValue: FSPlayerFirstVideoFrameRenderedNotification.rawValue))) { _ in
             sawPlaying = true
             preparePiP()
             refreshTracks()
@@ -1093,7 +1093,7 @@ private struct FSPlayerSurface: UIViewRepresentable {
             ])
         }
         player.shouldAutoplay = true
-        player.autoResumeOnForeground(true)
+        // autoResumeOnForeground 头文件协议有声明但 Swift 导入不存在（CI 实锤），删之；回前台续播走宿主中断恢复链
         player.prepareToPlay()
         return container
     }
