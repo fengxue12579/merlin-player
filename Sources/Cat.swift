@@ -1,6 +1,7 @@
 
 import Foundation
 import SwiftUI
+import AetherKit
 
 struct CatSite: Codable, Identifiable, Hashable {
     var key: String
@@ -399,6 +400,7 @@ final class CatClient {
         var headers: [String: String] = [:]
         var danmaku: String?
         var variants: [(String, String)] = []
+        var subtitles: [AetherExternalSubtitle] = []
     }
     func play(site: CatSite, flag: String, id: String) async throws -> PlayResult {
         let data = try await post(site, "play", ["flag": flag, "id": id])
@@ -445,6 +447,22 @@ final class CatClient {
         }
         result.danmaku = danmakuURL((obj["extra"] as? [String: Any])?["danmaku"])
             ?? danmakuURL(obj["danmaku"])
+        // 外挂字幕形态：字符串 / [字符串] / [{url,label|name|title,headers}]，extra 与顶层同认
+        func parseSubs(_ v: Any?) -> [AetherExternalSubtitle] {
+            if let str = v as? String, let u = URL(string: str), u.scheme?.hasPrefix("http") == true {
+                return [AetherExternalSubtitle(url: u)]
+            }
+            if let a = v as? [Any] { return a.flatMap { parseSubs($0) } }
+            if let d = v as? [String: Any], let str = d["url"] as? String,
+               let u = URL(string: str), u.scheme?.hasPrefix("http") == true {
+                let label = (d["label"] as? String) ?? (d["name"] as? String) ?? (d["title"] as? String)
+                let hdrs = ((d["headers"] as? [String: Any]) ?? (d["header"] as? [String: Any]))?.mapValues { "\($0)" }
+                return [AetherExternalSubtitle(url: u, label: label, headers: hdrs)]
+            }
+            return []
+        }
+        result.subtitles = parseSubs((obj["extra"] as? [String: Any])?["subtitles"])
+        if result.subtitles.isEmpty { result.subtitles = parseSubs(obj["subtitles"]) }
         if result.url.hasPrefix("push://") {
             result.url = String(result.url.dropFirst(7))
         }
@@ -815,6 +833,7 @@ struct CatDetailView: View {
     @State private var playURL: String?
     @State private var playHeaders: [String: String] = [:]
     @State private var playDanmaku: String? = nil
+    @State private var playSubtitles: [AetherExternalSubtitle] = []
     @State private var playVariants: [(String, String)] = []
     @State private var playTitle = ""
     @State private var groupIndex = -1
@@ -932,7 +951,7 @@ struct CatDetailView: View {
                                  startEpisode: (groups.indices.contains(groupIndex) ? groups[groupIndex].1 : episodes).firstIndex { "\(item.vod_name) · \($0.0)" == p.title } ?? 0,
                                  variantLabels: playVariants.map { $0.0 }, variantURLs: playVariants.map { $0.1 },
                                  startVariant: playVariants.firstIndex { $0.1 == p.url } ?? 0,
-                                 headers: playHeaders, danmakuURL: playDanmaku, progressKey: "cat|\(site.key)|\(item.vod_id)|\(groups.indices.contains(groupIndex) ? groups[groupIndex].0 : "")",
+                                 headers: playHeaders, danmakuURL: playDanmaku, externalSubtitles: playSubtitles, progressKey: "cat|\(site.key)|\(item.vod_id)|\(groups.indices.contains(groupIndex) ? groups[groupIndex].0 : "")",
                                  historyId: "cat|\(site.name)|\(item.vod_id)", historyTitle: item.vod_name,
                                  historyPoster: effectivePic, historyModuleId: effSite.historyModuleId(base: base),
                                  historyItemId: effItemId,
@@ -1036,6 +1055,7 @@ struct CatDetailView: View {
         guard gen == resolveGen, resolvingTitle != nil else { return }
         playHeaders = r?.headers ?? [:]
         playDanmaku = r?.danmaku
+        playSubtitles = r?.subtitles ?? []
         playVariants = r?.variants ?? []
         playTitle = "\(item.vod_name) · \(ep.0)"
         playURL = r?.url ?? ep.2

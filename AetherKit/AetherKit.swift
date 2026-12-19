@@ -130,6 +130,15 @@ struct AetherPressableButtonStyle: ButtonStyle {
     }
 }
 
+public struct AetherExternalSubtitle: Equatable {
+    public var url: URL
+    public var label: String?
+    public var headers: [String: String]?
+    public init(url: URL, label: String? = nil, headers: [String: String]? = nil) {
+        self.url = url; self.label = label; self.headers = headers
+    }
+}
+
 struct AetherTrialView: View {
     let url: URL
     let headers: [String: String]
@@ -145,6 +154,7 @@ struct AetherTrialView: View {
     var onNext: (() -> Void)? = nil
     var onKernel: ((String) -> Void)? = nil
     var onTime: ((Double) -> Void)? = nil
+    var onPlayingChange: ((Bool) -> Void)? = nil
     // native 路径 presentationSize 探针：AetherEngine 无公开尺寸 API，宿主据此自动旋转
     var onVideoSize: ((CGSize) -> Void)? = nil
     var startAt: Double = 0
@@ -162,6 +172,7 @@ struct AetherTrialView: View {
     var onToggleDanmaku: ((Bool) -> Void)? = nil
     // 弹幕面板收宿主一份（与 Native 同规格）：顶栏「弹」只回调，状态/匹配在宿主 controller
     var onOpenDanmakuPanel: (() -> Void)? = nil
+    var externalSubtitles: [AetherExternalSubtitle] = []
     @State private var didStart = false
     @State private var didEnd = false
     @State private var didSkipOutro = false
@@ -539,9 +550,9 @@ struct AetherTrialView: View {
                         // playing 以引擎 phase 为准同步（缓冲/卡顿仍算播放意图，暂停/结束/出错才 false）
                         switch engine.playbackPhase {
                         case .playing, .loading, .seeking, .rebuffering, .stalled:
-                            if !playing { playing = true }
+                            if !playing { playing = true; onPlayingChange?(true) }
                         case .paused, .ended, .idle, .error:
-                            if playing { playing = false }
+                            if playing { playing = false; onPlayingChange?(false) }
                         }
                         // PiP 探查节流：未就绪每轮查，就绪后每 4 秒复查 source 是否更换
                         pollTick += 1
@@ -960,7 +971,10 @@ struct AetherTrialView: View {
             let activeAudio = audioMirrorSet ? audioMirror : engine.activeAudioTrackIndex
             Text("字幕").font(.subheadline.bold()).foregroundStyle(.white)
             if engine.subtitleTracks.isEmpty {
-                Text("无字幕轨").font(.caption).foregroundStyle(.white.opacity(0.6))
+                Text(externalSubtitles.isEmpty
+                     ? "源文件无内嵌字幕轨，模块也未提供外挂字幕"
+                     : "外挂字幕已提供 \(externalSubtitles.count) 条，引擎尚未列出（加载中或地址不可达）")
+                    .font(.caption).foregroundStyle(.white.opacity(0.6))
             }
             panelRow("关闭字幕", selected: activeSubtitle == nil
                      && (subtitleMirrorSet || !engine.isSubtitleActive)) {
@@ -1026,6 +1040,7 @@ struct AetherTrialView: View {
         if !track.codec.isEmpty { parts.append(track.codec) }
         if track.channels > 0 { parts.append("\(track.channels)ch") }
         if track.isForced { parts.append("强制") }
+        if track.isExternal { parts.append("外挂") }
         return parts.joined(separator: " · ")
     }
 
@@ -1141,7 +1156,14 @@ struct AetherTrialView: View {
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
         try? AVAudioSession.sharedInstance().setActive(true)
         do {
+            let extSubs = externalSubtitles.map { sub in
+                ExternalSubtitleTrack(url: sub.url, name: sub.label,
+                                      httpHeaders: sub.headers,
+                                      formatHint: ["srt", "ass", "ssa", "vtt"].contains(sub.url.pathExtension.lowercased())
+                                          ? sub.url.pathExtension.lowercased() : nil)
+            }
             try await engine.load(url: url, options: .init(httpHeaders: headers, isLive: isLive,
+                                                            externalSubtitles: extSubs,
                                                             forwardBufferSegments: max(1, Int(bufSec / 4))))
             guard gen == loadGeneration, loadingURL == url else { return }
             readyURL = url
@@ -1391,7 +1413,8 @@ public func stopAetherPiPSession() {
                                 onNext: (() -> Void)? = nil, isLive: Bool = false, currentKernel: String = "aether",
                                 danmakuOn: Bool = true, danmakuCount: Int = 0, onToggleDanmaku: ((Bool) -> Void)? = nil,
                                 onOpenDanmakuPanel: (() -> Void)? = nil,
-                                onKernel: ((String) -> Void)? = nil, onTime: ((Double) -> Void)? = nil, onVideoSize: ((CGSize) -> Void)? = nil, startAt: Double = 0,
+                                externalSubtitles: [AetherExternalSubtitle] = [],
+                                onKernel: ((String) -> Void)? = nil, onTime: ((Double) -> Void)? = nil, onPlayingChange: ((Bool) -> Void)? = nil, onVideoSize: ((CGSize) -> Void)? = nil, startAt: Double = 0,
                                 onMarkIntro: ((Double) -> Void)? = nil, onMarkOutro: ((Double) -> Void)? = nil, onResetSkip: (() -> Void)? = nil, skipOutro: Double = 0) -> AnyView {
     var v = AetherTrialView(url: url, headers: headers)
     v.onClose = onClose
@@ -1410,8 +1433,10 @@ public func stopAetherPiPSession() {
     v.danmakuCount = danmakuCount
     v.onToggleDanmaku = onToggleDanmaku
     v.onOpenDanmakuPanel = onOpenDanmakuPanel
+    v.externalSubtitles = externalSubtitles
     v.onKernel = onKernel
     v.onTime = onTime
+    v.onPlayingChange = onPlayingChange
     v.onVideoSize = onVideoSize
     v.startAt = startAt
     v.onMarkIntro = onMarkIntro

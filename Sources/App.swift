@@ -348,154 +348,7 @@ struct MerlinPlayerApp: App {
     }
 }
 
-struct LibraryView: View {
-    @EnvironmentObject var store: ModuleStore
-    @EnvironmentObject var embyStore: EmbyStore
-    @State private var showImport = false
-    @State private var showAddEmby = false
-    @State private var showAddCat = false
-    @State private var showGlobalSearch = false
-    @State private var configModule: JSModule?
-    @State private var alertMessage: String?
-    @AppStorage("catBase") private var catBase = ""
-
-    var body: some View {
-        NavigationStack {
-            ZStack {
-                Theme.bg.ignoresSafeArea()
-                if store.modules.isEmpty && embyStore.servers.isEmpty && catBase.isEmpty {
-                    emptyState
-                } else {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 24) {
-                            if !store.modules.isEmpty {
-                                sectionHeader("Hamo 模块", count: store.modules.count)
-                                ForEach(store.modules) { m in
-                                    NavigationLink(value: m) { ModuleCard(module: m) }
-                                        .buttonStyle(PressableButtonStyle())
-                                        .contextMenu {
-                                            if m.configSchemaJSON != nil {
-                                                Button { configModule = m } label: {
-                                                    Label("模块配置", systemImage: "slider.horizontal.3")
-                                                }
-                                            }
-                                            if let subURL = m.subscriptionURL {
-                                                Button {
-                                                    Task {
-                                                        do {
-                                                            alertMessage = try await store.importURL(subURL).summary
-                                                        } catch { alertMessage = error.localizedDescription }
-                                                    }
-                                                } label: {
-                                                    Label("更新订阅", systemImage: "arrow.triangle.2.circlepath")
-                                                }
-                                            }
-                                            Button(role: .destructive) { store.remove(m) } label: {
-                                                Label("删除模块", systemImage: "trash")
-                                            }
-                                        }
-                                }
-                            }
-                            if !catBase.isEmpty {
-                                sectionHeader("猫源", count: 1)
-                                NavigationLink { CatHomeView(base: catBase) } label: {
-                                    SourceRowCard(title: "猫源", subtitle: catBase) {
-                                        ZStack {
-                                            RoundedRectangle(cornerRadius: Theme.Radius.l).fill(Theme.gradient)
-                                            Image(systemName: "cat.fill")
-                                                .font(.title2).foregroundStyle(.white)
-                                        }
-                                    }
-                                }
-                                .buttonStyle(PressableButtonStyle())
-                                .contextMenu {
-                                    Button(role: .destructive) { catBase = "" } label: {
-                                        Label("删除猫源", systemImage: "trash")
-                                    }
-                                }
-                            }
-                            if !embyStore.servers.isEmpty {
-                                sectionHeader("Emby", count: embyStore.servers.count)
-                                ForEach(embyStore.servers) { server in
-                                    NavigationLink(value: server) { EmbyCard(server: server) }
-                                        .buttonStyle(PressableButtonStyle())
-                                        .contextMenu {
-                                            Button(role: .destructive) { embyStore.remove(server) } label: {
-                                                Label("删除服务器", systemImage: "trash")
-                                            }
-                                        }
-                                }
-                            }
-                        }
-                        .padding(16)
-                    }
-                }
-            }
-            .navigationTitle("媒体库")
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Menu {
-                        Button { showImport = true } label: { Label("添加模块", systemImage: "puzzlepiece.extension") }
-                        Button { showAddEmby = true } label: { Label("添加 Emby", systemImage: "server.rack") }
-                        Button { showAddCat = true } label: { Label("添加猫源", systemImage: "cat") }
-                        Button { showGlobalSearch = true } label: { Label("全局搜索", systemImage: "magnifyingglass") }
-                    } label: {
-                        Image(systemName: "plus.circle.fill")
-                            .font(.title3)
-                            .foregroundStyle(Theme.accent)
-                    }
-                }
-            }
-            .navigationDestination(for: JSModule.self) { m in
-                ModuleHomeView(module: m)
-            }
-            .navigationDestination(for: EmbyServer.self) { server in
-                EmbyHomeView(server: server)
-            }
-            .sheet(isPresented: $showImport) { ImportView() }
-            .sheet(isPresented: $showAddEmby) { AddEmbyView() }
-            .sheet(isPresented: $showAddCat) { AddCatView() }
-            .sheet(isPresented: $showGlobalSearch) { GlobalSearchView() }
-            .sheet(item: $configModule) { m in ModuleConfigView(module: m) }
-            .alert("订阅更新", isPresented: Binding(get: { alertMessage != nil },
-                                                    set: { if !$0 { alertMessage = nil } })) {
-                Button("好", role: .cancel) { alertMessage = nil }
-            } message: {
-                Text(alertMessage ?? "")
-            }
-        }
-    }
-
-    private func sectionHeader(_ title: String, count: Int) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text(title).font(.title3.bold())
-            Text("\(count)").font(.subheadline).foregroundStyle(.secondary)
-            Spacer()
-        }
-        .padding(.top, 4)
-    }
-
-    private var emptyState: some View {
-        VStack(spacing: 16) {
-            Image(systemName: "play.rectangle.on.rectangle.fill")
-                .font(.system(size: 56))
-                .foregroundStyle(Theme.accent)
-            Text("媒体库是空的").font(.title3.bold())
-            Text("添加 Hamo 协议 JS 模块或 Emby 服务器，\n用 Aether / 重封装内核播放")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-            Button { showImport = true } label: {
-                Text("导入模块")
-                    .font(.headline)
-                    .padding(.horizontal, 28).padding(.vertical, 12)
-                    .background(Theme.accent, in: RoundedRectangle(cornerRadius: Theme.Radius.m))
-                    .foregroundStyle(.white)
-            }
-        }
-        .padding()
-    }
-}
+// LibraryView（媒体库方块网格 + 文件夹，FEAT-08）已移至 LibraryGrid.swift
 
 struct ModuleCard: View {
     let module: JSModule
@@ -1535,6 +1388,7 @@ struct PlayerPage: View {
     @Environment(\.dismiss) private var dismissPage
     // 弹幕时钟三内核共用；状态/匹配/面板收宿主 controller 一份
     @State private var aetherTime: Double = 0
+    @State private var danmakuPlaying = true
     @StateObject private var danmaku = DanmakuController()
     @State private var showDanmakuPanel = false
     private var danmakuInfoText: String {
@@ -1725,6 +1579,7 @@ struct PlayerPage: View {
                                         danmakuInfoText: danmakuInfoText,
                                         onOpenDanmakuPanel: { showDanmakuPanel = true },
                                         onTime: { aetherTime = $0 },
+                                        onPlayingChange: { danmakuPlaying = $0 },
                                         autoRouted: probeRoutedRemux, isLive: isLiveStream,
                                         fallbackLabel: resolved?.audio != nil
                                             ? "无声播放（分离音轨未合流）" : "切 Aether 播放",
@@ -1787,11 +1642,15 @@ struct PlayerPage: View {
                                             danmakuCount: danmaku.items.count,
                                             onToggleDanmaku: { danmaku.isOn = $0 },
                                             onOpenDanmakuPanel: { showDanmakuPanel = true },
+                                            externalSubtitles: (resolved?.subtitles ?? []).compactMap { sub in
+                                                URL(string: sub.url).map { AetherExternalSubtitle(url: $0, label: sub.label, headers: sub.headers) }
+                                            },
                                             onKernel: { k in
                                                 kernelManuallySet = true
                                                 if k == "remux" { remuxFailedURL = nil }
                                                 kernel = k
                                             },
+                                            onPlayingChange: { danmakuPlaying = $0 },
                                             onTime: { [key = progressKey, live = isLiveStream] t in
                                                 if abs(t - aetherTime) >= 1 {
                                                     aetherTime = t
@@ -1829,6 +1688,7 @@ struct PlayerPage: View {
                                       danmakuInfoText: danmakuInfoText,
                                       onOpenDanmakuPanel: { showDanmakuPanel = true },
                                       onTime: { aetherTime = $0 },
+                                        onPlayingChange: { danmakuPlaying = $0 },
                                       kernel: Binding(get: { kernel }, set: {
                                           kernelManuallySet = true
                                           if $0 == "remux" { remuxFailedURL = nil }
@@ -1903,7 +1763,7 @@ struct PlayerPage: View {
                 }
                 // 弹幕宿主层：三内核共用一份渲染+面板，切内核不丢不重下
                 if currentURL != nil {
-                    DanmakuOverlay(controller: danmaku, currentTime: aetherTime)
+                    DanmakuOverlay(controller: danmaku, currentTime: aetherTime, isPlaying: danmakuPlaying)
                         .ignoresSafeArea()
                 }
                 if showDanmakuPanel {

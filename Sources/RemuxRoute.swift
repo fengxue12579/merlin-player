@@ -1826,6 +1826,7 @@ struct RemuxPlayerView: View {
     var danmakuInfoText: String = "关"
     var onOpenDanmakuPanel: (() -> Void)? = nil
     var onTime: ((Double) -> Void)? = nil
+    var onPlayingChange: ((Bool) -> Void)? = nil
     var autoRouted = false
     var isLive = false
     // 错误页主出口文案：分离音轨回退只能无声播，文案须说清，不许写「切 Aether」误导
@@ -1944,6 +1945,7 @@ struct RemuxPlayerView: View {
             danmakuInfoText: danmakuInfoText,
             onOpenDanmakuPanel: onOpenDanmakuPanel,
             onTime: { t in lastPlayerTime = t; onTime?(t) },
+            onPlayingChange: onPlayingChange,
             kernel: kernelBinding,
             progressKey: progressKey,
             onPlaybackFailure: failureHandler,

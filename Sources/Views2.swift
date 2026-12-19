@@ -1498,6 +1498,7 @@ struct DirectPlayerPage: View {
     var startVariant: Int = 0
     var headers: [String: String] = [:]
     var danmakuURL: String? = nil
+    var externalSubtitles: [AetherExternalSubtitle] = []
     var startKernel: String = "aether"
     var progressKey: String = ""
     // 历史记录身份（猫源/Emby 传入）：记录的 progressKey 与保存 key 同为 progressKey|集序，切集同步更新
@@ -1517,6 +1518,7 @@ struct DirectPlayerPage: View {
     @State private var currentURL: String? = nil
     // 弹幕时钟：Aether onTime / Native·Remux onTime 回调共用，宿主 overlay 一份
     @State private var aetherTime: Double = 0
+    @State private var danmakuPlaying = true
     @StateObject private var danmaku = DanmakuController()
     @State private var showDanmakuPanel = false
     @State private var currentTitle: String? = nil
@@ -1596,7 +1598,7 @@ struct DirectPlayerPage: View {
                     RemuxPlayerView(url: url, headers: headers, title: activeTitle,
                                     danmakuInfoText: danmakuInfoText,
                                     onOpenDanmakuPanel: { showDanmakuPanel = true },
-                                    onTime: { aetherTime = $0 },
+                                    onTime: { aetherTime = $0 }, onPlayingChange: { danmakuPlaying = $0 },
                                     autoRouted: (kernel ?? startKernel) != "remux", isLive: isLive,
                                     onClose: { OrientationResolver.exitPlayer(); dismiss() },
                                     onKernelChange: { k in kernel = k },
@@ -1630,7 +1632,9 @@ struct DirectPlayerPage: View {
                         danmakuOn: danmaku.isOn, danmakuCount: danmaku.items.count,
                         onToggleDanmaku: { danmaku.isOn = $0 },
                         onOpenDanmakuPanel: { showDanmakuPanel = true },
+                        externalSubtitles: externalSubtitles,
                         onKernel: { k in kernel = k },
+                        onPlayingChange: { danmakuPlaying = $0 },
                         onTime: { t in
                             if abs(t - aetherTime) >= 1 {
                                 aetherTime = t
@@ -1662,7 +1666,7 @@ struct DirectPlayerPage: View {
                                  title: activeTitle,
                                  danmakuInfoText: danmakuInfoText,
                                  onOpenDanmakuPanel: { showDanmakuPanel = true },
-                                 onTime: { aetherTime = $0 },
+                                 onTime: { aetherTime = $0 }, onPlayingChange: { danmakuPlaying = $0 },
                                  kernel: Binding(get: { kernel ?? startKernel }, set: { kernel = $0 }),
                                  progressKey: (progressKey.isEmpty ? "direct|\(title)|\(urlString)" : progressKey) + "|\(curEp)",
                                  onPlaybackFailure: {
@@ -1706,7 +1710,7 @@ struct DirectPlayerPage: View {
             }
             // 弹幕宿主层：三内核共用一份渲染+面板，切内核不丢不重下
             if validURL != nil {
-                DanmakuOverlay(controller: danmaku, currentTime: aetherTime)
+                DanmakuOverlay(controller: danmaku, currentTime: aetherTime, isPlaying: danmakuPlaying)
                     .ignoresSafeArea()
             }
             if showDanmakuPanel {
@@ -1867,6 +1871,7 @@ struct MerlinPlayerView: View {
     var danmakuInfoText: String = "关"
     var onOpenDanmakuPanel: (() -> Void)? = nil
     var onTime: ((Double) -> Void)? = nil
+    var onPlayingChange: ((Bool) -> Void)? = nil
     @Binding var kernel: String
     var progressKey: String = ""
     var onPlaybackFailure: (() -> Void)? = nil
@@ -2096,6 +2101,11 @@ struct MerlinPlayerView: View {
         .animation(Theme.Motion.drawer, value: panel)
         .animation(Theme.Motion.fast, value: seekHint)
         .onChange(of: coordinator.currentTime) { t in onTime?(Double(t)) }
+        .onChange(of: coordinator.isPaused) { paused in onPlayingChange?(!paused) }
+        .onChange(of: coordinator.isWaiting) { waiting in
+            if waiting { onPlayingChange?(false) }
+            else if !coordinator.isPaused { onPlayingChange?(true) }
+        }
         .onAppear {
             scheduleHide()
             coordinator.rate = Float(UserDefaults.standard.object(forKey: SettingsKey.defaultRate) as? Double ?? 1.0)

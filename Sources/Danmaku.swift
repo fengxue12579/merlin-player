@@ -395,10 +395,47 @@ final class DanmakuController: ObservableObject {
     @Published var fontSize: Double { didSet { UserDefaults.standard.set(fontSize, forKey: "danmakuSize")}}
     @Published var opacity: Double { didSet { UserDefaults.standard.set(opacity, forKey: "danmakuOpacity")}}
     @Published var filter: String { didSet { UserDefaults.standard.set(filter, forKey: "danmakuFilter")}}
-    @Published var density: Int { didSet { UserDefaults.standard.set(density, forKey: "danmakuDensity")}} // 0低15/1中30/2高60/3不限
+    @Published var density: Int { didSet { UserDefaults.standard.set(density, forKey: "danmakuDensity")}} // 0低/1中/2高/3不限，上限见 densityCap（中约十余条，照 Rex 录屏口径调低）
     @Published var speed: Double { didSet { UserDefaults.standard.set(speed, forKey: "danmakuSpeed")}}
     @Published var area: Int { didSet { UserDefaults.standard.set(area, forKey: "danmakuArea")}} // 0全屏/1上半/2上1/3
     @Published var fixedOn: Bool { didSet { UserDefaults.standard.set(fixedOn, forKey: "danmakuFixed")}}
+    @Published var fixedToScroll: Bool { didSet { UserDefaults.standard.set(fixedToScroll, forKey: "danmakuFixedToScroll")}}
+    @Published var delaySeconds: Double { didSet { UserDefaults.standard.set(delaySeconds, forKey: "danmakuDelay")}}
+    @Published var laneMode: Int { didSet { UserDefaults.standard.set(laneMode, forKey: "danmakuLaneMode")}} // 0自动/1手动
+    @Published var laneCountManual: Int { didSet { UserDefaults.standard.set(laneCountManual, forKey: "danmakuLaneCount")}}
+    @Published var laneSpacing: Double { didSet { UserDefaults.standard.set(laneSpacing, forKey: "danmakuLaneSpacing")}}
+    @Published var fontName: String { didSet { UserDefaults.standard.set(fontName, forKey: "danmakuFontName")}}
+    @Published var bold: Bool { didSet { UserDefaults.standard.set(bold, forKey: "danmakuBold")}}
+    @Published var preset: Int { didSet { UserDefaults.standard.set(preset, forKey: "danmakuPreset")}} // 0默认/1描边/2阴影
+    @Published var strokeSize: Double { didSet { UserDefaults.standard.set(strokeSize, forKey: "danmakuStrokeSize")}}
+    @Published var strokeColor: Int { didSet { UserDefaults.standard.set(strokeColor, forKey: "danmakuStrokeColor")}}
+    @Published var shadowOffset: Double { didSet { UserDefaults.standard.set(shadowOffset, forKey: "danmakuShadowOffset")}}
+    @Published var shadowSize: Double { didSet { UserDefaults.standard.set(shadowSize, forKey: "danmakuShadowSize")}}
+    @Published var shadowColor: Int { didSet { UserDefaults.standard.set(shadowColor, forKey: "danmakuShadowColor")}}
+
+    static let fontChoices: [(String, String)] = [
+        ("", "系统"), ("PingFangSC-Regular", "苹方"), ("Heiti SC", "黑体"),
+        ("Songti SC", "宋体"), ("Kaiti SC", "楷体"), ("Yuanti SC", "圆体"),
+        ("Menlo", "Menlo"),
+    ]
+    static let colorChoices: [(String, Color)] = [
+        ("黑", .black), ("白", .white), ("红", .red),
+        ("蓝", .blue), ("绿", .green), ("黄", .yellow),
+    ]
+    func font(size: Double) -> Font {
+        if fontName.isEmpty {
+            return .system(size: size, weight: bold ? .bold : .regular)
+        }
+        return .custom(fontName, size: size).weight(bold ? .bold : .regular)
+    }
+    func resetDisplaySettings() {
+        fontSize = 14; opacity = 1; density = 1; speed = 0.8; area = 1
+        fixedOn = true; fixedToScroll = false; delaySeconds = 0
+        laneMode = 0; laneCountManual = 12; laneSpacing = 4
+        fontName = ""; bold = true; preset = 0
+        strokeSize = 1; strokeColor = 0
+        shadowOffset = 1; shadowSize = 2; shadowColor = 0
+    }
 
     private(set) var queryTitle = ""
     private var episodeIndex = 0
@@ -413,17 +450,30 @@ final class DanmakuController: ObservableObject {
     init() {
         let d = UserDefaults.standard
         isOn = d.object(forKey: "danmakuOn") as? Bool ?? true
-        fontSize = d.object(forKey: "danmakuSize") as? Double ?? 15
+        fontSize = d.object(forKey: "danmakuSize") as? Double ?? 14
         opacity = d.object(forKey: "danmakuOpacity") as? Double ?? 1
         filter = d.string(forKey: "danmakuFilter") ?? ""
         density = d.object(forKey: "danmakuDensity") as? Int ?? 1
-        speed = d.object(forKey: "danmakuSpeed") as? Double ?? 1
+        speed = d.object(forKey: "danmakuSpeed") as? Double ?? 0.8 // 默认中等偏稳：滚动约10秒过屏
         area = d.object(forKey: "danmakuArea") as? Int ?? 1
         fixedOn = d.object(forKey: "danmakuFixed") as? Bool ?? true
+        fixedToScroll = d.object(forKey: "danmakuFixedToScroll") as? Bool ?? false
+        delaySeconds = d.object(forKey: "danmakuDelay") as? Double ?? 0
+        laneMode = d.object(forKey: "danmakuLaneMode") as? Int ?? 0
+        laneCountManual = d.object(forKey: "danmakuLaneCount") as? Int ?? 12
+        laneSpacing = d.object(forKey: "danmakuLaneSpacing") as? Double ?? 4
+        fontName = d.string(forKey: "danmakuFontName") ?? ""
+        bold = d.object(forKey: "danmakuBold") as? Bool ?? true
+        preset = d.object(forKey: "danmakuPreset") as? Int ?? 0
+        strokeSize = d.object(forKey: "danmakuStrokeSize") as? Double ?? 1
+        strokeColor = d.object(forKey: "danmakuStrokeColor") as? Int ?? 0
+        shadowOffset = d.object(forKey: "danmakuShadowOffset") as? Double ?? 1
+        shadowSize = d.object(forKey: "danmakuShadowSize") as? Double ?? 2
+        shadowColor = d.object(forKey: "danmakuShadowColor") as? Int ?? 0
     }
 
     var episodeNumber: Int { episodeIndex + 1}
-    var densityCap: Int { [15, 30, 60, Int.max][min(max(density, 0), 3)]}
+    var densityCap: Int { [8, 14, 28, 60][min(max(density, 0), 3)]} // 中=14约十余条不铺满；不限也硬上限60防卡顿。档位标定，用户选的档位索引不动
     var areaFraction: Double { [1.0, 0.5, 0.34][min(max(area, 0), 2)]}
 
     /// 进页/切集调用。切内核不调（同 key 直接返回，不重下不丢手动导入）。
@@ -667,24 +717,78 @@ final class DanmakuController: ObservableObject {
 struct DanmakuOverlay: View {
     @ObservedObject var controller: DanmakuController
     let currentTime: Double
+    var isPlaying: Bool = true
+    // 宿主时钟整秒回调，本地锚点插值+30fps节流，消除1秒一跳的卡顿感；暂停停插值防飘移。
+    // seek 对应：currentTime 跳变即重置 anchorTime/anchorDate（见 onChange），
+    // layout 无状态、二分窗口按新时间重算，旧弹幕不残留。
+    // 插值封顶 1.6 秒：seek 后缓冲/卡顿期 Aether 仍报 isPlaying=true 且整秒回调停发，
+    // 无封顶会按墙钟跑到目标点之后数秒、回调恢复再回跳（未来弹幕闪现+旧弹幕重现）；
+    // 正常回调间隔约1秒，封顶不影响顺播。拖动 scrubbing 期宿主停发回调同理冻结在+1.6。
+    @State private var anchorTime: Double = 0
+    @State private var anchorDate = Date()
+    private func interpolatedTime(at date: Date) -> Double {
+        anchorTime + min(max(date.timeIntervalSince(anchorDate), 0), 1.6)
+    }
 
     var body: some View {
-        GeometryReader { geo in
-            let placed = layout(width: geo.size.width, height: geo.size.height)
-            ZStack(alignment:.topLeading) {
-                ForEach(placed) { p in
-                    Text(p.item.text)
-                    .font(.system(size: p.fontSize, weight:.bold))
-                    .foregroundStyle(p.item.color.opacity(controller.opacity))
-                    .shadow(color:.black, radius: 1, x: 1, y: 1)
-                    .shadow(color:.black, radius: 1, x: -1, y: -1)
-                    .lineLimit(1)
-                    .fixedSize()
-                    .offset(x: p.x, y: p.y)
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !controller.isOn || !isPlaying)) { timeline in
+            GeometryReader { geo in
+                let t = isPlaying ? interpolatedTime(at: timeline.date) : anchorTime
+                let placed = layout(width: geo.size.width, height: geo.size.height, at: t)
+                Canvas { context, _ in
+                    for p in placed {
+                        let font = controller.font(size: p.fontSize)
+                        var main = context
+                        main.opacity = controller.opacity
+                        if controller.preset == 1, controller.strokeSize > 0 {
+                            // 描边预设：八方向偏移画描边色
+                            let sc = DanmakuController.colorChoices[
+                                min(max(controller.strokeColor, 0),
+                                    DanmakuController.colorChoices.count - 1)].1
+                            let r = controller.strokeSize
+                            for (dx, dy) in [(-r, 0.0), (r, 0.0), (0.0, -r), (0.0, r),
+                                             (-r, -r), (r, -r), (-r, r), (r, r)] {
+                                main.draw(Text(p.item.text).font(font).foregroundStyle(sc),
+                                          at: CGPoint(x: p.x + dx, y: p.y + dy),
+                                          anchor: .topLeading)
+                            }
+                        } else if controller.preset == 2 {
+                            // 阴影预设：位置/大小/颜色按设置
+                            let shc = DanmakuController.colorChoices[
+                                min(max(controller.shadowColor, 0),
+                                    DanmakuController.colorChoices.count - 1)].1
+                            main.addFilter(.shadow(color: shc,
+                                                   radius: controller.shadowSize,
+                                                   x: controller.shadowOffset,
+                                                   y: controller.shadowOffset))
+                        } else {
+                            // 默认预设：单层偏移黑边，省离屏渲染
+                            main.draw(Text(p.item.text).font(font)
+                                      .foregroundStyle(Color.black),
+                                      at: CGPoint(x: p.x + 1, y: p.y + 1),
+                                      anchor: .topLeading)
+                        }
+                        main.draw(Text(p.item.text).font(font)
+                                  .foregroundStyle(p.item.color),
+                                  at: CGPoint(x: p.x, y: p.y), anchor: .topLeading)
+                    }
                 }
             }
         }
         .allowsHitTesting(false)
+        .onChange(of: currentTime) { _, newValue in
+            anchorTime = newValue
+            anchorDate = Date()
+        }
+        .onChange(of: isPlaying) { _, playing in
+            if playing {
+                anchorDate = Date()
+            } else {
+                anchorTime = interpolatedTime(at: Date()) // 暂停冻结同样封顶，卡顿后暂停不把跑偏时间锁死
+                anchorDate = Date()
+            }
+        }
+        .onAppear { anchorTime = currentTime; anchorDate = Date()}
     }
 
     private struct Placed: Identifiable {
@@ -695,14 +799,17 @@ struct DanmakuOverlay: View {
         var id: UUID { item.id}
     }
 
-    private func layout(width: CGFloat, height: CGFloat) -> [Placed] {
+    private func layout(width: CGFloat, height: CGFloat, at rawTime: Double) -> [Placed] {
         let items = controller.items
         guard controller.isOn, !items.isEmpty, width > 0, height > 0 else { return []}
+        let currentTime = rawTime - controller.delaySeconds // 延迟显示：正数晚出
         let scrollDur = 8.0 / max(controller.speed, 0.1)
         let fixedDur = 4.0
         let areaH = height * controller.areaFraction
-        let laneH = max(controller.fontSize * 1.4, 18)
-        let laneCount = max(1, Int(areaH / laneH))
+        let laneH = max(controller.fontSize * 1.4, 18) + controller.laneSpacing
+        let autoLanes = max(1, Int(areaH / laneH))
+        let laneCount = controller.laneMode == 1
+            ? min(max(controller.laneCountManual, 1), 30) : autoLanes
         let words = controller.filter.split(separator: ",")
         .map { $0.trimmingCharacters(in:.whitespaces)}.filter {!$0.isEmpty}
 
@@ -717,7 +824,8 @@ struct DanmakuOverlay: View {
         var i = lo
         while i < items.count, items[i].time <= currentTime {
             let it = items[i]
-            let dur = (it.mode == 4 || it.mode == 5) ? fixedDur : scrollDur
+            let isFixed = (it.mode == 4 || it.mode == 5) && !controller.fixedToScroll
+            let dur = isFixed ? fixedDur : scrollDur
             if currentTime < it.time + dur,
             words.isEmpty || !words.contains(where: { it.text.contains($0)}) {
                 visible.append(it)
@@ -733,7 +841,7 @@ struct DanmakuOverlay: View {
             if placed.count >= controller.densityCap { break}
             let fs = min(max(it.size * controller.fontSize / 25, 11), 28)
             let textW = CGFloat(it.text.count) * CGFloat(fs) * 0.95 + 8
-            if it.mode == 5 || it.mode == 4 {
+            if (it.mode == 5 || it.mode == 4) && !controller.fixedToScroll {
                 guard controller.fixedOn else { continue}
                 let isTop = it.mode == 5
                 var free = isTop ? topLaneFreeAt : bottomLaneFreeAt
@@ -809,6 +917,67 @@ struct DanmakuPanel: View {
                         labels: ["全屏", "上半", "上1/3"])
                         Toggle("顶部/底部固定弹幕", isOn: $controller.fixedOn)
                         .foregroundStyle(.white)
+                        Toggle("固定弹幕转滚动", isOn: $controller.fixedToScroll)
+                        .foregroundStyle(.white)
+                        sliderRow("延迟显示", value: $controller.delaySeconds,
+                                  range: -10...10, step: 0.5,
+                                  text: String(format: "%.1f秒", controller.delaySeconds))
+                        pickerRow("行数", selection: $controller.laneMode,
+                        labels: ["自动", "手动"])
+                        if controller.laneMode == 1 {
+                            sliderRow("弹幕行数",
+                                      value: Binding(
+                                        get: { Double(controller.laneCountManual) },
+                                        set: { controller.laneCountManual = Int($0) }),
+                                      range: 1...20, step: 1,
+                                      text: "\(controller.laneCountManual)")
+                        }
+                        sliderRow("行间距", value: $controller.laneSpacing,
+                                  range: 0...20, step: 1,
+                                  text: "\(Int(controller.laneSpacing))")
+                        sliderRow("基础速度", value: $controller.speed,
+                                  range: 0.5...2, step: 0.05,
+                                  text: String(format: "%.2f×", controller.speed))
+                        HStack(spacing: 8) {
+                            Text("字体").foregroundStyle(.white)
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 6) {
+                                    ForEach(DanmakuController.fontChoices,
+                                            id: \.0) { choice in
+                                        Button(choice.1) {
+                                            controller.fontName = choice.0
+                                        }
+                                        .font(.caption.bold())
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 10).padding(.vertical, 6)
+                                        .background(controller.fontName == choice.0
+                                        ? Theme.accent : Color.white.opacity(0.12),
+                                        in: Capsule())
+                                    }
+                                }
+                            }
+                        }
+                        Toggle("粗体", isOn: $controller.bold)
+                        .foregroundStyle(.white)
+                        pickerRow("预设", selection: $controller.preset,
+                        labels: ["默认", "描边", "阴影"])
+                        if controller.preset == 1 {
+                            sliderRow("描边大小", value: $controller.strokeSize,
+                                      range: 0...4, step: 0.5,
+                                      text: String(format: "%.1f", controller.strokeSize))
+                            colorRow("描边颜色", selection: $controller.strokeColor)
+                        }
+                        if controller.preset == 2 {
+                            sliderRow("阴影位置", value: $controller.shadowOffset,
+                                      range: 0...6, step: 0.5,
+                                      text: String(format: "%.1f", controller.shadowOffset))
+                            sliderRow("阴影大小", value: $controller.shadowSize,
+                                      range: 0...8, step: 0.5,
+                                      text: String(format: "%.1f", controller.shadowSize))
+                            colorRow("阴影颜色", selection: $controller.shadowColor)
+                        }
+                        Button("重置弹幕设置") { controller.resetDisplaySettings() }
+                        .foregroundStyle(.orange)
                         TextField("过滤关键词（逗号分隔）", text: $controller.filter)
                         .textFieldStyle(.roundedBorder)
                         Divider().overlay(Color.white.opacity(0.2))
@@ -860,8 +1029,35 @@ struct DanmakuPanel: View {
     private var speedBinding: Binding<Int> {
         let steps = [0.5, 0.75, 1.0, 1.25, 1.5]
         return Binding(
-        get: { steps.firstIndex(of: controller.speed) ?? 2},
+        get: { steps.indices.min(by: { abs(steps[$0] - controller.speed) < abs(steps[$1] - controller.speed) }) ?? 2},
         set: { controller.speed = steps[min(max($0, 0), steps.count - 1)]})
+    }
+
+    private func sliderRow(_ title: String, value: Binding<Double>,
+                           range: ClosedRange<Double>, step: Double,
+                           text: String) -> some View {
+        HStack {
+            Text(title).foregroundStyle(.white)
+            Slider(value: value, in: range, step: step)
+            Text(text).foregroundStyle(.white)
+            .font(.caption.monospacedDigit())
+        }
+    }
+
+    private func colorRow(_ title: String, selection: Binding<Int>) -> some View {
+        HStack(spacing: 8) {
+            Text(title).foregroundStyle(.white)
+            ForEach(Array(DanmakuController.colorChoices.enumerated()),
+                    id: \.offset) { idx, choice in
+                Button(choice.0) { selection.wrappedValue = idx }
+                .font(.caption.bold())
+                .foregroundStyle(.white)
+                .padding(.horizontal, 10).padding(.vertical, 6)
+                .background(selection.wrappedValue == idx
+                ? Theme.accent : Color.white.opacity(0.12),
+                in: Capsule())
+            }
+        }
     }
 
     private func pickerRow(_ title: String, selection: Binding<Int>, labels: [String]) -> some View {
