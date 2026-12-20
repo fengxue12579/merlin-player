@@ -1984,13 +1984,11 @@ struct DetailView: View {
     @ObservedObject var watchlist = WatchlistStore.shared
 
     var body: some View {
-        ZStack {
-            DetailBackdrop(urlString: item.backdrop ?? item.poster, module: module)
+        DetailHost(backdropURL: item.backdrop ?? item.poster, module: module) {
             if loading {
                 // 骨架与转场同帧：海报/标题用列表已有数据，内容到齐原位替换
                 DetailSkeletonView(posterURL: item.backdrop ?? item.poster, module: module, title: item.title,
                                    onRetry: { Task { await load() } }, resetKey: detailGen)
-                    .ignoresSafeArea(edges: .top)
             } else if let detail {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 20) {
@@ -2013,7 +2011,6 @@ struct DetailView: View {
                     }
                     .detailPageWidth()
                 }
-                .ignoresSafeArea(edges: .top)
             } else if let error {
                 VStack(spacing: 12) {
                     Image(systemName: "exclamationmark.triangle").font(.largeTitle).foregroundStyle(.orange)
@@ -2023,11 +2020,6 @@ struct DetailView: View {
                 }
             }
         }
-        .navigationTitle("")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(.ultraThinMaterial, for: .navigationBar) // 沉浸头图导航毛玻璃（退修）
-        .toolbar(.hidden, for: .tabBar)
-        .edgeSwipeBack()
         .task { if detail == nil { await load() } }
     }
 

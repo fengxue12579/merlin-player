@@ -1236,6 +1236,48 @@ struct DetailBackdrop: View {
     }
 }
 
+// MARK: - 补-18 详情统一宿主（四详情单源）+ BUG-35 进入过渡
+// 四详情（App DetailView / Cat CatDetailView / 本文件 TMDBDetailView /
+// EmbyDetailView）内容区仍各自独立（数据/资源形态不同，不强行合并），
+// 宿主层只此一处：DetailBackdrop 背景、ignoresSafeArea(.top)、空标题
+// inline、导航毛玻璃、藏 tabBar、edgeSwipeBack。改宿主口径只改这里，
+// 四处同步；各详情根不得再手写同款修饰（grep 四处 DetailHost( 为证）。
+// BUG-35：部署 17.4 无 navigationTransition(.zoom)（iOS 18 才有）；真
+// zoom 还需每张源卡片 matchedTransitionSource + 共享 namespace，入口
+// 遍布多文件、本片不改全部源卡片，故不做 availability-gated 假 zoom
+// （无 matched 源时该修饰不产生 zoom 效果，写了是假修）。替代口径仿
+// LibraryGrid EntryZoomIn：内容 0.98→1 + 淡入、Theme.Motion.base
+// spring，entered 闩锁只首帧一次（从播放页返回 onAppear 重触发不
+// 重播），accessibilityReduceMotion 直接落位无动画。幅度小、与系统
+// push 并行不打架；backdrop 不缩放，防缩小时边缘露底。
+struct DetailHost<Content: View>: View {
+    var backdropURL: String?
+    var module: JSModule? = nil
+    var baseURL: String? = nil
+    @ViewBuilder var content: () -> Content
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var entered = false
+    var body: some View {
+        ZStack {
+            DetailBackdrop(urlString: backdropURL, module: module, baseURL: baseURL)
+            content()
+                .scaleEffect(entered || reduceMotion ? 1 : 0.98)
+                .opacity(entered || reduceMotion ? 1 : 0)
+        }
+        .ignoresSafeArea(edges: .top)
+        .navigationTitle("")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(.ultraThinMaterial, for: .navigationBar) // 沉浸头图导航毛玻璃
+        .toolbar(.hidden, for: .tabBar)
+        .edgeSwipeBack()
+        .onAppear {
+            guard !entered else { return }
+            if reduceMotion { entered = true }
+            else { withAnimation(Theme.Motion.base) { entered = true } }
+        }
+    }
+}
+
 // MARK: - Rex 沉浸头图（四详情统一）：到顶沉浸、标题/元信息/评分压图底、
 // 元信息毛玻璃胶囊、上滚视差（图慢移+放大防露边）、下拉放大
 struct DetailHeroHeader<ImageContent: View>: View {
@@ -1691,6 +1733,7 @@ struct TMDBDetailView: View {
     private var episodesLoading: Bool { item.isTV && !episodesLoaded }
 
     var body: some View {
+        DetailHost(backdropURL: item.backdrop_path.map { "https://image.tmdb.org/t/p/w780" + $0 } ?? item.posterURL) {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 DetailHeroHeader(title: item.displayTitle, meta: metaLine) {
@@ -1870,13 +1913,7 @@ struct TMDBDetailView: View {
             }
             .detailPageWidth()
         }
-        .background(DetailBackdrop(urlString: item.backdrop_path.map { "https://image.tmdb.org/t/p/w780" + $0 } ?? item.posterURL))
-        .ignoresSafeArea(edges: .top)
-        .navigationTitle("")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(.ultraThinMaterial, for: .navigationBar) // 沉浸头图导航毛玻璃（退修）
-        .toolbar(.hidden, for: .tabBar)
-        .edgeSwipeBack()
+        }
         .task {
             // 进页即匹配（Emby 与模块并行），点集只定位不再重搜
             async let c: Void = loadExtras()
@@ -3519,6 +3556,7 @@ struct EmbyDetailView: View {
     }
 
     var body: some View {
+        DetailHost(backdropURL: client.imageURL(item: item, type: "Backdrop") ?? client.imageURL(item: item)) {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 // 段1 头图+标题+元信息；演员/剧照无数据整段隐藏不占位
@@ -3698,13 +3736,7 @@ struct EmbyDetailView: View {
             }
             .detailPageWidth()
         }
-        .background(DetailBackdrop(urlString: client.imageURL(item: item, type: "Backdrop") ?? client.imageURL(item: item)))
-        .ignoresSafeArea(edges: .top)
-        .navigationTitle("")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(.ultraThinMaterial, for: .navigationBar) // 沉浸头图导航毛玻璃（退修）
-        .toolbar(.hidden, for: .tabBar)
-        .edgeSwipeBack()
+        }
         .task { await loadEpisodes() }
         .task { await loadEmbyExtras() }
     }

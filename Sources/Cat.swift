@@ -1324,6 +1324,7 @@ struct CatDetailView: View {
             || LiveClassifier.nameIndicatesLive(remarks)
     }
     var body: some View {
+        DetailHost(backdropURL: effectivePic, baseURL: base) {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 DetailHeroHeader(title: item.vod_name, meta: catMetaLine) {
@@ -1381,13 +1382,7 @@ struct CatDetailView: View {
                 .id(detailStarted)
             }
         }
-        .background(DetailBackdrop(urlString: effectivePic, baseURL: base))
-        .ignoresSafeArea(edges: .top)
-        .navigationTitle("")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(.ultraThinMaterial, for: .navigationBar) // 沉浸头图导航毛玻璃（退修）
-        .toolbar(.hidden, for: .tabBar)
-        .edgeSwipeBack()
+        }
         .task { if detail == nil { await loadDetail() } }
         .fullScreenCover(item: Binding(
             get: {

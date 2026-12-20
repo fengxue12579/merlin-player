@@ -119,6 +119,34 @@ final class NativePlayerCoordinator: NSObject, ObservableObject, AVPictureInPict
             UserDefaults.standard.object(forKey: SettingsKey.autoPiP) as? Bool ?? true
     }
 
+    // AV 系统字幕样式：前景压 82% 灰白（alpha 1、RGB 各 0.82，
+    // 与 Aether subtitleOverlay Color(white: 0.82) 同口径；
+    // kCMTextMarkupAttribute_ForegroundColorARGB 值须为
+    // [alpha, red, green, blue] 四元数组、sRGB）。字体接
+    // danmakuFontName（与弹幕/Aether 字幕共用）：该 key 存的是
+    // PostScript 名或家族名混杂，而 FontFamilyName 属性要求已
+    // 安装字体的家族名，故先经 UIFont(name:) 解析取 familyName
+    // 再下发；解析不到（导入字体未注册/已删）不下发该属性、
+    // 回落系统字幕字体，不拿无效名赌系统行为。init 可失败
+    // （属性非法回 nil），失败回 nil 即不设规则、字幕照常显示，
+    // 不强解包。只下发前景色+字体两项，不动字号/背景/描边，
+    // 不覆盖系统字幕尺寸口径。
+    private static func subtitleTextStyleRules() -> [AVTextStyleRule]? {
+        var attributes: [String: Any] = [
+            kCMTextMarkupAttribute_ForegroundColorARGB as String: [1.0, 0.82, 0.82, 0.82],
+        ]
+        let fontName = UserDefaults.standard.string(forKey: "danmakuFontName") ?? ""
+        if !fontName.isEmpty,
+           let familyName = UIFont(name: fontName, size: 17)?.familyName,
+           !familyName.isEmpty {
+            attributes[kCMTextMarkupAttribute_FontFamilyName as String] = familyName
+        }
+        guard let rule = AVTextStyleRule(textMarkupAttributes: attributes) else {
+            return nil
+        }
+        return [rule]
+    }
+
     func load(url: URL, headers: [String: String], startAt: Double, bufferSeconds: Double, isLive: Bool = false, knownDuration: Double = 0) {
         self.knownDuration = knownDuration
         isLivePlayback = isLive
@@ -154,6 +182,21 @@ final class NativePlayerCoordinator: NSObject, ObservableObject, AVPictureInPict
             asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
         }
         let item = AVPlayerItem(asset: asset)
+        // HDR 字幕压亮（AV 回退路补齐：Aether 自绘已压 82% 灰白、
+        // FS 靠关 EDR 整层 SDR，AV 系统绘制此前无压亮，HDR/杜比
+        // 下纯白字幕被 EDR 顶到贼亮）。全仓 AVPlayerItem 唯一创建
+        // 点在此，rebuildCurrentItem/retryPlayback/中断恢复都回
+        // load() 重建，不漏。无条件压、不以 hdrToSDR 为门：该设置
+        // 不是本流 HDR 信号，关它（HDR 原样）时 EDR 最亮、门控它
+        // 正好反了；杜比保留原样也不受它管；且 Aether 82% 本就
+        // 无条件（含 SDR 片），AV 同口径保三内核字幕观感一致，
+        // SDR 略灰与 Aether 现行一致、真机对照不发灰过头。
+        // 边界（Apple 文档）：textStyleRules 只对 WebVTT 字幕轨
+        // 生效，且媒体自带等价样式/用户系统字幕偏好优先于本规则；
+        // TX3G/CEA/PGS 图形字幕等非 WebVTT 形态压不到，不假装
+        // 全覆盖（图形字幕 AV 路无样式 API）。设置/字体中途切换
+        // 下次 load 生效（规则随 item 创建时定版）。
+        item.textStyleRules = Self.subtitleTextStyleRules()
         // P2-8 直播缓冲封顶 10 秒防延迟越积越大；点播才用设置秒数（上限 120）
         item.preferredForwardBufferDuration = isLive ? min(max(bufferSeconds, 0), 10)
                                                      : max(0, min(bufferSeconds, 120))
@@ -795,6 +838,15 @@ final class PlayerLayerHostView: UIView {
 }
 
 fileprivate extension AVPlayerLayer {
+    // EDR 核查结论（2026-12-20，不置 wantsExtendedDynamicRange
+    // Content）：该旗是 CALayer 属性（iOS 17+，部署 17.4 可用、
+    // 默认 NO），但 AVPlayerLayer 由系统自动 EDR 呈现（WWDC22
+    // 口径：无需额外配置）——默认 NO 仍出 EDR 已证明它不是
+    // AVPlayerLayer 的杠杆，置 false 强压 SDR 无文档依据，且
+    // 杜比保留原样须 EDR、误压即伤杜比。故 AV 路不写此旗：
+    // HDR 转 SDR 靠上层路由 FS，AV 只承杜比/回退/重封装呈现，
+    // 字幕亮度靠 item.textStyleRules 压（见 load）。真机若证
+    // AV 回退 HDR10 仍整层 EDR 贼亮，再凭实测另议，不先猜。
     func hardenVideoEdge(aspectFill: Bool) {
         videoGravity = aspectFill ? .resizeAspectFill : .resizeAspect
         contentsGravity = aspectFill ? .resizeAspectFill : .resizeAspect
