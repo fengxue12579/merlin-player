@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import WidgetKit
 
 struct HistoryEntry: Codable, Identifiable, Hashable {
     var id: String
@@ -85,6 +86,29 @@ final class HistoryStore: ObservableObject {
         load()
         // 存量进度超限顺手清（P1-8），历史引用的续播点受保护
         ProgressStore.pruneIfNeeded(protectingPrefixes: entries.compactMap { $0.progressKey })
+        // 靠齐1 小组件：启动时同步一次，覆盖上次会话播放落盘的进度与待看数；
+        // 双槽损坏暂停保存时不覆盖小组件旧数据（entries 为空非真实状态）。
+        if !dataRecoveryBlocked { syncWidgetSummary() }
+    }
+    /// 靠齐1 桌面小组件：继续观看首条标题/进度分数/待看数同步到 App Group
+    /// 三键，Widget 扩展只读。进度秒数落盘在播放器（NativePlayer/App.swift）、
+    /// 待看变更在 WatchlistStore（Views2.swift），本文件只能在历史落盘成功、
+    /// 删模块与启动加载后同步；播放中途/待看增删后要等下次上述时机才刷新
+    /// （边界未证，App Group 签名与真机显示待 CI+真机验）。
+    /// continueProgress 无总时长时写 -1（未知），小组件据此不显进度条。
+    func syncWidgetSummary() {
+        guard let defaults = UserDefaults(suiteName: "group.com.merlin.player") else { return }
+        if let first = entries.first {
+            defaults.set(first.title, forKey: "widget.continueTitle")
+            defaults.set(progressFraction(first) ?? -1, forKey: "widget.continueProgress")
+        } else {
+            defaults.removeObject(forKey: "widget.continueTitle")
+            defaults.removeObject(forKey: "widget.continueProgress")
+        }
+        let watchlist = WatchlistStore.shared
+        defaults.set(watchlist.titles.count + watchlist.items.count + watchlist.moduleEntries.count,
+                     forKey: "widget.watchCount")
+        WidgetCenter.shared.reloadAllTimelines()
     }
     /// 左滑/批量删除（P1-8）。只删历史条目，不动待看/模块/进度
     /// （进度留作详情续播，超限由 ProgressStore 清理）。
@@ -161,6 +185,8 @@ final class HistoryStore: ObservableObject {
         do {
             try guarded.save(entries, allowEmptyOverwrite: allowEmptyOverwrite)
             dataError = nil
+            // 历史落盘成功后同步小组件（record/remove/clear/replaceAll 共用此路）
+            syncWidgetSummary()
             return true
         } catch {
             dataError = "观看历史保存失败：\(error.localizedDescription)（磁盘仍为上一版）。"
@@ -208,6 +234,21 @@ final class HistoryStore: ObservableObject {
                 UserDefaults.standard.set(dict, forKey: SettingsKey.progress)
             }
         }
+        // 删模块改了 entries 但不走 save()，单独同步小组件
+        syncWidgetSummary()
+    }
+    // 继续观看进度条：位置/总时长（时长由三内核落盘时同写；旧记录无时长回nil只显文字）
+    func progressFraction(_ e: HistoryEntry) -> Double? {
+        guard let pos = progressSeconds(e), pos > 0,
+              let dict = UserDefaults.standard.dictionary(forKey: SettingsKey.progressDuration) as? [String: Int]
+        else { return nil }
+        var dur: Int? = e.progressKey.flatMap { dict[$0] }
+        if dur == nil, let k = e.progressKey {
+            dur = dict.filter { $0.key.hasPrefix(k + "|") }
+                .max(by: { (Int($0.key.split(separator: "|").last ?? "") ?? -1) < (Int($1.key.split(separator: "|").last ?? "") ?? -1) })?.value
+        }
+        guard let dur, dur > 0 else { return nil }
+        return min(1, Double(pos) / Double(dur))
     }
     func progressSeconds(_ e: HistoryEntry) -> Int? {
         guard let dict = UserDefaults.standard.dictionary(forKey: SettingsKey.progress) as? [String: Int]
@@ -272,8 +313,10 @@ struct HistoryView: View {
                             .foregroundStyle(sourceFilter == f ? .white : .primary)
                     }
                 }
-                .padding(.horizontal, 16).padding(.vertical, 8)
+                .padding(.vertical, 8)
+                .horizontalScrollSnapLayout()
             }
+            .horizontalScrollSnap(inset: 16)
         List(selection: $selection) {
             // P0-6：数据损坏/恢复/保存失败可见，不静默当空
             if let dataError = store.dataError {

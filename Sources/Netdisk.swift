@@ -95,6 +95,7 @@ struct NetdiskView: View {
     @State private var pasteDrafts: [String: String] = [:]  // 粘贴草稿：已保存 Cookie 永不回显（连遮罩长度都不露）
     @State private var captureHint = ""  // 网页登录抓取失败提示，留在登录页内显示不关页
     @State private var pendingUnconfirmed = false  // 标志未实锤：抓到的可能是游客态，须用户确认才保存
+    @State private var pendingClear: NetdiskProvider?  // 退出/清会话待确认（不可恢复）
     @State private var testResults: [String: String] = [:]
     @State private var testingIDs: Set<String> = []
     // 阿里/123 为 token 型：单独标注粘贴 refresh_token，不冒充网页 Cookie（P1-3）
@@ -197,16 +198,12 @@ struct NetdiskView: View {
                     }
                     // 常显：没保存 Cookie 也可能留有网页会话（未实锤家登录后没点完成、
                     // 或粘贴框手动清空），只删已保存值时无处可清、重开仍已登录（P0-12）
+                    // 退出清会话不可恢复（已保存 Cookie/token + 网页会话
+                    // 一并清）：先确认再删，旧版一点即删无确认
                     Button(clearingIDs.contains(provider.id) ? "正在退出…"
                            : (cookie(provider).isEmpty ? "清除网页登录会话" : "退出登录（清除）"),
                            role: .destructive) {
-                        CredentialStore.delete(provider.key)
-                        clearingIDs.insert(provider.id)
-                        refreshTick += 1
-                        provider.clearWebSession {
-                            clearingIDs.remove(provider.id)
-                            refreshTick += 1
-                        }
+                        pendingClear = provider
                     }
                     .disabled(clearingIDs.contains(provider.id))
                 }
@@ -218,6 +215,27 @@ struct NetdiskView: View {
                     .padding(.horizontal, 14).padding(.vertical, 10)
                     .background(.orange, in: Capsule()).padding(.bottom, 24)
             }
+        }
+        .confirmationDialog(pendingClear.map { "退出「\($0.name)」？" } ?? "退出？",
+                            isPresented: Binding(get: { pendingClear != nil },
+                                                 set: { if !$0 { pendingClear = nil } }),
+                            titleVisibility: .visible) {
+            if let provider = pendingClear {
+                Button(cookie(provider).isEmpty ? "清除网页登录会话" : "退出登录（清除）",
+                       role: .destructive) {
+                    pendingClear = nil
+                    CredentialStore.delete(provider.key)
+                    clearingIDs.insert(provider.id)
+                    refreshTick += 1
+                    provider.clearWebSession {
+                        clearingIDs.remove(provider.id)
+                        refreshTick += 1
+                    }
+                }
+            }
+            Button("取消", role: .cancel) { pendingClear = nil }
+        } message: {
+            Text("将删除已保存的登录信息并清除网页登录会话，之后需重新登录。")
         }
         .navigationTitle("网盘账号")
         .sheet(item: $loginTarget, onDismiss: { refreshTick += 1 }) { item in

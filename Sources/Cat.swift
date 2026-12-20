@@ -255,21 +255,29 @@ final class CatClient {
     // 本机 Node 在 base 端口，不改写必连不上）。入口统一归一化，列表/详情/历史存的都是可用地址。
     func normalizePic(_ raw: String?) -> String? {
         guard var t = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty else { return nil }
+        // 后缀标记取最早出现者（与 PosterImage.parse 同口径）：旧版按
+        // Referer→UA→Cookie→Origin 顺序找，UA 在 Referer 前时把
+        // @User-Agent=… 留在 URL 本体里，地址解析失败封面空白
         var suffix = ""
-        for marker in ["@Referer=", "@User-Agent=", "@Cookie=", "@Origin="] {
-            if let r = t.range(of: marker) {
-                suffix = String(t[r.lowerBound...]); t = String(t[..<r.lowerBound]); break
-            }
+        let markers = ["@Referer=", "@User-Agent=", "@Cookie=", "@Origin="]
+        if let r = markers.compactMap({ t.range(of: $0) }).min(by: { $0.lowerBound < $1.lowerBound }) {
+            suffix = String(t[r.lowerBound...]); t = String(t[..<r.lowerBound])
         }
         if t.hasPrefix("//") { t = "https:" + t }
-        if let u = URL(string: t), let host = u.host,
-           host == "127.0.0.1" || host == "localhost",
-           let baseURL = URL(string: base), baseURL.host != host || baseURL.port != u.port {
-            var c = URLComponents(url: u, resolvingAgainstBaseURL: false)
-            c?.scheme = baseURL.scheme; c?.host = baseURL.host; c?.port = baseURL.port
-            if let fixed = c?.url { t = fixed.absoluteString }
-        } else if URL(string: t)?.scheme == nil, let baseURL = URL(string: base),
-                  let u = URL(string: t, relativeTo: baseURL)?.absoluteURL {
+        // 含空格/中文先编码再判回环/相对：旧版 URL(string:) 直吃，
+        // 相对中文路径与回环代理中文路径都解析不出、原样落占位。
+        // 编码/相对解析复用 PosterImage.makeURL 单源，不另写一套
+        if let u = PosterImage.makeURL(t, baseURL: nil), u.scheme != nil {
+            // 原串已是合法绝对地址则不改写形态（历史/缓存键稳定），
+            // 只有编码修复过的才落归一串
+            if URL(string: t)?.scheme == nil { t = u.absoluteString }
+            if let host = u.host, host == "127.0.0.1" || host == "localhost",
+               let baseURL = URL(string: base), baseURL.host != host || baseURL.port != u.port {
+                var c = URLComponents(url: u, resolvingAgainstBaseURL: false)
+                c?.scheme = baseURL.scheme; c?.host = baseURL.host; c?.port = baseURL.port
+                if let fixed = c?.url { t = fixed.absoluteString }
+            }
+        } else if let u = PosterImage.makeURL(t, baseURL: base) {
             t = u.absoluteString
         }
         return t + suffix
@@ -448,6 +456,11 @@ final class CatClient {
         var danmaku: String?
         var variants: [(String, String)] = []
         var subtitles: [AetherExternalSubtitle] = []
+        // 直播判定真实字段（旧版 play 回包 isLive/type/duration 全丢弃，
+        // 入口只剩 URL 形态，裸 m3u8 直播漏判）：显式 > type > 流形态
+        var isLive: Bool? = nil
+        var type: String? = nil
+        var duration: Double? = nil
     }
     func play(site: CatSite, flag: String, id: String) async throws -> PlayResult {
         let data = try await post(site, "play", ["flag": flag, "id": id])
@@ -463,6 +476,19 @@ final class CatClient {
             throw JSError.message("猫源 play 返回非 JSON（\(data.count) 字节），无法解析播放地址")
         }
         var result = PlayResult(url: "")
+        func liveField(_ keys: [String]) -> String? {
+            for k in keys {
+                if let v = obj[k] as? String, !v.isEmpty { return v }
+                if let v = obj[k] as? NSNumber { return v.stringValue }
+            }
+            return nil
+        }
+        result.isLive = LiveClassifier.boolValue(firstOf: [
+            liveField(["isLive"]), liveField(["is_live"]), liveField(["live"])])
+        result.type = LiveClassifier.firstNonEmpty([
+            liveField(["type"]), liveField(["streamType"])])
+        result.duration = LiveClassifier.firstDuration([
+            liveField(["duration"]), liveField(["durationSeconds"])])
         if let s = obj["url"] as? String {
             result.url = s
         } else if let arr = obj["url"] as? [Any] {
@@ -651,36 +677,105 @@ struct CatHomeView: View {
     let base: String
     @State private var sites: [CatSite] = []
     @State private var error: String?
-    @State private var loading = false
+    @State private var loading = true
+    @State private var started = Date()
+    @State private var loadGen = 0
     var body: some View {
         ZStack {
             Theme.bg.ignoresSafeArea()
             if loading && sites.isEmpty {
-                ProgressView().controlSize(.large)
+                // 四视频片A：旧版整页空白只有转圈无骨架；骨架行与真实
+                // SourceRowCard 同高（图标56+上下 padding16），到齐不跳版
+                ScrollView {
+                    LazyVStack(spacing: 12) {
+                        ForEach(0..<8, id: \.self) { _ in
+                            HStack(spacing: 14) {
+                                SkeletonBlock(height: 56, radius: Theme.Radius.l)
+                                    .frame(width: 56)
+                                VStack(alignment: .leading, spacing: 6) {
+                                    SkeletonBlock(height: 16).frame(width: 140)
+                                    SkeletonBlock(height: 12).frame(width: 90)
+                                }
+                                Spacer()
+                            }
+                            .padding(Theme.Space.l)
+                            .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.Radius.xl))
+                            .overlay(RoundedRectangle(cornerRadius: Theme.Radius.xl)
+                                .stroke(Theme.separator, lineWidth: 1))
+                        }
+                    }
+                    .padding(16)
+                }
+                .overlay(alignment: .bottom) {
+                    TimelineView(.periodic(from: started, by: 1)) { ctx in
+                        SkeletonWaitIndicator(
+                            elapsed: max(0, Int(ctx.date.timeIntervalSince(started))),
+                            onRetry: { started = Date(); Task { await load() } })
+                    }
+                    .id(started)
+                }
             } else if let error, sites.isEmpty {
                 VStack(spacing: 12) {
                     Text(error).font(.footnote).foregroundStyle(.secondary)
                         .multilineTextAlignment(.center).padding(.horizontal)
                     Button("重试") { Task { await load() } }
                 }
-            } else {
-                List(sites) { site in
-                    NavigationLink { CatSiteView(base: base, site: site) } label: {
-                        Text(site.name)
-                    }
+            } else if sites.isEmpty {
+                // 连接成功但配置无站源：旧版空 List 整页空白
+                EmptyListView(title: "暂无猫源站",
+                              subtitle: "猫源配置未返回站源，可重新加载",
+                              actionLabel: "重新加载") {
+                    Task { await load() }
                 }
-                .scrollContentBackground(.hidden)
+            } else {
+                // 纯文字列表改来源卡（与模块/Emby SourceRowCard 同规格）：
+                // 站方无图标字段，用首字渐变图标位占位，不再纯文字无图标
+                ScrollView {
+                    LazyVStack(spacing: 12) {
+                        ForEach(sites) { site in
+                            NavigationLink { CatSiteView(base: base, site: site) } label: {
+                                SourceRowCard(
+                                    title: site.name.isEmpty ? site.key : site.name,
+                                    subtitle: site.key == site.name
+                                        ? "猫源站" : "猫源站 · \(site.key)") {
+                                    ZStack {
+                                        // 猫源站图标走 catGradient 橙（BUG-43），
+                                        // 旧版误用模块紫与 Hamo 来源卡撞色
+                                        Theme.catGradient
+                                        Text(siteInitial(site))
+                                            .font(.title3.bold()).foregroundStyle(.white)
+                                    }
+                                }
+                            }
+                            .buttonStyle(PressableButtonStyle())
+                        }
+                    }
+                    .padding(16)
+                }
             }
         }
         .navigationTitle("猫源")
         .navigationBarTitleDisplayMode(.inline)
         .task { if sites.isEmpty { await load() } }
     }
+    private func siteInitial(_ site: CatSite) -> String {
+        let name = site.name.trimmingCharacters(in: .whitespaces)
+        let source = name.isEmpty ? site.key : name
+        return source.first.map { String($0).uppercased() } ?? "猫"
+    }
     private func load() async {
-        loading = true; error = nil
-        do { sites = try await CatClient(base: base).sites() }
-        catch { self.error = "猫源连接失败：\(error.localizedDescription)" }
-        loading = false
+        // 骨架 8 秒重试与首拉并发:旧回包不盖新请求、不提前关骨架
+        loadGen += 1; let gen = loadGen
+        loading = true; error = nil; started = Date()
+        do {
+            let s = try await CatClient(base: base).sites()
+            guard gen == loadGen else { return }
+            sites = s
+        } catch {
+            guard gen == loadGen else { return }
+            self.error = "猫源连接失败：\(error.localizedDescription)"
+        }
+        if gen == loadGen { loading = false }
     }
 }
 
@@ -722,7 +817,7 @@ struct CatSiteView: View {
         return filterDefs[eff.type_id] ?? (selected.flatMap { filterDefs[$0.type_id] } ?? [])
     }
     @State private var page = 1
-    @State private var loading = false
+    @State private var loading = true // 首帧骨架，不空页白闪（L-007）
     @State private var keyword = ""
     // 分页/搜索/分类共用 items+page，必须 generation 隔离：旧回包不覆盖新列表
     @State private var listGen = 0
@@ -731,25 +826,18 @@ struct CatSiteView: View {
     @State private var searchKeyword = ""
     // 首页态分区标题显「推荐」，不误标首个分类名（loadHome 预选首分类只为高亮）
     @State private var homeMode = true
+    // 切分类闪旧（与模块页同口径）：标题认条目归属、switching 同步压暗禁点、
+    // 回顶等回包；失败保留旧条目并明说，不冒充新分类
+    @State private var itemsOwnerTitle = "推荐"
+    @State private var switching = false
+    @State private var pendingScrollTop = false
+    @State private var listError = false
     @Namespace private var chipNS
     var body: some View {
         VStack(spacing: 0) {
             if !classes.isEmpty {
                 VStack(spacing: 0) {
-                    chipRow(roots.map { ($0.type_name, selected?.id == $0.id) }, slideId: "cat-root") { i in
-                        selected = roots[i]; selectedChild = nil; selectedFilters = [:]; filterExpanded = false; page = 1
-                        Task { await loadCategory(reset: true) }
-                    }
-                    if let root = selected {
-                        let kids = childrenOf(root)
-                        if !kids.isEmpty {
-                            chipRow([("全部", selectedChild == nil)] + kids.map { ($0.type_name, selectedChild?.id == $0.id) }, slideId: "cat-child") { i in
-                                selectedChild = i == 0 ? nil : kids[i - 1]
-                                selectedFilters = [:]; filterExpanded = false; page = 1
-                                Task { await loadCategory(reset: true) }
-                            }
-                        }
-                    }
+                    mergedChipRow
                     if !activeFilterDefs.isEmpty {
                         FilterCollapseBar(expanded: $filterExpanded, summary: filterSummary)
                     }
@@ -763,8 +851,9 @@ struct CatSiteView: View {
                                         HStack(spacing: 8) {
                                             ForEach(f.options) { opt in
                                                 Button(opt.n) {
+                                                    switching = true; pendingScrollTop = true; listError = false; page = 1
                                                     withAnimation(Theme.Motion.base) {
-                                                        selectedFilters[f.key] = opt.v; page = 1
+                                                        selectedFilters[f.key] = opt.v
                                                     }
                                                     Task { await loadCategory(reset: true) }
                                                 }
@@ -787,21 +876,74 @@ struct CatSiteView: View {
                             }
                         }
                         .padding(.horizontal, 16).padding(.bottom, 10)
+                        .animation(nil, value: effectiveClass?.id)
                     }
                 }
                 .background(Theme.card)
                 .overlay(alignment: .bottom) { Rectangle().fill(Theme.separator).frame(height: 1) }
             }
-            if loading && !items.isEmpty {
-                // 切分类/搜索：旧内容保留，顶部细进度（BUG-22）
-                ProgressView().progressViewStyle(.linear).tint(Theme.accent)
+            // 切分类/搜索细进度：固定 4pt 槽位常驻防插入/移除跳版（与模块页同口径）
+            Color.clear.frame(height: 4)
+                .overlay {
+                    if loading && !items.isEmpty {
+                        ProgressView().progressViewStyle(.linear).tint(Theme.accent)
+                    }
+                }
+            if listError, !items.isEmpty, !loading {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
+                    Text("加载失败，仍显示「\(itemsOwnerTitle)」").font(.caption).lineLimit(1)
+                    Spacer(minLength: 0)
+                    Button("重试") {
+                        switching = true; listError = false
+                        Task { await retryCurrent() }
+                    }
+                    .font(.caption.bold())
+                }
+                .padding(.horizontal, 16).padding(.vertical, 8)
+                .background(Theme.card)
             }
+            if loading && items.isEmpty {
+                // 猫源首进骨架（旧版只有空网格+页脚转圈，整页空白 L-007）；
+                // 分类已回包时真实 chip 行在上方，骨架不再叠第二行 chip 占位
+                HomeSkeletonView(onRetry: { Task { await retryCurrent() } },
+                                 showChipPlaceholder: classes.isEmpty,
+                                 textReserve: 54, resetKey: listGen,
+                                 fixedColumns: 3)
+            } else if listError, items.isEmpty, !loading {
+                // 首进失败整页空白无重试（自审P0）：错误横幅被
+                // !items.isEmpty挡掉，空态须有文案+重试认上下文
+                Spacer()
+                VStack(spacing: 12) {
+                    Image(systemName: "exclamationmark.triangle").font(.largeTitle).foregroundStyle(.orange)
+                    Text("加载失败，源站可能较慢或不可用").font(.footnote)
+                        .foregroundStyle(.secondary).multilineTextAlignment(.center)
+                    Button("重试") { Task { await retryCurrent() } }
+                }
+                Spacer()
+            } else if items.isEmpty {
+                // 成功回包但为空（分类无内容/搜索无结果/首页无推荐无分类）：
+                // 旧版落空网格整页空白；认上下文给出口（与模块页同口径）
+                if searching {
+                    EmptyListView(icon: "magnifyingglass", title: "无搜索结果",
+                                  subtitle: "换个关键词试试，或返回首页",
+                                  actionLabel: "返回首页") {
+                        keyword = ""
+                        Task { await loadHome() }
+                    }
+                } else {
+                    EmptyListView(title: homeMode ? "暂无内容" : "该分类暂无内容",
+                                  subtitle: "源站未返回条目，可重试或换个分类") {
+                        Task { await retryCurrent() }
+                    }
+                }
+            } else {
             ScrollViewReader { proxy in
             ScrollView {
                 Color.clear.frame(height: 1).id("top")
                 if !items.isEmpty {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text(searching ? "搜索结果" : (homeMode ? "推荐" : (effectiveClass?.type_name ?? "推荐")))
+                        Text(itemsOwnerTitle)
                             .font(.title3.bold())
                         Text("\(items.count)").font(.subheadline).foregroundStyle(.secondary)
                         Spacer()
@@ -818,10 +960,13 @@ struct CatSiteView: View {
                                     .aspectRatio(0.72, contentMode: .fit)
                                     .overlay { PosterImage(urlString: item.vod_pic, baseURL: base) }
                                     .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.m))
+                                // 标题两行+备注一行常驻预留（与骨架 textReserve 54
+                                // 同高）：旧版标题行数/备注有无决定行高，骨架→内容
+                                // 与翻页追加整行跳版
                                 Text(item.vod_name).font(.footnote.weight(.medium)).lineLimit(2)
-                                if let r = item.vod_remarks {
-                                    Text(r).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-                                }
+                                    .frame(maxWidth: .infinity, minHeight: 34, alignment: .topLeading)
+                                Text(item.vod_remarks.flatMap { $0.isEmpty ? nil : $0 } ?? " ")
+                                    .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                             }
                             .contentShape(Rectangle())
                         }
@@ -838,8 +983,9 @@ struct CatSiteView: View {
                     }
                 }.padding(16)
                 // 1.1.22 与模块路一致：去 offset 弹入，加载中旧内容压暗，回包直换
-                .opacity(loading && !items.isEmpty ? 0.35 : 1)
-                .animation(Theme.Motion.base, value: loading)
+                .opacity(switching && !items.isEmpty ? 0.35 : 1)
+                .animation(nil, value: switching)
+                .allowsHitTesting(!switching)
                 if loading { ProgressView().padding(.bottom, 20) }
                 else if hasMore {
                     // 页脚兜底含首页态：自动触发失效可手动续拉，不停在第一批
@@ -853,49 +999,118 @@ struct CatSiteView: View {
                     .padding(.bottom, 20)
                 }
             }
-            .onChange(of: selected?.id) { _ in proxy.scrollTo("top", anchor: .top) }
+            // 切分类骨架层（补-11，与模块页同口径）：switching 期叠
+            // 骨架（秒数+细进度常驻），不只压暗旧内容
+            .overlay {
+                if switching && !items.isEmpty {
+                    HomeSkeletonView(onRetry: { Task { await retryCurrent() } },
+                                     showChipPlaceholder: false,
+                                     textReserve: 54, resetKey: listGen,
+                                     fixedColumns: 3)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Theme.bg.opacity(0.92))
+                }
+            }
+            .onChange(of: switching) { now in
+                if !now && pendingScrollTop {
+                    pendingScrollTop = false
+                    proxy.scrollTo("top", anchor: .top)
+                }
+            }
+            }
             }
         }
         .background(Theme.bg.ignoresSafeArea())
         .navigationTitle(site.name)
         .navigationBarTitleDisplayMode(.inline)
         .searchable(text: $keyword, prompt: "搜索")
-        .onSubmit(of: .search) { Task { await search(reset: true) } }
+        .onSubmit(of: .search) {
+            switching = true; pendingScrollTop = true; listError = false
+            Task { await search(reset: true) }
+        }
         .task { if items.isEmpty { await loadHome() } }
     }
-    private func chipRow(_ chips: [(String, Bool)], slideId: String,
-                         onTap: @escaping (Int) -> Void) -> some View {
+    // 分类+子分类合并一行横滚（补-10）：旧版双 chip 行占两行高、
+    // 子分类出现/消失整页跳版；子分类接分类后以分隔线分段。
+    // chip 行不套横滚吸附（变宽 chip 吸附停位半截）。
+    // 只让选中高亮滑动进动画事务,其余状态同帧无动画落地(与模块页同口径)
+    private func chipButton(_ title: String, active: Bool, slideId: String,
+                            select: @escaping () -> Void,
+                            after: @escaping () -> Void) -> some View {
+        Button(title) {
+            withAnimation(Theme.Motion.base) { select() }
+            after()
+        }
+        .font(.subheadline.bold())
+        .padding(.horizontal, 14).padding(.vertical, 7)
+        .background {
+            // 选中高亮在 chip 间滑动（与模块页同口径）
+            if active {
+                Capsule().fill(Theme.accent)
+                    .matchedGeometryEffect(id: slideId, in: chipNS)
+            } else {
+                Capsule().fill(Theme.accentSoft)
+                    .overlay(Capsule().stroke(Theme.chipBorder, lineWidth: 1))
+            }
+        }
+        .foregroundStyle(active ? .white : .primary)
+        .buttonStyle(PressableButtonStyle())
+    }
+    @ViewBuilder private var mergedChipRow: some View {
+        let kids = selected.map { childrenOf($0) } ?? []
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    ForEach(Array(chips.enumerated()), id: \.offset) { i, chip in
-                        Button(chip.0) {
-                            withAnimation(Theme.Motion.base) { onTap(i) }
+                    ForEach(Array(roots.enumerated()), id: \.offset) { i, root in
+                        chipButton(root.type_name, active: selected?.id == root.id,
+                                   slideId: "cat-root",
+                                   select: { selected = root }) {
+                            switching = true; pendingScrollTop = true; listError = false
+                            selectedChild = nil; selectedFilters = [:]
+                            filterExpanded = false; page = 1
+                            Task { await loadCategory(reset: true) }
                         }
-                        .font(.subheadline.bold())
-                        .padding(.horizontal, 14).padding(.vertical, 7)
-                        .background {
-                            // 选中高亮在 chip 间滑动（与模块页同口径）
-                            if chip.1 {
-                                Capsule().fill(Theme.accent)
-                                    .matchedGeometryEffect(id: slideId, in: chipNS)
-                            } else {
-                                Capsule().fill(Theme.accentSoft)
-                                    .overlay(Capsule().stroke(Theme.chipBorder, lineWidth: 1))
-                            }
-                        }
-                        .foregroundStyle(chip.1 ? .white : .primary)
-                        .buttonStyle(PressableButtonStyle())
                         .id(i)
                     }
-                }.padding(.horizontal, Theme.Space.m).padding(.vertical, 8)
+                    if !kids.isEmpty {
+                        Rectangle().fill(Theme.separator)
+                            .frame(width: 1, height: 18)
+                        Group {
+                            chipButton("全部", active: selectedChild == nil,
+                                       slideId: "cat-child",
+                                       select: { selectedChild = nil }) {
+                                switching = true; pendingScrollTop = true; listError = false
+                                selectedFilters = [:]; filterExpanded = false; page = 1
+                                Task { await loadCategory(reset: true) }
+                            }
+                            ForEach(kids) { kid in
+                                chipButton(kid.type_name,
+                                           active: selectedChild?.id == kid.id,
+                                           slideId: "cat-child",
+                                           select: { selectedChild = kid }) {
+                                    switching = true; pendingScrollTop = true; listError = false
+                                    selectedFilters = [:]; filterExpanded = false; page = 1
+                                    Task { await loadCategory(reset: true) }
+                                }
+                            }
+                        }
+                        .animation(nil, value: selected?.id)
+                    }
+                }
+                .padding(.horizontal, Theme.Space.m).padding(.vertical, 8)
             }
-            .onChange(of: chips.firstIndex(where: { $0.1 })) { idx in
+            .onChange(of: roots.firstIndex(where: { $0.id == selected?.id })) { idx in
                 if let idx {
                     withAnimation(Theme.Motion.base) { proxy.scrollTo(idx, anchor: .center) }
                 }
             }
         }
+    }
+    private func retryCurrent() async {
+        listError = false
+        if searching { await search(reset: true) }
+        else if !homeMode, effectiveClass != nil { await loadCategory(reset: true) }
+        else { await loadHome() }
     }
     private func loadHome() async {
         homeMode = true
@@ -904,11 +1119,14 @@ struct CatSiteView: View {
         page = 1
         listGen += 1; let gen = listGen
         loading = true
+        if !items.isEmpty { switching = true }
+        listError = false
         if let r = try? await CatClient(base: base).home(site: site) {
             guard gen == listGen else { return }
             classes = r.class_ ?? []
             if let f = r.filters, !f.isEmpty { filterDefs = f }
             items = r.list ?? []
+            itemsOwnerTitle = "推荐"
             selected = roots.first
             selectedChild = nil
             // 首页有条目且有分类即可续拉（continueHome 接首分类分页）；
@@ -920,8 +1138,10 @@ struct CatSiteView: View {
                 await loadCategory(reset: true)
                 return
             }
+        } else if gen == listGen {
+            listError = true
         }
-        if gen == listGen { loading = false }
+        if gen == listGen { loading = false; switching = false }
     }
     // 首页续拉（BUG-24 片B，猫源同查）：home 只回推荐第一批、无分页语义，
     // 旧版 homeMode 禁续拉+藏页脚，首页滚到底停死。先探首分类第 1 页重合度：
@@ -959,6 +1179,7 @@ struct CatSiteView: View {
                     // 第 2 页失败：不改 homeMode/page，页脚重试重新探，不跳页
                 } else {
                     items = firstItems
+                    itemsOwnerTitle = cls.type_name
                     homeMode = false
                     page = 1
                     hasMore = true
@@ -969,14 +1190,14 @@ struct CatSiteView: View {
         if gen == listGen { loading = false }
     }
     private func loadCategory(reset: Bool) async {
-        guard let selected = effectiveClass else { return }
+        guard let selected = effectiveClass else { switching = false; return }
         // reset（切分类）不被在飞请求吞掉：新 generation 作废旧回包；分页则防重入
         if !reset && loading { return }
         listGen += 1; let gen = listGen
         homeMode = false
         searching = false
         loading = true
-        if reset { page = 1 } else { page += 1 }
+        if reset { page = 1; switching = true } else { page += 1 }
         let reqPage = page
         if let r = try? await CatClient(base: base).category(site: site, tid: selected.type_id, page: reqPage,
                                                               filters: selectedFilters) {
@@ -986,6 +1207,8 @@ struct CatSiteView: View {
             if reset {
                 items = list
                 hasMore = !list.isEmpty
+                itemsOwnerTitle = selected.type_name
+                listError = false
             } else {
                 let fresh = list.filter { n in !items.contains { $0.id == n.id } }
                 items += fresh
@@ -993,15 +1216,15 @@ struct CatSiteView: View {
             }
             // 站方给了总页数就按它停，不多打空页
             if let pc = r.pagecount, pc > 0, reqPage >= pc { hasMore = false }
-        } else if gen == listGen, !reset {
-            page = max(1, page - 1) // 失败回滚页码，页脚重试不跳页
+        } else if gen == listGen {
+            if reset { listError = true } else { page = max(1, page - 1) }
         }
-        if gen == listGen { loading = false }
+        if gen == listGen { loading = false; if reset { switching = false } }
     }
     private func search(reset: Bool) async {
         if reset {
             let kw = keyword.trimmingCharacters(in: .whitespaces)
-            guard !kw.isEmpty else { return }
+            guard !kw.isEmpty else { switching = false; return }
             searchKeyword = kw
             page = 1
         } else {
@@ -1012,6 +1235,7 @@ struct CatSiteView: View {
         homeMode = false
         searching = true
         loading = true
+        if reset { switching = true }
         let reqPage = page
         if let r = try? await CatClient(base: base).search(site: site, keyword: searchKeyword, page: reqPage) {
             guard gen == listGen else { return }
@@ -1019,16 +1243,18 @@ struct CatSiteView: View {
             if reset {
                 items = list
                 hasMore = !list.isEmpty
+                itemsOwnerTitle = "搜索结果"
+                listError = false
             } else {
                 let fresh = list.filter { n in !items.contains { $0.id == n.id } }
                 items += fresh
                 hasMore = !fresh.isEmpty
             }
             if let pc = r.pagecount, pc > 0, reqPage >= pc { hasMore = false }
-        } else if gen == listGen, !reset {
-            page = max(1, page - 1)
+        } else if gen == listGen {
+            if reset { listError = true } else { page = max(1, page - 1) }
         }
-        if gen == listGen { loading = false }
+        if gen == listGen { loading = false; if reset { switching = false } }
     }
 }
 
@@ -1042,6 +1268,9 @@ struct CatDetailView: View {
     @State private var playDanmaku: String? = nil
     @State private var playSubtitles: [AetherExternalSubtitle] = []
     @State private var playVariants: [(String, String)] = []
+    @State private var playIsLive: Bool? = nil
+    @State private var playType: String? = nil
+    @State private var playDuration: Double? = nil
     @State private var playTitle = ""
     @State private var groupIndex = -1
     // 九段模板选集：选中集 key（集号优先、无集号按集名），资源区按此过滤
@@ -1056,6 +1285,8 @@ struct CatDetailView: View {
     @ObservedObject private var watchlist = WatchlistStore.shared
     @State private var detailError: String?
     @State private var detailLoading = true
+    @State private var detailStarted = Date()
+    @State private var detailGen = 0
     // 点资源立即转场解析页（BUG-22）：不等 play 接口回来才弹播放页
     @State private var resolvingTitle: String? = nil
     @State private var resolvingEp: (String, String, String)? = nil
@@ -1074,6 +1305,24 @@ struct CatDetailView: View {
         if let p = detail?.vod_pic, !p.trimmingCharacters(in: .whitespaces).isEmpty { return p }
         return item.vod_pic
     }
+    // 猫源入口直播判定单一口径 LiveClassifier（集数不参与）：play 回包
+    // 显式 isLive > type > 时长点播实锤（.flv 点播纠回）> 流形态
+    // （rtmp/rtsp/.flv，m3u8 须 duration<=0 哨兵）> 线路名/集名/备注
+    // 段级兜底。裸 m3u8 不断言直播（点播 m3u8 占多数，断言即全锁
+    // 倍速/选集），交 DirectPlayerPage 预探 ENDLIST 实锤翻直播；
+    // 旧版只认 URL 形态，play 自报与线路「直播」标记全漏。
+    private func catEntryIsLive(url: String) -> Bool {
+        if let v = playIsLive { return v }
+        if let v = LiveClassifier.typeIndicatesLive(playType) { return v }
+        if let d = playDuration, d > 0 { return false }
+        if LiveClassifier.urlIndicatesLive(url, duration: playDuration) { return true }
+        let flag = groups.indices.contains(groupIndex) ? groups[groupIndex].0 : ""
+        let remarks = (detail ?? item).vod_remarks
+        return LiveClassifier.nameIndicatesLive(flag)
+            || (flag.hasPrefix("直播") && !LiveClassifier.isReplayText(flag))
+            || LiveClassifier.nameIndicatesLive(resolvingEp?.0)
+            || LiveClassifier.nameIndicatesLive(remarks)
+    }
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
@@ -1085,7 +1334,8 @@ struct CatDetailView: View {
                 // →资源画质分组横滚（网盘大组已在资源段内，不再另起网盘段重复）
                 // →(演员/剧照无数据隐藏)
                 playRow
-                if let c = (detail ?? item).vod_content, !c.isEmpty {
+                if let c = DetailIntroCleaner.clean((detail ?? item).vod_content,
+                                                    title: item.vod_name) {
                     ExpandableText(text: c)
                 }
                 DetailRatingRow(primaryLabel: "站方评分",
@@ -1100,9 +1350,10 @@ struct CatDetailView: View {
                     } else if detailLoading {
                         VStack(alignment: .leading, spacing: 10) {
                             Text("加载播放源中…").font(.subheadline).foregroundStyle(.secondary)
-                            ForEach(0..<3, id: \.self) { _ in
-                                SkeletonBlock(height: 56, radius: Theme.Radius.m)
-                            }
+                            // 骨架与共用选集卡同形（196x110+三行预留高，
+                            // 同模块详情骨架）：旧 3 条 56 高整宽灰条与
+                            // 到齐后的选集横滚异形、整段跳版（片②残留）
+                            EpisodeStillCardSkeleton()
                         }
                     } else {
                         Text("暂无播放源（站方未返回）")
@@ -1115,6 +1366,19 @@ struct CatDetailView: View {
                 }
                 .padding(.horizontal, 20)
                 .padding(.bottom, 32)
+            }
+            .detailPageWidth()
+        }
+        // 猫源详情骨架 8 秒出口(旧版只有灰条干等 detail 超时,无重试):
+        // 浮层不进布局流,与模块详情骨架同口径
+        .overlay(alignment: .bottom) {
+            if detailLoading && groups.isEmpty {
+                TimelineView(.periodic(from: detailStarted, by: 1)) { ctx in
+                    SkeletonWaitIndicator(
+                        elapsed: max(0, Int(ctx.date.timeIntervalSince(detailStarted))),
+                        onRetry: { detailStarted = Date(); Task { await loadDetail() } })
+                }
+                .id(detailStarted)
             }
         }
         .background(DetailBackdrop(urlString: effectivePic, baseURL: base))
@@ -1147,7 +1411,8 @@ struct CatDetailView: View {
                                  startEpisode: (groups.indices.contains(groupIndex) ? groups[groupIndex].1 : episodes).firstIndex { "\(item.vod_name) · \($0.0)" == p.title } ?? 0,
                                  variantLabels: playVariants.map { $0.0 }, variantURLs: playVariants.map { $0.1 },
                                  startVariant: playVariants.firstIndex { $0.1 == p.url } ?? 0,
-                                 headers: playHeaders, danmakuURL: playDanmaku, externalSubtitles: playSubtitles, progressKey: "cat|\(site.key)|\(item.vod_id)|\(groups.indices.contains(groupIndex) ? groups[groupIndex].0 : "")",
+                                 headers: playHeaders, danmakuURL: playDanmaku, externalSubtitles: playSubtitles,
+                                 isLiveInput: catEntryIsLive(url: p.url), progressKey: "cat|\(site.key)|\(item.vod_id)|\(groups.indices.contains(groupIndex) ? groups[groupIndex].0 : "")",
                                  historyId: "cat|\(site.name)|\(item.vod_id)", historyTitle: item.vod_name,
                                  historyPoster: effectivePic, historyModuleId: effSite.historyModuleId(base: base),
                                  historyItemId: effItemId,
@@ -1252,23 +1517,47 @@ struct CatDetailView: View {
         var seen = Set<String>()
         return hits.filter { seen.insert($0.1 + "|" + $0.2).inserted }
     }
-    // 播放行默认目标：全量候选里选画质最高（同画质先比格式再比大小）的一个，
-    // 猫源不归池不留三，资源区全量展示（范围更正：归池留三只模块 Hamo/TMDB）
-    private func bestPlayHit(choice: CatEpisodeChoice) -> (Int, (String, String, String))? {
-        var best: (rank: Int, format: Int, size: Double, hit: (Int, (String, String, String)))?
-        for (i, g) in groups.enumerated() {
-            for ep in matchedEpisodes(in: g, choice: choice) {
-                let rank = QualityBucket.rank(QualityBucket.bucket(g.0 + " " + ep.0))
-                let format = QualityBucket.formatRank(g.0 + " " + ep.0)
-                let size = QualityBucket.parseSize(ep.0)
-                if best == nil || rank < best!.rank
-                    || (rank == best!.rank && format < best!.format)
-                    || (rank == best!.rank && format == best!.format && size > best!.size) {
-                    best = (rank, format, size, (i, ep))
-                }
+    // 资源条目单一真源：大播放键与绿勾共用；旧版播放键全区最优、
+    // 绿勾每档首卡各一张，切集还不重置 tab/选中，三处必分叉。
+    // 猫源不归池不留三，资源区全量展示（归池留三只模块 Hamo/TMDB）
+    private func catEntries(choice: CatEpisodeChoice) -> [CatResourceEntry] {
+        groups.enumerated().flatMap { i, g in
+            matchedEpisodes(in: g, choice: choice).enumerated().map { j, ep in
+                CatResourceEntry(
+                    id: "\(i)|\(j)|\(ep.1)|\(ep.2)|\(ep.0)",
+                    groupIndex: i,
+                    line: g.0.isEmpty ? "线路\(i + 1)" : g.0,
+                    ep: ep,
+                    bucket: QualityBucket.bucket(g.0 + " " + ep.0))
             }
         }
-        return best?.hit
+    }
+    // tab 生效值：旧档位在本集消失回落全部，高亮/过滤/播放同认
+    private func resolvedQualityTab(entries: [CatResourceEntry]) -> String {
+        if qualityTab == "全部" { return qualityTab }
+        return entries.contains { $0.bucket == qualityTab } ? qualityTab : "全部"
+    }
+    // 将播目标：显式选中（须在生效 tab 内）> 生效 tab 内画质优先
+    // （同画质比格式/大小）；绿勾只认此目标 id，全区仅一张
+    private func catPlayTarget(entries: [CatResourceEntry]) -> CatResourceEntry? {
+        let tab = resolvedQualityTab(entries: entries)
+        let pool = tab == "全部" ? entries : entries.filter { $0.bucket == tab }
+        if let id = selectedResourceId, let hit = pool.first(where: { $0.id == id }) {
+            return hit
+        }
+        var best: CatResourceEntry?
+        var bestRank = Int.max, bestFormat = Int.max, bestSize = -1.0
+        for entry in pool {
+            let rank = QualityBucket.rank(entry.bucket)
+            let format = QualityBucket.formatRank(entry.line + " " + entry.ep.0)
+            let size = QualityBucket.parseSize(entry.ep.0)
+            if best == nil || rank < bestRank
+                || (rank == bestRank && format < bestFormat)
+                || (rank == bestRank && format == bestFormat && size > bestSize) {
+                bestRank = rank; bestFormat = format; bestSize = size; best = entry
+            }
+        }
+        return best
     }
     private var favoriteModuleId: String { effSite.historyModuleId(base: base) }
     private var favoriteItem: Item {
@@ -1277,10 +1566,10 @@ struct CatDetailView: View {
     private var playRow: some View {
         HStack(spacing: 12) {
             if let choice = selectedChoice,
-               let hit = bestPlayHit(choice: choice) {
+               let target = catPlayTarget(entries: catEntries(choice: choice)) {
                 Button {
-                    groupIndex = hit.0
-                    beginPlay(hit.1)
+                    groupIndex = target.groupIndex
+                    beginPlay(target.ep)
                 } label: {
                     Label(episodeChoices.count > 1 ? "播放\(choice.name)" : "播放",
                           systemImage: "play.fill")
@@ -1311,7 +1600,7 @@ struct CatDetailView: View {
             .accessibilityLabel("收藏")
         }
     }
-    // 选集横滚：168×94 卡+集号角标，选中 accent 描边并滚入视野；单集（电影）整段隐藏
+    // 选集横滚：共用 EpisodeStillCard 196x110+集号角标，选中 accent 描边并滚入视野；单集（电影）整段隐藏
     @ViewBuilder private var episodeSection: some View {
         let choices = episodeChoices
         if choices.count > 1 {
@@ -1336,34 +1625,33 @@ struct CatDetailView: View {
                                 Button {
                                     selectedEpisodeKey = choice.key
                                     expandedCatDriveGroups = nil
+                                    // 切集真重置：旧 tab 档位/旧选中在本集
+                                    // 可能不存在，残留会空列表/多绿勾
+                                    qualityTab = "全部"
+                                    selectedResourceId = nil
                                 } label: {
-                                    VStack(alignment: .leading, spacing: 8) {
-                                        PosterImage(urlString: effectivePic, baseURL: base,
-                                                    fallbackEpisode: choice.number ?? (choice.index + 1))
-                                            .frame(width: 168, height: 94)
-                                            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.l))
-                                            .overlay(alignment: .bottomLeading) {
-                                                Text("\(choice.number ?? (choice.index + 1))")
-                                                    .font(.caption2.bold()).foregroundStyle(.white)
-                                                    .padding(.horizontal, 6).padding(.vertical, 2)
-                                                    .background(.black.opacity(0.55), in: Capsule())
-                                                    .padding(6)
-                                            }
-                                            .overlay(RoundedRectangle(cornerRadius: Theme.Radius.l)
-                                                .stroke(selectedChoice?.key == choice.key ? Theme.accent : .clear,
-                                                        lineWidth: 3))
-                                        Text(choice.name)
-                                            .font(.subheadline.weight(.medium)).lineLimit(1)
-                                            .foregroundStyle(selectedChoice?.key == choice.key ? Theme.accent : .primary)
-                                    }
-                                    .frame(width: 168, alignment: .leading)
+                                    // 共用选集剧照卡 196x110（旧 168x94 手写卡）；
+                                    // 猫源无单集剧照/日期/时长/简介数据，传空图
+                                    // 走集号占位（BUG-44：旧版退详情海报，
+                                    // 全集同图分不清集），其余传空不编造，
+                                    // 选中态/点击接线保持原样（旧卡无进度条）
+                                    EpisodeStillCard(
+                                        imageURL: nil,
+                                        baseURL: base,
+                                        fallbackEpisode: choice.number ?? (choice.index + 1),
+                                        primaryReason: "无单集剧照",
+                                        badge: "\(choice.number ?? (choice.index + 1))",
+                                        title: choice.name,
+                                        selected: selectedChoice?.key == choice.key)
                                 }
                                 .buttonStyle(PressableButtonStyle())
                                 .id(choice.key)
                             }
                         }
                         .padding(.trailing, 4)
+                        .horizontalScrollSnapLayout()
                     }
+                    .horizontalScrollSnap()
                     .detailHorizontalBleed()
                     .onAppear {
                         if let sel = selectedChoice { proxy.scrollTo(sel.key, anchor: .center) }
@@ -1389,29 +1677,33 @@ struct CatDetailView: View {
     }
     @ViewBuilder private var fullResourceSection: some View {
         if let choice = selectedChoice {
-            let allEntries: [CatResourceEntry] = groups.enumerated().flatMap { i, g in
-                matchedEpisodes(in: g, choice: choice).enumerated().map { j, ep in
-                    CatResourceEntry(
-                        id: "\(i)|\(j)|\(ep.1)|\(ep.2)|\(ep.0)",
-                        groupIndex: i,
-                        line: g.0.isEmpty ? "线路\(i + 1)" : g.0,
-                        ep: ep,
-                        bucket: QualityBucket.bucket(g.0 + " " + ep.0))
-                }
-            }
-            QualityTabBar(selected: $qualityTab,
-                          counts: Dictionary(grouping: allEntries, by: \.bucket)
-                              .mapValues(\.count))
-            let tabEntries = qualityTab == "全部" ? allEntries
-                : allEntries.filter { $0.bucket == qualityTab }
+            let allEntries = catEntries(choice: choice)
+            // 高亮认生效值；切 tab 清选中并回默认展开（展开含新目标大组）
+            let effectiveQualityTab = resolvedQualityTab(entries: allEntries)
+            QualityTabBar(selected: Binding(
+                get: { effectiveQualityTab },
+                set: { qualityTab = $0; selectedResourceId = nil; expandedCatDriveGroups = nil }),
+                counts: Dictionary(grouping: allEntries, by: \.bucket).mapValues(\.count))
+            let tabEntries = effectiveQualityTab == "全部" ? allEntries
+                : allEntries.filter { $0.bucket == effectiveQualityTab }
             let driveGroups = DriveGroup.groupTwoLevel(tabEntries,
                 line: { $0.line },
                 bucket: { $0.bucket },
                 size: { QualityBucket.parseSize($0.ep.0) },
                 formatRank: { QualityBucket.formatRank($0.line + " " + $0.ep.0) })
-            // 默认展开第一档：expandedCatDriveGroups 为 nil 时只认首个大组
-            let expandedMajors: Set<String> = expandedCatDriveGroups
-                ?? Set(driveGroups.first.map { [$0.major] } ?? [])
+            // 绿勾只认大播放键将播目标一张（旧版每档首卡都绿勾）
+            let effectiveSelectedResourceId = catPlayTarget(entries: allEntries)?.id
+            // 默认展开含将播目标的大组（旧版恒首组，目标在折叠组里
+            // 绿勾不在屏）；用户显式展开集合优先
+            let expandedMajors: Set<String> = expandedCatDriveGroups ?? {
+                if let selId = effectiveSelectedResourceId,
+                   let major = driveGroups.first(where: { drive in
+                       drive.subs.contains { $0.entries.contains { $0.id == selId } }
+                   })?.major {
+                    return Set([major])
+                }
+                return Set(driveGroups.first.map { [$0.major] } ?? [])
+            }()
             VStack(alignment: .leading, spacing: 16) {
                 ResourceGroupHeader(title: "资源", strategy: "全量",
                                     shown: allEntries.count, total: allEntries.count,
@@ -1456,11 +1748,14 @@ struct CatDetailView: View {
                                             VStack(alignment: .leading, spacing: 6) {
                                                 Text("\(bucket) · \(bucketEntries.count)")
                                                     .font(.caption.bold()).foregroundStyle(.secondary)
+                                                ScrollViewReader { proxy in
                                                 ScrollView(.horizontal, showsIndicators: false) {
                                                     LazyHStack(spacing: 10) {
                                                         ForEach(bucketEntries) { entry in
                                                             let option = ResourceLineOption(
-                                                                id: entry.id, title: entry.line,
+                                                                id: entry.id,
+                                                                title: entry.line.components(separatedBy: .whitespacesAndNewlines)
+                                                                    .filter { !$0.isEmpty }.joined(separator: " "),
                                                                 path: ResourceLineOption.displayPath(
                                                                     entry.ep.1,
                                                                     fallback: "\(entry.bucket) · \(entry.ep.0)"),
@@ -1483,25 +1778,47 @@ struct CatDetailView: View {
                                                                             badgeText: e.line + " " + e.ep.0)
                                                                     },
                                                                     selectedId: entry.id,
-                                                                    onSelect: { selectedResourceId = $0.id },
+                                                                    onSelect: {
+                                                                        selectedResourceId = $0.id
+                                                                        var next = expandedMajors
+                                                                        next.insert(drive.major)
+                                                                        expandedCatDriveGroups = next
+                                                                    },
                                                                     action: { opt in
                                                                         guard let hit = all.first(where: { $0.id == opt.id })
                                                                         else { return }
+                                                                        selectedResourceId = opt.id
                                                                         groupIndex = hit.groupIndex
                                                                         beginPlay(hit.ep)
                                                                     })
                                                             } label: {
                                                                 ResourceLineCard(
                                                                     option: option,
-                                                                    selected: (selectedResourceId
-                                                                               ?? bucketEntries.first?.id) == entry.id)
+                                                                    selected: effectiveSelectedResourceId == entry.id)
                                                             }
                                                             .buttonStyle(PressableButtonStyle())
+                                                            .id(entry.id)
                                                         }
                                                     }
                                                     .padding(.trailing, 4)
+                                                    .horizontalScrollSnapLayout()
                                                 }
+                                                .horizontalScrollSnap()
                                                 .detailHorizontalBleed()
+                                                // 选中卡滚入屏：目标在本行才滚
+                                                .onAppear {
+                                                    if let selId = effectiveSelectedResourceId,
+                                                       bucketEntries.contains(where: { $0.id == selId }) {
+                                                        proxy.scrollTo(selId, anchor: .center)
+                                                    }
+                                                }
+                                                .onChange(of: effectiveSelectedResourceId) { _, newId in
+                                                    guard let newId,
+                                                          bucketEntries.contains(where: { $0.id == newId })
+                                                    else { return }
+                                                    withAnimation { proxy.scrollTo(newId, anchor: .center) }
+                                                }
+                                                }
                                             }
                                         }
                                     }
@@ -1523,27 +1840,35 @@ struct CatDetailView: View {
         return parts.joined(separator: " · ")
     }
     private func loadDetail() async {
-        detailLoading = true
+        // 骨架重试与首拉并发:旧回包不盖新请求、旧 defer 不提前关骨架
+        detailGen += 1; let gen = detailGen
+        detailLoading = true; detailStarted = Date()
         defer {
-            detailLoading = false
-            if groupIndex < 0, !groups.isEmpty { groupIndex = 0 }
-            if selectedEpisodeKey == nil {
-                // 默认选中续播集（历史 progressKey 集序对位），无则第 1 集
-                selectedEpisodeKey = resumeEpisodeKey ?? episodeChoices.first?.key
+            if gen == detailGen {
+                detailLoading = false
+                if groupIndex < 0, !groups.isEmpty { groupIndex = 0 }
+                if selectedEpisodeKey == nil {
+                    // 默认选中续播集（历史 progressKey 集序对位），无则第 1 集
+                    selectedEpisodeKey = resumeEpisodeKey ?? episodeChoices.first?.key
+                }
             }
         }
         detailError = nil
         CatClient.lastSiteError = ""
         let client = CatClient(base: base)
         do {
-            detail = try await client.detail(site: effSite, id: effItemId)
+            let d = try await client.detail(site: effSite, id: effItemId)
+            guard gen == detailGen else { return }
+            detail = d
         } catch {
+            guard gen == detailGen else { return }
             detail = nil
             if CatClient.lastSiteError.isEmpty { detailError = error.localizedDescription }
         }
         if detail == nil, !CatClient.lastSiteError.isEmpty {
             // 站源已不在现行配置：按标题在现行站源里搜回同名条目再取详情
-            if await recoverByTitle(client: client) { return }
+            if await recoverByTitle(client: client, gen: gen) { return }
+            guard gen == detailGen else { return }
             detailError = "\(CatClient.lastSiteError)，按标题也未搜回，重新从猫源列表进入播放一次即可更新记录"
             return
         }
@@ -1551,14 +1876,16 @@ struct CatDetailView: View {
             detailError = "站方未返回详情 id=\(effItemId) 回包:\(CatClient.lastDetailRaw)"
         }
     }
-    private func recoverByTitle(client: CatClient) async -> Bool {
+    private func recoverByTitle(client: CatClient, gen: Int) async -> Bool {
         let title = item.vod_name.trimmingCharacters(in: .whitespaces)
         guard !title.isEmpty, let live = try? await client.sites() else { return false }
         for s in live {
+            guard gen == detailGen else { return false }
             guard let r = try? await client.search(site: s, keyword: title, page: 1, timeout: 10),
                   let hit = (r.list ?? []).first(where: { $0.vod_name == title && !$0.vod_id.isEmpty })
             else { continue }
             if let d = try? await client.detail(site: s, id: hit.vod_id) {
+                guard gen == detailGen else { return false }
                 activeSite = s
                 activeItemId = hit.vod_id
                 detail = d
@@ -1625,6 +1952,7 @@ struct CatDetailView: View {
             playDanmaku = r.danmaku
             playSubtitles = r.subtitles
             playVariants = r.variants
+            playIsLive = r.isLive; playType = r.type; playDuration = r.duration
             playURL = r.url
             resolvingTitle = nil
         } catch {

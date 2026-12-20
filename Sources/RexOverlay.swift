@@ -1,5 +1,6 @@
 import SwiftUI
 import AVKit
+import AVFoundation
 
 // 退修2 指证：三板块播放宿主只有两个——模块 App 全屏页、Emby/猫源共用
 // DirectPlayerPage（Cat.swift:1029 / Views2 Emby 两处）；两宿主内三内核分支
@@ -20,20 +21,65 @@ struct RexOverlay: View {
     var hasVariants = false
     var variantLabel = "清晰度"
     var onNext: (() -> Void)? = nil
-    // isLive 单一口径：宿主判定传入，不再用 totalTime==0 自判（点播加载期也为 0 会误判直播）
+    // isLive 宿主判定传入（LiveClassifier 显式/type + StreamProbe
+    // 清单实探）。本层再按流形态兜底无自报直播（监工 FAIL：只认
+    // isLive 时裸 m3u8/.flv 直播漏判，倍速/选集/进度全显）：
+    // rtmp/rtsp 恒直播；.flv/.m3u8 形态先按直播呈现，总时长实锤
+    // >0 即点播纠回（.flv 点播纠回含宿主按形态误报直播的情形；
+    // 宿主实锤直播的 m3u8 DVR 窗口时长不纠回）。集数不参与。
+    // 纯时长未知不推直播（无形态证据时 totalTime=0 不锁，旧时长
+    // 兜底误锁点播已删勿恢复）——形态+已出画面/位置推进才成立，
+    // 点播 m3u8 元数据到手（totalTime>0）即翻回并恢复倍速/填充。
     var isLive = false
+    var streamURL: String? = nil // 宿主可选透传；缺省读 coordinator 当前 item 的 asset URL
+    private var streamForm: (definite: Bool, flv: Bool, ambiguous: Bool) {
+        let raw = streamURL
+            ?? (coordinator.player.currentItem?.asset as? AVURLAsset)?.url.absoluteString
+            ?? ""
+        let lower = raw.lowercased()
+        if lower.hasPrefix("rtmp://") || lower.hasPrefix("rtmps://")
+            || lower.hasPrefix("rtsp://") { return (true, false, false) }
+        let path = lower.split(whereSeparator: { $0 == "?" || $0 == "#" })
+            .first.map(String.init) ?? lower
+        if path.hasSuffix(".flv") { return (false, true, true) }
+        if path.hasSuffix(".m3u8") { return (false, false, true) }
+        return (false, false, false)
+    }
+    private var effectiveLive: Bool {
+        let form = streamForm
+        if form.definite { return true }
+        let vodEvidence = coordinator.totalTime > 0
+        if form.flv && vodEvidence { return false }
+        if isLive { return true }
+        return form.ambiguous && !vodEvidence
+            && (coordinator.currentTime > 0 || coordinator.naturalSize.width > 0)
+    }
+    // 直播锁存的点播偏好：锁定时存、翻回点播时恢复（不写 UD）。
+    // 旧版只锁不恢复，探针误翻一次直播即把本页倍速/填充清掉。
+    @State private var rateBeforeLive: Float? = nil
+    @State private var aspectFillBeforeLive: Bool? = nil
     // 倍速浮层开合上报宿主：自动隐藏守卫纳入 showSpeed，浮层开时不关控制层
     var onSpeedChange: (Bool) -> Void = { _ in }
     @State private var showSpeed = false
     @State private var openPanelKind: String? = nil
     // 拖动进度条时只更新本地预览值，松手才 seek 一次。
     @State private var scrubTime: Double? = nil
+    @AppStorage("chrome.showCast") private var showCastBtn = true
+    @AppStorage("chrome.showDanmaku") private var showDanmakuBtn = true
+    @AppStorage("chrome.showPiP") private var showPiPBtn = true
+    @AppStorage("chrome.showTracks") private var showTracksBtn = true
     @AppStorage("showShortcuts") private var showShortcuts = false
     @AppStorage("seekSeconds") private var seekSeconds = 15
     @AppStorage("danmakuOn") private var danmakuOn = true
     @AppStorage("settings.autoSkip") private var autoSkip = true
     @AppStorage("settings.nextEpisodePreload") private var preloadNext = true
     // 跳过针：标记按剧存 UserDefaults（与宿主同 key），无标记不画针不弹钮
+    // 黑屏/loading（片C）：Native 路此前无任何加载层，起播/直播
+    // 解析后黑屏无阶段文案。信号只用 coordinator 已有三项：
+    // naturalSize=0 未出画面、currentTime 整秒推进、isPaused 意图。
+    @State private var loadStartAt = Date()
+    @State private var lastPosSecond = 0
+    @State private var lastAdvanceAt = Date()
     @State private var dismissedIntro = false
     @State private var dismissedOutro = false
     @State private var sawPastIntro = false
@@ -48,7 +94,7 @@ struct RexOverlay: View {
     }
     // 针位校验：时长已知、标记在片内且留 30 秒余量、片头针在片尾针之前
     private func validNeedles(total: Double) -> (intro: Double?, outroStart: Double?) {
-        guard total > 60, !isLive else { return (nil, nil) }
+        guard total > 60, !effectiveLive else { return (nil, nil) }
         let intro = (skipIntroMark > 0 && skipIntroMark < total - 30) ? skipIntroMark : nil
         let outro = (skipOutroMark > 0 && skipOutroMark < total - 30) ? total - skipOutroMark : nil
         if let intro, let outro, intro >= outro { return (intro, nil) }
@@ -64,7 +110,7 @@ struct RexOverlay: View {
                 centerControls
                 Spacer().allowsHitTesting(false)
                 skipFloatingButton
-                if !isLive { progressBar } else { Color.clear.frame(height: 44) }
+                if !effectiveLive { progressBar } else { Color.clear.frame(height: 44) }
                 bottomBar
             }
             .background(
@@ -72,7 +118,9 @@ struct RexOverlay: View {
                                startPoint: .top, endPoint: .bottom)
                     .allowsHitTesting(false)
             )
-            if showSpeed {
+            loadingLayer
+            loadingActions
+            if showSpeed && !effectiveLive {
                 // 点外关闭层避开顶栏区：浮层开着时叉仍可点（旧版全屏层先吃掉叉的点按）
                 VStack(spacing: 0) {
                     Color.clear.frame(height: topInset + 64).allowsHitTesting(false)
@@ -88,8 +136,110 @@ struct RexOverlay: View {
         }
         .animation(Theme.Motion.base, value: showSpeed)
         .onChange(of: showSpeed) { onSpeedChange($0) }
+        .onChange(of: effectiveLive) { live in
+            if live { lockForLive() } else { unlockFromLive() }
+        }
+        .onAppear {
+            // 初始即直播（宿主进页已判直播）onChange 不触发，旧版
+            // 保存的 2x/填充全程作用在直播流上、只藏按钮。进页补锁。
+            if effectiveLive { lockForLive() }
+        }
         .onChange(of: coordinator.currentTime) { t in
             if skipIntroMark > 0, Double(t) >= skipIntroMark { sawPastIntro = true }
+            if abs(t - lastPosSecond) >= 1 {
+                lastPosSecond = t
+                lastAdvanceAt = Date()
+            }
+        }
+        .onChange(of: coordinator.isPaused) { paused in
+            // 恢复播放重新给宽限：暂停时长不算缓冲/黑屏等待
+            if paused == false {
+                lastAdvanceAt = Date()
+                if coordinator.naturalSize.width <= 0 { loadStartAt = Date() }
+            }
+        }
+    }
+
+    // 加载/黑屏诊断层（片C，只文案不拦点按、控制层叉始终可点）：
+    // 未出画面（naturalSize=0）且非暂停=连接/缓冲阶段文案，直播
+    // 同口径带已等待秒数、>15 秒出诊断；进度已走>5 秒仍无尺寸=
+    // 疑似黑屏（有声无画/纯音频源都会如此，只诊断不自动切）；
+    // 已出画面后进度冻结≥5 秒=缓冲中（片尾/拖动/暂停不判）。
+    // 边界：进度照走但画面冻黑，本层无渲染帧信号、抓不到。
+    // TimelineView 1 秒粒度只重绘本层，正常播放时内容为空。
+    private var loadingLayer: some View {
+        TimelineView(.periodic(from: loadStartAt, by: 1)) { ctx in
+            let noFrame = coordinator.naturalSize.width <= 0
+            let elapsed = Int(ctx.date.timeIntervalSince(loadStartAt))
+            let frozen = Int(ctx.date.timeIntervalSince(lastAdvanceAt))
+            let atEnd = effectiveLive == false && coordinator.totalTime > 0
+                && Double(coordinator.currentTime) >= Double(coordinator.totalTime) - 2
+            let stalled = noFrame == false && frozen >= 5 && scrubTime == nil && atEnd == false
+            if coordinator.isPaused == false && (noFrame || stalled) {
+                VStack(spacing: 10) {
+                    if noFrame && coordinator.currentTime <= 5 {
+                        ProgressView().tint(.white)
+                    }
+                    Text(noFrame
+                         ? (coordinator.currentTime > 5
+                            ? "疑似黑屏：进度在走但无画面，可切内核或关闭"
+                            : (effectiveLive ? "直播加载中" : "连接源站 · 缓冲中…"))
+                         : "缓冲中…画面已停 \(frozen) 秒")
+                        .font(.footnote)
+                        .foregroundStyle(noFrame && coordinator.currentTime > 5
+                                         ? .orange : .white.opacity(0.9))
+                        .multilineTextAlignment(.center).padding(.horizontal, 32)
+                    if noFrame && coordinator.currentTime <= 5 && elapsed > 15 {
+                        Text("已等待 \(elapsed) 秒仍无首帧：源站慢或流形态异常，可切内核或关闭")
+                            .font(.footnote).foregroundStyle(.orange)
+                            .multilineTextAlignment(.center).padding(.horizontal, 32)
+                    } else if noFrame && coordinator.currentTime <= 5 && elapsed > 3 {
+                        Text("已等待 \(elapsed) 秒")
+                            .font(.footnote).foregroundStyle(.white.opacity(0.7))
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .allowsHitTesting(false)
+                .transition(.opacity)
+            }
+        }
+        .allowsHitTesting(false)
+    }
+
+    // 黑屏/起播出口真接线（扩围退修）：文案层不拦点按，但「可切
+    // 内核或关闭」此前无按钮、控制层自动隐藏后无出口。等待>8 秒/
+    // 疑似黑屏/缓冲冻结时出重试（coordinator 真重建）/切 FSPlayer
+    // （kernel binding 宿主换分支）/返回（onClose）三钮，毛玻璃胶囊
+    // 恒深色；空帧区不吃点按，画面手势/顶栏叉不受挡。
+    private var loadingActions: some View {
+        TimelineView(.periodic(from: loadStartAt, by: 1)) { ctx in
+            let noFrame = coordinator.naturalSize.width <= 0
+            let elapsed = Int(ctx.date.timeIntervalSince(loadStartAt))
+            let frozen = Int(ctx.date.timeIntervalSince(lastAdvanceAt))
+            let atEnd = effectiveLive == false && coordinator.totalTime > 0
+                && Double(coordinator.currentTime) >= Double(coordinator.totalTime) - 2
+            let stalled = noFrame == false && frozen >= 5 && scrubTime == nil && atEnd == false
+            let suspect = noFrame && coordinator.currentTime > 5
+            if coordinator.isPaused == false && (suspect || stalled || (noFrame && elapsed > 8)) {
+                HStack(spacing: 12) {
+                    Button("重试") {
+                        onInteract()
+                        loadStartAt = Date(); lastAdvanceAt = Date()
+                        coordinator.retryPlayback()
+                    }
+                    if kernel != "fsplayer" {
+                        Button("切 FSPlayer") { onInteract(); kernel = "fsplayer" }
+                    }
+                    Button("返回") { onClose() }
+                }
+                .font(.subheadline.bold()).foregroundStyle(.white)
+                .padding(.horizontal, 18).padding(.vertical, 10)
+                .background(.regularMaterial, in: Capsule())
+                .environment(\.colorScheme, .dark)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+                .offset(y: 84)
+                .transition(.opacity)
+            }
         }
     }
 
@@ -105,10 +255,10 @@ struct RexOverlay: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .layoutPriority(-1)
                 Text("LIVE").font(.caption.bold()).foregroundStyle(.white).lineLimit(1)
-                    .frame(width: 44, height: 22)
+                    .frame(width: effectiveLive ? 44 : 0, height: 22)
                     .background(Theme.live, in: Capsule())
-                    .opacity(isLive ? 1 : 0)
-                    .accessibilityHidden(isLive == false)
+                    .opacity(effectiveLive ? 1 : 0)
+                    .accessibilityHidden(effectiveLive == false)
                 if true { // 窄屏也保留档位胶囊+时钟（定版），槽位常驻不跳位
                     Text(infoText ?? " ").font(.caption2.monospacedDigit()).lineLimit(1)
                         .truncationMode(.tail)
@@ -116,26 +266,27 @@ struct RexOverlay: View {
                         .background(.ultraThinMaterial, in: Capsule())
                         .foregroundStyle(.white)
                         .opacity(geo.size.width >= 700 && infoText != nil ? 1 : 0)
+                    // 窄屏收时钟：顶栏钮多挤标题（横屏竖排拥挤同族），宽屏照显
                     Text(clockText).font(.subheadline.monospacedDigit())
                         .foregroundStyle(.white).lineLimit(1)
-                        .frame(width: 48)
+                        .frame(width: geo.size.width >= 700 ? 48 : 0)
+                        .opacity(geo.size.width >= 700 ? 1 : 0)
                 }
                 if geo.size.width >= 700 {
                     // Rex 顶右图标排（退修1）：高频项从更多菜单提升，窄屏收回更多不挤标题
                     Text(statusText).font(.caption2.monospacedDigit()).lineLimit(1)
                         .frame(width: 104, height: 24)
                         .background(.ultraThinMaterial, in: Capsule()).foregroundStyle(.white)
-                    glassButton("captions.bubble") { onInteract(); onPanel("tracks") }
-                        .accessibilityLabel("字幕音轨")
+                    if showTracksBtn { glassButton("captions.bubble") { onInteract(); onPanel("tracks") }
+                        .accessibilityLabel("字幕音轨") }
                     glassButton("arrow.up.left.and.arrow.down.right") { onInteract(); onFullscreen() }
                         .accessibilityLabel("全屏旋转")
-                    glassButton("pip.enter") { onInteract(); coordinator.startPictureInPicture() }
+                    if showPiPBtn { glassButton("pip.enter") { onInteract(); coordinator.startPictureInPicture() }
                         .opacity(coordinator.pipSupported ? 1 : 0.35)
                         .disabled(coordinator.pipSupported == false)
-                        .accessibilityLabel("画中画")
+                        .accessibilityLabel("画中画") }
                 }
-                KernelAirPlayButton().frame(width: 44, height: 44)
-                    .accessibilityLabel("AirPlay 投屏")
+                if showCastBtn { KernelAirPlayButton().frame(width: 44, height: 44).accessibilityLabel("AirPlay 投屏") }
                 Button { onInteract(); onPanel("danmaku") } label: {
                     Text("弹").font(.headline.bold()).foregroundStyle(.white)
                         .frame(width: 44, height: 44)
@@ -148,36 +299,11 @@ struct RexOverlay: View {
                 .buttonStyle(PressableButtonStyle())
                 .accessibilityLabel("弹幕")
                 .accessibilityAddTraits(danmakuOn ? .isSelected : [])
-                Menu {
-                    Button { onInteract(); onPanel("kernel") } label: {
-                        Label("内核：\(kernel == "auto" ? "自动" : kernel == "aether" ? "Aether" : kernel == "fsplayer" ? "FSPlayer" : kernel == "remux" ? "重封装" : kernel == "avplayer" ? "AVPlayer" : kernel)", systemImage: "cpu")
-                    }
-                    Button { onInteract(); coordinator.aspectFill.toggle(); UserDefaults.standard.set(coordinator.aspectFill, forKey: SettingsKey.aspectFill) } label: {
-                        Label(coordinator.aspectFill ? "画面：填充" : "画面：适应", systemImage: "aspectratio")
-                    }
-                    Button { onInteract(); onPanel("skip") } label: {
-                        Label("跳过片头 / 片尾", systemImage: "forward.end")
-                    }
-                    Toggle(isOn: $autoSkip) { Label("自动跳过片头片尾", systemImage: "wand.and.stars") }
-                    Toggle(isOn: $preloadNext) { Label("下一集预加载", systemImage: "arrow.down.circle") }
-                    Button { onInteract(); onFullscreen() } label: {
-                        Label("全屏 / 旋转", systemImage: "arrow.up.left.and.arrow.down.right")
-                    }
-                    Button { onInteract(); onRotate() } label: {
-                        Label("旋转画面", systemImage: "rotate.right")
-                    }
-                    Button { onInteract(); onPanel("tracks") } label: {
-                        Label("字幕 / 音轨", systemImage: "captions.bubble")
-                    }
-                    Button { onInteract(); onPanel("info") } label: {
-                        Label("播放信息", systemImage: "info.circle")
-                    }
-                    if coordinator.pipSupported {
-                        Button { onInteract(); coordinator.startPictureInPicture() } label: {
-                            Label("画中画", systemImage: "pip.enter")
-                        }
-                    }
-                } label: {
+                .frame(width: showDanmakuBtn ? 44 : 0, height: 44).clipped().opacity(showDanmakuBtn ? 1 : 0).disabled(!showDanmakuBtn).accessibilityHidden(!showDanmakuBtn)
+                // 更多菜单转毛玻璃面板（扩围退修）：系统 Menu 浅色白卡
+                // 无法 regularMaterial，与播放面板割裂；改走宿主
+                // panelView("more") 深色 regularMaterial，三内核同口径
+                Button { onInteract(); onPanel("more") } label: {
                     Image(systemName: "ellipsis").font(.headline.bold()).foregroundStyle(.white)
                         .frame(width: 44, height: 44)
                         .background(.ultraThinMaterial, in: Circle())
@@ -203,18 +329,19 @@ struct RexOverlay: View {
                     onInteract()
                     coordinator.seek(time: TimeInterval(max(0, coordinator.currentTime - seekSeconds)))
                 }
-                .opacity(showShortcuts && isLive == false ? 1 : 0)
-                .disabled(showShortcuts == false || isLive)
-                .accessibilityHidden(showShortcuts == false || isLive)
+                .opacity(showShortcuts && effectiveLive == false ? 1 : 0)
+                .disabled(showShortcuts == false || effectiveLive)
+                .accessibilityHidden(showShortcuts == false || effectiveLive)
             Button {
                 onInteract()
                 if coordinator.isPaused { coordinator.play() }
                 else { coordinator.pause() }
             } label: {
                 Image(systemName: coordinator.isPaused ? "play.fill" : "pause.fill")
-                    .font(.title3).foregroundStyle(.white)
-                    .frame(width: 44, height: 44)
+                    .font(.title2).foregroundStyle(.white)
+                    .frame(width: 56, height: 56)
                     .background(.ultraThinMaterial, in: Circle())
+                    .overlay(Circle().stroke(.white.opacity(0.25), lineWidth: 0.5))
                     .contentShape(Rectangle())
             }
             .accessibilityLabel(coordinator.isPaused ? "播放" : "暂停")
@@ -223,9 +350,9 @@ struct RexOverlay: View {
                     onInteract()
                     coordinator.seek(time: TimeInterval(coordinator.currentTime + seekSeconds))
                 }
-                .opacity(showShortcuts && isLive == false ? 1 : 0)
-                .disabled(showShortcuts == false || isLive)
-                .accessibilityHidden(showShortcuts == false || isLive)
+                .opacity(showShortcuts && effectiveLive == false ? 1 : 0)
+                .disabled(showShortcuts == false || effectiveLive)
+                .accessibilityHidden(showShortcuts == false || effectiveLive)
         }
         .transition(.opacity)
     }
@@ -377,29 +504,34 @@ struct RexOverlay: View {
             Button { onInteract(); onNext?() } label: {
                 Image(systemName: "forward.end.fill").font(.title3).foregroundStyle(.white)
                     .frame(width: 44, height: 44).contentShape(Rectangle())
-                    .opacity(onNext != nil && !isLive ? 1 : 0.35)
+                    .opacity(effectiveLive ? 0 : (onNext != nil ? 1 : 0.35)) // 直播不显下一集，留槽不移位
                     .shadow(color: .black.opacity(0.5), radius: 2, y: 1)
             }
             .buttonStyle(PressableButtonStyle())
-            .disabled(onNext == nil || isLive)
+            .disabled(onNext == nil || effectiveLive)
             .accessibilityLabel("下一集")
+            .accessibilityHidden(effectiveLive) // 与选集/倍速同口径，VO 不停在隐形钮
             Spacer(minLength: 8)
             Button { onInteract(); openPanelKind = openPanelKind == "variants" ? nil : "variants"; onPanel("variants") } label: {
                 textButton(hasVariants ? variantLabel : "清晰度", width: 72, selected: openPanelKind == "variants", enabled: hasVariants)
             }
             .buttonStyle(PressableButtonStyle())
             .disabled(hasVariants == false)
-            Button { onInteract(); openPanelKind = openPanelKind == "episodes" ? nil : "episodes"; onPanel("episodes") } label: {
-                textButton("选集", width: 52, selected: openPanelKind == "episodes", enabled: hasEpisodes && !isLive)
+            Button { guard !effectiveLive else { return }; onInteract(); openPanelKind = openPanelKind == "episodes" ? nil : "episodes"; onPanel("episodes") } label: {
+                textButton("选集", width: 52, selected: openPanelKind == "episodes", enabled: hasEpisodes && !effectiveLive)
             }
             .buttonStyle(PressableButtonStyle())
-            .disabled(hasEpisodes == false || isLive)
+            .disabled(hasEpisodes == false || effectiveLive)
+            .opacity(effectiveLive ? 0 : 1) // 直播底栏不显选集（新视频实锤），留槽不移位
+            .accessibilityHidden(effectiveLive)
             Button { onInteract(); setSpeed(!showSpeed) } label: {
                 textButton(coordinator.rate == 1 ? "倍速" : String(format: "%.2gx", coordinator.rate),
-                           width: 60, selected: showSpeed || coordinator.rate != 1, enabled: !isLive)
+                           width: 60, selected: showSpeed || coordinator.rate != 1, enabled: !effectiveLive)
             }
             .buttonStyle(PressableButtonStyle())
-            .disabled(isLive)
+            .disabled(effectiveLive)
+            .opacity(effectiveLive ? 0 : 1) // 直播不显倍速死钮，留槽不移位（监工04:19）
+            .accessibilityHidden(effectiveLive)
         }
         .padding(.horizontal, 12)
         .padding(.bottom, 10)
@@ -413,6 +545,7 @@ struct RexOverlay: View {
             VStack(spacing: 2) {
                 ForEach([Float(0.5), 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3], id: \.self) { r in
                     Button {
+                        guard !effectiveLive else { setSpeed(false); return }
                         onInteract()
                         coordinator.rate = r
                         UserDefaults.standard.set(Double(r), forKey: "aether.rate")
@@ -440,11 +573,27 @@ struct RexOverlay: View {
         .frame(width: 132)
         .frame(maxHeight: 330)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: Theme.Radius.l))
+        .environment(\.colorScheme, .dark)
         .shadow(color: .black.opacity(0.25), radius: 16, y: 6)
     }
 
+    // 直播成立即锁：关倍速浮层、倍速回 1、画面恒适应防竖屏填充
+    // 裁切（BUG-41），均不写 UD；锁前偏好存 state，翻回点播恢复。
+    private func lockForLive() {
+        if showSpeed { setSpeed(false) }
+        if rateBeforeLive == nil { rateBeforeLive = coordinator.rate }
+        if aspectFillBeforeLive == nil { aspectFillBeforeLive = coordinator.aspectFill }
+        if coordinator.rate != 1 { coordinator.rate = 1 }
+        if coordinator.aspectFill { coordinator.aspectFill = false }
+    }
+    private func unlockFromLive() {
+        if let r = rateBeforeLive { coordinator.rate = r; rateBeforeLive = nil }
+        if let f = aspectFillBeforeLive { coordinator.aspectFill = f; aspectFillBeforeLive = nil }
+    }
+
     private func setSpeed(_ open: Bool) {
-        withAnimation(Theme.Motion.base) { showSpeed = open }
+        // 直播倍速菜单死控件封口：入口隐藏之外，打开动作本身也守卫
+        withAnimation(Theme.Motion.base) { showSpeed = open && !effectiveLive }
     }
 
     private var windowSafeArea: UIEdgeInsets {

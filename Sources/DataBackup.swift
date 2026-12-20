@@ -99,7 +99,9 @@ struct EpisodeRangeBar: View {
                     }
                 }
                 .padding(.trailing, 4)
+                .horizontalScrollSnapLayout()
             }
+            .horizontalScrollSnap()
             .onAppear {
                 // 首次出现定位当前集区间；用户选过（>=0 或主动选全部后
                 // 由调用方置位）不强改——这里只在未初始化哨兵 -2 时定位

@@ -40,6 +40,27 @@ struct StreamProbeResult {
     // （单 media 清单）同理 inconclusive，名称临时起始不纠回不乱转。
     var hdrBasis = "unknown"
     var hdrConclusive = false
+    // 身份单调合并（单一真源）：杜比 > HDR10 > SDR 实锤 > 未知，
+    // 后到证据只升级不降级。旧版各路直接赋值覆盖：master HDR 覆盖
+    // 分片杜比盒、深探 SDR 覆盖头 HDR、尾部杜比盒被头 HDR 挡住，
+    // 杜比被当 HDR10 送进 FS（监工 FAIL）
+    mutating func mergeHDRIdentity(dolby: Bool, hdr: Bool,
+                                   conclusive: Bool, basis: String) {
+        if dolby {
+            isDolbyVision = true; isHDR10 = false
+            hdrBasis = basis; hdrConclusive = true
+        } else if hdr, !isDolbyVision {
+            isHDR10 = true
+            hdrBasis = basis; hdrConclusive = true
+        } else if conclusive, !isDolbyVision, !isHDR10 {
+            hdrBasis = basis; hdrConclusive = true
+        }
+    }
+    // HLS 直播实探：media 清单无 ENDLIST 且非 PLAYLIST-TYPE:VOD = 直播/
+    // EVENT 形态（true）；有 ENDLIST/VOD 标记 = 点播（false）；非 HLS/
+    // 清单截断探不到 = nil 不定性。宿主据此翻 isLive，不靠标题/集数猜。
+    var isLiveHLS: Bool? = nil
+    var liveBasis = "unknown"
     // 探不到/超时/取头失败：结论不可靠，不进缓存（下次进页重探，不钉死黑屏）
     var inconclusive = false
 }
@@ -55,7 +76,7 @@ enum StreamProbe {
         // 阳性缓存 10 分钟；阴性只缓存 60 秒节流（免每次进页重复探 8 秒，
         // 又不把瞬时失败的怪流长时间钉死在原内核）
         if let hit = cache[key],
-           Date().timeIntervalSince(hit.0) < (hit.1.useRemux ? 600 : 60) {
+           Date().timeIntervalSince(hit.0) < ((hit.1.useRemux || hit.1.hdrConclusive) ? 600 : 60) {
             cacheLock.unlock()
             return hit.1
         }
@@ -83,8 +104,28 @@ enum StreamProbe {
     private static func probeUncached(url: URL, headers: [String: String], isLive: Bool) async -> StreamProbeResult {
         var result = StreamProbeResult()
         let ext = url.pathExtension.lowercased()
-        // DASH 不归重封装（供字节层不解析 mpd），维持原内核
-        if ext == "mpd" { return result }
+        // DASH 不归重封装（供字节层不解析 mpd），维持原内核；但身份
+        // 仍须判：mpd 文本带杜比 codec/SupplementalProperty 或 PQ
+        // transfer 时记身份，防粘性/起始 FS 把杜比 DASH 送进 FS
+        if ext == "mpd" {
+            if let head = await fetchHead(url: url, headers: headers, limit: 262144),
+               let text = String(data: head, encoding: .utf8)?.lowercased() {
+                if ["dvh1", "dvhe", "dvc1", "dav1", "dvav", "dva1",
+                    "dolbyvision", "dolby vision", "dovi"].contains(where: { text.contains($0) }) {
+                    result.mergeHDRIdentity(dolby: true, hdr: false,
+                                            conclusive: true, basis: "mpd-dolby")
+                } else if text.contains("smpte2084") || text.contains("smpte-st-2084")
+                            || text.contains("arib-std-b67")
+                            || text.contains("transfercharacteristics=\"16\"")
+                            || text.contains("transfercharacteristics='16'")
+                            || text.contains("transfercharacteristics=\"18\"")
+                            || text.contains("transfercharacteristics='18'") {
+                    result.mergeHDRIdentity(dolby: false, hdr: true,
+                                            conclusive: true, basis: "mpd-pq-transfer")
+                }
+            }
+            return result
+        }
         // 直链容器后缀明确是怪容器：仍取魔数核对，避免把改名 mp4 误路由
         let head = await fetchHead(url: url, headers: headers, limit: 65536)
         guard let head, !head.isEmpty else {
@@ -104,6 +145,37 @@ enum StreamProbe {
         // PQ/HLG 路 FS 转 SDR，明确 SDR transfer 可纠回名称临时路由；
         // 探不到保持 unknown 不纠回（与 master 缺省同口径）。
         applyDirectHDR(head, to: &result)
+        // 直链深探：64KB 头探不到不等于 SDR——MKV Colour 在 Tracks
+        // 深处、MP4 moov/colr 常在文件尾（非 faststart），旧版只扫
+        // 头 64KB 大批 HDR 漏判留 Aether 过亮。未实锤时扩到 1MB 头，
+        // MP4/MOV 再探尾部 1MB（Range 门控拿到总长才探尾）。
+        // 深探门控后缀∪魔数（自审P1）：无后缀直链(token路径/Emby
+        // stream?static=true)旧版只扫64KB整批漏判
+        let sniffed = sniffContainer(head)
+        let deepOK = ["mp4", "mkv", "mov", "m4v", "webm"].contains(ext)
+            || sniffed == .mkv || sniffed == .mp4
+        // HDR 已实锤也深探：非 faststart 杜比 MP4 的 dvcC 在尾部 moov，
+        // 头部 colr PQ 先判 HDR10 就停探会把杜比送进 FS。SDR 实锤不深探
+        // （信任 SDR 定案，省带宽；多轨 SDR+杜比并存为已知边界）
+        if !result.isDolbyVision, deepOK,
+           !result.hdrConclusive || result.isHDR10 {
+            if let deep = await fetchHead(url: url, headers: headers, limit: 1_048_576),
+               deep.count > head.count {
+                applyDirectHDR(deep, to: &result)
+                if result.hdrConclusive { result.hdrBasis += "(deep-head)" }
+            }
+            if !result.isDolbyVision,
+               ["mp4", "mov", "m4v"].contains(ext) || sniffed == .mp4 {
+                let gate = await probeRangeGate(url: url, headers: headers)
+                if gate.seekable, gate.totalLength > 1_048_576,
+                   let tail = await fetchHead(
+                       url: url, headers: headers, limit: 1_048_576,
+                       byteRange: (gate.totalLength - 1_048_576, 1_048_576)) {
+                    applyDirectHDR(tail, to: &result)
+                    if result.hdrConclusive { result.hdrBasis += "(tail-moov)" }
+                }
+            }
+        }
         switch sniffContainer(head) {
         case .ts:
             // 只有 HEVC-in-TS 是实锤黑屏有声形态，直达重封装；
@@ -123,9 +195,9 @@ enum StreamProbe {
     // MKV EBML Colour(TransferCharacteristics 0x55BA/Primaries 0x55BB)。
     // transfer 16=PQ、18=HLG 判 HDR；13/14/15(sRGB/BT709/BT2020-10 SDR
     // 常用) 且 primaries 非 9 时判 SDR 实锤。杜比 box(dvcC/dvvC/dvwC)
-    // 优先保留 Aether。只扫头部 64KB，探不到 unknown 不纠回不乱转。
+    // 优先保留 Aether。扫入参全量（头/深头/尾 moov，≤1MB），探不到 unknown 不纠回不乱转。
     static func applyDirectHDR(_ head: Data, to result: inout StreamProbeResult) {
-        let b = [UInt8](head.prefix(65536))
+        let b = [UInt8](head.prefix(1_048_576))
         func contains(_ pat: [UInt8]) -> Bool {
             guard b.count >= pat.count else { return false }
             for i in 0...(b.count - pat.count) where Array(b[i..<(i + pat.count)]) == pat {
@@ -133,46 +205,83 @@ enum StreamProbe {
             }
             return false
         }
-        if contains([0x64, 0x76, 0x63, 0x43]) || contains([0x64, 0x76, 0x76, 0x43])
-            || contains([0x64, 0x76, 0x77, 0x43]) {  // dvcC/dvvC/dvwC
-            result.isDolbyVision = true; result.isHDR10 = false
-            result.hdrBasis = "mp4-dolby-box"; result.hdrConclusive = true
+        // 杜比配置盒不分容器扫（自审P0）：MKV的DOVI配置常内嵌
+        // dvcC/dvvC盒或CodecPrivate带dvhe/dvh1标识，旧版只在MP4
+        // 语境认，MKV杜比transfer=16被判HDR10送FS(P5绿紫屏)
+        // 杜比 sample entry/配置盒全形态：dvcC/dvvC/dvwC 盒与
+        // dvh1/dvhe/dvc1/dav1/dvav/dva1 entry、MKV DOVI 配置记录。
+        // 旧版只认 dvcC 系+dvh1/dvhe，dvc1/dav1 杜比被 colr PQ 判
+        // HDR10 送 FS
+        let dolbyPatterns: [[UInt8]] = [
+            [0x64, 0x76, 0x63, 0x43], [0x64, 0x76, 0x76, 0x43],
+            [0x64, 0x76, 0x77, 0x43],  // dvcC/dvvC/dvwC
+            [0x64, 0x76, 0x68, 0x31], [0x64, 0x76, 0x68, 0x65],  // dvh1/dvhe
+            [0x64, 0x76, 0x63, 0x31], [0x64, 0x61, 0x76, 0x31],  // dvc1/dav1
+            [0x64, 0x76, 0x61, 0x76], [0x64, 0x76, 0x61, 0x31],  // dvav/dva1
+            [0x44, 0x4F, 0x56, 0x49],  // DOVI
+        ]
+        if dolbyPatterns.contains(where: { contains($0) }) {
+            result.mergeHDRIdentity(dolby: true, hdr: false,
+                                    conclusive: true, basis: "dolby-box/entry")
             return
         }
         // MP4 colr: size(4) 'colr' 'nclx' primaries(2) transfer(2) matrix(2)
+        // 多轨多 colr：HDR 命中即定案；SDR 只记候选继续扫，后段 HDR
+        // colr 不被前段 SDR 提前 return 吞掉（EBML 后命中覆盖同类）。
+        var sdrBasis: String? = nil
         if b.count > 18 {
             for i in 0...(b.count - 18) where b[i] == 0x63 && b[i + 1] == 0x6F
                 && b[i + 2] == 0x6C && b[i + 3] == 0x72
                 && b[i + 4] == 0x6E && b[i + 5] == 0x63
-                && b[i + 6] == 0x6C && b[i + 7] == 0x78 {
+                && b[i + 6] == 0x6C && (b[i + 7] == 0x78 || b[i + 7] == 0x63) {
+                // nclx与QuickTime nclc同布局（自审P1）
                 let prim = Int(b[i + 8]) << 8 | Int(b[i + 9])
                 let transfer = Int(b[i + 10]) << 8 | Int(b[i + 11])
                 if transfer == 16 || transfer == 18 {
-                    result.isHDR10 = true
-                    result.hdrBasis = "mp4-colr-transfer=\(transfer)"
-                    result.hdrConclusive = true
-                } else if prim != 9 && (13...15).contains(transfer) {
-                    result.hdrBasis = "mp4-colr-sdr-transfer=\(transfer)"
-                    result.hdrConclusive = true
+                    result.mergeHDRIdentity(dolby: false, hdr: true,
+                                            conclusive: true,
+                                            basis: "mp4-colr-transfer=\(transfer)")
+                    return
+                } else if prim != 9 && (13...15).contains(transfer), sdrBasis == nil {
+                    sdrBasis = "mp4-colr-sdr-transfer=\(transfer)"
                 }
-                return
             }
         }
-        // MKV EBML: 55 BA 81 <transfer> 与 55 BB 81 <primaries> 同 Colour 段
+        if let sdrBasis {
+            // 不 return：多轨文件前段 colr SDR 后段 EBML Colour
+            // HDR 时旧版提前定案吞 HDR；单调合并下后段 HDR 可升级
+            result.mergeHDRIdentity(dolby: false, hdr: false,
+                                    conclusive: true, basis: sdrBasis)
+        }
+        // MKV EBML: 55 BA 81 <transfer> 与 55 BB 81 <primaries> 同 Colour 段。
+        // 首个合法值定案、后命中不覆盖：旧版扫满 1MB 取最后一个，
+        // 压缩帧随机字节撞 55 BA 81 xx 即可把真 Colour 覆盖成假值
+        // （监工建议项）。transfer 合法域 0...18、primaries 0...22，
+        // 域外值是随机撞字节不认。
         var transfer: Int? = nil, primaries: Int? = nil
-        if b.count > 4 {
-            for i in 0...(b.count - 4) where b[i] == 0x55 && b[i + 2] == 0x81 {
-                if b[i + 1] == 0xBA { transfer = Int(b[i + 3]) }
-                if b[i + 1] == 0xBB { primaries = Int(b[i + 3]) }
+        if b.count > 5 {
+            for i in 0...(b.count - 5) where b[i] == 0x55 {
+                // 1字节尺寸81 xx 与2字节尺寸82 00 xx 都认（自审P1：
+                // 旧版只认81，2字节编码整段漏扫）
+                let val: Int?
+                if b[i + 2] == 0x81 { val = Int(b[i + 3]) }
+                else if b[i + 2] == 0x82, b[i + 3] == 0 { val = Int(b[i + 4]) }
+                else { val = nil }
+                guard let val else { continue }
+                if b[i + 1] == 0xBA, transfer == nil, val <= 18 { transfer = val }
+                if b[i + 1] == 0xBB, primaries == nil, val <= 22 { primaries = val }
+                if transfer != nil, primaries != nil { break }
             }
         }
         if let transfer, transfer == 16 || transfer == 18 {
-            result.isHDR10 = true
-            result.hdrBasis = "mkv-colour-transfer=\(transfer)"
-            result.hdrConclusive = true
-        } else if let transfer, (13...15).contains(transfer), primaries != 9 {
-            result.hdrBasis = "mkv-colour-sdr-transfer=\(transfer)"
-            result.hdrConclusive = true
+            result.mergeHDRIdentity(dolby: false, hdr: true, conclusive: true,
+                                    basis: "mkv-colour-transfer=\(transfer)")
+        } else if let transfer, (13...15).contains(transfer),
+                  let primaries, primaries != 9 {
+            // primaries缺失不判SDR实锤（自审P1）：nil!=9旧版为真，
+            // 无primaries元素即SDR conclusive可纠回真HDR路由
+            result.mergeHDRIdentity(dolby: false, hdr: false, conclusive: true,
+                                    basis: "mkv-colour-sdr-transfer=\(transfer)")
         }
     }
 
@@ -197,43 +306,70 @@ enum StreamProbe {
             guard let best = pickVariant(variants) else { return result }
             codecs = best.codecs.lowercased()
             playlistURL = best.url
-            result.isDolbyVision = codecs.contains("dvh1") || codecs.contains("dvhe")
-                || codecs.contains("dvc1") || codecs.contains("dav1")
-                || codecs.contains("dvh.")
-            // PQ=HDR10、HLG 同走 FS 转 SDR；杜比守卫优先不转
-            result.isHDR10 = (best.videoRange == "PQ" || best.videoRange == "HLG")
-                && !result.isDolbyVision
-            // 缺省 VIDEO-RANGE 不实锤 SDR（见 hdrConclusive 注释）；
-            // 明确 SDR/PQ/HLG 或杜比 codec 才 conclusive。
-            result.hdrConclusive = result.isDolbyVision || !best.videoRange.isEmpty
-            result.hdrBasis = result.isDolbyVision ? "codecs-dolby"
-                : (best.videoRange.isEmpty ? "master-no-video-range(unknown)"
-                   : "VIDEO-RANGE=" + best.videoRange)
+            // HDR身份保守并集（自审P1）：只认最高码率档与内核ABR
+            // 实际选档可脱钩。任一档杜比->杜比守卫；任一档PQ/HLG
+            // 且无杜比->HDR；全档明确SDR才SDR实锤。
+            let allCodecs = variants.map { $0.codecs.lowercased() }.joined(separator: ",")
+            result.isDolbyVision = ["dvh1", "dvhe", "dvc1", "dav1",
+                                    "dvav", "dva1", "dvh.", "dovi"]
+                .contains { allCodecs.contains($0) }
+            let anyPQ = variants.contains {
+                ["PQ", "HLG", "HDR10", "HDR"].contains($0.videoRange)
+            }
+            let allSDR = variants.allSatisfy { $0.videoRange == "SDR" }
+            result.isHDR10 = anyPQ && !result.isDolbyVision
+            result.hdrConclusive = result.isDolbyVision || anyPQ || allSDR
+            result.hdrBasis = result.isDolbyVision ? "codecs-dolby(union)"
+                : (anyPQ ? "VIDEO-RANGE=PQ/HLG(union)"
+                   : (allSDR ? "VIDEO-RANGE=SDR(all)"
+                      : "master-no-video-range(unknown)"))
             result.audioPlaylistURL = parseAudioRendition(text, base: url, group: best.audioGroup)
             guard let media = await fetchText(url: playlistURL, headers: headers) else { result.inconclusive = true; return result }
-            var probed = await probeMediaPlaylist(media, playlistURL: playlistURL, headers: headers, codecs: codecs)
+            var probed = await probeMediaPlaylist(media, playlistURL: playlistURL, headers: headers, codecs: codecs, complete: true)
             probed.audioPlaylistURL = result.audioPlaylistURL
-            // master 未声明（unknown）时保留分片 init colr 实锤，不被覆盖
-            if result.hdrConclusive || !probed.hdrConclusive {
-                probed.isHDR10 = result.isHDR10
-                probed.isDolbyVision = result.isDolbyVision
-                probed.hdrBasis = result.hdrBasis
-                probed.hdrConclusive = result.hdrConclusive
-            }
+            // master 与分片 init 身份单调合并：旧版 master conclusive
+            // 整段覆盖分片，master 报 PQ 而 init 带杜比盒时杜比被吞、
+            // master 报 SDR 而 init colr PQ 时 HDR 被吞
+            probed.mergeHDRIdentity(dolby: result.isDolbyVision,
+                                    hdr: result.isHDR10,
+                                    conclusive: result.hdrConclusive,
+                                    basis: result.hdrBasis)
             if best.width > 0, best.height > 0 {
                 probed.videoSize = CGSize(width: best.width, height: best.height)
             }
             return probed
         }
-        return await probeMediaPlaylist(text, playlistURL: playlistURL, headers: headers, codecs: codecs)
+        // 直达 media 清单：firstText 是 64KB 取头可能截断（长 VOD 清单
+        // ENDLIST 在尾部被截掉会误判直播）；接近上限时整拉再判。
+        var mediaText = text
+        var complete = text.utf8.count < 60_000
+        if !complete, let whole = await fetchText(url: playlistURL, headers: headers),
+           whole.contains("#EXTM3U") {
+            mediaText = whole
+            complete = true
+        }
+        return await probeMediaPlaylist(mediaText, playlistURL: playlistURL, headers: headers, codecs: codecs, complete: complete)
     }
 
     private static func probeMediaPlaylist(_ text: String, playlistURL: URL,
-                                           headers: [String: String], codecs: String) async -> StreamProbeResult {
+                                           headers: [String: String], codecs: String,
+                                           complete: Bool) async -> StreamProbeResult {
         var result = StreamProbeResult()
         result.isHLS = true
         result.mediaPlaylistURL = playlistURL
         let parsed = HLSPlaylist.parse(text, base: playlistURL)
+        // 直播实探（清单形态真字段）：完整清单无 ENDLIST 且非 VOD 标记
+        // = 直播/EVENT；截断清单不定性（nil），不拿缺尾冒充直播。
+        if complete, !parsed.segments.isEmpty {
+            if parsed.isEndList || text.contains("#EXT-X-PLAYLIST-TYPE:VOD") {
+                result.isLiveHLS = false
+                result.liveBasis = "endlist/vod"
+            } else {
+                result.isLiveHLS = true
+                result.liveBasis = text.contains("#EXT-X-PLAYLIST-TYPE:EVENT")
+                    ? "playlist-type-event" : "no-endlist"
+            }
+        }
         // SAMPLE-AES/DRM 解不了，重封装也救不了，维持原内核
         if let method = parsed.keyMethod, method != "NONE", method != "AES-128" {
             return result
@@ -267,6 +403,9 @@ enum StreamProbe {
            let plain = aes128DecryptHead(head, key: key, ivHex: seg.keyIV, sequence: seg.sequence) {
             head = plain
         }
+        // 身份先扫分片头（杜比盒/colr/Colour）：怪容器直达 FS 前先认
+        // 身份，杜比怪流不进 FS、HDR 怪流 FS 失败回 Aether 不降重封装
+        applyDirectHDR(head, to: &result)
         switch sniffContainer(head) {
         case .ts:
             // 只有 HEVC-in-TS 直达（CODECS 声明或分片 PMT 实锤任一）；
@@ -277,8 +416,7 @@ enum StreamProbe {
         case .flv, .mkv, .avi, .asf, .mpegPS:
             result.useRemux = true; result.reason = "HLS 分片实为 \(sniffContainer(head).label) 容器"
         case .mp4:
-            // fMP4 init 段 colr 实锤 HDR（master 未声明时补判据）
-            applyDirectHDR(head, to: &result)
+            break  // fMP4 init 身份已在上方扫过
         case .unknown:
             // 嗅探不出容器但 master 明声明 HEVC 且无 MAP：TS 装 HEVC 嫌疑最大
             // （加密/伪装头），直达重封装胜过 Aether 黑屏有声；无声明标不可靠重探。
@@ -344,7 +482,11 @@ enum StreamProbe {
             if line.hasPrefix("#EXT-X-STREAM-INF") {
                 let attrs = parseAttrs(String(line.dropFirst("#EXT-X-STREAM-INF:".count)))
                 let res = (attrs["RESOLUTION"] ?? "").lowercased().split(separator: "x")
-                pending = (Int(attrs["BANDWIDTH"] ?? "") ?? 0, attrs["CODECS"] ?? "",
+                // SUPPLEMENTAL-CODECS 并入：杜比视界常只声明在补充
+                // codec（主 CODECS=hvc1），旧版只读 CODECS 时 union
+                // 漏杜比、VIDEO-RANGE=PQ 判 HDR10 送 FS（审计残留）
+                pending = (Int(attrs["BANDWIDTH"] ?? "") ?? 0,
+                           (attrs["CODECS"] ?? "") + "," + (attrs["SUPPLEMENTAL-CODECS"] ?? ""),
                            res.count == 2 ? Int(res[0]) ?? 0 : 0,
                            res.count == 2 ? Int(res[1]) ?? 0 : 0,
                            (attrs["VIDEO-RANGE"] ?? "").uppercased(), attrs["AUDIO"] ?? "")

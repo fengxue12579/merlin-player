@@ -38,6 +38,11 @@ enum Theme {
                  Color(red: 0.1, green: 0.5, blue: 0.85)],
         startPoint: .topLeading, endPoint: .bottomTrailing)
     // 渐变只留来源卡图标容器一处品牌识别，选中态/按钮/控制层一律纯色（impeccable 收敛）
+    // 猫源来源卡图标渐变（橙，与模块紫/Emby绿蓝三方一眼区分，靠齐Rex分组卡）
+    static let catGradient = LinearGradient(
+        colors: [Color(red: 0.98, green: 0.55, blue: 0.2),
+                 Color(red: 0.92, green: 0.3, blue: 0.35)],
+        startPoint: .topLeading, endPoint: .bottomTrailing)
     static let gradient = LinearGradient(
         colors: [Color(red: 0.55, green: 0.35, blue: 0.98),
                  Color(red: 0.25, green: 0.55, blue: 0.98)],
@@ -128,12 +133,18 @@ extension Theme {
 struct SkeletonBlock: View {
     var height: CGFloat = 16
     var radius: CGFloat = Theme.Radius.s
+    // 海报位用宽高比而非固定高：列宽随设备变，固定 150 与真实卡
+    // aspect 0.72 对不齐，骨架→内容整行跳版（四视频片A）
+    var aspect: CGFloat? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var shimmer = false
+    @ViewBuilder private var base: some View {
+        let shape = RoundedRectangle(cornerRadius: radius).fill(Theme.surfaceMuted)
+        if let aspect { shape.aspectRatio(aspect, contentMode: .fit) }
+        else { shape.frame(height: height) }
+    }
     var body: some View {
-        RoundedRectangle(cornerRadius: radius)
-            .fill(Theme.surfaceMuted)
-            .frame(height: height)
+        base
             .overlay {
                 if !reduceMotion {
                     GeometryReader { geo in
@@ -180,20 +191,155 @@ enum HomeCache {
 
 // 首页骨架：与真实网格同列宽同间距，内容到齐原位替换不跳版
 struct HomeSkeletonView: View {
+    var onRetry: (() -> Void)? = nil
+    // 真实 chip 行已在骨架上方渲染时（切分类/分类已回包条目未回）关掉
+    // 骨架自带 chip 占位行：旧版双 chip 行叠显、内容到齐少一行整页上跳
+    var showChipPlaceholder = true
+    // 卡片文字区预留高（模块标题 34 / 猫源标题+备注 54），骨架同高不跳版
+    var textReserve: CGFloat = 34
+    // 调用方加载代次:骨架常驻期间外部触发新一轮加载(chip/重试)时
+    // 计时归零,旧版 started 只在建视图时定格,8 秒出口按上一轮
+    // 累计、刚切分类就弹重试(L-007 骨架出口假接线)
+    var resetKey: Int = 0
+    // 真实网格列数口径：模块 adaptive(minimum:104) 与骨架同；猫源真实
+    // 网格固定 3 列，骨架 adaptive 在横屏/iPad 列数更多、卡宽不一致，
+    // 骨架→内容整行跳版（L-007 残留），猫源传 fixedColumns=3 对齐
+    var fixedColumns: Int? = nil
+    @State private var started = Date()
+    private var gridColumns: [GridItem] {
+        if let fixedColumns {
+            return Array(repeating: GridItem(.flexible(), spacing: 12), count: fixedColumns)
+        }
+        return [GridItem(.adaptive(minimum: 104), spacing: 12)]
+    }
     var body: some View {
-        ScrollView {
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 12)],
-                      spacing: 16) {
-                ForEach(0..<18, id: \.self) { _ in
-                    VStack(alignment: .leading, spacing: 6) {
-                        SkeletonBlock(height: 150, radius: Theme.Radius.m)
-                        SkeletonBlock(height: 12)
-                        SkeletonBlock(height: 10).frame(width: 60)
+        VStack(spacing: 0) {
+            if showChipPlaceholder {
+                // 分类 chip 行占位：骨架期预留同高，chip 到齐不把网格顶下去跳版
+                // 真实 chip 行是横滚；骨架固定 4×72+边距=344，窄窗
+                // （分屏/<344pt）右端被裁，同改横滚不溢出（L-007 裁切残留）
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(0..<4, id: \.self) { _ in
+                            SkeletonBlock(height: 32, radius: 16).frame(width: 72)
+                        }
+                    }
+                    .padding(.horizontal, 16).padding(.vertical, 10)
+                }
+                .background(Theme.card)
+            }
+            ScrollView {
+                // 分区标题占位：真实内容有标题行（推荐/分类名+计数），
+                // 旧骨架无此行，内容到齐网格被顶下约 40pt 跳版
+                HStack(spacing: 8) {
+                    SkeletonBlock(height: 24).frame(width: 90)
+                    SkeletonBlock(height: 14).frame(width: 28)
+                    Spacer()
+                }
+                .padding(.horizontal, 16).padding(.top, 12)
+                LazyVGrid(columns: gridColumns, spacing: 16) {
+                    ForEach(0..<18, id: \.self) { _ in
+                        VStack(alignment: .leading, spacing: 6) {
+                            SkeletonBlock(radius: Theme.Radius.m, aspect: 0.72)
+                            VStack(alignment: .leading, spacing: 6) {
+                                SkeletonBlock(height: 12)
+                                SkeletonBlock(height: 10).frame(width: 60)
+                                if textReserve > 40 {
+                                    SkeletonBlock(height: 10).frame(width: 44)
+                                }
+                            }
+                            .frame(height: textReserve, alignment: .topLeading)
+                        }
                     }
                 }
+                .padding(16)
             }
-            .padding(16)
         }
+        // 骨架等待常驻（补-15）：已等待秒数+细进度从 0 秒起显，超 8 秒
+        // 追加重试出口不干等 90 秒超时；走浮层不进布局流（旧版页脚
+        // 插入把骨架网格顶缩跳版，与详情骨架同口径）
+        .overlay(alignment: .bottom) {
+            TimelineView(.periodic(from: started, by: 1)) { ctx in
+                SkeletonWaitIndicator(
+                    elapsed: max(0, Int(ctx.date.timeIntervalSince(started))),
+                    onRetry: onRetry.map { retry -> () -> Void in
+                        { started = Date(); retry() } })
+            }
+            .id(started)
+        }
+        .onChange(of: resetKey) { _ in started = Date() }
+    }
+}
+
+// 骨架等待指示（补-15）：常驻已等待秒数+细进度，旧版 8 秒前整段
+// 无任何反馈、用户分不清卡死还是在加载；超 8 秒追加慢提示+重试出口
+struct SkeletonWaitIndicator: View {
+    let elapsed: Int
+    var onRetry: (() -> Void)? = nil
+    var body: some View {
+        VStack(spacing: 6) {
+            Text(elapsed >= 8 ? "已等待 \(elapsed) 秒，源站可能较慢"
+                              : "已等待 \(elapsed) 秒")
+                .font(.footnote).foregroundStyle(.secondary)
+                .monospacedDigit()
+            ProgressView().progressViewStyle(.linear).tint(Theme.accent)
+                .frame(width: 160)
+            if elapsed >= 8, let onRetry {
+                Button("重试") { onRetry() }
+                    .font(.footnote.bold())
+            }
+        }
+        .padding(12)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
+        .padding(.bottom, 24)
+        .accessibilityLabel("已等待 \(elapsed) 秒")
+    }
+}
+
+// 慢加载出口（共享）：超 8 秒显已等待+重试，骨架/转圈五处统一接入防漏
+struct SlowLoadingOverlay: View {
+    var onRetry: (() -> Void)? = nil
+    // 调用方加载代次：外部触发新一轮加载（非本浮层重试钮）时计时
+    // 归零，与 Home/Detail 骨架同口径，旧版只认建视图时刻累计
+    var resetKey: Int = 0
+    @State private var started = Date()
+    var body: some View {
+        TimelineView(.periodic(from: started, by: 1)) { ctx in
+            let elapsed = Int(ctx.date.timeIntervalSince(started))
+            if elapsed >= 8 {
+                SkeletonWaitIndicator(
+                    elapsed: elapsed,
+                    onRetry: onRetry.map { retry -> () -> Void in
+                        { started = Date(); retry() } })
+            }
+        }
+        .id(started)
+        .onChange(of: resetKey) { _ in started = Date() }
+    }
+}
+
+// 空列表态（四视频片A）：回包成功但条目为空（分类无内容/搜索无结果/
+// 首页无推荐且无分类/猫源无站源）旧版落空网格整页空白无文案无出口；
+// 模块页与猫源共用，认上下文给重试/返回
+struct EmptyListView: View {
+    var icon = "tray"
+    let title: String
+    var subtitle: String? = nil
+    var actionLabel = "重试"
+    var action: () -> Void
+    var body: some View {
+        VStack(spacing: 12) {
+            Image(systemName: icon).font(.largeTitle).foregroundStyle(.secondary)
+            Text(title).font(.headline)
+            if let subtitle {
+                Text(subtitle).font(.footnote).foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center).padding(.horizontal, 32)
+            }
+            Button(actionLabel) { action() }.font(.subheadline.bold())
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(subtitle.map { "\(title)，\($0)" } ?? title)
     }
 }
 
@@ -202,16 +348,21 @@ struct DetailSkeletonView: View {
     var posterURL: String? = nil
     var module: JSModule? = nil
     var title: String = ""
+    var onRetry: (() -> Void)? = nil
+    var resetKey: Int = 0
+    @State private var started = Date()
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
+                // 头图高与真实 DetailHeroHeader 同口径（屏高 0.42）：
+                // 旧骨架 16:9（390 宽仅 219pt，真头图约 354pt），
+                // 内容到齐标题/下半页整块下跳（L-007 骨架残留）
                 ZStack(alignment: .bottom) {
-                    Color.clear.aspectRatio(16 / 9, contentMode: .fit)
-                        .overlay {
-                            if let posterURL { PosterImage(urlString: posterURL, module: module) }
-                            else { Theme.surfaceMuted }
-                        }
-                        .clipped()
+                    if let posterURL {
+                        PosterImage(urlString: posterURL, module: module)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .clipped()
+                    } else { Theme.surfaceMuted }
                     LinearGradient(colors: [.clear, Theme.bg.opacity(0.55), Theme.bg],
                                    startPoint: .top, endPoint: .bottom)
                     VStack(spacing: 10) {
@@ -224,6 +375,8 @@ struct DetailSkeletonView: View {
                     }
                     .padding(.bottom, 8)
                 }
+                .frame(height: UIScreen.main.bounds.height * 0.42)
+                .clipped()
                 VStack(alignment: .leading, spacing: 20) {
                     SkeletonBlock(height: 54, radius: Theme.Radius.xl)
                     VStack(alignment: .leading, spacing: 8) {
@@ -236,11 +389,24 @@ struct DetailSkeletonView: View {
                             SkeletonBlock(height: 32, radius: 16).frame(width: 84)
                         }
                     }
-                    EpisodeGridSkeleton()
+                    EpisodeStillCardSkeleton()
                 }
                 .padding(.horizontal, 20)
             }
+            .detailPageWidth()
         }
+        // 详情骨架等待常驻（补-15）：秒数+细进度从 0 秒起显，超 8 秒
+        // 追加重试出口，detail 超时 90 秒内不干等
+        .overlay(alignment: .bottom) {
+            TimelineView(.periodic(from: started, by: 1)) { ctx in
+                SkeletonWaitIndicator(
+                    elapsed: max(0, Int(ctx.date.timeIntervalSince(started))),
+                    onRetry: onRetry.map { retry -> () -> Void in
+                        { started = Date(); retry() } })
+            }
+            .id(started)
+        }
+        .onChange(of: resetKey) { _ in started = Date() }
         .accessibilityLabel("正在加载")
     }
 }
@@ -269,18 +435,6 @@ struct EpisodeStillPlaceholder: View {
         }
         .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.s))
         .accessibilityLabel(episode.map { "第\($0)集，\(reason ?? "无剧照")" } ?? (reason ?? "无剧照"))
-    }
-}
-
-// 选集网格骨架：与集数格同尺寸（96 最小宽、高约 42）
-struct EpisodeGridSkeleton: View {
-    var count: Int = 8
-    var body: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 96), spacing: 10)], spacing: 10) {
-            ForEach(0..<count, id: \.self) { _ in
-                SkeletonBlock(height: 42, radius: Theme.Radius.m)
-            }
-        }
     }
 }
 
@@ -438,15 +592,17 @@ struct ModuleCard: View {
         SourceRowCard(title: module.name, subtitle: module.subscriptionName.map { "Hamo 模块 · v\(module.version) · \($0)" } ?? "Hamo 模块 · v\(module.version)") {
             ZStack {
                 RoundedRectangle(cornerRadius: Theme.Radius.l).fill(Theme.gradient)
+                // 底符号常驻（BUG-46）：旧版只在无 icon 时画符号，icon
+                // 有值但加载失败时透明占位露纯渐变空白；符号垫底，
+                // 图到齐盖住、失败露符号不空白
+                Image(systemName: "film.fill")
+                    .font(.title2)
+                    .foregroundStyle(.white)
                 if let icon = module.icon, !icon.isEmpty {
                     // 改走 PosterImage 三级缓存+命中计数（旧 AsyncImage 绕过缓存）
                     PosterImage(urlString: icon, module: module, transparentPlaceholder: true)
                     .frame(width: 56, height: 56)
                     .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.l))
-                } else {
-                    Image(systemName: "film.fill")
-                        .font(.title2)
-                        .foregroundStyle(.white)
                 }
             }
         }
@@ -593,13 +749,20 @@ struct ModuleHomeView: View {
             return "\(f.name):\(opt.name)"
         }.joined(separator: "·")
     }
-    @State private var loading = false
+    // 初始即 loading：推入首帧出骨架，不先空网格白闪一帧等 .task 置位（L-007 过渡）
+    @State private var loading = true
     @State private var error: String?
     @State private var keyword = ""
     @State private var searching = false
     @State private var hasMore = true
     @State private var generation = 0
     @State private var homeMode = true
+    // 切分类闪旧：分区标题只认条目归属（回包成功才换），旧版 chip 一点
+    // 标题先变新分类、条目还是旧的整屏闪旧；switching 同步置位压暗禁点，
+    // 回顶等回包后，不在旧内容上先跳顶
+    @State private var itemsOwnerTitle = "推荐"
+    @State private var switching = false
+    @State private var pendingScrollTop = false
     @Namespace private var chipNS
 
     private var host: JSModuleHost { JSModuleHost(module: module) }
@@ -608,45 +771,53 @@ struct ModuleHomeView: View {
         ZStack {
             Theme.bg.ignoresSafeArea()
             VStack(spacing: 0) {
-                if (!categories.isEmpty || !effectiveFilters.isEmpty) && !searching {
+                // 搜索期保留 chip 行（旧版整行消失、内容上跳，取消搜索又顶下）；
+                // 点 chip 走 loadCategory 并清 searching，与猫源同口径
+                if !categories.isEmpty || !effectiveFilters.isEmpty {
                     if !categories.isEmpty {
+                    // 分类+子分类合并一行横滚（补-10）：旧版双 chip 行
+                    // 占两行高、子分类出现/消失整页跳版；子分类接在
+                    // 分类后以分隔线分段，选中滑动/点击接线不变。
+                    // chip 行不套横滚吸附（变宽 chip 吸附停位半截）
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
                             ForEach(categories) { c in
-                                chip(c.name, active: selected?.id == c.id, slideId: "chip-cat") {
-                                    selected = c
+                                chip(c.name, active: selected?.id == c.id, slideId: "chip-cat",
+                                     select: { selected = c }) {
+                                    switching = true; pendingScrollTop = true
                                     selectedChild = nil
                                     filters = [:]
                                     filterExpanded = false
                                     Task { await loadCategory(reset: true) }
                                 }
+                            }
+                            if let kids = selected?.children, !kids.isEmpty {
+                                Rectangle().fill(Theme.separator)
+                                    .frame(width: 1, height: 18)
+                                Group {
+                                    chip("全部", active: selectedChild == nil, slideId: "chip-subcat",
+                                         select: { selectedChild = nil }) {
+                                        switching = true; pendingScrollTop = true
+                                        filters = [:]
+                                        filterExpanded = false
+                                        Task { await loadCategory(reset: true) }
+                                    }
+                                    ForEach(kids) { c in
+                                        chip(c.name, active: selectedChild?.id == c.id, slideId: "chip-subcat",
+                                             select: { selectedChild = c }) {
+                                            switching = true; pendingScrollTop = true
+                                            filters = [:]
+                                            filterExpanded = false
+                                            Task { await loadCategory(reset: true) }
+                                        }
+                                    }
+                                }
+                                .animation(nil, value: selected?.id)
                             }
                         }
                         .padding(.horizontal, 16).padding(.vertical, 10)
                     }
                     .background(Theme.card)
-                    }
-                    if let kids = selected?.children, !kids.isEmpty {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 8) {
-                                chip("全部", active: selectedChild == nil, slideId: "chip-subcat") {
-                                    selectedChild = nil
-                                    filters = [:]
-                                    filterExpanded = false
-                                    Task { await loadCategory(reset: true) }
-                                }
-                                ForEach(kids) { c in
-                                    chip(c.name, active: selectedChild?.id == c.id, slideId: "chip-subcat") {
-                                        selectedChild = c
-                                        filters = [:]
-                                        filterExpanded = false
-                                        Task { await loadCategory(reset: true) }
-                                    }
-                                }
-                            }
-                            .padding(.horizontal, 16).padding(.bottom, 10)
-                        }
-                        .background(Theme.card)
                     }
                     let f = effectiveFilters
                     if !f.isEmpty {
@@ -669,9 +840,10 @@ struct ModuleHomeView: View {
                                     ScrollView(.horizontal, showsIndicators: false) {
                                         HStack(spacing: 8) {
                                             ForEach(filter.options) { opt in
-                                                chip(opt.name, active: (filters[filter.key] ?? "") == opt.value, slideId: "chip-\(filter.key)") {
+                                                chip(opt.name, active: (filters[filter.key] ?? "") == opt.value, slideId: "chip-\(filter.key)",
+                                                     select: { if effectiveCategory != nil { filters[filter.key] = opt.value } }) {
                                                     guard effectiveCategory != nil else { return }
-                                                    filters[filter.key] = opt.value
+                                                    switching = true; pendingScrollTop = true
                                                     Task { await loadCategory(reset: true) }
                                                 }
                                                 .disabled(effectiveCategory == nil)
@@ -687,32 +859,67 @@ struct ModuleHomeView: View {
                         }
                         .background(Theme.card)
                         .overlay(alignment: .bottom) { Rectangle().fill(Theme.separator).frame(height: 1) }
+                        .animation(nil, value: effectiveCategory?.id)
                     } else {
                         Rectangle().fill(Theme.separator).frame(height: 1)
                     }
                 }
-                if loading && !items.isEmpty {
-                    // 切分类/搜索：旧内容保留，顶部细进度，不整页清空转圈（BUG-22）
-                    ProgressView().progressViewStyle(.linear).tint(Theme.accent)
+                // 切分类/搜索细进度：固定 4pt 槽位常驻（旧版进度条插入/移除
+                // 把下方内容顶下又弹回跳版）；旧内容保留不整页清空（BUG-22）
+                Color.clear.frame(height: 4)
+                    .overlay {
+                        if loading && !items.isEmpty {
+                            ProgressView().progressViewStyle(.linear).tint(Theme.accent)
+                        }
+                    }
+                if error != nil, !items.isEmpty, !loading {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
+                        Text("加载失败，仍显示「\(itemsOwnerTitle)」").font(.caption)
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                        Button("重试") { switching = true; Task { await retryCurrent() } }
+                            .font(.caption.bold())
+                    }
+                    .padding(.horizontal, 16).padding(.vertical, 8)
+                    .background(Theme.card)
                 }
                 if loading && items.isEmpty {
-                    HomeSkeletonView()
+                    HomeSkeletonView(onRetry: { Task { await retryCurrent() } },
+                                     showChipPlaceholder: categories.isEmpty && effectiveFilters.isEmpty,
+                                     resetKey: generation)
                 } else if let error, items.isEmpty {
                     Spacer()
                     VStack(spacing: 12) {
                         Image(systemName: "exclamationmark.triangle").font(.largeTitle).foregroundStyle(.orange)
                         Text(error).font(.footnote).foregroundStyle(.secondary)
                             .multilineTextAlignment(.center).padding(.horizontal)
-                        Button("重试") { Task { await loadHome(forceRefresh: true) } }
+                        Button("重试") { Task { await retryCurrent() } }
                     }
                     Spacer()
+                } else if items.isEmpty {
+                    // 成功回包但为空（分类无内容/搜索无结果/首页无推荐无分类）：
+                    // 旧版落空网格整页空白；认上下文给出口
+                    if searching {
+                        EmptyListView(icon: "magnifyingglass", title: "无搜索结果",
+                                      subtitle: "换个关键词试试，或返回首页",
+                                      actionLabel: "返回首页") {
+                            keyword = ""; searching = false
+                            Task { await loadHome() }
+                        }
+                    } else {
+                        EmptyListView(title: homeMode ? "暂无内容" : "该分类暂无内容",
+                                      subtitle: "源站未返回条目，可重试或换个分类") {
+                            Task { await retryCurrent() }
+                        }
+                    }
                 } else {
                     ScrollViewReader { proxy in
                     ScrollView {
                         Color.clear.frame(height: 1).id("top")
                         if !items.isEmpty {
                             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                                Text(searching ? "搜索结果" : (homeMode ? "推荐" : (effectiveCategory?.name ?? "推荐")))
+                                Text(itemsOwnerTitle)
                                     .font(.title3.bold())
                                 Text("\(items.count)").font(.subheadline).foregroundStyle(.secondary)
                                 Spacer()
@@ -737,8 +944,12 @@ struct ModuleHomeView: View {
                         // 1.1.22 切分类：去 id 换身份+offset 上移（旧版旧内容停留、
                         // 回包后整块从下面弹上）；加载中旧内容压暗明示非新分类，
                         // 回包直接替换。generation 守卫不变，快速连切不串台。
-                        .opacity(loading && !items.isEmpty ? 0.35 : 1)
-                        .animation(Theme.Motion.base, value: loading)
+                        // 压暗不带动画：chip 滑动+回顶+压暗三动画叠加是过渡瑕疵源（L-007）
+                        .opacity(switching && !items.isEmpty ? 0.35 : 1)
+                        // 压暗真去动画（自审P1）：switching在chip的
+                        // withAnimation内置位，注释去叠加不成立，显式钉死
+                        .animation(nil, value: switching)
+                        .allowsHitTesting(!switching)
                         if loading { ProgressView().padding(.bottom, 20) }
                         else if hasMore {
                             // 页脚兜底：自动触发失效时用户可手动续拉，不停在第一页；
@@ -748,8 +959,24 @@ struct ModuleHomeView: View {
                         }
                     }
                     .refreshable { await loadHome(forceRefresh: true) }
-                    .onChange(of: selected?.id) { _ in
-                        withAnimation(Theme.Motion.base) { proxy.scrollTo("top", anchor: .top) }
+                    // 切分类骨架层（补-11）：switching 期叠骨架（秒数+
+                    // 细进度常驻），旧版只压暗旧内容、慢源像卡死；
+                    // 骨架半透底下旧网格压暗可见，回包整层撤下
+                    .overlay {
+                        if switching && !items.isEmpty {
+                            HomeSkeletonView(onRetry: { Task { await retryCurrent() } },
+                                             showChipPlaceholder: false,
+                                             resetKey: generation)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .background(Theme.bg.opacity(0.92))
+                        }
+                    }
+                    .onChange(of: switching) { now in
+                        // 回包落地才回顶：旧版点 chip 先在旧内容上跳顶闪旧
+                        if !now && pendingScrollTop {
+                            pendingScrollTop = false
+                            proxy.scrollTo("top", anchor: .top)
+                        }
                     }
                     }
                 }
@@ -769,7 +996,7 @@ struct ModuleHomeView: View {
                 searching = false
                 Task { await loadHome() }
             } else {
-                searching = true
+                searching = true; switching = true; pendingScrollTop = true
                 Task { await loadSearch(reset: true) }
             }
         }
@@ -782,9 +1009,15 @@ struct ModuleHomeView: View {
         }
     }
 
-    private func chip(_ title: String, active: Bool, slideId: String, action: @escaping () -> Void) -> some View {
+    // 只让选中高亮滑动进动画事务:switching/子分类行/筛选行/回顶
+    // 跟着 withAnimation 一起变是过渡残影与整块弹跳源(L-007),
+    // select 动画、after 同帧无动画落地
+    private func chip(_ title: String, active: Bool, slideId: String,
+                      select: @escaping () -> Void,
+                      after: @escaping () -> Void) -> some View {
         Button {
-            withAnimation(Theme.Motion.base) { action() }
+            withAnimation(Theme.Motion.base) { select() }
+            after()
         } label: {
             Text(title)
                 .font(.subheadline.weight(active ? .bold : .regular))
@@ -804,9 +1037,17 @@ struct ModuleHomeView: View {
         .buttonStyle(PressableButtonStyle())
     }
 
+    // 骨架/错误重试认上下文（自审P1）：搜索/分类骨架点重试旧版
+    // 一律回首页换页；按当前态分发
+    private func retryCurrent() async {
+        if searching { await loadSearch(reset: true) }
+        else if !homeMode, effectiveCategory != nil { await loadCategory(reset: true) }
+        else { await loadHome(forceRefresh: true) }
+    }
     private func loadHome(forceRefresh: Bool = false) async {
         generation += 1; let gen = generation
         loading = true; error = nil; searching = false; homeMode = true
+        if !items.isEmpty { switching = true }
         // 落盘先显：冷启动不等网络，骨架只在无缓存时出现
         if items.isEmpty, !forceRefresh, let cached = HomeCache.load(module) {
             categories = cached.categories
@@ -829,6 +1070,7 @@ struct ModuleHomeView: View {
             // 有分类时首页可续拉：滚到底/页脚走 continueHome 接首分类分页；
             // 无分类的模块 home 即全部，协议无分页入口，hasMore=false 明说边界
             hasMore = !items.isEmpty && selected != nil
+            itemsOwnerTitle = "推荐"
             if items.isEmpty, selected != nil {
                 // home 只给分类不给条目：落首分类第一页，分页由 loadCategory 接管
                 loading = false
@@ -836,21 +1078,26 @@ struct ModuleHomeView: View {
                 return
             }
         } catch { if gen == generation { self.error = error.localizedDescription } }
-        if gen == generation { loading = false }
+        if gen == generation { loading = false; switching = false }
     }
     private func dedupe(_ list: [Item]) -> [Item] {
         var seen = Set<String>(); return list.filter { seen.insert($0.id).inserted }
     }
     private func loadCategory(reset: Bool) async {
-        guard let c = effectiveCategory else { return }
-        if reset { page = 1; generation += 1; homeMode = false }
+        guard let c = effectiveCategory else { switching = false; return }
+        // 搜索期 chip 行保留可点：切分类即退出搜索态（旧版 searching 不清，
+        // loadMore/retryCurrent 仍按搜索分发串台）；与猫源 loadCategory 同口径
+        if reset { page = 1; generation += 1; homeMode = false; switching = true; searching = false }
         let gen = generation
         loading = true; error = nil
         do {
             let r: ListResult = try await host.call("category", params: [
                 "categoryId": c.id, "page": page, "filters": filters, "extra": [:]])
             guard gen == generation else { return }
-            if reset { items = dedupe(r.items); hasMore = !r.items.isEmpty } else {
+            if reset {
+                items = dedupe(r.items); hasMore = !r.items.isEmpty
+                itemsOwnerTitle = c.name
+            } else {
                 let known = Set(items.map { $0.id })
                 let fresh = dedupe(r.items).filter { !known.contains($0.id) }
                 items += fresh
@@ -869,17 +1116,20 @@ struct ModuleHomeView: View {
                 if !reset { page = max(1, page - 1) }
             }
         }
-        if gen == generation { loading = false }
+        if gen == generation { loading = false; if reset { switching = false } }
     }
     private func loadSearch(reset: Bool) async {
-        if reset { page = 1; generation += 1; homeMode = false }
+        if reset { page = 1; generation += 1; homeMode = false; switching = true }
         let gen = generation
         loading = true; error = nil
         do {
             let r: ListResult = try await host.call("search", params: [
                 "keyword": keyword, "page": page, "extra": [:]])
             guard gen == generation else { return }
-            if reset { items = dedupe(r.items); hasMore = !r.items.isEmpty } else {
+            if reset {
+                items = dedupe(r.items); hasMore = !r.items.isEmpty
+                itemsOwnerTitle = "搜索结果"
+            } else {
                 let known = Set(items.map { $0.id })
                 let fresh = dedupe(r.items).filter { !known.contains($0.id) }
                 items += fresh
@@ -891,7 +1141,7 @@ struct ModuleHomeView: View {
                 if !reset { page = max(1, page - 1) }
             }
         }
-        if gen == generation { loading = false }
+        if gen == generation { loading = false; if reset { switching = false } }
     }
     private func loadMore() async {
         if loading || !hasMore { return }
@@ -936,6 +1186,7 @@ struct ModuleHomeView: View {
             } else {
                 // 首页是精选：切分类全表第一页，后续滚到底走 loadCategory 分页
                 items = firstItems
+                itemsOwnerTitle = c.name
                 page = 1
                 hasMore = true
                 if let f = first.filters, !f.isEmpty { topFilters = f }
@@ -951,17 +1202,41 @@ struct ModuleHomeView: View {
 struct ItemCard: View {
     let item: Item
     var module: JSModule? = nil
+    // 直播形态（显式 isLive/type 含 live 且非回放）或横图走横卡
+    // ~1.6（BUG-36）：旧版无 aspectRatio 恒 0.72 竖卡，直播横封面
+    // 被竖裁、左下角状态/主播信息全切掉；横卡+左下对齐填充保
+    // 左下角不裁。竖图/无形态信息维持 0.72 竖卡
+    private var isLiveForm: Bool {
+        if let v = item.isLive { return v }
+        if item.isLiveContent { return true }
+        guard let t = item.type?.lowercased(), !LiveClassifier.isReplayText(t)
+        else { return false }
+        return t.contains("live") || t.contains("直播")
+    }
+    private var cardAspect: CGFloat {
+        if isLiveForm { return 1.6 }
+        if let a = item.aspectRatio, a.isFinite, a > 0 {
+            // 横图按横卡封顶 1.78、竖图按原比例封底 0.3
+            return CGFloat(a >= 1 ? min(max(a, 1.3), 1.78)
+                                  : min(max(a, 0.3), 1.0))
+        }
+        return 0.72
+    }
+    private var isLandscapeCard: Bool { cardAspect >= 1 }
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             ZStack(alignment: .bottomLeading) {
                 Color.clear
-                    .aspectRatio(min(max(item.aspectRatio ?? 0.72, 0.3), 3.0), contentMode: .fit)
-                    .overlay { PosterImage(urlString: item.poster, module: module) }
+                    .aspectRatio(cardAspect, contentMode: .fit)
+                    .overlay {
+                        PosterImage(urlString: item.poster, module: module,
+                                    fillAlignment: isLandscapeCard ? .bottomLeading : .center)
+                    }
                     .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.m))
                     .shadow(color: .black.opacity(0.35), radius: 6, y: 3)
                 if let status = item.status, !status.isEmpty {
                     Text(status)
-                        .font(.caption2.weight(.medium))
+                        .font(.caption2.weight(.medium)).lineLimit(1)
                         .padding(.horizontal, 6).padding(.vertical, 3)
                         .background(.black.opacity(0.65), in: Capsule())
                         .foregroundStyle(.white)
@@ -1012,27 +1287,131 @@ struct PosterImage: View {
         return c
     }()
     // 在途去重+负缓存：同图多 cell 只发一请求（旧版各拉各的）；
-    // 失败图 5 分钟内不再重试（旧版滚回去重等 15 秒超时）
+    // 失败图 30 秒内不再重试（旧版 5 分钟：首进冷启动批量失败后整屏
+    // 空白封面钉死 5 分钟，半糖/SM 首进空白实锤 L-007）
     private static let flightLock = NSLock()
-    private static var inflight: [String: Task<UIImage?, Never>] = [:]
     private static var negativeUntil: [String: Date] = [:]
     private static var lastPruneAt = Date.distantPast
+    static func clearNegative(_ key: String) {
+        flightLock.lock(); negativeUntil[key] = nil; flightLock.unlock()
+    }
+    static func negativeRemaining(_ key: String) -> TimeInterval {
+        flightLock.lock(); defer { flightLock.unlock() }
+        return max(negativeUntil[key]?.timeIntervalSinceNow ?? 0, 0)
+    }
+    // 封面并发门:整屏 50 张同时拉图打爆站方/JS 宿主,批量超时后负缓存
+    // 整屏空白。封顶 12 路排队(L-007 封面空白)。
+    // 排队可取消(监工 F2):等待者带 id 登记,任务取消即摘除续体;
+    // 同图多 cell 兴趣计数,无人需要且未开跑的排队请求直接取消,
+    // 不占并发位、不把取消误记成失败写 30 秒负缓存(离屏旧图
+    // 失败钉死同图新 cell 是首进空白复发源)。已开跑的让它跑完
+    // 入缓存,不浪费已占的位。唤醒 LIFO:新屏可见图先于离屏旧图。
+    private struct Flight {
+        let id: UUID
+        let task: Task<(UIImage?, Bool), Never> // (图, 是否取消)
+        var interested: Int
+        var started: Bool
+    }
+    private static var inflight: [String: Flight] = [:]
+    private static var fetchRunning = 0
+    private static var fetchWaiters: [(UUID, CheckedContinuation<Bool, Never>)] = []
+    // 取消三窗口全覆盖,不留标记集(旧版fetchCancelled标记在任务
+    // 已开跑后取消会泄漏、超256全清又可能误删未登记等待者的
+    // 取消标记):登记前取消由登记时Task.isCancelled自查拒绝;
+    // 排队中取消由onCancel摘除续体;已被唤醒后取消由调用方
+    // sharedFetch在acquire后Task.isCancelled自查并fetchRelease。
+    private static func fetchAcquire() async -> Bool {
+        let waiterID = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+                flightLock.lock()
+                if Task.isCancelled {
+                    flightLock.unlock(); cont.resume(returning: false)
+                } else if fetchWaiters.isEmpty && fetchRunning < 12 {
+                    fetchRunning += 1; flightLock.unlock(); cont.resume(returning: true)
+                } else { fetchWaiters.append((waiterID, cont)); flightLock.unlock() }
+            }
+        } onCancel: {
+            flightLock.lock()
+            if let idx = fetchWaiters.firstIndex(where: { $0.0 == waiterID }) {
+                let cont = fetchWaiters.remove(at: idx).1
+                flightLock.unlock(); cont.resume(returning: false)
+            } else {
+                flightLock.unlock()
+            }
+        }
+    }
+    private static func fetchRelease() {
+        flightLock.lock()
+        fetchRunning -= 1
+        var wake: CheckedContinuation<Bool, Never>? = nil
+        if !fetchWaiters.isEmpty && fetchRunning < 12 {
+            wake = fetchWaiters.removeLast().1; fetchRunning += 1
+        }
+        flightLock.unlock()
+        wake?.resume(returning: true)
+    }
     static func sharedFetch(key: String,
                             make: @escaping () async -> UIImage?) async -> UIImage? {
         flightLock.lock()
+        if negativeUntil.count > 512 {
+            let now = Date(); negativeUntil = negativeUntil.filter { $0.value > now }
+        }
         if let until = negativeUntil[key], until > Date() {
             flightLock.unlock(); return nil
         }
-        if let t = inflight[key] { flightLock.unlock(); return await t.value }
-        let t = Task { await make() }
-        inflight[key] = t
+        // 已无人需要且未开跑的条目是取消在途,不加入等它 nil:
+        // 覆盖登记新请求,旧创建者按 id 核对不会误清新条目
+        if var entry = inflight[key], !(entry.interested <= 0 && !entry.started) {
+            entry.interested += 1; inflight[key] = entry
+            let flightID = entry.id; let task = entry.task
+            flightLock.unlock()
+            return await awaitFlight(key: key, flightID: flightID, task: task, creator: false)
+        }
+        let flightID = UUID()
+        let t = Task { () -> (UIImage?, Bool) in
+            guard await fetchAcquire() else { return (nil, true) }
+            flightLock.lock()
+            if var e = inflight[key], e.id == flightID { e.started = true; inflight[key] = e }
+            flightLock.unlock()
+            if Task.isCancelled { fetchRelease(); return (nil, true) }
+            let r = await make()
+            fetchRelease()
+            return (r, r == nil && Task.isCancelled)
+        }
+        inflight[key] = Flight(id: flightID, task: t, interested: 1, started: false)
         flightLock.unlock()
-        let ui = await t.value
-        flightLock.lock()
-        inflight[key] = nil
-        if ui == nil { negativeUntil[key] = Date().addingTimeInterval(300) }
-        else { negativeUntil[key] = nil }
-        flightLock.unlock()
+        return await awaitFlight(key: key, flightID: flightID, task: t, creator: true)
+    }
+    private static func awaitFlight(key: String, flightID: UUID,
+                                    task: Task<(UIImage?, Bool), Never>,
+                                    creator: Bool) async -> UIImage? {
+        let (ui, cancelled) = await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            flightLock.lock()
+            var toCancel: Task<(UIImage?, Bool), Never>? = nil
+            if var e = inflight[key], e.id == flightID {
+                e.interested -= 1
+                if e.interested <= 0 && !e.started { toCancel = e.task }
+                inflight[key] = e
+            }
+            flightLock.unlock()
+            toCancel?.cancel()
+        }
+        if creator {
+            flightLock.lock()
+            // 只清自己那条:同 key 新任务已登记时旧创建者不得误清
+            // 新条目、不得用旧结果覆盖其负缓存;取消不写负缓存
+            if inflight[key]?.id == flightID {
+                inflight[key] = nil
+                if !cancelled {
+                    if ui == nil { negativeUntil[key] = Date().addingTimeInterval(30) }
+                    else { negativeUntil[key] = nil }
+                }
+            }
+            flightLock.unlock()
+        }
         return ui
     }
     /// 缓存键归一：同图不同防盗链头顺序/相对绝对形态只存一份；
@@ -1123,7 +1502,11 @@ struct PosterImage: View {
         guard !t.isEmpty else { return nil }
         let key = (module?.id ?? baseURL ?? "") + "|" + t
         if let hit = tintCache.object(forKey: key as NSString) { return hit }
-        var ui: UIImage? = imageCache.object(forKey: t as NSString)
+        // 内存/磁盘键与写入侧同口径 cacheKey（归一 URL+头指纹）：
+        // 旧版拿原始串 t 查，相对/协议相对/带防盗链后缀的图写入键
+        // 是归一串，cachedTint 恒 miss、背景取色只靠 onLoaded 事件
+        let ck = cacheKey(t, baseURL: baseURL)
+        var ui: UIImage? = imageCache.object(forKey: ck as NSString)
         if ui == nil, t.hasPrefix("image://"), let module,
            let data = lazyCache.object(forKey: (module.id + "|" + t) as NSString) {
             ui = decodeDownsampled(data as Data)
@@ -1134,7 +1517,7 @@ struct PosterImage: View {
             ui = decodeDownsampled(data)
         }
         if ui == nil, !t.hasPrefix("image://"), !t.hasPrefix("data:image"),
-           let disk = diskData(t) { ui = decodeDownsampled(disk) }
+           let disk = diskData(ck) { ui = decodeDownsampled(disk) }
         guard let ui, let tint = averageColor(of: ui) else { return nil }
         tintCache.setObject(tint, forKey: key as NSString)
         return tint
@@ -1232,11 +1615,19 @@ struct PosterImage: View {
     var primaryReason: String? = nil
     // 图标位用：占位透明，露出底下渐变+符号（模块图标 AsyncImage 残留改走缓存）
     var transparentPlaceholder = false
+    // 填充对齐：横卡（直播/横图）传 .bottomLeading 保左下角不裁
+    // （BUG-36），其余居中裁切不变
+    var fillAlignment: Alignment = .center
     // 图加载完成事件（背景取色用）：decodedImage 落位即回调，替代轮询等缓存
     var onLoaded: ((UIImage) -> Void)? = nil
+    // 身份键带 module/base:同相对路径换站/换模块是另一张图,
+    // 只认 url 串会串显旧图、retryGen 不重置、backdrop 不重取色
+    private var identity: String {
+        (module?.id ?? "") + "|" + (baseURL ?? "") + "|" + (normalized ?? "")
+    }
     private var currentReason: String {
         if normalized == nil { return "无剧照地址" }
-        if failedURL == normalized { return "剧照加载失败" }
+        if failedURL == identity { return "剧照加载失败" }
         return "剧照地址无效"
     }
     private var normalized: String? {
@@ -1246,14 +1637,55 @@ struct PosterImage: View {
     // 图与 URL 绑定存放：cell 复用换 URL 时旧图不串显（只靠 task 里清 nil 会先闪一帧旧图）
     @State private var decodedImage: (url: String, image: UIImage)?
     @State private var failedURL: String?
+    // 封面自动重试（L-007）：首进冷启动/批量限流失败不钉死空白，
+    // 退避重试（清负缓存），耗尽才落失败占位/兜底链
+    @State private var retryGen = 0
+    @State private var retryPending = false
+    @State private var retryToken = UUID() // 换图作废旧重试任务（A→B→A不串）
+    @State private var retryTask: Task<Void, Never>? = nil // 可取消，离屏不抢并发位
+    private func scheduleRetry(key: String) {
+        // 四视频片A：旧版 remaining>7 直接 failedURL 落空白占位且无后续
+        // 重试；更甚自身拉取失败时 sharedFetch 先写 30 秒负缓存，
+        // remaining 恒≈30>7，自动重试主路径是死代码，封面一失败就钉死。
+        // 改总预算 4 次：前 2 次短退避清负缓存真拉（抖动+并发门 12 防
+        // 整屏同步重试），后 2 次等负缓存周期再拉，耗尽才落兜底。
+        guard !retryPending else { return } // 同图重复失败回调不叠重试任务
+        // 有备图时主图失败 2 次即切备图显图，不拖分钟级空白等耗尽
+        if retryGen >= 1, fallbackURLStrings.contains(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty && $0 != normalized }) {
+            retryPending = false; failedURL = identity; return
+        }
+        guard retryGen < 4 else { retryPending = false; failedURL = identity; return }
+        let remaining = Self.negativeRemaining(key)
+        let delay = (retryGen == 0 ? 2.0 : retryGen == 1 ? 5.0 : max(remaining, 15.0))
+            + Double.random(in: 0...(retryGen < 2 ? 1.5 : 0.8))
+        let scheduledFor = identity
+        let token = UUID(); retryToken = token
+        retryPending = true
+        retryTask?.cancel()
+        retryTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            // cell 已复用换图：旧重试不许清新图的失败态/推进其 retryGen;
+            // token 仍是自己的却对不上图(经无图态绕过 onChange)时
+            // 必须解开 retryPending,否则同图回来永远不再重试钉死占位
+            guard !Task.isCancelled, identity == scheduledFor, retryToken == token else {
+                if retryToken == token { retryPending = false }
+                return
+            }
+            Self.clearNegative(key)
+            failedURL = nil
+            retryPending = false
+            retryGen += 1
+        }
+    }
     private var unusable: Bool {
         // 主图为空、或已实测加载失败（failedURL 与当前图绑定，换图不误触发）
-        normalized == nil || failedURL == normalized
+        normalized == nil || failedURL == identity
             || (normalized?.hasPrefix("image://") == true && module == nil)
             || (normalized.map { !$0.hasPrefix("image://") && !$0.hasPrefix("data:image")
                                   && Self.parse($0, baseURL: baseURL) == nil } ?? false)
     }
     var body: some View {
+        Group {
         if unusable {
             if let idx = fallbackURLStrings.firstIndex(where: {
                 let t = $0.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1263,6 +1695,8 @@ struct PosterImage: View {
                             fallbackURLStrings: Array(fallbackURLStrings.dropFirst(idx + 1)),
                             fallbackEpisode: fallbackEpisode,
                             primaryReason: primaryReason ?? currentReason,
+                            transparentPlaceholder: transparentPlaceholder,
+                            fillAlignment: fillAlignment,
                             onLoaded: onLoaded)
             } else if let fallbackEpisode {
                 EpisodeStillPlaceholder(episode: fallbackEpisode,
@@ -1272,24 +1706,28 @@ struct PosterImage: View {
             }
         } else {
             mainBody
-                .onChange(of: decodedImage?.url) { _ in
-                    if let decodedImage, decodedImage.url == normalized {
-                        onLoaded?(decodedImage.image)
-                    }
-                }
+        }
+        }
+        .onChange(of: identity) { retryTask?.cancel(); retryGen = 0; failedURL = nil; retryPending = false; retryToken = UUID() }
+        .onDisappear { retryTask?.cancel() }
+        .onChange(of: decodedImage?.url) { _ in
+            if let decodedImage, decodedImage.url == identity {
+                onLoaded?(decodedImage.image)
+            }
         }
     }
     @ViewBuilder private var mainBody: some View {
         if let s = normalized, s.hasPrefix("image://"), let module {
             Group {
-                if let decodedImage, decodedImage.url == s {
+                if let decodedImage, decodedImage.url == identity {
                     Image(uiImage: decodedImage.image).resizable().scaledToFill()
-                        .frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity,
+                               alignment: fillAlignment).clipped()
                         .contentShape(Rectangle())
                 } else { placeholder }
             }
-            .task(id: module.id + "|" + s) {
-                if decodedImage?.url != s { decodedImage = nil }
+            .task(id: identity + "|r\(retryGen)") {
+                if decodedImage?.url != identity { decodedImage = nil }
                 // 缓存键带模块 id：不同模块同名 image:// 地址不串图
                 if let cached = Self.lazyCache.object(forKey: (module.id + "|" + s) as NSString) {
                     CoverCacheStats.hit("lazy")
@@ -1297,8 +1735,8 @@ struct PosterImage: View {
                     if let ui = await Task.detached(priority: .utility, operation: {
                         Self.decodeDownsampled(data)
                     }).value {
-                        if Task.isCancelled == false, normalized == s { decodedImage = (s, ui) }
-                    } else if Task.isCancelled == false, normalized == s { failedURL = s }
+                        if Task.isCancelled == false, normalized == s { decodedImage = (identity, ui) }
+                    } else if Task.isCancelled == false, normalized == s { failedURL = identity }
                     return
                 }
                 // 落盘复用：重启先读磁盘（旧版只内存 lazyCache，重启全量重调）
@@ -1310,7 +1748,7 @@ struct PosterImage: View {
                            Self.decodeDownsampled(disk)
                        }).value {
                         CoverCacheStats.hit("disk")
-                        if Task.isCancelled == false, normalized == s { decodedImage = (s, ui) }
+                        if Task.isCancelled == false, normalized == s { decodedImage = (identity, ui) }
                         return
                     }
                     Self.removeDisk(lazyKey) // 坏文件删掉走 lazy 重取
@@ -1329,48 +1767,50 @@ struct PosterImage: View {
                         Self.decodeDownsampled(data)
                     }.value
                 }
-                if let fetched, !Task.isCancelled, normalized == s { decodedImage = (s, fetched) }
+                if let fetched, !Task.isCancelled, normalized == s { decodedImage = (identity, fetched) }
                 else if fetched == nil, !Task.isCancelled, normalized == s {
-                    failedURL = s // lazyImage 失败走兜底链，不停在占位
+                    scheduleRetry(key: lazyKey) // 耗尽由 scheduleRetry 落 failedURL 走兜底链
                 }
             }
         } else if let s = normalized, s.hasPrefix("data:image") {
             // base64+解码只在 task 里做一次，旧版 body 每帧重解
             Group {
-                if let decodedImage, decodedImage.url == s {
+                if let decodedImage, decodedImage.url == identity {
                     Image(uiImage: decodedImage.image).resizable().scaledToFill()
-                        .frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity,
+                               alignment: fillAlignment).clipped()
                         .contentShape(Rectangle())
                 } else { placeholder }
             }
-            .task(id: s) {
-                if decodedImage?.url != s { decodedImage = nil }
+            .task(id: identity) {
+                if decodedImage?.url != identity { decodedImage = nil }
                 let ui = await Task.detached(priority: .utility) { () -> UIImage? in
                     guard let comma = s.firstIndex(of: ","),
                           let data = Data(base64Encoded: String(s[s.index(after: comma)...]))
                     else { return nil }
                     return Self.decodeDownsampled(data)
                 }.value
-                if let ui, !Task.isCancelled, normalized == s { decodedImage = (s, ui) }
-                else if ui == nil, !Task.isCancelled, normalized == s { failedURL = s }
+                if let ui, !Task.isCancelled, normalized == s { decodedImage = (identity, ui) }
+                else if ui == nil, !Task.isCancelled, normalized == s { failedURL = identity }
             }
         } else if let s = normalized, let parsed = Self.parse(s, baseURL: baseURL) {
             // 带防盗链头请求 + 内存缓存。旧版 AsyncImage 剥头直拉，防盗链封面 403，
             // 且无缓存滚动重复解码掉帧。
             Group {
-                if let decodedImage, decodedImage.url == s {
+                if let decodedImage, decodedImage.url == identity {
                     let ui = decodedImage.image
                     Image(uiImage: ui).resizable().scaledToFill()
-                        .frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity,
+                               alignment: fillAlignment).clipped()
                         .contentShape(Rectangle())
                 } else { placeholder }
             }
-            .task(id: s) {
-                if decodedImage?.url != s { decodedImage = nil }
+            .task(id: identity + "|r\(retryGen)") {
+                if decodedImage?.url != identity { decodedImage = nil }
                 let ck = Self.cacheKey(s, baseURL: baseURL)
                 if let cached = Self.imageCache.object(forKey: ck as NSString) {
                     CoverCacheStats.hit("mem")
-                    decodedImage = (s, cached)
+                    decodedImage = (identity, cached)
                     return
                 }
                 if let disk = await Task.detached(priority: .utility, operation: {
@@ -1382,7 +1822,7 @@ struct PosterImage: View {
                         CoverCacheStats.hit("disk")
                         Self.imageCache.setObject(ui, forKey: ck as NSString,
                                                   cost: Self.cacheCost(ui))
-                        if Task.isCancelled == false, normalized == s { decodedImage = (s, ui) }
+                        if Task.isCancelled == false, normalized == s { decodedImage = (identity, ui) }
                         return
                     }
                     Self.removeDisk(ck) // 坏文件删掉走网络重取
@@ -1417,9 +1857,9 @@ struct PosterImage: View {
                 return ui
                 }
                 if let fetched, Task.isCancelled == false, normalized == s {
-                    decodedImage = (s, fetched)
+                    decodedImage = (identity, fetched)
                 } else if fetched == nil, Task.isCancelled == false, normalized == s {
-                    failedURL = s // 网络/状态码/解码失败走兜底链，不停在破图占位
+                    scheduleRetry(key: ck) // 耗尽由 scheduleRetry 落 failedURL 走兜底链
                 }
             }
         } else {
@@ -1430,11 +1870,38 @@ struct PosterImage: View {
         if transparentPlaceholder {
             Color.clear
         } else {
-            ZStack {
-                Theme.card
-                Image(systemName: "photo").foregroundStyle(.secondary)
+            // 四视频片A：旧占位 Theme.card 近白底+小图标与页面底色几乎
+            // 同色，加载中/失败/无图三态全看成空白封面。改骨架灰底并
+            // 分态标明（小尺寸位只显图标不挤文字）
+            GeometryReader { geo in
+                ZStack {
+                    Theme.surfaceMuted
+                    VStack(spacing: 4) {
+                        Image(systemName: placeholderIcon)
+                            .foregroundStyle(.secondary)
+                        if geo.size.height > 90, let label = placeholderLabel {
+                            Text(label).font(.caption2).foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+                .frame(width: geo.size.width, height: geo.size.height)
             }
+            .accessibilityLabel(placeholderLabel ?? "封面加载中")
         }
+    }
+    private var placeholderIcon: String {
+        if normalized == nil { return "photo.slash" }
+        if retryPending { return "arrow.clockwise" }
+        // 解析不出/image:// 无模块等终态（unusable）不再假装加载中
+        if unusable { return "photo.slash" }
+        return "photo"
+    }
+    private var placeholderLabel: String? {
+        if normalized == nil { return "暂无封面" }
+        if retryPending { return "等待重试" }
+        if unusable { return "封面加载失败" }
+        return nil
     }
     /// Hamo 防盗链后缀 <url>@Referer=..&User-Agent=..，解析出头带上请求
     /// 封面地址归一化：协议相对 //cdn/… 补 https、相对路径按 baseURL 解析、
@@ -1446,8 +1913,17 @@ struct PosterImage: View {
         if let u = URL(string: t), u.scheme != nil { return u }
         if let baseURL, let base = URL(string: baseURL),
            let u = URL(string: t, relativeTo: base)?.absoluteURL, u.scheme != nil { return u }
-        if let enc = t.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-           let u = URL(string: enc), u.scheme != nil { return u }
+        // 含空格/中文先编码再解析：旧版编码后只认带 scheme 的绝对
+        // 地址，相对封面（猫源 pic/中文名.jpg）编码完无 scheme 直接
+        // nil 落占位。已编码的 %XX 与 #fragment 不二次编码；该形态
+        // 解析失败（如裸 %）再退严格编码重试
+        let keepEscapes = CharacterSet.urlQueryAllowed.union(CharacterSet(charactersIn: "%#"))
+        for allowed in [keepEscapes, CharacterSet.urlQueryAllowed] {
+            guard let enc = t.addingPercentEncoding(withAllowedCharacters: allowed) else { continue }
+            if let u = URL(string: enc), u.scheme != nil { return u }
+            if let baseURL, let base = URL(string: baseURL),
+               let u = URL(string: enc, relativeTo: base)?.absoluteURL, u.scheme != nil { return u }
+        }
         return nil
     }
     static func parse(_ s: String, baseURL: String? = nil) -> (url: URL, headers: [String: String])? {
@@ -1495,6 +1971,8 @@ struct DetailView: View {
     @State private var error: String?
     // 初始即 loading：转场首帧出骨架，不先白屏等 .task 置位（BUG-22）
     @State private var loading = true
+    // 骨架 8 秒重试与首拉并发:旧回包不得盖新请求/提前关骨架
+    @State private var detailGen = 0
     @State private var sourceIndex = 0
     @State private var episodeIndex = 0
     @State private var episodeRange = -2  // -2 未初始化（定位当前集区间），-1 全部
@@ -1510,7 +1988,8 @@ struct DetailView: View {
             DetailBackdrop(urlString: item.backdrop ?? item.poster, module: module)
             if loading {
                 // 骨架与转场同帧：海报/标题用列表已有数据，内容到齐原位替换
-                DetailSkeletonView(posterURL: item.backdrop ?? item.poster, module: module, title: item.title)
+                DetailSkeletonView(posterURL: item.backdrop ?? item.poster, module: module, title: item.title,
+                                   onRetry: { Task { await load() } }, resetKey: detailGen)
                     .ignoresSafeArea(edges: .top)
             } else if let detail {
                 ScrollView {
@@ -1518,7 +1997,8 @@ struct DetailView: View {
                         header(detail)
                         VStack(alignment: .leading, spacing: 20) {
                             playRow(detail)
-                            if let summary = detail.summary, !summary.isEmpty {
+                            if let summary = DetailIntroCleaner.clean(detail.summary,
+                                                                      title: detail.title) {
                                 ExpandableText(text: summary)
                             }
                             DetailRatingRow(primaryLabel: "站方评分",
@@ -1531,6 +2011,7 @@ struct DetailView: View {
                         .padding(.horizontal, 20)
                         .padding(.bottom, 32)
                     }
+                    .detailPageWidth()
                 }
                 .ignoresSafeArea(edges: .top)
             } else if let error {
@@ -1550,6 +2031,16 @@ struct DetailView: View {
         .task { if detail == nil { await load() } }
     }
 
+    // 直播详情判定（与播放页 isLiveStream 同口径段级判据）：状态/类型/
+    // 线路名段恰为直播/直播间或以直播结尾；点播片名中间带直播不误判
+    private func isLiveDetail(_ d: DetailResult) -> Bool {
+        // 单一真源：显式 isLive（含 false）> type > status/genres/线路名；
+        // item 自报同口径。集数不参与。
+        if let v = d.isLive { return v }
+        if let v = item.isLive { return v }
+        return d.isLiveContent || item.isLiveContent
+    }
+
     private func header(_ d: DetailResult) -> some View {
         DetailHeroHeader(title: d.title, meta: metaLine(d)) {
             PosterImage(urlString: item.backdrop ?? d.backdrop ?? d.poster ?? item.poster, module: module)
@@ -1565,27 +2056,63 @@ struct DetailView: View {
         return parts.joined(separator: " · ")
     }
 
-    private func playRow(_ d: DetailResult) -> some View {
-        // 大播放键播当前选中的集（默认恢复上次看到的集），不再恒播第 1 集
-        let selectedNumber = selectedEpisodeNumber(d)
-        // 同集多清晰度全量候选，播放行默认最高画质变体；同画质优先当前选中线路
-        var source: DetailResult.Source?
-        var episode: DetailResult.Episode?
-        var bestRank = Int.max
-        var bestFormat = Int.max
-        var bestSize = -1.0
-        for (idx, candidate) in d.sources.enumerated() {
-            for ep in EpisodeMatcher.matchAll(candidate.episodes, number: selectedNumber) {
-                let rank = QualityBucket.rank(QualityBucket.bucket(candidate.name + " " + ep.name))
-                let format = QualityBucket.formatRank(candidate.name + " " + ep.name)
-                let size = QualityBucket.parseSize(ep.name)
-                if rank < bestRank || (rank == bestRank && format < bestFormat)
-                    || (rank == bestRank && format == bestFormat && size > bestSize)
-                    || (rank == bestRank && format == bestFormat && size == bestSize && idx == sourceIndex) {
-                    bestRank = rank; bestFormat = format; bestSize = size; source = candidate; episode = ep
-                }
+    // 资源条目单一真源：大播放键与资源卡绿勾共用同一份条目/同一目标，
+    // 旧版播放键全区画质优先、绿勾认首组首卡，两边各算各的必分叉
+    private typealias ResourceEntry = (String, Int, DetailResult.Source, DetailResult.Episode)
+    private func detailResourceEntries(_ d: DetailResult) -> [ResourceEntry] {
+        var seen = Set<String>()
+        var out: [ResourceEntry] = []
+        for (idx, source) in d.sources.enumerated() {
+            for ep in EpisodeMatcher.matchAll(source.episodes,
+                                              number: selectedEpisodeNumber(d)) {
+                let entryId = "\(idx)|\(source.id)|\(ep.id)|\(ep.name)"
+                guard seen.insert(entryId).inserted else { continue }
+                out.append((entryId, idx, source, ep))
             }
         }
+        return out
+    }
+    // tab 生效值单一真源：旧档位在本集消失时回落全部；tab 高亮与
+    // 过滤/播放目标都认它，不再高亮旧档、列表却按全部出
+    private func resolvedQualityTab(entries: [ResourceEntry]) -> String {
+        if qualityTab == "全部" { return qualityTab }
+        return entries.contains {
+            QualityBucket.bucket($0.2.name + " " + $0.3.name) == qualityTab
+        } ? qualityTab : "全部"
+    }
+    // 将播目标：显式选中（须在生效 tab 内）> 生效 tab 内画质优先
+    // （同画质比格式/大小、再同优先当前线路）；绿勾只认此目标 id
+    private func playTargetEntry(entries: [ResourceEntry]) -> ResourceEntry? {
+        let tab = resolvedQualityTab(entries: entries)
+        let pool = tab == "全部" ? entries
+            : entries.filter { QualityBucket.bucket($0.2.name + " " + $0.3.name) == tab }
+        if let id = selectedResourceId, let hit = pool.first(where: { $0.0 == id }) {
+            return hit
+        }
+        var best: ResourceEntry?
+        var bestRank = Int.max, bestFormat = Int.max, bestSize = -1.0
+        for entry in pool {
+            let rank = QualityBucket.rank(QualityBucket.bucket(entry.2.name + " " + entry.3.name))
+            let format = QualityBucket.formatRank(entry.2.name + " " + entry.3.name)
+            let size = QualityBucket.parseSize(entry.3.name)
+            if best == nil || rank < bestRank
+                || (rank == bestRank && format < bestFormat)
+                || (rank == bestRank && format == bestFormat && size > bestSize)
+                || (rank == bestRank && format == bestFormat && size == bestSize
+                    && entry.1 == sourceIndex && best!.1 != sourceIndex) {
+                bestRank = rank; bestFormat = format; bestSize = size; best = entry
+            }
+        }
+        return best
+    }
+
+    private func playRow(_ d: DetailResult) -> some View {
+        // 大播放键播当前选中的集（默认恢复上次看到的集），不再恒播第 1 集；
+        // 播哪条资源认 playTargetEntry，与绿勾同一目标（认选中/认 tab）
+        let selectedNumber = selectedEpisodeNumber(d)
+        let target = playTargetEntry(entries: detailResourceEntries(d))
+        let source = target?.2
+        let episode = target?.3
         let epCount = d.sources.map { $0.episodes.count }.max() ?? 0
         let progressDict = UserDefaults.standard.dictionary(forKey: SettingsKey.progress) as? [String: Int] ?? [:]
         let resumeKey = (source != nil && episode != nil) ? "\(module.id)|\(d.id)|\(source!.id)|\(episode!.id)|\(episode!.name)" : ""
@@ -1595,10 +2122,12 @@ struct DetailView: View {
                 NavigationLink {
                     PlayerPage(module: module, detail: d,
                                source: source, episode: episode, sourceItem: item)
+                        .onAppear { if let target { sourceIndex = target.1 } }
                 } label: {
-                    Label(resume > 0 ? "继续播放" : (epCount > 1 ? "播放第 \(selectedNumber) 集" : "播放"),
+                    Label(isLiveDetail(d) ? "进入直播"
+                          : (resume > 0 ? "继续播放" : (epCount > 1 ? "播放第 \(selectedNumber) 集" : "播放")),
                           systemImage: "play.fill")
-                        .font(.headline)
+                        .font(.headline).lineLimit(1)
                         .frame(maxWidth: .infinity).padding(.vertical, 16)
                         .background(Color.white, in: Capsule())
                         .foregroundStyle(.black)
@@ -1647,7 +2176,9 @@ struct DetailView: View {
                             }
                         }
                         .padding(.trailing, 4)
+                        .horizontalScrollSnapLayout()
                     }
+                    .horizontalScrollSnap()
                     .detailHorizontalBleed()
                 }
             }
@@ -1659,105 +2190,96 @@ struct DetailView: View {
         let epCount = d.sources.map { $0.episodes.count }.max() ?? 0
         return VStack(alignment: .leading, spacing: 16) {
             HStack {
-                Text("选集").font(.title3.bold())
+                // 直播/单集不套选集模板：无区间无集卡，资源即线路（直播详情
+                // 头图下半空+选集小图裁切实锤的模板错位）
+                Text(isLiveDetail(d) ? "直播线路" : (epCount > 1 ? "选集" : "播放资源"))
+                    .font(.title3.bold())
                 Spacer()
                 Text("\(d.sources.count) 条线路").font(.subheadline).foregroundStyle(.secondary)
             }
             if epCount > 0 {
+                if epCount > 1 && !isLiveDetail(d) {
                 EpisodeRangeBar(total: epCount, current: episodeIndex,
                                 rangeIndex: $episodeRange)
                 ScrollViewReader { proxy in
                 ScrollView(.horizontal, showsIndicators: false) {
-                    LazyHStack(spacing: 12) {
+                    // alignment .top 与骨架/其余三详情选集行同口径
+                    LazyHStack(alignment: .top, spacing: 12) {
                         ForEach(EpisodeRange.slice(total: epCount, rangeIndex: episodeRange),
                                 id: \.self) { i in
                             let name = d.sources.first { $0.episodes.indices.contains(i) }?.episodes[i].name ?? "第\(i + 1)集"
-                            Button { episodeIndex = i; expandedResourceGroups = [] } label: {
-                                VStack(alignment: .leading, spacing: 8) {
-                                    Color.clear.aspectRatio(16 / 9, contentMode: .fit)
-                                        .frame(width: 168)
-                                        .overlay {
-                                            // 单集剧照优先（协议 episode.still，跨线路取首个有图的同集）；
-                                            // 无剧照退详情 backdrop/海报/列表图，全无才集号占位。
-                                            // 旧版只用 d.poster ?? item.poster，still 解了没接线，剧照永不显。
-                                            let still = d.sources.lazy
-                                                .compactMap { $0.episodes.indices.contains(i) ? $0.episodes[i].still : nil }
-                                                .first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-                                            if let poster = still ?? d.backdrop ?? d.previewPoster ?? d.poster ?? item.backdrop ?? item.poster,
-                                               !poster.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                                PosterImage(urlString: poster, module: module,
-                                                            fallbackURLStrings: [d.backdrop, d.previewPoster, d.poster,
-                                                                                 item.backdrop, item.poster].compactMap { $0 },
-                                                            fallbackEpisode: i + 1,
-                                                            primaryReason: still == nil ? "无单集剧照" : nil)
-                                            } else {
-                                                EpisodeStillPlaceholder(episode: i + 1)
-                                            }
-                                        }
-                                        .overlay(alignment: .bottomLeading) {
-                                            Text("\(i + 1)")
-                                                .font(.caption2.bold()).foregroundStyle(.white)
-                                                .padding(.horizontal, 6).padding(.vertical, 2)
-                                                .background(.black.opacity(0.55), in: Capsule())
-                                                .padding(6)
-                                        }
-                                        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.l))
-                                        .overlay(RoundedRectangle(cornerRadius: Theme.Radius.l)
-                                            .stroke(i == episodeIndex ? Theme.accent : .clear, lineWidth: 3))
-                                    Text(name).font(.subheadline.weight(.medium)).lineLimit(1)
-                                        .foregroundStyle(i == episodeIndex ? Theme.accent : .primary)
-                                }
-                                .frame(width: 168, alignment: .leading)
+                            Button { episodeIndex = i; expandedResourceGroups = []; qualityTab = "全部"; selectedResourceId = nil } label: {
+                                // 共用选集剧照卡 196x110（旧 168 宽手写卡）；
+                                // 单集剧照优先（协议 episode.still，跨线路取首个
+                                // 有图的同集）；无剧照传空图走集号占位
+                                // （BUG-44：旧版退 backdrop/海报，全集同图
+                                // 分不清集），剧照拉取失败同落集号占位；
+                                // 无日期/时长/简介数据传空不编造，
+                                // 选中态/点击接线保持原样（旧卡无进度条）
+                                let still = d.sources.lazy
+                                    .compactMap { $0.episodes.indices.contains(i) ? $0.episodes[i].still : nil }
+                                    .first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                                EpisodeStillCard(
+                                    imageURL: still,
+                                    module: module,
+                                    fallbackEpisode: i + 1,
+                                    primaryReason: still == nil ? "无单集剧照" : nil,
+                                    badge: "\(i + 1)",
+                                    title: name,
+                                    selected: i == episodeIndex)
                             }
                             .buttonStyle(PressableButtonStyle())
                             .id(i)
                         }
                     }
                     .padding(.trailing, 4)
-                    .scrollTargetLayout()
+                    .horizontalScrollSnapLayout()
                 }
+                .horizontalScrollSnap()
                 .detailHorizontalBleed()
-                .scrollTargetBehavior(.viewAligned) // 选集横滚吸附对齐（退修）
                 .onAppear { proxy.scrollTo(episodeIndex, anchor: .center) }
                 .onChange(of: episodeIndex) { _, newIndex in
                     withAnimation { proxy.scrollTo(newIndex, anchor: .center) }
                 }
                 }
+                }
+                if epCount > 1 && !isLiveDetail(d) {
                 HStack(spacing: 8) {
                     Text("播放资源").font(.headline)
                     ResourceStrategyBadge(label: "精选")
                 }
+                }
                 // 同壳不同策·模块精选：网盘大组→档位子组全量分组，每子组
                 // 默认精选最优 3（不跨组抢名额），查看全部展开该组全量
-                QualityTabBar(selected: $qualityTab, counts: {
-                    var c: [String: Int] = [:]
-                    for source in d.sources {
-                        for ep in EpisodeMatcher.matchAll(source.episodes,
-                                                          number: selectedEpisodeNumber(d)) {
-                            c[QualityBucket.bucket(source.name + " " + ep.name), default: 0] += 1
-                        }
-                    }
-                    return c
-                }())
+                // 计数与列表同源（去重后条目）：旧版计数单独遍历，
+                // 与去重后 tab 列表口径可分叉，tab 数字对不上卡数
+                let resourceEntries = detailResourceEntries(d)
+                let qualityCounts = Dictionary(
+                    grouping: resourceEntries,
+                    by: { QualityBucket.bucket($0.2.name + " " + $0.3.name) }
+                ).mapValues(\.count)
+                // 高亮认生效值不认旧 state：旧档消失时全部高亮，与过滤
+                // 同口径；切 tab 清显式选中，绿勾/播放键改认新 tab 最优
+                let effectiveQualityTab = resolvedQualityTab(entries: resourceEntries)
+                QualityTabBar(selected: Binding(
+                    get: { effectiveQualityTab },
+                    set: { qualityTab = $0; selectedResourceId = nil }),
+                    counts: qualityCounts)
                 let driveGroups: [(major: String, subs: [(sub: String, entries: [(String, Int, DetailResult.Source, DetailResult.Episode)])])] = {
-                    var seen = Set<String>()
-                    var out: [(String, Int, DetailResult.Source, DetailResult.Episode)] = []
-                    for (idx, source) in d.sources.enumerated() {
-                        for ep in EpisodeMatcher.matchAll(source.episodes,
-                                                          number: selectedEpisodeNumber(d)) {
-                            let entryId = "\(idx)|\(source.id)|\(ep.id)|\(ep.name)"
-                            guard seen.insert(entryId).inserted else { continue }
-                            out.append((entryId, idx, source, ep))
-                        }
-                    }
-                    let tabOut = qualityTab == "全部" ? out
-                        : out.filter { QualityBucket.bucket($0.2.name + " " + $0.3.name) == qualityTab }
+                    let tabOut = effectiveQualityTab == "全部" ? resourceEntries
+                        : resourceEntries.filter { QualityBucket.bucket($0.2.name + " " + $0.3.name) == effectiveQualityTab }
                     return DriveGroup.groupTwoLevel(tabOut,
                         line: { $0.2.name },
                         bucket: { QualityBucket.bucket($0.2.name + " " + $0.3.name) },
                         size: { QualityBucket.parseSize($0.3.name) },
                         formatRank: { QualityBucket.formatRank($0.2.name + " " + $0.3.name) })
                 }()
+                // 绿勾只认大播放键将播目标一张：旧版回落首组首卡，
+                // 首组非最高画质时绿勾与实际播放必不一致
+                let effectiveSelectedResourceId = playTargetEntry(entries: resourceEntries)?.0
+                if driveGroups.isEmpty {
+                    Text("该集暂无播放资源").foregroundStyle(.secondary)
+                }
                 ForEach(driveGroups, id: \.major) { drive in
                     let driveTotal = drive.subs.reduce(0) { $0 + $1.entries.count }
                     let driveShown = drive.subs.reduce(0) { sum, subGroup in
@@ -1773,12 +2295,21 @@ struct DetailView: View {
                             if !subGroup.entries.isEmpty {
                                 let groupKey = "\(drive.major)|\(subGroup.sub)"
                                 let expanded = expandedResourceGroups.contains(groupKey)
-                                let shownEntries = expanded
+                                let baseShownEntries = expanded
                                     ? subGroup.entries
                                     : QualityBucket.pickTop3(subGroup.entries,
                                           bucket: { QualityBucket.bucket($0.2.name + " " + $0.3.name) },
                                           size: { QualityBucket.parseSize($0.3.name) },
                                           formatRank: { QualityBucket.formatRank($0.2.name + " " + $0.3.name) })
+                                // 选中卡不在精选 3 内（sheet 选了第 4+ 条/收起后）：
+                                // 顶替末位进屏，绿勾不许只存在于未渲染条目里
+                                let shownEntries: [ResourceEntry] = {
+                                    guard !expanded, let selId = effectiveSelectedResourceId,
+                                          let sel = subGroup.entries.first(where: { $0.0 == selId }),
+                                          !baseShownEntries.contains(where: { $0.0 == selId }),
+                                          !baseShownEntries.isEmpty else { return baseShownEntries }
+                                    return Array(baseShownEntries.dropLast()) + [sel]
+                                }()
                                 // 组头去重：单子组且子组名=大组名（如百度/百度）
                                 // 只留大组一行；多子组（百度+百度无限）保留子组头区分档位池
                                 let showSubHeader = !DriveGroup.isRedundantSub(major: drive.major, sub: subGroup.sub, subCount: drive.subs.count)
@@ -1805,12 +2336,15 @@ struct DetailView: View {
                                         }
                                     }
                                     }
+                                    ScrollViewReader { proxy in
                                     ScrollView(.horizontal, showsIndicators: false) {
                                         LazyHStack(spacing: 10) {
                                             ForEach(shownEntries, id: \.0) { entryId, idx, source, ep in
                                                 let bucket = QualityBucket.bucket(source.name + " " + ep.name)
                                                 let option = ResourceLineOption(
-                                                    id: entryId, title: source.name,
+                                                    id: entryId,
+                                                    title: source.name.components(separatedBy: .whitespacesAndNewlines)
+                                                        .filter { !$0.isEmpty }.joined(separator: " "),
                                                     path: ResourceLineOption.displayPath(
                                                         ep.id, fallback: "\(bucket) · \(ep.name)"),
                                                     source: module.name,
@@ -1832,7 +2366,10 @@ struct DetailView: View {
                                                                 badgeText: e.2.name + " " + e.3.name)
                                                         },
                                                         selectedId: entryId,
-                                                        onSelect: { selectedResourceId = $0.id },
+                                                        onSelect: {
+                                                            selectedResourceId = $0.id
+                                                            expandedResourceGroups.insert(groupKey)
+                                                        },
                                                         destination: { opt in
                                                             let hit = all.first { $0.0 == opt.id }
                                                             return AnyView(PlayerPage(
@@ -1840,20 +2377,46 @@ struct DetailView: View {
                                                                 source: hit?.2 ?? source,
                                                                 episode: hit?.3 ?? ep,
                                                                 sourceItem: item)
-                                                                .onAppear { sourceIndex = hit?.1 ?? idx })
+                                                                .onAppear {
+                                                                    sourceIndex = hit?.1 ?? idx
+                                                                    selectedResourceId = opt.id
+                                                                })
                                                         })
                                                 } label: {
                                                     ResourceLineCard(
                                                         option: option,
-                                                        selected: (selectedResourceId
-                                                                   ?? shownEntries.first?.0) == entryId)
+                                                        selected: effectiveSelectedResourceId == entryId)
                                                 }
                                                 .buttonStyle(PressableButtonStyle())
+                                                .id(entryId)
                                             }
                                         }
                                         .padding(.trailing, 4)
+                                        .horizontalScrollSnapLayout()
                                     }
+                                    .horizontalScrollSnap()
                                     .detailHorizontalBleed()
+                                    // 选中卡滚入屏：初现/选中变化/tab 变化后
+                                    // 目标在本行才滚，不抢其他行滚动位置
+                                    .onAppear {
+                                        if let selId = effectiveSelectedResourceId,
+                                           shownEntries.contains(where: { $0.0 == selId }) {
+                                            proxy.scrollTo(selId, anchor: .center)
+                                        }
+                                    }
+                                    .onChange(of: effectiveSelectedResourceId) { _, newId in
+                                        guard let newId,
+                                              shownEntries.contains(where: { $0.0 == newId })
+                                        else { return }
+                                        withAnimation { proxy.scrollTo(newId, anchor: .center) }
+                                    }
+                                    .onChange(of: expanded) { _, _ in
+                                        if let selId = effectiveSelectedResourceId,
+                                           shownEntries.contains(where: { $0.0 == selId }) {
+                                            withAnimation { proxy.scrollTo(selId, anchor: .center) }
+                                        }
+                                    }
+                                    }
                                 }
                             }
                         }
@@ -1909,7 +2472,9 @@ struct DetailView: View {
                                 .buttonStyle(PressableButtonStyle())
                             }
                         }
+                        .horizontalScrollSnapLayout()
                     }
+                    .horizontalScrollSnap()
                     .detailHorizontalBleed()
                 }
             }
@@ -1917,27 +2482,38 @@ struct DetailView: View {
     }
 
     private func load() async {
+        detailGen += 1; let gen = detailGen
         loading = true; error = nil
         do {
             let host = JSModuleHost(module: module)
             var params: [String: Any] = ["itemId": item.id, "extra": [:]]
             params["ref"] = item.ref?.foundation ?? [:]
             do {
-                detail = try await host.call("detail", params: params)
+                let d: DetailResult = try await host.call("detail", params: params)
+                guard gen == detailGen else { return }
+                detail = d
             } catch {
+                guard gen == detailGen else { return }
                 // 旧历史记录没存 ref（聚合模块靠 ref.pluginId 路由，会报 undefined）：
                 // 按标题搜回原条目，带 ref 重试详情
                 guard item.ref == nil else { throw error }
                 let keyword = item.title.components(separatedBy: " · ").first ?? item.title
                 let r: ListResult = try await host.call("search", params: ["keyword": keyword, "page": 1, "extra": [:]])
+                guard gen == detailGen else { return }
                 guard let hit = r.items.first(where: { $0.id == item.id })
                         ?? r.items.first(where: { $0.title == keyword })
                         ?? r.items.first else { throw error }
                 var p2: [String: Any] = ["itemId": hit.id, "extra": [:]]
                 p2["ref"] = hit.ref?.foundation ?? [:]
-                detail = try await host.call("detail", params: p2)
+                let d: DetailResult = try await host.call("detail", params: p2)
+                guard gen == detailGen else { return }
+                detail = d
             }
-        } catch { self.error = error.localizedDescription }
+        } catch {
+            guard gen == detailGen else { return }
+            self.error = error.localizedDescription
+        }
+        guard gen == detailGen else { return }
         if let detail { restoreSelection(detail) }
         loading = false
     }
@@ -1982,6 +2558,8 @@ struct PlayerPage: View {
     @State private var fsFailedURL: String? = nil
     @State private var probeDoneURL: String? = nil
     @State private var probeGeneration = 0
+    @State private var detectedLiveURL: String? = nil // 预探 isLiveHLS 实锤翻直播（App 路补直连页口径）
+    @State private var detectedVODURL: String? = nil // 预探 ENDLIST/VOD 实锤纠回名称/流形态误判直播（显式/type 直播不纠）
     @State private var probeDolbyURL: String? = nil
     @State private var probeHDRURL: String? = nil  // 流内 PQ 实锤身份（与怪流 autoFSURL 分开，失败回 Aether）
     @State private var hdrNameRefutedURL: String? = nil  // 名称标 HDR 但流内实锤 SDR：纠回 Aether，名称只临时起始
@@ -1992,11 +2570,20 @@ struct PlayerPage: View {
     // 重封装失败回退状态位（按 URL 记）：压过分离音轨强制重封装条件，
     // 否则失败只改 kernel、useRemux 仍 true，停在 spinner 假出口。手动再选重封装时清除重试
     @State private var remuxFailedURL: String? = nil
+    // Aether 自动失败状态位（按 URL 记）：杜比/HDR原样身份路由回
+    // Aether 的防环凭据。旧版拿 kernel != "avplayer" 当防环，
+    // 粘性/模块钉/默认选的 AV 也被当失败终点，身份压不过粘性
+    @State private var aetherFailedURL: String? = nil
     @State private var resolveGen = 0
     // 同剧同线路内核粘性：用户是否在菜单手动选过具体内核（区别于自动降档/
     // 卡顿记忆也置 kernelManuallySet）；手动选「自动」则抑制成功记录，不把自动
     // 路由结果又钉成粘性。stickyLine 不含集/画质，切集/切档同偏好。
     @State private var userManuallyChoseKernel = false
+    // 本集/本 URL 在菜单显性手动选内核的 URL（区别于粘性带入的手动偏好：
+    // applyResolved 把粘性 manual 也置 userManuallyChoseKernel，两者不分则
+    // 杜比守卫压不了手动 FS 粘性——SDR 集手动选过 FS，同剧杜比集全进 FS
+    // 绿紫屏，与 Views2 路自审 P1 同族）。切集/切档 URL 变即失效。
+    @State private var manualKernelChosenURL: String? = nil
     @State private var stickinessSuppressed = false
     @State private var successKey: String? = nil
     @State private var successBaselineTime: Double = 0
@@ -2071,74 +2658,148 @@ struct PlayerPage: View {
                ? resolved!.variants![currentVariant].label : "")
     }
     private var autoRouteEligible: Bool {
-        // 手动选择才挡实锤路由；自动粘性/卡顿记忆/自动降档不挡 HDR/杜比/怪流
-        !userManuallyChoseKernel
+        // 怪流搭车资格（同 Views2）：手动粘性/本集显性手动挡怪流直达 FS；
+        // 身份路由与身份预探不看此资格（hdrRoutedFS/probe task 独立判定），
+        // 预探不被此资格关死。自动粘性/卡顿记忆/自动降档不挡。
+        !userManuallyChoseKernel && !explicitManualSelection
             && KernelStickiness.preferred(line: stickyLine)?.manual != true
     }
     // 预探判定怪流（HEVC-in-TS/伪装分片）直达 FS，不再绕重封装；FS 失败自动降重封装
     // HDR10 名称标记直达 FS 正规转 SDR（杜比不进 FS、设置关不路由、
     // 分离音轨/直播/手动与粘性由 autoRouteEligible+useRemux 守卫）
+    // HDR 身份单一真源与 Views2 同口径：名称/流内预探合并，杜比压 HDR。
+    // App 路旧版各拼名称/autoFS 布尔，probeHDR 未接路由、粘性关死预探，
+    // 流内杜比/HDR 被跨集粘性送错内核（监工 06:49 FAIL）。
+    private var explicitManualSelection: Bool {
+        manualKernelChosenURL != nil
+            && manualKernelChosenURL == currentURL?.absoluteString
+    }
+    private var hdrIdentity: QualityBucket.HDRContentIdentity {
+        QualityBucket.resolveHDRIdentity(
+            name: formatName, serverDolby: false, serverHDR: false,
+            probeDolby: probeDolbyURL == currentURL?.absoluteString,
+            probeHDR: probeHDRURL == currentURL?.absoluteString,
+            nameRefuted: hdrNameRefutedURL == currentURL?.absoluteString)
+    }
+    private var isDolbyContent: Bool { hdrIdentity == .dolbyVision }
+    private var isHDR10Content: Bool { !isLiveStream && hdrIdentity == .hdr10 } // 同 Views2：直播 HDR 不走转 SDR 路由/回退口径，杜比守卫含直播
     private var hdrRoutedFS: Bool {
-        !isLiveStream && resolved?.audio == nil && autoRouteEligible
+        // HDR10 身份（名称或流内实锤）压跨集粘性/模块钉/卡顿记忆；
+        // 本集显性手动选仍尊重。分离音轨合流例外见 useRemux。
+        !isLiveStream && resolved?.audio == nil
+            && !explicitManualSelection
             && QualityBucket.hdrRouteFSEnabled
-            && QualityBucket.isHDR10Name(formatName)
-            && hdrNameRefutedURL != currentURL?.absoluteString
+            && isHDR10Content
             && fsFailedURL != currentURL?.absoluteString
     }
     private var probeRoutedFS: Bool {
-        autoRouteEligible && autoFSURL != nil && autoFSURL == currentURL?.absoluteString
+        autoRouteEligible && !isDolbyContent && !isLiveStream
+            && autoFSURL != nil && autoFSURL == currentURL?.absoluteString
             && fsFailedURL != currentURL?.absoluteString
     }
     private var dolbyRoutedAether: Bool {
-        !isLiveStream && resolved?.audio == nil && autoRouteEligible
-            && (QualityBucket.isDolbyVisionName(formatName)
-                || probeDolbyURL == currentURL?.absoluteString)
+        // 杜比守卫压粘性/模块钉/卡顿选的 FS·重封装·AV（FS 免费版
+        // P5 绿紫屏）；本集显性手动选尊重；Aether 本 URL 已自动
+        // 失败过才落 AV 终点防环（旧版 kernel != avplayer 把粘性/
+        // 模块钉/默认 AV 一并当终点，杜比粘 AV 永不回 Aether）；
+        // 直播杜比同守卫。分离音轨强制重封装为例外（有声优先）。
+        resolved?.audio == nil
+            && !explicitManualSelection
+            && aetherFailedURL != currentURL?.absoluteString
+            && isDolbyContent
+    }
+    private var hdrOriginalRoutedAether: Bool {
+        // HDR10 设置原样全回 Aether（同 Views2 effectiveStartKernel
+        // 身份压粘性）：旧版 useFS 只挡 FS 进口，粘性/模块钉/卡顿
+        // 选的 FS 落 AV、选的重封装照进重封装，原样没回 Aether。
+        // 本集显性手动尊重；怪流 probeRoutedFS 的 FS 直出在分支
+        // 顺序上先于 Aether（容器救场例外）；Aether 已失败落 AV。
+        resolved?.audio == nil
+            && !explicitManualSelection
+            && aetherFailedURL != currentURL?.absoluteString
+            && isHDR10Content && !QualityBucket.hdrRouteFSEnabled
+    }
+    // 卡顿记忆身份禁区（两处调用同源）：杜比/HDR原样禁 FS·重封装
+    // （旧版 HDR 原样 avoiding 为空，Aether 坏过就被选进 FS 死路，
+    // useFS 再挡回落 AV）；HDR 转 SDR 只许 FS
+    private var stallAvoiding: Set<String> {
+        // 不认 hdrOriginalRoutedAether：onAppear/applyResolved 时
+        // currentURL 为 nil，路由标志的失败位比较恒假、禁区会失效
+        if isDolbyContent || (isHDR10Content && !QualityBucket.hdrRouteFSEnabled) {
+            return ["fsplayer", "remux"]
+        }
+        if isHDR10Content && QualityBucket.hdrRouteFSEnabled {
+            return ["aether", "avplayer", "remux"]
+        }
+        return []
     }
     private var useFS: Bool {
-        !dolbyRoutedAether
-            && (kernel == "fsplayer" || probeRoutedFS || hdrRoutedFS) && resolved?.audio == nil
+        // 同 Views2：杜比永不自动进 FS、FS 已失败本 URL 不再自动进，
+        // 均只让本集显性手动（旧版 !isDolbyContent 在显性手动外层，
+        // 手动选 FS 杜比落 AV、allowDolbyVision 成死接线）。
+        // HDR10 设置原样时粘性/模块钉/卡顿选的 FS 不进（原样回 Aether，
+        // 怪流搭车 probeRoutedFS 的 FS 直出除外，同 Views2 autoFS 口径）。
+        resolved?.audio == nil
+            && (explicitManualSelection
+                || (!isDolbyContent && fsFailedURL != currentURL?.absoluteString))
+            && (explicitManualSelection
+                ? kernel == "fsplayer"
+                : hdrRoutedFS || probeRoutedFS
+                    || (kernel == "fsplayer"
+                        && !(isHDR10Content && !QualityBucket.hdrRouteFSEnabled)))
     }
     private var useRemux: Bool {
-        // 重封装已失败回退的 URL 不再进重封装（压过下面分离音轨强制条件）
         if remuxFailedURL != nil && remuxFailedURL == currentURL?.absoluteString { return false }
-        // 分离音轨只能靠重封装合流（Aether/原生都无 split 接口）：除手动 AVPlayer（显性无声提示）
-        // 外一律强制重封装，手动选 Aether/自动也不落无声假出口，菜单 pill 显实际路由「重封装」
-        // 直播守卫（片A P0）：分离音轨强制/预探自动路由不进重封装（贴边缘冻结）；
-        // kernel=="remux" 是用户手动选，保留。直播分离音轨落 Aether/AV 并有无声 notice
-        // 分离音轨 FS 也无合流接口：强制重封装压过 FS（手动 AV 除外显性无声）
-        return kernel == "remux"
-            || (!isLiveStream && resolved?.audio != nil && kernel != "avplayer")
+        // 分离音轨只能重封装合流（身份例外：有声优先）；直播分离音轨不进。
+        if !isLiveStream && resolved?.audio != nil && kernel != "avplayer" { return true }
+        // 粘性/模块钉/卡顿选的重封装不抢杜比/HDR 身份路由（含
+        // HDR 原样回 Aether）；显性手动尊重
+        if explicitManualSelection { return kernel == "remux" }
+        return kernel == "remux" && !isDolbyContent && !hdrRoutedFS
+            && !hdrOriginalRoutedAether
     }
     private var probePending: Bool {
-        // 直播不挡预探（FLV 直播本就不路由重封装）；分离音轨已强制重封装也不探
-        !isLiveStream && resolved?.audio == nil && autoRouteEligible && !hdrRoutedFS
-            && !dolbyRoutedAether && (kernel == "aether" || kernel == "auto")
+        // 身份未知挡起播（全内核）：旧版只挡 autoRouteEligible+aether/auto，
+        // 粘 FS/重封装时流内杜比先播后纠。显性手动/直播/分离音轨不挡。
+        !isLiveStream && resolved?.audio == nil && !explicitManualSelection
+            && hdrIdentity == .unknown
             && currentURL != nil && probeDoneURL != currentURL?.absoluteString
     }
     private var isLiveStream: Bool {
-        // 模块 type 自报 live/含「直播」是强信号，照单。名称判据已收紧
-        // （P0-2）：旧口径标题/集名/线路名任意位置含「直播」即直播，点播
-        // 片名中间带直播二字（如「直播间里的故事」）被误判，关预探/关分离
-        // 音轨合流。现只认直播形态：分隔段恰为「直播/直播间」（保留
-        // 2026-12-18 真机修复：type=video 但标题带「· 直播」仍判直播），
-        // 或名称以「直播/直播间」结尾（主播名+直播 的直播间命名）。
-        // 线路名另认以「直播」开头（直播线路/直播源是线路形态非片名）
-        // 与含「直播间」。边界：片名以直播结尾的点播仍会误判（保守保留，
-        // 漏判真直播代价更高）；「直播回放」类不判。
-        let type = resolved?.type?.lowercased() ?? ""
-        if type == "live" || type.contains("直播") { return true }
-        if Self.nameIndicatesLive(detail.title) || Self.nameIndicatesLive(episode.name) {
+        // 直播判定单一口径 LiveClassifier（集数不参与）：预探清单实锤 >
+        // 显式 isLive（resolve>detail>item，含 false）> type 形态 >
+        // 时长/ENDLIST 点播实锤（.flv/m3u8 点播纠回，压名称兜底）>
+        // 流形态（rtmp/rtsp/.flv，m3u8 须 duration<=0 哨兵，裸 m3u8
+        // 交预探 ENDLIST 不猜）> 名称段级兜底。旧版 type 只认
+        // live/含直播（livetv 等漏判）、type=vod/duration>0 后仍落
+        // 名称判据（点播误判直播）、detail/item 自报被丢弃、线路名
+        // hasPrefix 直播把「直播回放线路」误判，均在此收口。
+        let cur = currentURL?.absoluteString
+        if detectedLiveURL != nil && detectedLiveURL == cur { return true }
+        if let v = resolved?.isLive ?? detail.isLive ?? sourceItem?.isLive {
+            return v
+        }
+        // ENDLIST 点播实锤压 type 形态：resolve 解码会把 m3u8+
+        // duration<=0 哨兵折成 type=live，旧序 type 在纠回之前，
+        // 清单实锤点播仍被合成 type 钉死直播（藏进度/选集/倍速）。
+        // 显式 isLive 仍在纠回之上（模块明报直播不被清单推翻）
+        if detectedVODURL != nil && detectedVODURL == cur { return false }
+        let type = resolved?.type ?? detail.type ?? sourceItem?.type
+        if let v = LiveClassifier.typeIndicatesLive(type) { return v }
+        if let d = resolved?.duration, d > 0 { return false }
+        let streamURL = cur ?? resolved?.url ?? ""
+        if LiveClassifier.urlIndicatesLive(streamURL, duration: resolved?.duration) {
+            return true
+        }
+        if LiveClassifier.nameIndicatesLive(detail.status)
+            || (detail.genres ?? []).contains(where: { LiveClassifier.nameIndicatesLive($0) })
+            || LiveClassifier.nameIndicatesLive(detail.title)
+            || LiveClassifier.nameIndicatesLive(episode.name) {
             return true
         }
         let src = source.name.trimmingCharacters(in: .whitespaces)
-        return Self.nameIndicatesLive(src) || src.hasPrefix("直播") || src.contains("直播间")
-    }
-    private static func nameIndicatesLive(_ raw: String) -> Bool {
-        let s = raw.trimmingCharacters(in: .whitespaces)
-        if s.hasSuffix("直播") || s.hasSuffix("直播间") { return true }
-        let separators = CharacterSet(charactersIn: "·•|/\\-—–:：()（）[]【】 \t")
-        return s.components(separatedBy: separators)
-            .contains { $0 == "直播" || $0 == "直播间" }
+        return LiveClassifier.nameIndicatesLive(src)
+            || (src.hasPrefix("直播") && !LiveClassifier.isReplayText(src))
     }
     private var aetherStartAt: Double {
         guard !isLiveStream else { return 0 }
@@ -2171,7 +2832,8 @@ struct PlayerPage: View {
             // 不置 kernelManuallySet 伪装手动——resolve 的模块钉/粘性
             // 仍可覆盖，钉的内核若也坏过由 applyResolved 再跳过。
             if !kernelManuallySet,
-               let pref = StallMemory.preferredKernel(line: stallLine, selected: kernel) {
+               let pref = StallMemory.preferredKernel(line: stallLine, selected: kernel,
+                   avoiding: stallAvoiding) {
                 kernel = pref
             }
             if !didAutoFullscreen {
@@ -2193,15 +2855,37 @@ struct PlayerPage: View {
         // 缩回锚点须可见：旧版退出同帧整页 opacity 0 会让 matched 无落点闪消
         .overlay {
             if showFullscreen {
-                fullscreenPlayerContent
-                    .matchedGeometryEffect(id: "player-shrink", in: playerShrinkNS)
+                ZStack {
+                    fullscreenPlayerContent
+                        .matchedGeometryEffect(id: "player-shrink", in: playerShrinkNS)
+                    PlayerLockOverlay()
+                }
+                // 弹幕面板开合信号给宿主 PlayerLockOverlay：面板开时
+                // 边缘条/锁定钮撤下不压面板（旧版 App 路未发信号，
+                // 锁定钮/音量条压在面板上）。独立 source="danmaku-app"，
+                // 不与 Views2 宿主 source="danmaku" 共用——Extras 按
+                // 来源集 insert/remove，共用会互相覆盖（两宿主同在
+                // 导航栈时一处关面板误清另一处）。onAppear 补发当前
+                // 态：面板开着退出全屏再进，overlay 重挂、onChange
+                // 不触发，不补发锁定层不知面板开着仍压面板。
+                .onAppear {
+                    PlayerPanelSignal.post(source: "danmaku-app", open: showDanmakuPanel)
+                }
+                .onChange(of: showDanmakuPanel) { open in
+                    PlayerPanelSignal.post(source: "danmaku-app", open: open)
+                }
+                .onDisappear {
+                    PlayerPanelSignal.post(source: "danmaku-app", open: false)
+                }
             }
         }
     ) }
 
     @ViewBuilder private var playerBaseContent: some View {
         ZStack {
-            Theme.bg.ignoresSafeArea()
+            // 解析/失败态整页黑底：旧版上半16:9黑、下半白页半屏黑白实锤
+            ((loading || error != nil) && currentURL == nil ? Color.black : Theme.bg)
+                .ignoresSafeArea()
             VStack(spacing: 0) {
                 // 不再放内嵌播放器：旧版退出全屏落回内嵌自动出声。播放只在全屏层，
                 // 这里是选集页，点播放重新进全屏。
@@ -2226,7 +2910,13 @@ struct PlayerPage: View {
                 } else {
                     ZStack {
                         Color.black
-                        if loading { ProgressView().tint(.white).controlSize(.large) }
+                        if loading {
+                            VStack(spacing: 12) {
+                                ProgressView().tint(.white).controlSize(.large)
+                                Text("解析地址…").font(.subheadline)
+                                    .foregroundStyle(.white.opacity(0.85))
+                            }
+                        }
                         else if let error {
                             VStack(spacing: 10) {
                                 Image(systemName: "play.slash").font(.largeTitle).foregroundStyle(.orange)
@@ -2254,7 +2944,7 @@ struct PlayerPage: View {
                                             currentVariant = idx
                                             currentURL = Self.playURL(v.url)
                                             currentHeaders = v.headers ?? [:]
-                                            autoFSURL = nil; probeDoneURL = nil; probeGeneration += 1; probeDolbyURL = nil; probeHDRURL = nil; hdrNameRefutedURL = nil; currentDuration = nil; durationProbeURL = nil; resetSuccessTracking()
+                                            autoFSURL = nil; probeDoneURL = nil; probeGeneration += 1; probeDolbyURL = nil; probeHDRURL = nil; hdrNameRefutedURL = nil; detectedLiveURL = nil; detectedVODURL = nil; fsFailedURL = nil; remuxFailedURL = nil; nativeFallbackURL = nil; aetherFailedURL = nil; currentDuration = nil; durationProbeURL = nil; resetSuccessTracking()
                                         }
                                         .padding(.horizontal, 14).padding(.vertical, 7)
                                         .background(currentURL?.absoluteString == v.url
@@ -2301,6 +2991,7 @@ struct PlayerPage: View {
                         PlayerLoadingView(title: "\(detail.title) · \(episode.name)",
                                           stage: "探测流形态…", timeout: 8,
                                           onCancel: { closeFullscreen() },
+                                          onRetry: { probeDoneURL = nil; probeGeneration += 1 },
                                           extraActionLabel: "跳过探测直接播",
                                           onExtraAction: { probeDoneURL = url.absoluteString })
                     } else if useRemux {
@@ -2327,13 +3018,16 @@ struct PlayerPage: View {
                                             // 记失败状态位压过分离音轨强制重封装；分离音轨降 AV 无声
                                             // （显性 notice），其余降 Aether。不记位会停 spinner 假出口
                                             remuxFailedURL = url.absoluteString
+                                            manualKernelChosenURL = nil; userManuallyChoseKernel = false // 自动降档不冒充显性手动，身份路由恢复
                                             KernelStickiness.recordBad(line: stickyLine, kernel: "remux")
                                             resetSuccessTracking()
                                             StallMemory.record(line: stallLine, badKernel: "remux")
                                             kernelManuallySet = true
                                             // 自动链 Aether→FS→重封装→AV：FS 已失败过不再回 Aether 互踢
-                                            kernel = (resolved?.audio != nil || fsFailedURL == url.absoluteString)
-                                                ? "avplayer" : "aether"
+                                            kernel = resolved?.audio != nil ? "avplayer"
+                                                : hdrRoutedFS ? "fsplayer"
+                                                : (fsFailedURL == url.absoluteString && !isDolbyContent && !isHDR10Content
+                                                   ? "avplayer" : "aether")
                                         },
                                         onExpiredLink: {
                                             // P1-播13 签名过期 403/410：重新 resolve
@@ -2341,7 +3035,7 @@ struct PlayerPage: View {
                                             Task { await resolve() }
                                         },
                                         progressKey: progressKey,
-                                        episodeNames: source.episodes.map { $0.name },
+                                        episodeNames: isLiveStream ? [] : source.episodes.map { $0.name },
                                         currentEpisode: source.episodes.firstIndex { $0.id == episode.id } ?? 0,
                                         onSelectEpisode: { idx in
                                             guard source.episodes.indices.contains(idx) else { return }
@@ -2355,7 +3049,7 @@ struct PlayerPage: View {
                                             currentVariant = idx
                                             currentURL = Self.playURL(v[idx].url)
                                             currentHeaders = v[idx].headers ?? resolved?.headers ?? [:]
-                                            autoFSURL = nil; probeDoneURL = nil; probeGeneration += 1; probeDolbyURL = nil; probeHDRURL = nil; hdrNameRefutedURL = nil; currentDuration = nil; durationProbeURL = nil; resetSuccessTracking()
+                                            autoFSURL = nil; probeDoneURL = nil; probeGeneration += 1; probeDolbyURL = nil; probeHDRURL = nil; hdrNameRefutedURL = nil; detectedLiveURL = nil; detectedVODURL = nil; fsFailedURL = nil; remuxFailedURL = nil; nativeFallbackURL = nil; aetherFailedURL = nil; currentDuration = nil; durationProbeURL = nil; resetSuccessTracking()
                                         },
                                         onNext: nextEpisodeAction)
                             .ignoresSafeArea()
@@ -2366,7 +3060,7 @@ struct PlayerPage: View {
                             onClose: { closeFullscreen() },
                             onFullscreen: { OrientationResolver.toggleFullscreen() },
                             title: "\(detail.title) · \(episode.name)",
-                            episodeNames: source.episodes.map { $0.name },
+                            episodeNames: isLiveStream ? [] : source.episodes.map { $0.name },
                             currentEpisode: source.episodes.firstIndex { $0.id == episode.id } ?? 0,
                             onSelectEpisode: { idx in
                                 guard source.episodes.indices.contains(idx) else { return }
@@ -2380,7 +3074,7 @@ struct PlayerPage: View {
                                 currentVariant = idx
                                 currentURL = Self.playURL(v[idx].url)
                                 currentHeaders = v[idx].headers ?? resolved?.headers ?? [:]
-                                autoFSURL = nil; probeDoneURL = nil; probeGeneration += 1; probeDolbyURL = nil; probeHDRURL = nil; hdrNameRefutedURL = nil; currentDuration = nil; durationProbeURL = nil; resetSuccessTracking()
+                                autoFSURL = nil; probeDoneURL = nil; probeGeneration += 1; probeDolbyURL = nil; probeHDRURL = nil; hdrNameRefutedURL = nil; detectedLiveURL = nil; detectedVODURL = nil; fsFailedURL = nil; remuxFailedURL = nil; nativeFallbackURL = nil; aetherFailedURL = nil; currentDuration = nil; durationProbeURL = nil; resetSuccessTracking()
                             },
                             onNext: nextEpisodeAction,
                             isLive: isLiveStream, currentKernel: "fsplayer",
@@ -2426,10 +3120,15 @@ struct PlayerPage: View {
                             onFailure: fsFailedURL == url.absoluteString ? nil : { reason in
                                 // 先捕获 HDR 身份再写失败位：hdrRoutedFS 含
                                 // fsFailedURL 守卫，写完再判恒 false 回不了 Aether
-                                let wasHDR = hdrRoutedFS || probeHDRURL == url.absoluteString
-                                let dest = (wasHDR || remuxFailedURL == url.absoluteString)
-                                    ? "aether" : "remux"
+                                if reason.hasPrefix("dolby-vision-in-fs") {
+                                    probeDolbyURL = url.absoluteString; probeHDRURL = nil
+                                }
+                                let wasHDR = isHDR10Content
+                                let dest = isDolbyContent ? "avplayer"
+                                    : (wasHDR || remuxFailedURL == url.absoluteString)
+                                        ? "aether" : "remux"
                                 fsFailedURL = url.absoluteString
+                                manualKernelChosenURL = nil; userManuallyChoseKernel = false
                                 KernelStickiness.recordBad(line: stickyLine, kernel: "fsplayer")
                                 resetSuccessTracking()
                                 StallMemory.record(line: stallLine, badKernel: "fsplayer")
@@ -2439,16 +3138,17 @@ struct PlayerPage: View {
                                       episode.id, wasHDR ? "yes" : "no", reason, dest)
                                 kernel = dest
                             },
-                            progressKey: progressKey)
+                            progressKey: progressKey,
+                            allowDolbyVision: explicitManualSelection)
                             .ignoresSafeArea()
                             .id("fsplayer" + url.absoluteString + episode.id)
                             .onAppear { NativePiPSession.shared.takeover(except: nil) }
-                    } else if (dolbyRoutedAether || kernel == "aether" || kernel == "auto") && resolved?.audio == nil {
+                    } else if (dolbyRoutedAether || hdrOriginalRoutedAether || kernel == "aether" || kernel == "auto") && resolved?.audio == nil {
                         makeAetherTrialView(url: url, headers: currentHeaders,
                                             onClose: { closeFullscreen() },
                                             onFullscreen: { OrientationResolver.toggleFullscreen() },
                                             title: "\(detail.title) · \(episode.name)",
-                                            episodeNames: source.episodes.map { $0.name },
+                                            episodeNames: isLiveStream ? [] : source.episodes.map { $0.name },
                                             currentEpisode: source.episodes.firstIndex { $0.id == episode.id } ?? 0,
                                             onSelectEpisode: { idx in
                                                 guard source.episodes.indices.contains(idx) else { return }
@@ -2462,11 +3162,13 @@ struct PlayerPage: View {
                                                 currentVariant = idx
                                                 currentURL = Self.playURL(v[idx].url)
                                                 currentHeaders = v[idx].headers ?? resolved?.headers ?? [:]
-                                                autoFSURL = nil; probeDoneURL = nil; probeGeneration += 1; probeDolbyURL = nil; probeHDRURL = nil; hdrNameRefutedURL = nil; currentDuration = nil; durationProbeURL = nil; resetSuccessTracking()
+                                                autoFSURL = nil; probeDoneURL = nil; probeGeneration += 1; probeDolbyURL = nil; probeHDRURL = nil; hdrNameRefutedURL = nil; detectedLiveURL = nil; detectedVODURL = nil; fsFailedURL = nil; remuxFailedURL = nil; nativeFallbackURL = nil; aetherFailedURL = nil; currentDuration = nil; durationProbeURL = nil; resetSuccessTracking()
                                             },
                                             onNext: nextEpisodeAction,
                                             isLive: isLiveStream,
-                                            currentKernel: kernel,
+                                            // 杜比守卫压粘性 FS 时实际播 Aether，菜单选中态显实际内核
+                                            // （显 fsplayer 会误报且点 FS 同值无-op 成假出口）
+                                            currentKernel: (dolbyRoutedAether || hdrOriginalRoutedAether) ? "aether" : kernel,
                                             danmakuOn: danmaku.isOn,
                                             danmakuCount: danmaku.items.count,
                                             onToggleDanmaku: { danmaku.isOn = $0 },
@@ -2487,14 +3189,27 @@ struct PlayerPage: View {
                                                 kernel = k
                                             },
                                             onAutoFailure: {
-                                                // Aether 黑屏/失败自动切 FS；FS 已失败过的 URL 改降重封装防环
+                                                // 同 Views2 回退认身份：杜比落 AV 不进 FS；HDR 原样落 AV
+                                                // 不进 FS 转 SDR；转 SDR 才进 FS，FS 已失败落 AV；
+                                                // 其余 FS 失败降重封装、重封装也失败落 AV 防互踢
                                                 KernelStickiness.recordBad(line: stickyLine, kernel: "aether")
                                                 resetSuccessTracking()
                                                 StallMemory.record(line: stallLine, badKernel: "aether")
                                                 kernelManuallySet = true
-                                                kernel = fsFailedURL == url.absoluteString ? "remux" : "fsplayer"
+                                                aetherFailedURL = url.absoluteString
+                                                manualKernelChosenURL = nil; userManuallyChoseKernel = false
+                                                kernel = isDolbyContent ? "avplayer"
+                                                    : (isHDR10Content && !QualityBucket.hdrRouteFSEnabled
+                                                       ? "avplayer"
+                                                       : (fsFailedURL != url.absoluteString ? "fsplayer"
+                                                          : (isHDR10Content ? "avplayer"
+                                                             : (remuxFailedURL != url.absoluteString ? "remux" : "avplayer"))))
                                             },
-                                            autoBlackScreenSwitch: autoRouteEligible && !dolbyRoutedAether && fsFailedURL != url.absoluteString,
+                                            // 粘性手动选的 Aether 黑屏不自动切走（同 Views2
+                                            // autoRouteEligible 口径）；身份路由进的 Aether
+                                            // 例外，黑屏仍走回退链落 AV/FS
+                                            autoBlackScreenSwitch: !explicitManualSelection && !isDolbyContent && fsFailedURL != url.absoluteString
+                                                && (!userManuallyChoseKernel || hdrOriginalRoutedAether),
                                             onRateChange: { playbackRate = $0 },
                                             onTime: { [key = progressKey, live = isLiveStream] t in
                                                 if abs(t - aetherTime) >= 1 {
@@ -2550,10 +3265,25 @@ struct PlayerPage: View {
                                           resetSuccessTracking()
                                           StallMemory.record(line: stallLine, badKernel: "avplayer")
                                           kernelManuallySet = true
-                                          // 直播自动降档不进重封装（手动错误页出口保留）
-                                          kernel = (!isLiveStream && resolved?.audio != nil) ? "remux" : "aether"
+                                          manualKernelChosenURL = nil; userManuallyChoseKernel = false
+                                          // HDR10 身份 AV 失败进 FS 转 SDR（清显性手动后 hdrRoutedFS
+                                          // 才成立，旧版手动 AV 的 HDR 集降 Aether 过亮）；分离音轨
+                                          // 降重封装合流（已失败过不重进）；FS/重封装都失败过停
+                                          // 错误页手动选，不回 Aether 互踢（同 Views2）。直播不进重封装。
+                                          if !isLiveStream && resolved?.audio != nil
+                                              && remuxFailedURL != url.absoluteString {
+                                              kernel = "remux"
+                                          } else if hdrRoutedFS {
+                                              kernel = "fsplayer"
+                                          } else if aetherFailedURL != url.absoluteString
+                                                      && !(fsFailedURL == url.absoluteString
+                                                           && remuxFailedURL == url.absoluteString) {
+                                              // Aether 已失败过（杜比/HDR原样落 AV 后 AV
+                                              // 再失败）不弹回 Aether 互踢，停错误页手动选
+                                              kernel = "aether"
+                                          }
                                       },
-                                      episodeNames: source.episodes.map { $0.name },
+                                      episodeNames: isLiveStream ? [] : source.episodes.map { $0.name },
                                       currentEpisode: source.episodes.firstIndex { $0.id == episode.id } ?? 0,
                                       onSelectEpisode: { idx in
                                           guard source.episodes.indices.contains(idx) else { return }
@@ -2567,7 +3297,7 @@ struct PlayerPage: View {
                                           currentVariant = idx
                                           currentURL = Self.playURL(v[idx].url)
                                           currentHeaders = v[idx].headers ?? resolved?.headers ?? [:]
-                                          autoFSURL = nil; probeDoneURL = nil; probeGeneration += 1; probeDolbyURL = nil; probeHDRURL = nil; hdrNameRefutedURL = nil; currentDuration = nil; durationProbeURL = nil; resetSuccessTracking()
+                                          autoFSURL = nil; probeDoneURL = nil; probeGeneration += 1; probeDolbyURL = nil; probeHDRURL = nil; hdrNameRefutedURL = nil; detectedLiveURL = nil; detectedVODURL = nil; fsFailedURL = nil; remuxFailedURL = nil; nativeFallbackURL = nil; aetherFailedURL = nil; currentDuration = nil; durationProbeURL = nil; resetSuccessTracking()
                                       },
                                       onNext: nextEpisodeAction, isLive: isLiveStream,
                                       notice: (resolved?.audio != nil && (kernel == "avplayer" || isLiveStream))
@@ -2638,15 +3368,19 @@ struct PlayerPage: View {
                                 isLive: isLiveStream, providedURL: resolved?.danmaku,
                                 identity: progressKey)
             }
-            .task(id: (currentURL?.absoluteString ?? "") + (autoRouteEligible ? "|probe|\(probeGeneration)" : "")) {
-                guard !isLiveStream, resolved?.audio == nil, autoRouteEligible, let url = currentURL else { return }
+            .task(id: (currentURL?.absoluteString ?? "") + "|probe|\(probeGeneration)") {
+                // 身份/直播预探不看 autoRouteEligible、不被名称误判直播或
+                // 分离音轨关死（同 Views2 身份预探口径）：显性手动/粘性/
+                // 直播形态下仍记身份供回退，路由层守卫决定是否覆盖选择；
+                // 名称误判直播时 ENDLIST 实锤靠此纠回。probePending 挡
+                // 起播仍只限非直播/非分离音轨/非显性手动（见其定义）。
+                guard let url = currentURL else { return }
                 let gen = probeGeneration
                 let hdrs = currentHeaders
                 let live = isLiveStream
                 let r = await StreamProbe.probe(url: url, headers: hdrs, isLive: live)
-                guard currentURL == url, probeDoneURL != url.absoluteString,
-                      gen == probeGeneration, currentHeaders == hdrs,
-                      resolved?.audio == nil, isLiveStream == live, autoRouteEligible else { return }
+                guard currentURL == url,
+                      gen == probeGeneration, currentHeaders == hdrs else { return }
                 if let size = r.videoSize {
                     OrientationResolver.autoRotateIfEnabled(videoSize: size, isLive: isLiveStream)
                 }
@@ -2659,21 +3393,35 @@ struct PlayerPage: View {
                 if r.hdrConclusive, !r.isHDR10, !r.isDolbyVision {
                     hdrNameRefutedURL = url.absoluteString
                 }
+                // 身份无条件互斥记账（怪流/设置关也记，失败回退才认身份）；
+                // HDR 路由认 probeHDRURL 身份，autoFS 只管怪流搭车且看
+                // autoRouteEligible（旧版怪流无条件 autoFS 压手动粘性、
+                // HDR+怪流 else-if 吞怪流原样留 Aether 黑屏，同 Views2 修）
                 if r.isDolbyVision {
-                    probeDolbyURL = url.absoluteString
-                } else if r.isHDR10 && !r.useRemux
-                            && QualityBucket.hdrRouteFSEnabled {
-                    probeHDRURL = url.absoluteString
-                    autoFSURL = url.absoluteString
-                } else if r.useRemux {
-                    autoFSURL = url.absoluteString
+                    probeDolbyURL = url.absoluteString; probeHDRURL = nil
+                    autoFSURL = nil
+                } else {
+                    if r.isHDR10 { probeHDRURL = url.absoluteString; probeDolbyURL = nil }
+                    if r.useRemux, autoRouteEligible {
+                        autoFSURL = url.absoluteString
+                    } else if r.isHDR10, QualityBucket.hdrRouteFSEnabled,
+                              !explicitManualSelection {
+                        autoFSURL = url.absoluteString
+                    }
+                }
+                if r.isLiveHLS == true {
+                    detectedLiveURL = url.absoluteString; detectedVODURL = nil
+                    NSLog("[Live] app detected basis=%@", r.liveBasis)
+                } else if r.isLiveHLS == false {
+                    detectedVODURL = url.absoluteString
+                    if detectedLiveURL == url.absoluteString { detectedLiveURL = nil }
                 }
                 probeDoneURL = url.absoluteString
             }
     }
 
     private var nextEpisodeAction: (() -> Void)? {
-        guard let idx = source.episodes.firstIndex(where: { $0.id == episode.id }),
+        guard !isLiveStream, let idx = source.episodes.firstIndex(where: { $0.id == episode.id }),
               idx + 1 < source.episodes.count else { return nil }
         return {
             episode = source.episodes[idx + 1]
@@ -2695,7 +3443,11 @@ struct PlayerPage: View {
     private func manualKernelChosen(_ k: String) {
         kernelManuallySet = true
         autoFSURL = nil
+        if k == "aether" || k == "auto" { aetherFailedURL = nil }
         resetSuccessTracking()
+        // 本集显性手动选择记 URL：杜比守卫只压粘性/模块钉 FS，不压这次选择；
+        // 选「自动」清标记，恢复自动路由（含杜比守卫）
+        manualKernelChosenURL = k == "auto" ? nil : currentURL?.absoluteString
         if k == "auto" {
             // 手动回自动：清预探完成位让本 URL 重新预探路由（缓存命中快）
             probeDoneURL = nil
@@ -2749,8 +3501,13 @@ struct PlayerPage: View {
                   (successBaselineWall.map { now.timeIntervalSince($0) >= 1.5 } ?? false),
                   !isLiveStream, !stickinessSuppressed {
             recordedSuccessKey = key
-            KernelStickiness.recordGood(line: stickyLine, kernel: actualKernel,
-                                        manual: userManuallyChoseKernel && kernel == actualKernel)
+            // 身份路由成功不钉粘性（同 Views2）：HDR 进 FS 成功钉 fsplayer
+            // 会带进下一 SDR 集、杜比进 Aether 钉 aether 同理；显性手动才记
+            if explicitManualSelection
+                || !(hdrRoutedFS || dolbyRoutedAether || hdrOriginalRoutedAether) {
+                KernelStickiness.recordGood(line: stickyLine, kernel: actualKernel,
+                                            manual: userManuallyChoseKernel && kernel == actualKernel)
+            }
             // 自动清粘性：本内核已实证能播，清掉它的卡顿坏记忆，
             // 不再靠手动切回才清（旧版成功不清除，30 天内一直被跳过）
             StallMemory.clear(line: stallLine, ifBadKernel: actualKernel)
@@ -2847,15 +3604,13 @@ struct PlayerPage: View {
                 preloadedAt = Date()
                 NSLog("[Preload] module ep=%@ resolved in %.1fs", next.id,
                       Date().timeIntervalSince(attemptAt))
-                // 预探路由暖 StreamProbe 缓存（不下字节）：仅在下一集会走
-                // 自动路由时才探——已有粘性/手动选定/模块钉内核/分离音轨/
-                // 直播/网页嗅探都不需要预探结果，探了也用不上。
-                let sticky = KernelStickiness.preferred(line: stickyLine)
-                guard sticky == nil, !kernelManuallySet, r.kernel == nil,
-                      r.audio == nil, r.type != "web",
-                      !(r.type?.lowercased() ?? "").contains("live"),
-                      !(r.type ?? "").contains("直播"),
-                      !Self.nameIndicatesLive(next.name) else { return }
+                // 预探暖 StreamProbe 缓存（不下字节）：身份预探不被粘性/
+                // 手动/模块钉关死（下一集杜比/HDR 身份压粘性，缓存命中
+                // probePending 快速解除）；只跳网页嗅探与已判直播形态。
+                guard r.type != "web",
+                      !LiveClassifier.classify(explicit: r.isLive, type: r.type,
+                                               url: r.url, duration: r.duration),
+                      !LiveClassifier.nameIndicatesLive(next.name) else { return }
                 let idx = Self.bestVariantIndex(r)
                 let urlString = (r.variants?.indices.contains(idx) ?? false)
                     ? r.variants![idx].url : r.url
@@ -2907,6 +3662,9 @@ struct PlayerPage: View {
     }
     private func applyResolved(_ r: ResolveResult, gen: Int) async {
         resolved = r
+        // 新一轮 resolve（切集/重试）：上集显性手动选择不带入本集，
+        // 杜比守卫对粘性/模块钉 FS 重新生效
+        manualKernelChosenURL = nil
         // 同剧同线路粘性优先：已验证能播的内核挡模块自报 kernel 与预探
         // 直达 FS（kernelManuallySet 置位后 autoRouteEligible 为 false，
         // 除非粘性本身不存在）。直播不应用粘性，守卫优先。粘性为
@@ -2940,7 +3698,8 @@ struct PlayerPage: View {
         // 卡顿记忆在模块钉/粘性定案后判：选定内核坏过才跳替代路，
         // 选定没坏过不换、不压模块钉；用户手动选的不跳（切回清记忆）。
         if !userManuallyChoseKernel,
-           let pref = StallMemory.preferredKernel(line: stallLine, selected: kernel) {
+           let pref = StallMemory.preferredKernel(line: stallLine, selected: kernel,
+               avoiding: stallAvoiding) {
             kernel = pref
         }
         currentVariant = Self.bestVariantIndex(r)
@@ -2971,10 +3730,25 @@ struct PlayerPage: View {
     }
     private func resolve() async {
         resolveGen += 1; let gen = resolveGen
+        // 直播判定要在清 resolved/currentURL 前捕获：显式 isLive
+        // 只在旧 resolve 里，清完只剩名称兜底会误重置直播手动选择
+        let preserveLiveManual = isLiveStream && userManuallyChoseKernel
         loading = true; error = nil; currentURL = nil; resolved = nil; aetherTime = 0
         // 切集/切线路/重试清旧 URL 绑定的预探残留（P1-6）：防同 URL 复用
         // 时误命中旧 autoFS/probeDone，手动切内核另在 manualKernelChosen 清
-        autoFSURL = nil; probeDoneURL = nil; probeGeneration += 1; probeDolbyURL = nil; probeHDRURL = nil; hdrNameRefutedURL = nil; currentDuration = nil; durationProbeURL = nil; resetSuccessTracking()
+        autoFSURL = nil; probeDoneURL = nil; probeGeneration += 1; probeDolbyURL = nil; probeHDRURL = nil; hdrNameRefutedURL = nil; detectedLiveURL = nil; detectedVODURL = nil; fsFailedURL = nil; remuxFailedURL = nil; nativeFallbackURL = nil; aetherFailedURL = nil; currentDuration = nil; durationProbeURL = nil; resetSuccessTracking()
+        // 回退/模块钉残留不带入下一集：旧版 kernel+kernelManuallySet
+        // 跨集残留，无粘性时上集回退落的 AV/重封装、模块钉的 FS
+        // 直接成下一集起始且挡新模块钉。手动粘性由 applyResolved
+        // 从粘性表恢复；直播手动与手动「自动」保留不重置
+        if !preserveLiveManual
+            && !(stickinessSuppressed && kernel == "auto") {
+            let d = UserDefaults.standard.string(forKey: "settings.defaultKernel") ?? "auto"
+            kernel = d == "auto" ? "aether" : d
+            kernelManuallySet = false
+            userManuallyChoseKernel = false
+        }
+        manualKernelChosenURL = nil
         currentDuration = nil; durationProbeURL = nil; durationProbeFailedAt = nil
         durationTask?.cancel(); durationTask = nil
         lastNoteTime = -1; lastNoteWall = nil

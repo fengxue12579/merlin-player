@@ -42,12 +42,20 @@ enum StallMemory {
     // 全坏回 nil 走原选定（手动菜单仍可切回清记忆）。
     // selected="auto" 的实际起始是 Aether，按 aether 判。
     static func preferredKernel(line: String, selected: String) -> String? {
+        preferredKernel(line: line, selected: selected, avoiding: [])
+    }
+
+    // 身份禁区版：avoiding 为内容身份禁止的内核（杜比禁 fsplayer/remux、
+    // HDR10 转 SDR 禁非 FS）。卡顿记忆只跳坏内核，不得把杜比顶进 FS
+    // 或把 HDR10 顶离 FS；禁区内无候选回 nil，由身份路由定案。
+    static func preferredKernel(line: String, selected: String,
+                                avoiding: Set<String>) -> String? {
         let bad = badKernels(line: line)
         let sel = selected.lowercased() == "auto" ? "aether" : selected.lowercased()
         guard bad.contains(sel) else { return nil }
         let primary = (sel == "aether" || sel == "remux") ? "fsplayer" : "aether"
         for k in [primary, "fsplayer", "aether", "remux", "avplayer"]
-        where k != sel && !bad.contains(k) {
+        where k != sel && !bad.contains(k) && !avoiding.contains(k) {
             return k
         }
         return nil

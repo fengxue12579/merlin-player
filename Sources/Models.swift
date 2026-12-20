@@ -93,6 +93,98 @@ extension Array where Element: Hashable {
     }
 }
 
+// 直播判定单一口径（监工 FAIL：守卫只认集数/名称猜）：真实字段优先——
+// 模块显式 isLive > type 形态 > 时长（>0 必点播）> 流形态（rtmp/rtsp/.flv，
+// m3u8 须带 duration<=0 哨兵才认，裸 m3u8 点播直播都有不猜，清单
+// ENDLIST 判定归 StreamProbe）。名称段级判据只作详情层兜底，不单独
+// 把点播片名判直播。集数不参与判定：直播间可多线路多「集」，
+// 点播电影恒 1 集，拿集数当直播守卫两个方向都错。
+enum LiveClassifier {
+    static func boolValue(_ raw: String?) -> Bool? {
+        guard let s = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !s.isEmpty else { return nil }
+        if ["true", "1", "yes", "y", "on", "live", "直播"].contains(s) { return true }
+        if ["false", "0", "no", "n", "off", "vod", "video"].contains(s) { return false }
+        return nil
+    }
+    // 别名链取首个可解析值：旧版 isLive="unknown"/"" 非 nil 即遮蔽
+    // is_live/live 别名（?? 只跳 nil 不跳不可解析），模块双写字段时
+    // 真值被废值挡住、直播漏判。canonical 优先序不变：首个可解析胜。
+    static func boolValue(firstOf raws: [String?]) -> Bool? {
+        for raw in raws { if let v = boolValue(raw) { return v } }
+        return nil
+    }
+    // type 别名链同理：type="" 遮蔽 streamType="live" 是同族残留
+    static func firstNonEmpty(_ raws: [String?]) -> String? {
+        for raw in raws {
+            let s = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !s.isEmpty { return s }
+        }
+        return nil
+    }
+    // 时长别名链：duration="abc"/"nan" 遮蔽 durationSeconds 同族；
+    // 非有限值（nan/inf）视为未报，不进判定（nan 比较恒假会静默废判据）
+    static func firstDuration(_ raws: [String?]) -> Double? {
+        for raw in raws {
+            if let v = raw.flatMap(Double.init), v.isFinite { return v }
+        }
+        return nil
+    }
+    // 回放语境：直播回放/重播是点播，名称与 type 两层都先排除。
+    // 旧版只靠「直播回放」不以直播结尾侥幸不判，「直播·回放」
+    // 段级命中、type="live_replay" contains 直播、线路名 hasPrefix
+    // 直播三路全误判直播（藏进度/倍速/选集，点播被锁）。
+    static func isReplayText(_ s: String) -> Bool {
+        let t = s.lowercased()
+        return t.contains("回放") || t.contains("重播") || t.contains("replay")
+    }
+    // type 形态：live 系 true、点播系 false、其余（flv/hls/web 等容器/入口
+    // 形态）nil 不定性，交下一层判据。web 是嗅探入口不是直播。
+    static func typeIndicatesLive(_ raw: String?) -> Bool? {
+        guard let s = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !s.isEmpty else { return nil }
+        if isReplayText(s) { return false }
+        if s == "live" || s == "livestream" || s == "live_stream" || s == "live-stream"
+            || s == "livetv" || s == "live_tv" || s == "live-tv"
+            || s.contains("直播") { return true }
+        if ["vod", "video", "movie", "episode", "series", "web",
+            "playback", "点播"].contains(s) { return false }
+        return nil
+    }
+    // 名称段级判据（与 App 播放页同口径）：分隔段恰为直播/直播间或以
+    // 直播/直播间结尾；片名中间带直播二字不误判，回放语境一律不判。
+    static func nameIndicatesLive(_ raw: String?) -> Bool {
+        guard let s = raw?.trimmingCharacters(in: .whitespaces), !s.isEmpty else { return false }
+        if isReplayText(s) { return false }
+        if s.hasSuffix("直播") || s.hasSuffix("直播间") { return true }
+        let separators = CharacterSet(charactersIn: "·•|/\\-—–:：()（）[]【】 \t")
+        return s.components(separatedBy: separators)
+            .contains { $0 == "直播" || $0 == "直播间" }
+    }
+    static func urlIndicatesLive(_ urlString: String, duration: Double?) -> Bool {
+        if let duration, duration > 0 { return false }
+        let lower = urlString.lowercased()
+        if lower.hasPrefix("rtmp://") || lower.hasPrefix("rtmps://")
+            || lower.hasPrefix("rtsp://") { return true }
+        // query 与 fragment 都剥：旧版只剥 ?，room.flv#t=0 后缀不命中漏判
+        let path = lower.split(whereSeparator: { $0 == "?" || $0 == "#" })
+            .first.map(String.init) ?? lower
+        if path.hasSuffix(".flv") { return true }
+        // m3u8 只在模块明示无时长（duration<=0 哨兵）时认直播；
+        // 裸 m3u8 不猜，ENDLIST 有无由 StreamProbe 实探。
+        if let duration, duration <= 0, path.hasSuffix(".m3u8") { return true }
+        return false
+    }
+    static func classify(explicit: Bool?, type: String?, url: String?,
+                         duration: Double?) -> Bool {
+        if let explicit { return explicit }
+        if let byType = typeIndicatesLive(type) { return byType }
+        if let duration, duration > 0 { return false }
+        guard let url else { return false }
+        return urlIndicatesLive(url, duration: duration)
+    }
+}
+
 struct JSModule: Codable, Identifiable, Hashable {
     var id: String          // meta.id
     var name: String
@@ -182,7 +274,10 @@ struct Category: Codable, Identifiable, Hashable {
 struct Item: Codable, Identifiable, Hashable {
     var id: String
     var title: String
-    enum CodingKeys: String, CodingKey { case id, title, poster, backdrop, summary, status, genres, ref, aspectRatio }
+    enum CodingKeys: String, CodingKey {
+        case id, title, poster, backdrop, summary, status, genres, ref, aspectRatio
+        case type, streamType, isLive, is_live, live
+    }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = nonEmptyId(c.flexString(.id), fallback: UUID().uuidString)
@@ -192,6 +287,14 @@ struct Item: Codable, Identifiable, Hashable {
         genres = try? c.decodeIfPresent([String].self, forKey: .genres) ?? nil
         ref = try? c.decodeIfPresent(JSONValue.self, forKey: .ref) ?? nil
         aspectRatio = try? c.decodeIfPresent(Double.self, forKey: .aspectRatio) ?? nil
+        type = LiveClassifier.firstNonEmpty([c.flexString(.type), c.flexString(.streamType)])
+        isLive = LiveClassifier.boolValue(firstOf: [c.flexString(.isLive),
+                                          c.flexString(.is_live), c.flexString(.live)])
+        // 显式直播归一进 status：详情页 isLiveDetail 已认 item.status，
+        // 不改 App 也能让「进入直播/直播线路」在详情层成立。
+        if isLiveContent, status?.trimmingCharacters(in: .whitespaces).isEmpty ?? true {
+            status = "直播"
+        }
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -203,6 +306,8 @@ struct Item: Codable, Identifiable, Hashable {
         try c.encodeIfPresent(genres, forKey: .genres)
         try c.encodeIfPresent(ref, forKey: .ref)
         try c.encodeIfPresent(aspectRatio, forKey: .aspectRatio)
+        try c.encodeIfPresent(type, forKey: .type)
+        try c.encodeIfPresent(isLive, forKey: .isLive)
     }
     var poster: String?
     var backdrop: String?
@@ -211,6 +316,12 @@ struct Item: Codable, Identifiable, Hashable {
     var genres: [String]?
     var ref: JSONValue?
     var aspectRatio: Double?
+    // 模块自报形态（直播判定真实字段）：type/isLive 缺失为 nil，不靠标题猜
+    var type: String? = nil
+    var isLive: Bool? = nil
+    var isLiveContent: Bool {
+        LiveClassifier.classify(explicit: isLive, type: type, url: nil, duration: nil)
+    }
     init(id: String, title: String, poster: String? = nil) {
         self.id = id; self.title = title; self.poster = poster
     }
@@ -296,9 +407,30 @@ struct DetailResult: Codable {
         }
     }
     var sources: [Source]
+    // 模块自报形态（直播判定真实字段，旧版详情解码直接丢弃、只剩名称猜）
+    var type: String? = nil
+    var isLive: Bool? = nil
+    // 详情层直播判定：显式 isLive/type 优先；无自报才看 status/genres/
+    // 线路名段级形态。集数不参与（多线路直播间 epCount>1 也判直播，
+    // 单集电影 epCount==1 不误判）。显式 isLive=false 压名称兜底。
+    var isLiveContent: Bool {
+        if let isLive { return isLive }
+        if let byType = LiveClassifier.typeIndicatesLive(type) { return byType }
+        if LiveClassifier.nameIndicatesLive(status) { return true }
+        if (genres ?? []).contains(where: { LiveClassifier.nameIndicatesLive($0) }) {
+            return true
+        }
+        return sources.contains {
+            // hasPrefix 认「直播线路」类段级不命中的线路名，但回放
+            // 线路（直播回放线路）是点播，须与 nameIndicatesLive 同排除
+            LiveClassifier.nameIndicatesLive($0.name)
+                || ($0.name.hasPrefix("直播") && !LiveClassifier.isReplayText($0.name))
+        }
+    }
     enum CodingKeys: String, CodingKey {
         case id, title, poster, backdrop, previewPoster, summary, year, status, genres, actors, cast, sources
         case rating, score, vote_average, doubanRating, douban_score
+        case type, streamType, isLive, is_live, live
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -316,6 +448,25 @@ struct DetailResult: Codable {
         actors = try? c.decodeIfPresent([String].self, forKey: .actors) ?? nil
         cast = try? c.decodeIfPresent([CastMember].self, forKey: .cast) ?? nil
         sources = try c.strictArray([Source].self, .sources).dedupedExact()
+        // 资源卡标题兜底：多条无名线路旧版全叫「线路」，卡面无法区分
+        // 选哪条；按序编号（单条无名保持「线路」不编造站方名）
+        if sources.count > 1 {
+            for i in sources.indices where sources[i].name == "线路" {
+                sources[i].name = "线路\(i + 1)"
+                // id 同为兜底「线路」时一并编号：多条无名线路 id 全撞，
+                // ForEach 身份与选中键互相覆盖（模块未给 id 才兜底，
+                // 编号不改变回传语义）
+                if sources[i].id == "线路" { sources[i].id = sources[i].name }
+            }
+        }
+        type = LiveClassifier.firstNonEmpty([c.flexString(.type), c.flexString(.streamType)])
+        isLive = LiveClassifier.boolValue(firstOf: [c.flexString(.isLive),
+                                          c.flexString(.is_live), c.flexString(.live)])
+        // 显式直播归一进 status（同 Item）：详情页现行 isLiveDetail 认
+        // status，归一后「直播线路」段与选集模板守卫不靠集数成立。
+        if isLiveContent, status?.trimmingCharacters(in: .whitespaces).isEmpty ?? true {
+            status = "直播"
+        }
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -332,6 +483,8 @@ struct DetailResult: Codable {
         try c.encodeIfPresent(actors, forKey: .actors)
         try c.encodeIfPresent(cast, forKey: .cast)
         try c.encode(sources, forKey: .sources)
+        try c.encodeIfPresent(type, forKey: .type)
+        try c.encodeIfPresent(isLive, forKey: .isLive)
     }
     struct Source: Codable, Identifiable, Hashable {
         var id: String
@@ -342,7 +495,15 @@ struct DetailResult: Codable {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             name = nonEmptyId(c.flexString(.name), fallback: "线路")
             id = nonEmptyId(c.flexString(.id), fallback: name)
-            episodes = try c.strictArray([Episode].self, .episodes).dedupedExact()
+            episodes = try c.strictArray([Episode].self, .episodes)
+            // 资源卡 desc/选集兜底：集名缺失旧版卡面只剩「其他 · 」、
+            // 选集空白钮；单集「正片」、多集按序「第N集」（不拿 id
+            // 充名，id 可能是令牌串）。编号后再去重，防同名误并。
+            for i in episodes.indices
+            where episodes[i].name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                episodes[i].name = episodes.count == 1 ? "正片" : "第\(i + 1)集"
+            }
+            episodes = episodes.dedupedExact()
         }
         func encode(to encoder: Encoder) throws {
             var c = encoder.container(keyedBy: CodingKeys.self)
@@ -378,12 +539,20 @@ struct DetailResult: Codable {
 
 struct ResolveResult: Codable {
     var url: String
-    enum CodingKeys: String, CodingKey { case url, headers, type, kernel, format, variants, audio, danmaku, subtitles }
+    enum CodingKeys: String, CodingKey {
+        case url, headers, type, kernel, format, variants, audio, danmaku, subtitles
+        case streamType, isLive, is_live, live, duration, durationSeconds
+    }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         url = c.flexString(.url) ?? ""
         headers = c.flexStringDict(.headers)
-        type = c.flexString(.type); kernel = c.flexString(.kernel); format = c.flexString(.format)
+        type = LiveClassifier.firstNonEmpty([c.flexString(.type), c.flexString(.streamType)])
+        kernel = c.flexString(.kernel); format = c.flexString(.format)
+        isLive = LiveClassifier.boolValue(firstOf: [c.flexString(.isLive),
+                                          c.flexString(.is_live), c.flexString(.live)])
+        duration = LiveClassifier.firstDuration([c.flexString(.duration),
+                                                 c.flexString(.durationSeconds)])
         variants = (try? c.decodeIfPresent([Variant].self, forKey: .variants) ?? nil)?
             .dedupedById()
         audio = try? c.decodeIfPresent(AudioTrack.self, forKey: .audio) ?? nil
@@ -399,6 +568,20 @@ struct ResolveResult: Codable {
         } else { danmaku = nil }
         subtitles = (try? c.decodeIfPresent([Subtitle].self, forKey: .subtitles) ?? nil)?
             .dedupedById()
+        // 直播归一进 type：播放页 isLiveStream 现行只认 resolved.type，
+        // 显式 isLive/时长/流形态在此折进同一通道，不改 App 也生效。
+        // type=web 是嗅探入口不覆盖。名称兜底（标题/线路名含直播）
+        // 在 App 播放页复判，Models 封不了，属 App 路边界见报告。
+        if isLiveContent, type?.lowercased() != "web" { type = "live" }
+        // 反向归一：显式 isLive=false 或回放 type（live_replay/直播回放）
+        // 时 type 原样留着，下游 contains("直播")/contains("live")
+        // 复判会把点播再判直播（播放页/预载守卫实查）。判定已定案
+        // 非直播，type 折成 vod 封口；web 嗅探入口不覆盖。
+        if !isLiveContent, let t = type, t.lowercased() != "web",
+           LiveClassifier.isReplayText(t)
+            || (isLive == false && LiveClassifier.typeIndicatesLive(t) == true) {
+            type = "vod"
+        }
         // P1-宿1：resolve 无 url 不再回空串硬播；有 variants/audio 兜底才放行
         if url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
            (variants?.isEmpty ?? true), audio == nil {
@@ -418,6 +601,8 @@ struct ResolveResult: Codable {
         try c.encodeIfPresent(audio, forKey: .audio)
         try c.encodeIfPresent(danmaku, forKey: .danmaku)
         try c.encodeIfPresent(subtitles, forKey: .subtitles)
+        try c.encodeIfPresent(isLive, forKey: .isLive)
+        try c.encodeIfPresent(duration, forKey: .duration)
     }
     var subtitles: [Subtitle]?
     struct Subtitle: Codable, Identifiable, Hashable {
@@ -445,6 +630,14 @@ struct ResolveResult: Codable {
     var variants: [Variant]?
     var danmaku: String?
     var audio: AudioTrack?
+    // 模块自报直播/时长（旧版解码丢弃）：isLive 显式值、duration 秒
+    // （>0 点播实锤，<=0 无时长哨兵）。判定口径见 LiveClassifier。
+    var isLive: Bool? = nil
+    var duration: Double? = nil
+    var isLiveContent: Bool {
+        LiveClassifier.classify(explicit: isLive, type: type, url: url,
+                                duration: duration)
+    }
     // id/label/url 走 FlexString：数值 id（如 1080）不整表解码失败（P0-13 同类）
     struct Variant: Codable, Identifiable, Hashable {
         var id: String

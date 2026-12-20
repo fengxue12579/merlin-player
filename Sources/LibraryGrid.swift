@@ -16,6 +16,9 @@ struct LibraryEntry: Identifiable, Hashable {
         case module(JSModule)
         case cat(String)
         case emby(EmbyServer)
+        // 网盘固定格：对照 Rex 资源库一级可见，恒在 entries 内、
+        // 不可删除（deleteEntry/entryMenu/编辑角标三处门控）
+        case netdisk
     }
     var payload: Payload
 
@@ -24,6 +27,7 @@ struct LibraryEntry: Identifiable, Hashable {
         case .module(let m): return "hamo:" + m.id
         case .cat: return "cat:main"
         case .emby(let s): return "emby:" + s.id
+        case .netdisk: return "netdisk:main"
         }
     }
     var title: String {
@@ -31,6 +35,7 @@ struct LibraryEntry: Identifiable, Hashable {
         case .module(let m): return m.name
         case .cat: return "猫源"
         case .emby(let s): return s.name
+        case .netdisk: return "网盘"
         }
     }
     var subtitle: String {
@@ -40,6 +45,7 @@ struct LibraryEntry: Identifiable, Hashable {
             return "Hamo 模块 · v\(m.version)"
         case .cat(let base): return base
         case .emby(let s): return "Emby · \(s.username)"
+        case .netdisk: return "UC/迅雷/夸克/百度/阿里/115/123/天翼"
         }
     }
     var deleteLabel: String {
@@ -47,11 +53,17 @@ struct LibraryEntry: Identifiable, Hashable {
         case .module: return "删除模块"
         case .cat: return "删除猫源"
         case .emby: return "删除服务器"
+        case .netdisk: return "网盘（固定入口）"
         }
     }
     var module: JSModule? {
         if case .module(let m) = payload { return m }
         return nil
+    }
+    /// 固定入口（网盘）：恒显、不可删；可拖动排序/入文件夹与普通格同权
+    var isFixed: Bool {
+        if case .netdisk = payload { return true }
+        return false
     }
 }
 
@@ -308,9 +320,19 @@ final class LibraryLayoutStore: ObservableObject {
     }
 
     /// 只删文件夹记录（连内容一起删时，内容由调用方逐个删源）。
-    func deleteFolderRecord(folderId: String) {
-        order.removeAll { $0 == Self.folderToken(folderId) }
+    /// restoringEntryIds（固定入口如网盘，不可删）回到文件夹原位置
+    /// 顶层：旧版删夹连固定格一起从 order 摘掉，条目还在 entries 里
+    /// 却整格消失、要等 reconcile 才回来，等于把不可删格删了。
+    func deleteFolderRecord(folderId: String, restoringEntryIds: [String] = []) {
+        let token = Self.folderToken(folderId)
+        let index = order.firstIndex(of: token)
+        order.removeAll { $0 == token }
         folders.removeAll { $0.id == folderId }
+        let restoring = restoringEntryIds.filter { !order.contains($0) }
+        if !restoring.isEmpty {
+            order.insert(contentsOf: restoring,
+                         at: min(index ?? order.count, order.count))
+        }
         save()
     }
 
@@ -359,12 +381,16 @@ struct LibraryEntryIcon: View {
         case .module: return "film.fill"
         case .cat: return "cat.fill"
         case .emby: return "server.rack"
+        case .netdisk: return "externaldrive.fill"
         }
     }
 
     private var iconGradient: LinearGradient {
-        if case .emby = entry.payload { return Theme.embyGradient }
-        return Theme.gradient
+        switch entry.payload {
+        case .emby: return Theme.embyGradient
+        case .cat: return Theme.catGradient
+        case .module, .netdisk: return Theme.gradient
+        }
     }
 }
 
@@ -448,13 +474,14 @@ struct LibraryCell<Icon: View>: View {
         .frame(maxWidth: .infinity)
         .padding(.vertical, 10)
         .padding(.horizontal, 4)
-        .background(highlighted ? Theme.accentSoft : Color.clear,
+        // 补-03 卡面 Theme.card 底+描边（旧透明底无边，格子糊在 bg 上）；
+        // 高亮（拖放中心）accentSoft+accent 粗边不变
+        .background(highlighted ? Theme.accentSoft : Theme.card,
                     in: RoundedRectangle(cornerRadius: Theme.Radius.l))
         .overlay {
-            if highlighted {
-                RoundedRectangle(cornerRadius: Theme.Radius.l)
-                    .stroke(Theme.accent, lineWidth: 2)
-            }
+            RoundedRectangle(cornerRadius: Theme.Radius.l)
+                .stroke(highlighted ? Theme.accent : Theme.separator,
+                        lineWidth: highlighted ? 2 : 1)
         }
         .scaleEffect(highlighted ? 1.04 : 1)
         .animation(Theme.Motion.base, value: highlighted)
@@ -537,6 +564,8 @@ func libraryEntryDestination(_ entry: LibraryEntry) -> some View {
         CatHomeView(base: base).modifier(EntryZoomIn())
     case .emby(let server):
         EmbyHomeView(server: server).modifier(EntryZoomIn())
+    case .netdisk:
+        NetdiskView().modifier(EntryZoomIn())
     }
 }
 
@@ -619,6 +648,8 @@ struct LibraryView: View {
         var list = store.modules.map { LibraryEntry(payload: .module($0)) }
         if !catBase.isEmpty { list.append(LibraryEntry(payload: .cat(catBase))) }
         list.append(contentsOf: embyStore.servers.map { LibraryEntry(payload: .emby($0)) })
+        // 网盘固定格恒入列（无账号也显，点进 NetdiskView 登录/管理）
+        list.append(LibraryEntry(payload: .netdisk))
         return list
     }
 
@@ -665,7 +696,7 @@ struct LibraryView: View {
                 }
             }
             .navigationTitle("媒体库")
-            .searchable(text: $searchText, prompt: "搜索模块、猫源、Emby")
+            .searchable(text: $searchText, prompt: "搜索模块、猫源、Emby、网盘")
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     if !entries.isEmpty {
@@ -726,13 +757,17 @@ struct LibraryView: View {
                                 isPresented: Binding(get: { pendingDeleteEntry != nil },
                                                      set: { if !$0 { pendingDeleteEntry = nil } }),
                                 titleVisibility: .visible) {
-                if let entry = pendingDeleteEntry {
+                if let entry = pendingDeleteEntry, !entry.isFixed {
                     Button(entry.deleteLabel, role: .destructive) {
                         pendingDeleteEntry = nil
                         deleteEntry(entry)
                     }
                 }
                 Button("取消", role: .cancel) { pendingDeleteEntry = nil }
+            } message: {
+                Text(pendingDeleteEntry?.isFixed == true
+                     ? "固定入口不可删除"
+                     : "删除后不可恢复")
             }
             .confirmationDialog(pendingDeleteFolder.map { "文件夹「\($0.name)」" } ?? "文件夹",
                                 isPresented: Binding(get: { pendingDeleteFolder != nil },
@@ -752,7 +787,7 @@ struct LibraryView: View {
                 }
                 Button("取消", role: .cancel) { pendingDeleteFolder = nil }
             } message: {
-                Text("共 \(pendingDeleteFolder?.memberIds.count ?? 0) 个条目")
+                Text(deleteFolderMessage)
             }
             .onAppear { layout.reconcile(validIds: validIds) }
             .onChange(of: validIds) { ids in layout.reconcile(validIds: ids) }
@@ -828,11 +863,51 @@ struct LibraryView: View {
         }
     }
 
+    // 靠齐5 主区按来源分组：模块/猫源/Emby/网盘分区标题+各自网格。
+    // 组内保持 layout.order 原序，格子点击/菜单/拖放逻辑全走原
+    // tokenCell 不变；文件夹按首个成员来源归组（无成员归模块区）；
+    // 空分区不显标题。搜索网格不分组（原样）。
+    private func sourceGroup(ofToken token: String) -> Int? {
+        if let folderId = LibraryLayoutStore.folderId(fromToken: token),
+           let folder = layout.folder(id: folderId) {
+            for memberId in folder.memberIds {
+                if let entry = entriesById[memberId] { return sourceGroup(of: entry) }
+            }
+            return 0
+        }
+        guard let entry = entriesById[token] else { return nil }
+        return sourceGroup(of: entry)
+    }
+    private func sourceGroup(of entry: LibraryEntry) -> Int {
+        switch entry.payload {
+        case .module: return 0
+        case .cat: return 1
+        case .emby: return 2
+        case .netdisk: return 3
+        }
+    }
     private func gridContent(width: CGFloat, phase: Double) -> some View {
-        LazyVGrid(columns: gridColumns(width: width), spacing: 16) {
-            ForEach(Array(layout.order.enumerated()), id: \.element) { pair in
-                tokenCell(token: pair.element, index: pair.offset,
-                          width: width, phase: phase)
+        let groups: [(String, [(offset: Int, element: String)])] =
+            ["模块", "猫源", "Emby", "网盘"].enumerated().compactMap { group, title in
+                let tokens = Array(layout.order.enumerated())
+                    .filter { sourceGroup(ofToken: $0.element) == group }
+                return tokens.isEmpty ? nil : (title, tokens)
+            }
+        return VStack(alignment: .leading, spacing: 22) {
+            ForEach(groups, id: \.0) { group in
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 8) {
+                        Text(group.0).font(.title3.bold())
+                        Text("\(group.1.count)").font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    LazyVGrid(columns: gridColumns(width: width), spacing: 16) {
+                        ForEach(group.1, id: \.element) { pair in
+                            tokenCell(token: pair.element, index: pair.offset,
+                                      width: width, phase: phase)
+                        }
+                    }
+                }
             }
         }
     }
@@ -916,7 +991,7 @@ struct LibraryView: View {
                     handleDrop(dragged: dragged, target: target, zone: zone, context: context)
                 }
             }
-            if editing {
+            if editing && !entry.isFixed {
                 deleteBadge(label: entry.deleteLabel) { pendingDeleteEntry = entry }
             }
         }
@@ -1149,11 +1224,15 @@ alertMessage = error.localizedDescription
             Label(editing ? "完成整理" : "整理桌面",
                   systemImage: editing ? "checkmark.circle" : "square.grid.3x3")
         }
-        Divider()
-        Button(role: .destructive) {
-            deleteEntry(entry)
-        } label: {
-            Label(entry.deleteLabel, systemImage: "trash")
+        if !entry.isFixed {
+            Divider()
+            // 长按菜单删除与编辑角标同走确认弹窗：旧版菜单直删，
+            // 误删模块/猫源/Emby 无确认不可恢复（监工 FAIL）
+            Button(role: .destructive) {
+                pendingDeleteEntry = entry
+            } label: {
+                Label(entry.deleteLabel, systemImage: "trash")
+            }
         }
     }
 
@@ -1193,7 +1272,23 @@ alertMessage = error.localizedDescription
 
     // MARK: 删除
 
+    private var deleteFolderMessage: String {
+        guard let folder = pendingDeleteFolder else { return "" }
+        let members = folder.memberIds.compactMap { entriesById[$0] }
+        let fixed = members.filter { $0.isFixed }
+        let deletable = members.count - fixed.count
+        if fixed.isEmpty {
+            return "共 \(members.count) 个条目。删除文件夹及全部内容不可恢复；解散则保留全部内容。"
+        }
+        return "将删除 \(deletable) 个条目（不可恢复）；"
+            + fixed.map { $0.title }.joined(separator: "、")
+            + "为固定入口不可删除，保留并回到顶层。解散则保留全部内容。"
+    }
+
     private func deleteEntry(_ entry: LibraryEntry) {
+        // 固定格（网盘）不可删：任何入口到这里都直接返回，不摘布局
+        // （删夹时固定格由 deleteFolderAll 恢复到顶层，见下）
+        guard !entry.isFixed else { return }
         layout.removeEntry(entry.id)
         switch entry.payload {
         case .module(let m):
@@ -1202,14 +1297,19 @@ alertMessage = error.localizedDescription
             catBase = ""
         case .emby(let server):
             embyStore.remove(server)
+        case .netdisk:
+            break
         }
     }
 
     private func deleteFolderAll(_ folder: LibraryFolder) {
         let members = folder.memberIds.compactMap { entriesById[$0] }
+        let fixedIds = members.filter { $0.isFixed }.map { $0.id }
+        let deletable = members.filter { !$0.isFixed }
         mutateFolderAfterClose(folder) {
-            layout.deleteFolderRecord(folderId: folder.id)
-            for entry in members {
+            layout.deleteFolderRecord(folderId: folder.id,
+                                      restoringEntryIds: fixedIds)
+            for entry in deletable {
                 deleteEntry(entry)
             }
         }

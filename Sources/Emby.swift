@@ -62,6 +62,31 @@ struct EmbyMediaSource: Identifiable {
     var height: Int?
     var bitrate: Int?
     var size: Int64?
+    // 服务端流内 HDR 标记（MediaStreams.VideoRange/ColorTransfer）：
+    // 旧版不解码，HDR 只靠文件名猜，Emby 文件名无 HDR 字样即漏判
+    // （真机多片特别亮）。VideoRange 常见 HDR10/HDR10Plus/HLG/
+    // DolbyVision/SDR；ColorTransfer 常见 smpte2084/arib-std-b67/bt709。
+    var videoRange: String = ""
+    var colorTransfer: String = ""
+    var isDolbyVision: Bool {
+        // 自审P0：只看VideoRange单字段漏判——老服务端VideoRange由
+        // ColorTransfer派生只回HDR/SDR，杜比在ExtendedVideoType/
+        // SubType(DoviProfile81)里。videoRange字段现合并三者+DisplayTitle。
+        let vr = videoRange.lowercased()
+        return vr.contains("dolby") || vr.contains("dovi")
+    }
+    var isHDR10: Bool {
+        if isDolbyVision { return false }
+        let vr = videoRange.lowercased(), ct = colorTransfer.lowercased()
+        return vr.contains("hdr") || vr.contains("hlg")
+            || ct.contains("smpte2084") || ct.contains("2084")
+            || ct.contains("arib") || ct.contains("hlg")
+    }
+    var formatTag: String {
+        if isDolbyVision { return "杜比视界" }
+        if isHDR10 { return "HDR" }
+        return ""
+    }
     // 画质标文本：文件名优先，无名用分辨率+容器；带高度数字供分桶
     var label: String {
         if !name.isEmpty { return name }
@@ -73,8 +98,8 @@ struct EmbyMediaSource: Identifiable {
     var bucketText: String {
         label + " " + (width.map(String.init) ?? "") + "x"
             + (height.map(String.init) ?? "") + " " + container
+            + (formatTag.isEmpty ? "" : " " + formatTag)
     }
-    var sortSize: Double { Double(bitrate ?? 0) > 0 ? Double(bitrate ?? 0) : Double(size ?? 0) }
     /// 选档单一真源：有真实宽高按宽高判档（3840×1608 是 4K、文件名写
     /// 4K 实 1920×1080 是 1080P），无宽高才回退标签。排序/Tab/筛选/
     /// 卡面/切集同档策略共用此 rank，不再各认一套。
@@ -104,6 +129,7 @@ struct EmbyMediaSource: Identifiable {
             parts.append(String(format: "%.2f GB", Double(size) / 1_000_000_000))
         }
         if !container.isEmpty { parts.append(container.uppercased()) }
+        if !formatTag.isEmpty { parts.append(formatTag) }
         return parts.joined(separator: " · ")
     }
 }
@@ -115,6 +141,12 @@ struct EmbyPlayback {
     var mediaSourceId: String
     var candidateLabel: String
     var probeStatus: Int
+    // 选中版本流内 HDR 标记（MediaStreams.VideoRange/ColorTransfer）：
+    // 随取流透传宿主路由——杜比回 Aether、HDR10 进 FS 转 SDR。
+    // 旧版只解码进资源卡徽标、未接播放路由，Emby 杜比源仍进 FS
+    // （免费版杜比 P5 不支持，监工 FAIL）。
+    var isDolbyVision = false
+    var isHDR10 = false
     // PlayMethod 真值（R5）：转码候选=Transcode、static 直链=DirectPlay、
     // DirectStreamUrl=DirectStream；旧版回写恒报 DirectStream 与实际不符
     var playMethod: String {
@@ -154,9 +186,13 @@ final class EmbyClient {
         case .progress: path = "/Sessions/Playing/Progress"
         case .stopped: path = "/Sessions/Playing/Stopped"
         }
+        // 位置非有限/异常大时 Int64 转换直接 trap 崩溃（直播 inf 时长形态）：
+        // NaN 归 0，上限钳到 ticks 不溢出 Int64
+        let safeSeconds = positionSeconds.isFinite
+            ? min(max(0, positionSeconds), 900_000_000_000) : 0
         var body: [String: Any] = [
             "ItemId": itemId,
-            "PositionTicks": Int64(max(0, positionSeconds) * 10_000_000),
+            "PositionTicks": Int64(safeSeconds * 10_000_000),
             "IsPaused": isPaused,
             "PlayMethod": playMethod,
             "CanSeek": true,
@@ -198,7 +234,15 @@ final class EmbyClient {
     static func login(baseURL: String, username: String, password: String) async throws -> EmbyServer {
         var base = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         while base.hasSuffix("/") { base.removeLast() }
-        if !base.hasPrefix("http") { base = "http://" + base }
+        // scheme 判据须完整且不分大小写：旧 hasPrefix("http") 让
+        // "httpxyz" 主机误判已带 scheme、"HTTP://host" 反被再拼一层
+        let lowerBase = base.lowercased()
+        if !lowerBase.hasPrefix("http://") && !lowerBase.hasPrefix("https://") {
+            base = "http://" + base
+        }
+        guard let host = URL(string: base)?.host, !host.isEmpty else {
+            throw JSError.message("地址无效")
+        }
         let probe = EmbyServer(id: "", name: "", baseURL: base, userId: "", token: "", username: username)
         let client = EmbyClient(server: probe)
         let data = try await client.request("/Users/AuthenticateByName", method: "POST",
@@ -223,12 +267,12 @@ final class EmbyClient {
     }
 
     func views() async throws -> [EmbyItem] {
-        let data = try await request("/Users/\(server.userId)/Views")
+        let data = try await request("/Users/\(enc(server.userId))/Views")
         return try JSONDecoder().decode(EmbyItemsResponse.self, from: data).Items
     }
 
     func items(parentId: String, startIndex: Int = 0, limit: Int = 60) async throws -> [EmbyItem] {
-        let path = "/Users/\(server.userId)/Items?ParentId=\(parentId)&StartIndex=\(startIndex)&Limit=\(limit)"
+        let path = "/Users/\(enc(server.userId))/Items?ParentId=\(enc(parentId))&StartIndex=\(startIndex)&Limit=\(limit)"
             + "&Recursive=true&IncludeItemTypes=Movie,Series,Video&Fields=Overview,ProductionYear,CommunityRating"
             + "&SortBy=DateCreated&SortOrder=Descending"
         let data = try await request(path)
@@ -236,40 +280,41 @@ final class EmbyClient {
     }
 
     func seasons(seriesId: String) async throws -> [EmbyItem] {
-        let data = try await request("/Shows/\(seriesId)/Seasons?userId=\(server.userId)")
+        let data = try await request("/Shows/\(enc(seriesId))/Seasons?userId=\(enc(server.userId))")
         return try JSONDecoder().decode(EmbyItemsResponse.self, from: data).Items
     }
 
     func episodes(seriesId: String, seasonId: String) async throws -> [EmbyItem] {
-        let data = try await request("/Shows/\(seriesId)/Episodes?userId=\(server.userId)&seasonId=\(seasonId)&Fields=Overview,UserData,SeriesId,ParentIndexNumber,IndexNumber,RunTimeTicks")
+        let data = try await request("/Shows/\(enc(seriesId))/Episodes?userId=\(enc(server.userId))&seasonId=\(enc(seasonId))&Fields=Overview,UserData,SeriesId,ParentIndexNumber,IndexNumber,RunTimeTicks")
         return try JSONDecoder().decode(EmbyItemsResponse.self, from: data).Items
     }
 
     func imageURL(item: EmbyItem, type: String = "Primary", maxWidth: Int = 400) -> String? {
         if type == "Backdrop" {
             guard let tag = item.BackdropImageTags?.first else { return nil }
-            return "\(normalizedBase)/Items/\(item.Id)/Images/Backdrop/0?maxWidth=900&tag=\(tag)"
+            return "\(normalizedBase)/Items/\(enc(item.Id))/Images/Backdrop/0?maxWidth=\(max(900, maxWidth))&tag=\(enc(tag))"
         }
         guard let tag = item.ImageTags?["Primary"] else { return nil }
-        return "\(normalizedBase)/Items/\(item.Id)/Images/Primary?maxWidth=\(maxWidth)&tag=\(tag)"
+        return "\(normalizedBase)/Items/\(enc(item.Id))/Images/Primary?maxWidth=\(maxWidth)&tag=\(enc(tag))"
     }
 
     func resume(startIndex: Int = 0, limit: Int = 20) async throws -> [EmbyItem] {
-        let data = try await request("/Users/\(server.userId)/Items/Resume?StartIndex=\(startIndex)&Limit=\(limit)&Fields=Overview,ProductionYear,CommunityRating,UserData,SeriesId,ParentIndexNumber,IndexNumber,RunTimeTicks")
+        let data = try await request("/Users/\(enc(server.userId))/Items/Resume?StartIndex=\(startIndex)&Limit=\(limit)&Fields=Overview,ProductionYear,CommunityRating,UserData,SeriesId,ParentIndexNumber,IndexNumber,RunTimeTicks")
         return try JSONDecoder().decode(EmbyItemsResponse.self, from: data).Items
     }
     func latest(limit: Int = 20) async throws -> [EmbyItem] {
         // Latest 接口无 StartIndex，续拉靠加大 Limit 取全量前缀再去重
-        let data = try await request("/Users/\(server.userId)/Items/Latest?Limit=\(limit)&Fields=Overview,ProductionYear,CommunityRating")
+        let data = try await request("/Users/\(enc(server.userId))/Items/Latest?Limit=\(limit)&Fields=Overview,ProductionYear,CommunityRating")
         return try JSONDecoder().decode([EmbyItem].self, from: data)
     }
     func byTmdbId(_ tmdbId: Int) async throws -> [EmbyItem] {
-        let data = try await request("/Users/\(server.userId)/Items?AnyProviderIdEquals=tmdb.\(tmdbId)&Recursive=true&IncludeItemTypes=Movie,Series&Limit=20&Fields=Overview,ProductionYear,CommunityRating,ProviderIds")
+        let data = try await request("/Users/\(enc(server.userId))/Items?AnyProviderIdEquals=tmdb.\(tmdbId)&Recursive=true&IncludeItemTypes=Movie,Series&Limit=20&Fields=Overview,ProductionYear,CommunityRating,ProviderIds")
         return try JSONDecoder().decode(EmbyItemsResponse.self, from: data).Items
     }
     func search(_ keyword: String) async throws -> [EmbyItem] {
-        let q = keyword.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? keyword
-        let data = try await request("/Users/\(server.userId)/Items?SearchTerm=\(q)&Recursive=true&IncludeItemTypes=Movie,Series&Limit=60&Fields=Overview,ProductionYear,CommunityRating")
+        // urlQueryAllowed 不编码 & = +，关键词带 & 会把 SearchTerm 截断拆参
+        let q = enc(keyword)
+        let data = try await request("/Users/\(enc(server.userId))/Items?SearchTerm=\(q)&Recursive=true&IncludeItemTypes=Movie,Series&Limit=60&Fields=Overview,ProductionYear,CommunityRating")
         return try JSONDecoder().decode(EmbyItemsResponse.self, from: data).Items
     }
     /// 服务端收藏开关：POST 加入 / DELETE 移除（Emby FavoriteItems 接口），
@@ -279,7 +324,7 @@ final class EmbyClient {
                               method: favorite ? "POST" : "DELETE")
     }
     func favorites(startIndex: Int = 0, limit: Int = 60) async throws -> [EmbyItem] {
-        let data = try await request("/Users/\(server.userId)/Items?Filters=IsFavorite&Recursive=true&IncludeItemTypes=Movie,Series&StartIndex=\(startIndex)&Limit=\(limit)&Fields=Overview,ProductionYear,CommunityRating")
+        let data = try await request("/Users/\(enc(server.userId))/Items?Filters=IsFavorite&Recursive=true&IncludeItemTypes=Movie,Series&StartIndex=\(startIndex)&Limit=\(limit)&Fields=Overview,ProductionYear,CommunityRating")
         return try JSONDecoder().decode(EmbyItemsResponse.self, from: data).Items
     }
     /// 播放请求头：api_key 已在 URL，头再带 X-Emby-Token 双保险（重定向/反代丢 query 时仍鉴权）
@@ -337,10 +382,20 @@ final class EmbyClient {
             func port(_ c: URLComponents) -> Int {
                 c.port ?? ((c.scheme?.lowercased() == "https") ? 443 : 80)
             }
+            // scheme 也须一致：https 基址的 token 不许降级拼到同 host 的 http 链
             return ah == bh && port(a) == port(b)
+                && a.scheme?.lowercased() == b.scheme?.lowercased()
         }()
-        if sameOrigin, !server.token.isEmpty, !s.lowercased().contains("api_key=") {
-            s += (s.contains("?") ? "&" : "?") + "api_key=" + enc(server.token)
+        // api_key 须拼在 #fragment 之前（拼到 fragment 里不随请求发出，
+        // 鉴权形同没带）；是否已带也只看 fragment 之前的部分
+        let head = s.split(separator: "#", maxSplits: 1).first.map(String.init) ?? s
+        if sameOrigin, !server.token.isEmpty, !head.lowercased().contains("api_key=") {
+            let pair = "api_key=" + enc(server.token)
+            if let hash = s.firstIndex(of: "#") {
+                s = String(s[..<hash]) + (head.contains("?") ? "&" : "?") + pair + String(s[hash...])
+            } else {
+                s += (s.contains("?") ? "&" : "?") + pair
+            }
         }
         return s
     }
@@ -356,9 +411,18 @@ final class EmbyClient {
         let delegate = EmbyProbeDelegate()
         let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
         defer { session.invalidateAndCancel() }
-        return await withCheckedContinuation { cont in
-            delegate.continuation = cont
-            session.dataTask(with: req).resume()
+        // 调用方取消（切集/退页）须真停探活：旧版无取消处理，
+        // 6 路并行探活在后台跑满 8s 超时才收尾
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                delegate.continuation = cont
+                if Task.isCancelled { delegate.finish(-1); return }
+                let task = session.dataTask(with: req)
+                delegate.attach(task: task)
+                task.resume()
+            }
+        } onCancel: {
+            delegate.cancel()
         }
     }
 
@@ -391,6 +455,35 @@ final class EmbyClient {
         let playSession = (obj["PlaySessionId"] as? String) ?? UUID().uuidString.replacingOccurrences(of: "-", with: "")
         return (sources, playSession)
     }
+    /// 版本变体单一构造（自审P0）：主视频轨按IsDefault->最大面积选
+    /// （首流可能是封面图轨/杜比EL轨在后，宽高与标记全漏）；HDR标记
+    /// 合并全部视频流的VideoRange/ExtendedVideoType/SubType/DisplayTitle，
+    /// 任一流带杜比即判杜比，不把杜比当HDR10送FS。
+    private func mediaSourceVariant(_ src: [String: Any], itemId: String) -> EmbyMediaSource {
+        let streams = src["MediaStreams"] as? [[String: Any]] ?? []
+        let videos = streams.filter { ($0["Type"] as? String) == "Video" }
+        let video = videos.first { ($0["IsDefault"] as? Bool) == true }
+            ?? videos.max {
+                (($0["Width"] as? Int) ?? 0) * (($0["Height"] as? Int) ?? 0)
+                    < (($1["Width"] as? Int) ?? 0) * (($1["Height"] as? Int) ?? 0)
+            }
+        let ranges = videos.flatMap { v in
+            ["VideoRange", "VideoRangeType", "ExtendedVideoType", "ExtendedVideoSubType", "DisplayTitle"]
+                .compactMap { v[$0] as? String }
+        }.joined(separator: " ")
+        let transfers = videos.compactMap { $0["ColorTransfer"] as? String }
+            .joined(separator: " ")
+        return EmbyMediaSource(
+            id: (src["Id"] as? String) ?? itemId,
+            name: (src["Name"] as? String) ?? "",
+            container: (src["Container"] as? String) ?? "",
+            width: video?["Width"] as? Int,
+            height: video?["Height"] as? Int,
+            bitrate: (src["Bitrate"] as? Int) ?? (video?["BitRate"] as? Int),
+            size: (src["Size"] as? NSNumber)?.int64Value,
+            videoRange: ranges,
+            colorTransfer: transfers)
+    }
     /// 同集多版本全列（详情资源区择优三用）：去重只去同 Id 完全相同版本
     func mediaSources(itemId: String) async throws -> [EmbyMediaSource] {
         let (sources, _) = try await playbackInfo(itemId: itemId)
@@ -398,16 +491,7 @@ final class EmbyClient {
         return sources.compactMap { src -> EmbyMediaSource? in
             let id = (src["Id"] as? String) ?? itemId
             guard seen.insert(id).inserted else { return nil }
-            let streams = src["MediaStreams"] as? [[String: Any]] ?? []
-            let video = streams.first { ($0["Type"] as? String) == "Video" }
-            return EmbyMediaSource(
-                id: id,
-                name: (src["Name"] as? String) ?? "",
-                container: (src["Container"] as? String) ?? "",
-                width: video?["Width"] as? Int,
-                height: video?["Height"] as? Int,
-                bitrate: (src["Bitrate"] as? Int) ?? (video?["BitRate"] as? Int),
-                size: (src["Size"] as? NSNumber)?.int64Value)
+            return mediaSourceVariant(src, itemId: itemId)
         }
     }
     /// preferredRank：切集/下一集/预载带首集选定档位（qualityRank 单一真源），
@@ -418,16 +502,7 @@ final class EmbyClient {
                      preferredRank: Int? = nil) async throws -> EmbyPlayback {
         let (sources, playSession) = try await playbackInfo(itemId: itemId)
         func sourceVariant(_ s: [String: Any]) -> EmbyMediaSource {
-            let streams = s["MediaStreams"] as? [[String: Any]] ?? []
-            let video = streams.first { ($0["Type"] as? String) == "Video" }
-            return EmbyMediaSource(
-                id: (s["Id"] as? String) ?? itemId,
-                name: (s["Name"] as? String) ?? "",
-                container: (s["Container"] as? String) ?? "",
-                width: video?["Width"] as? Int,
-                height: video?["Height"] as? Int,
-                bitrate: (s["Bitrate"] as? Int) ?? (video?["BitRate"] as? Int),
-                size: (s["Size"] as? NSNumber)?.int64Value)
+            mediaSourceVariant(s, itemId: itemId)
         }
         let ranked = sources.enumerated().sorted { a, b in
             let va = sourceVariant(a.element), vb = sourceVariant(b.element)
@@ -456,7 +531,13 @@ final class EmbyClient {
             return a.offset < b.offset
         }.map(\.element)
         // 指定版本（详情资源卡点选）优先；否则同档/最高画质择优
-        let src = sources.first { ($0["Id"] as? String) == mediaSourceId } ?? ranked[0]
+        // 指定版本匹配：源 Id 缺失时 mediaSources 以 itemId 兜底作 id，
+        // 此处须同口径认首个无 Id 源，否则点选版本被静默换成 ranked[0]
+        let src = sources.first { ($0["Id"] as? String) == mediaSourceId }
+            ?? (mediaSourceId == itemId
+                ? sources.first { ($0["Id"] as? String) == nil } : nil)
+            ?? ranked[0]
+        let srcVariant = sourceVariant(src)
         let msId = (src["Id"] as? String) ?? itemId
         // Container 可能是逗号列表（如 "mkv,mp4"）/大写/带点，拼 stream.mkv,mp4 必坏：
         // 取首段、小写、只留字母数字；strm 是指针文件不是媒体容器，后缀必 404，按无后缀处理
@@ -518,7 +599,9 @@ final class EmbyClient {
             if status == 200 || status == 206 {
                 return EmbyPlayback(url: cand.url, playSessionId: playSession,
                                     mediaSourceId: msId, candidateLabel: cand.label,
-                                    probeStatus: status)
+                                    probeStatus: status,
+                                    isDolbyVision: srcVariant.isDolbyVision,
+                                    isHDR10: srcVariant.isHDR10)
             }
             results.append((cand.label, cand.url, status))
         }
@@ -538,19 +621,36 @@ final class EmbyClient {
         if let first = results.first(where: { $0.status != 404 && $0.status != 410 }) {
             return EmbyPlayback(url: first.url, playSessionId: playSession,
                                 mediaSourceId: msId, candidateLabel: first.label,
-                                probeStatus: first.status)
+                                probeStatus: first.status,
+                                isDolbyVision: srcVariant.isDolbyVision,
+                                isHDR10: srcVariant.isHDR10)
         }
         return EmbyPlayback(url: candidates[0].url, playSessionId: playSession,
                             mediaSourceId: msId, candidateLabel: candidates[0].label,
-                            probeStatus: results.first?.status ?? -1)
+                            probeStatus: results.first?.status ?? -1,
+                            isDolbyVision: srcVariant.isDolbyVision,
+                            isHDR10: srcVariant.isHDR10)
     }
 }
 
 /// 探活代理：拿到响应头即回状态码并取消，避免服务器忽略 Range 时下整片
 private final class EmbyProbeDelegate: NSObject, URLSessionDataDelegate {
     var continuation: CheckedContinuation<Int, Never>?
+    var task: URLSessionDataTask?
     private let lock = NSLock()
-    private func finish(_ status: Int) {
+    func attach(task: URLSessionDataTask) {
+        lock.lock()
+        self.task = task
+        lock.unlock()
+    }
+    func cancel() {
+        lock.lock()
+        let t = task
+        lock.unlock()
+        t?.cancel()
+        finish(-1)
+    }
+    func finish(_ status: Int) {
         lock.lock()
         let cont = continuation
         continuation = nil
@@ -599,10 +699,16 @@ final class EmbyStore: ObservableObject {
         save()
     }
     private func save() {
-        for s in servers where !s.token.isEmpty {
-            CredentialStore.set("emby.token.\(s.id)", s.token)
+        // Keychain 写失败时不许再把 UD 里的 token 剥掉（旧版无条件剥，
+        // 写失败即下次启动丢 token 掉登录）；失败保留 UD 兜底，
+        // 下次启动 init 迁移路重试（与 CredentialStore 旧值保留口径一致）
+        let stripped = servers.map { s -> EmbyServer in
+            var c = s
+            if !s.token.isEmpty, CredentialStore.set("emby.token.\(s.id)", s.token) {
+                c.token = ""
+            }
+            return c
         }
-        let stripped = servers.map { s -> EmbyServer in var c = s; c.token = ""; return c }
         if let data = try? JSONEncoder().encode(stripped) {
             UserDefaults.standard.set(data, forKey: key)
         }

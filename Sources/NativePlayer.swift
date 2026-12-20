@@ -46,7 +46,7 @@ final class NativePlayerCoordinator: NSObject, ObservableObject, AVPictureInPict
     // 只看 isPaused 时 waiting 状态永不触发回退，UI 像冻住。
     @Published var isWaiting = false
     @Published var aspectFill = false {
-        didSet { playerLayer?.videoGravity = aspectFill ? .resizeAspectFill : .resizeAspect }
+        didSet { playerLayer?.hardenVideoEdge(aspectFill: aspectFill) }
     }
     @Published var naturalSize = CGSize.zero
     @Published var videoBitrate: Double = 0
@@ -107,7 +107,7 @@ final class NativePlayerCoordinator: NSObject, ObservableObject, AVPictureInPict
 
     func attach(layer: AVPlayerLayer) {
         playerLayer = layer
-        layer.videoGravity = aspectFill ? .resizeAspectFill : .resizeAspect
+        layer.hardenVideoEdge(aspectFill: aspectFill)
         guard pipSupported else { return }
         // layer 换了（视图重建）必须重绑，旧 controller 绑死旧 layer 是假入口
         if pipController == nil || pipLayer !== layer {
@@ -342,6 +342,12 @@ final class NativePlayerCoordinator: NSObject, ObservableObject, AVPictureInPict
         var dict = UserDefaults.standard.dictionary(forKey: SettingsKey.progress) as? [String: Int] ?? [:]
         dict[progressKey] = pos
         UserDefaults.standard.set(dict, forKey: SettingsKey.progress)
+        let total = player.currentItem?.duration.seconds ?? 0
+        if total.isFinite, total > 0 {
+            var dd = UserDefaults.standard.dictionary(forKey: SettingsKey.progressDuration) as? [String: Int] ?? [:]
+            dd[progressKey] = Int(total)
+            UserDefaults.standard.set(dd, forKey: SettingsKey.progressDuration)
+        }
     }
 
     // P2-3 锁屏信息+远程控制：当前 coordinator 弱引用供 MPRemoteCommandCenter 回调
@@ -733,18 +739,68 @@ struct NativePlayerLayerView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> PlayerLayerHostView {
         let view = PlayerLayerHostView()
+        view.hardenVideoEdge(aspectFill: coordinator.aspectFill)
         view.playerLayer.player = coordinator.player
-        view.playerLayer.videoGravity = coordinator.aspectFill ? .resizeAspectFill : .resizeAspect
         coordinator.attach(layer: view.playerLayer)
         return view
     }
 
     func updateUIView(_ uiView: PlayerLayerHostView, context: Context) {
-        uiView.playerLayer.videoGravity = coordinator.aspectFill ? .resizeAspectFill : .resizeAspect
+        // 重硬化：SwiftUI 复用视图/旋转改 frame/切适应填充后，
+        // makeUIView 的置值可能被系统或宿主改写，每次 update 重申
+        // （与 Aether applyGravity、FS updateUIView 重申同口径）。
+        uiView.hardenVideoEdge(aspectFill: coordinator.aspectFill)
+        // coordinator 换人而视图被复用时重绑 player+PiP，防旧画面残留
+        if uiView.playerLayer.player !== coordinator.player
+            || coordinator.playerLayer !== uiView.playerLayer {
+            uiView.playerLayer.player = coordinator.player
+            coordinator.attach(layer: uiView.playerLayer)
+        }
     }
 }
 
 final class PlayerLayerHostView: UIView {
     override class var layerClass: AnyClass { AVPlayerLayer.self }
     var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        hardenVideoEdge(aspectFill: false)
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        hardenVideoEdge(aspectFill: false)
+    }
+
+    // 绿紫边硬化（根因未证实，只做可证边界，与 Aether native 层/
+    // FS 容器同口径）：宿主与 playerLayer 全黑底+裁剪+不透明，
+    // 边缘半透明/越界像素只露黑不透异色；contentsScale 钉屏幕
+    // 倍率防分数倍率重采样。不改 videoGravity 适应/填充口径，
+    // 不编造色域/EDR 根因，真机对照才算关闭。
+    func hardenVideoEdge(aspectFill: Bool) {
+        backgroundColor = .black
+        clipsToBounds = true
+        isOpaque = true
+        playerLayer.hardenVideoEdge(aspectFill: aspectFill)
+    }
+
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        // 显示倍率变化（外接屏/缩放）后重钉，防旧倍率残留重采样
+        if traitCollection.displayScale > 0 {
+            playerLayer.contentsScale = traitCollection.displayScale
+        }
+    }
+}
+
+fileprivate extension AVPlayerLayer {
+    func hardenVideoEdge(aspectFill: Bool) {
+        videoGravity = aspectFill ? .resizeAspectFill : .resizeAspect
+        contentsGravity = aspectFill ? .resizeAspectFill : .resizeAspect
+        backgroundColor = UIColor.black.cgColor
+        masksToBounds = true
+        isOpaque = true
+        contentsScale = UIScreen.main.scale
+    }
 }

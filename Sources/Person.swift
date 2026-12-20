@@ -9,9 +9,12 @@ struct PersonView: View {
     // P1-12：无 id 按名搜多候选先选人，不再取第一个同名误配
     @State private var candidates: [TMDBPerson] = []
     @State private var castCredits: [TMDBItem] = []
+    // 补-02 出演角色名（personCreditKey -> character），卡片副行显「饰 X」
+    @State private var castCharacters: [String: String] = [:]
     @State private var directingCredits: [TMDBItem] = []
     @State private var writingCredits: [TMDBItem] = []
     @State private var loading = true
+    @State private var loadGen = 0
     // 失败显错误+重试，不再 try? 静默吞错只显「没查到」（断网与真无此人分开）
     @State private var loadError: String? = nil
     private var hasCredits: Bool {
@@ -28,7 +31,8 @@ struct PersonView: View {
                         Button {
                             candidates = []
                             loading = true
-                            Task { await loadPerson(c) }
+                            loadGen += 1; let gen = loadGen
+                            Task { await loadPerson(c, gen: gen) }
                         } label: {
                             HStack(spacing: 12) {
                                 PosterImage(urlString: c.profile_path.map { "https://image.tmdb.org/t/p/w185" + $0 })
@@ -79,7 +83,7 @@ struct PersonView: View {
                     }
                 }
                 if hasCredits {
-                    creditSection("出演作品", castCredits)
+                    creditSection("出演作品", castCredits, characters: castCharacters)
                     creditSection("执导作品", directingCredits)
                     creditSection("编剧作品", writingCredits)
                 } else if !loading, let loadErrorText = loadError {
@@ -98,14 +102,21 @@ struct PersonView: View {
             }
             .padding(20)
         }
-        .background(Theme.bg.ignoresSafeArea())
-        .navigationTitle(name)
+        .background { DetailBackdrop(urlString: person?.profile_path.map { "https://image.tmdb.org/t/p/w500" + $0 }) }
+        // 骨架超时出口补齐（数据组在制片3）：演员页旧版只有转圈
+        // 干等，超8秒显已等待+重试，与首页/详情骨架同口径
+        .overlay(alignment: .bottom) {
+            if loading {
+                SlowLoadingOverlay(onRetry: { Task { await load() } })
+            }
+        }
         .navigationBarTitleDisplayMode(.inline)
         .edgeSwipeBack()
         .task { await load() }
     }
 
-    @ViewBuilder private func creditSection(_ title: String, _ items: [TMDBItem]) -> some View {
+    @ViewBuilder private func creditSection(_ title: String, _ items: [TMDBItem],
+                                            characters: [String: String] = [:]) -> some View {
         if !items.isEmpty {
             Text(title).font(.title3.bold())
             LazyVGrid(columns: [GridItem(.flexible(), spacing: 12),
@@ -120,7 +131,12 @@ struct PersonView: View {
                                 .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.m))
                             Text(item.displayTitle).font(.caption.bold())
                                 .lineLimit(1).foregroundStyle(.primary)
-                            Text(item.year).font(.caption2).foregroundStyle(.secondary)
+                            // 补-02 副行：有角色名显「饰 X · 年」，无则只年
+                            Text([characters[item.personCreditKey].map { "饰 \($0)" },
+                                  item.year.isEmpty ? nil : item.year]
+                                    .compactMap { $0 }.joined(separator: " · "))
+                                .font(.caption2).foregroundStyle(.secondary)
+                                .lineLimit(1)
                         }
                     }
                     .buttonStyle(.plain)
@@ -130,6 +146,9 @@ struct PersonView: View {
     }
 
     private func load() async {
+        // 8秒重试与首拉并发:旧回包不盖新请求、不提前关转圈
+        loadGen += 1; let gen = loadGen
+        loading = true
         loadError = nil
         guard !tmdbKey.isEmpty else {
             loading = false
@@ -140,7 +159,8 @@ struct PersonView: View {
         if let personId {
             await loadPerson(TMDBPerson(id: personId, name: name, profile_path: nil,
                                         known_for_department: nil, birthday: nil,
-                                        place_of_birth: nil, biography: nil, known_for: nil))
+                                        place_of_birth: nil, biography: nil, known_for: nil),
+                             gen: gen)
             return
         }
         let q = name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? name
@@ -151,19 +171,22 @@ struct PersonView: View {
         do {
             let (data, resp) = try await URLSession.shared.data(from: url)
             if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                guard gen == loadGen else { return }
                 loading = false
                 loadError = "TMDB 搜索失败（HTTP \(http.statusCode)），检查 Key/网络后重试"
                 return
             }
             search = try JSONDecoder().decode(TMDBSearchPerson.self, from: data)
         } catch {
+            guard gen == loadGen else { return }
             loading = false
             loadError = "TMDB 搜索失败：\(error.localizedDescription)"
             return
         }
+        guard gen == loadGen else { return }
         guard !search.results.isEmpty else { loading = false; return }
         if search.results.count == 1 {
-            await loadPerson(search.results[0])
+            await loadPerson(search.results[0], gen: gen)
         } else {
             // 多候选先选人：同名精确匹配排前，其余按搜索原序
             candidates = search.results.sorted {
@@ -173,18 +196,27 @@ struct PersonView: View {
         }
     }
 
-    private func loadPerson(_ first: TMDBPerson) async {
-        defer { loading = false }
+    private func loadPerson(_ first: TMDBPerson, gen: Int) async {
+        defer { if gen == loadGen { loading = false } }
         if let detailURL = URL(string: "https://api.themoviedb.org/3/person/\(first.id)?api_key=\(tmdbKey)&language=zh-CN"),
            let (d, _) = try? await URLSession.shared.data(from: detailURL),
            let decoded = try? JSONDecoder().decode(TMDBPerson.self, from: d) {
+            guard gen == loadGen else { return }
             person = decoded
-        } else { person = first }
+        } else {
+            guard gen == loadGen else { return }
+            person = first
+        }
         if let creditsURL = URL(string: "https://api.themoviedb.org/3/person/\(first.id)/combined_credits?api_key=\(tmdbKey)&language=zh-CN"),
            let (d, _) = try? await URLSession.shared.data(from: creditsURL),
            let decoded = try? JSONDecoder().decode(TMDBCredits.self, from: d) {
+            guard gen == loadGen else { return }
             // P1-12：cast 之外补 crew，按 job/department 分执导/编剧，各区去重
             castCredits = Self.dedupSorted(decoded.cast.map { $0.item })
+            castCharacters = Dictionary(decoded.cast.compactMap { e -> (String, String)? in
+                guard let ch = e.character, !ch.isEmpty else { return nil }
+                return (e.item.personCreditKey, ch)
+            }, uniquingKeysWith: { first, _ in first })
             directingCredits = Self.dedupSorted(decoded.crew
                 .filter { $0.job == "Director" }.map { $0.item })
             writingCredits = Self.dedupSorted(decoded.crew
@@ -192,6 +224,7 @@ struct PersonView: View {
                     || ["Writer", "Screenplay", "Story", "Novel"].contains($0.job ?? "") }
                 .map { $0.item })
         } else if !hasCredits {
+            guard gen == loadGen else { return }
             // 作品列表拉取失败不静默显空：与真无作品分开，可重试
             loadError = "作品列表加载失败，检查网络后重试"
         }
@@ -227,19 +260,22 @@ struct TMDBCreditEntry: Codable {
     var item: TMDBItem
     var job: String?
     var department: String?
+    var character: String? // 补-02 cast 角色名（crew 无此字段）
     init(from decoder: Decoder) throws {
         item = try TMDBItem(from: decoder)
         let c = try decoder.container(keyedBy: CodingKeys.self)
         job = try c.decodeIfPresent(String.self, forKey: .job)
         department = try c.decodeIfPresent(String.self, forKey: .department)
+        character = try c.decodeIfPresent(String.self, forKey: .character)
     }
     func encode(to encoder: Encoder) throws {
         try item.encode(to: encoder)
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encodeIfPresent(job, forKey: .job)
         try c.encodeIfPresent(department, forKey: .department)
+        try c.encodeIfPresent(character, forKey: .character)
     }
-    private enum CodingKeys: String, CodingKey { case job, department }
+    private enum CodingKeys: String, CodingKey { case job, department, character }
 }
 struct TMDBCredits: Codable {
     var cast: [TMDBCreditEntry]
@@ -307,6 +343,7 @@ struct ModulePersonView: View {
     @State private var hasMore = false
     @State private var loading = true
     @State private var loadingMore = false
+    @State private var loadGen = 0
 
     var body: some View {
         ScrollView {
@@ -357,7 +394,15 @@ struct ModulePersonView: View {
             }
             .padding(20)
         }
-        .background(Theme.bg.ignoresSafeArea())
+        // 靠齐4 模块人物页背景随头像（与 TMDB 人物页同 DetailBackdrop）
+        .background { DetailBackdrop(urlString: person?.avatar ?? cast.avatar, module: module) }
+        // 骨架超时出口补齐（数据组在制片3）：模块演员页旧版
+        // 只有转圈干等，超8秒显已等待+重试，与详情骨架同口径
+        .overlay(alignment: .bottom) {
+            if loading {
+                SlowLoadingOverlay(onRetry: { Task { await load() } })
+            }
+        }
         .navigationTitle(cast.name)
         .navigationBarTitleDisplayMode(.inline)
         .edgeSwipeBack()
@@ -370,22 +415,37 @@ struct ModulePersonView: View {
         return p
     }
     private func load() async {
-        defer { loading = false }
+        // 8秒重试与首拉并发:旧回包不盖新请求、不提前关转圈
+        loadGen += 1; let gen = loadGen
+        loading = true
+        // 旧代分页任务回包被代次守卫丢弃、其defer不清新代标志:
+        // 重试当轮清loadingMore,防分页卡死(监工FAIL②)
+        loadingMore = false
+        defer { if gen == loadGen { loading = false } }
         let host = JSModuleHost(module: module)
         async let p: PersonResult? = try? await host.call("person", params: params(1))
         async let c: PersonCreditsResult? = try? await host.call("personCredits", params: params(1))
-        person = await p
-        if let c = await c {
+        let personResult = await p
+        let creditsResult = await c
+        guard gen == loadGen else { return }
+        person = personResult
+        if let c = creditsResult {
             credits = c.items
+            page = 1
             hasMore = !c.items.isEmpty && (c.totalPages.map { 1 < $0 } ?? true)
         }
     }
     private func loadCredits(_ next: Int) async {
         guard hasMore, !loadingMore, next == page + 1 else { return }
+        // 代次守卫(监工FAIL②):8秒重试load()递增loadGen并重置
+        // page/credits后,旧分页回包不得再回写page/credits/hasMore
+        // 盖新一轮,也不能清新代loadingMore
+        let gen = loadGen
         loadingMore = true
-        defer { loadingMore = false }
+        defer { if gen == loadGen { loadingMore = false } }
         guard let c: PersonCreditsResult = try? await JSModuleHost(module: module)
             .call("personCredits", params: params(next)) else { return }
+        guard gen == loadGen, next == page + 1 else { return }
         page = next
         let known = Set(credits.map { $0.id })
         let fresh = c.items.filter { !known.contains($0.id) }

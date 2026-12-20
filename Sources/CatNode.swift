@@ -316,21 +316,40 @@ final class CatNode: ObservableObject {
     /// 三份 cat.profile/profile.json/invalid-backup，现 profile 走 CredentialStore
     /// 自动迁移删旧键、文件加 completeFileProtection、备份只进 Keychain）。
     private func writeProfileFile() {
+        // 旧版 UD 明文 invalid-backup 无条件迁移/清除：旧写法只在
+        // profile 非法分支删键，profile 合法时旧明文备份永久残留 UD
+        if let legacy = UserDefaults.standard.string(forKey: "cat.profile.invalid-backup"),
+           !legacy.isEmpty {
+            if CredentialStore.get("cat.profile.invalid-backup") == nil {
+                CredentialStore.set("cat.profile.invalid-backup", legacy)
+            }
+            UserDefaults.standard.removeObject(forKey: "cat.profile.invalid-backup")
+        }
         if let raw = CredentialStore.get("cat.profile"),
            let data = raw.data(using: .utf8),
            let obj = try? JSONSerialization.jsonObject(with: data),
            let normalized = Self.normalizedProfile(obj) {
-            try? normalized.write(to: profileURL, options: [.atomic, .completeFileProtection])
+            writeTransientProfile(normalized)
             return
         }
         if let raw = CredentialStore.get("cat.profile"), !raw.isEmpty, raw != "undefined" {
             if CredentialStore.get("cat.profile.invalid-backup") == nil {
                 CredentialStore.set("cat.profile.invalid-backup", raw)
             }
-            UserDefaults.standard.removeObject(forKey: "cat.profile.invalid-backup")
             NSLog("[CatNode] stored profile is not a JSON object within limits; starting with empty profile, raw backed up")
         }
-        try? Data("{}".utf8).write(to: profileURL, options: [.atomic, .completeFileProtection])
+        writeTransientProfile(Data("{}".utf8))
+    }
+
+    /// profile.json 只是启动瞬时传递文件（boot 读完即删，见 boot.js）：
+    /// completeFileProtection + 排除备份，瞬时窗口也不进 iCloud/iTunes 备份。
+    /// 持久副本只在 Keychain（CredentialStore cat.profile）。
+    private func writeTransientProfile(_ data: Data) {
+        try? data.write(to: profileURL, options: [.atomic, .completeFileProtection])
+        var url = profileURL
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? url.setResourceValues(values)
     }
 
     private func startNode() {
@@ -451,18 +470,24 @@ final class CatNode: ObservableObject {
         var catGiveUpUntil = 0;
         globalThis.catServerFactory = function(handler){
           var srv = require('http').createServer(handler);
-          srv.on('error', function(e){ console.log('cat server error', e); scheduleCatRestart(); });
+          srv.on('error', function(e){ console.log('cat server error', e && e.name, e && e.code); scheduleCatRestart(); });
           srv.on('close', function(){ console.log('cat server close'); scheduleCatRestart(); });
           return srv;
         };
-        process.on('uncaughtException', function(e) { console.log('cat uncaught', e); scheduleCatRestart(); });
-        process.on('unhandledRejection', function(e) { console.log('cat rejection', e); scheduleCatRestart(); });
+        // 日志只记错误名/码：完整 error 的 message/stack 可能带请求
+        // URL/配置值（网盘 token 等），不进日志明文
+        process.on('uncaughtException', function(e) { console.log('cat uncaught', e && e.name, e && e.code); scheduleCatRestart(); });
+        process.on('unhandledRejection', function(e) { console.log('cat rejection', e && e.name, e && e.code); scheduleCatRestart(); });
         var m = require(\(jsString(dir + "/index.js")));
         // profile 只按 JSON 数据解析（文件 + JSON.parse），禁止拼进启动源码
         var profile;
         try {
           profile = JSON.parse(require('fs').readFileSync(\(jsString(dir + "/profile.json")), 'utf8'));
         } catch (e) { profile = undefined; }
+        // profile 含网盘配置等凭证：读进内存即删瞬时明文文件，不常驻
+        // Documents。进程内重启复用内存 profile，下次 App 启动 Swift
+        // 从 Keychain 重新生成。旧版文件常驻明文（仅 completeFileProtection）。
+        try { require('fs').unlinkSync(\(jsString(dir + "/profile.json"))); } catch (e) {}
         // 用户定版：原画代理默认开（不然播不了）。配置页已设的值不覆盖，只补缺省。
         try {
           if (!profile || typeof profile !== 'object') profile = {};
@@ -480,7 +505,7 @@ final class CatNode: ObservableObject {
           catBootAt = Date.now();
           Promise.resolve().then(function(){ return m.start(profile); }).then(
             function(){ catBooting = false; catTries = 0; },
-            function(e){ catBooting = false; console.log('cat start error', e); scheduleCatRestart(); });
+            function(e){ catBooting = false; console.log('cat start error', e && e.name, e && e.code); scheduleCatRestart(); });
         }
         function scheduleCatRestart() {
           // 去重：已有待执行的重启定时器时，异常风暴只排一次
@@ -876,8 +901,10 @@ final class CatNode: ObservableObject {
             NSLog("[CatNode] saveProfile rejected: profile is not a JSON object within limits")
             return
         }
+        // 只存 Keychain，不再写 profile.json 明文：运行中 Node 已持有
+        // 内存 profile（写文件也不会更新它），下次启动 writeProfileFile
+        // 从 Keychain 重新生成瞬时文件。旧版保存后明文常驻 Documents。
         CredentialStore.set("cat.profile", s)
-        try? normalized.write(to: profileURL, options: [.atomic, .completeFileProtection])
     }
 
     /// profile 字段/大小上限校验 + 归一化序列化。顶层必须是 JSON 对象；
