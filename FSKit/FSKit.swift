@@ -166,6 +166,15 @@ private struct FSTrack: Identifiable {
 private final class FSPlayerHolder {
     var player: FSPlayer?
     var hdrLogState: String? = nil  // HDR 映射置值日志去重（重申不刷屏）
+    var surfaceDiagState: String? = nil  // 绿紫边诊断去重（同上）
+    var surfaceDiagAt = Date.distantPast
+    // 绿紫边硬化去重节流：签名（容器/尺寸/videoView/挂载点/
+    // player/倍率/填充）不变时全树递归硬化至多 1 秒一次；
+    // 签名变（晚建/重建 videoView、旋转改尺寸、切填充）立即
+    // 硬化不被节流吞。FS 内部同 videoView 下换 metal 子层/
+    // 重置属性签名不变，靠 1 秒周期重申兜（同诊断节流口径）。
+    var surfaceHardenSignature: String? = nil
+    var surfaceHardenAt = Date.distantPast
     // HDR 转 SDR（设置 settings.hdrToSDR 默认开）：FSPlayer 头文件
     // FSVideoRenderingProtocol.allowHDRDirectDisplay，置 false 强制
     // Metal 渲染器 HDR→SDR 色调映射（官方文档口径）；关设置恢复直出。
@@ -663,14 +672,28 @@ private struct FSPlayerTrialView: View {
             userInfo: ["source": "fs", "open": open ?? (panel != nil || showSpeed)])
     }
 
+    private func pixelSnapped(_ v: CGFloat) -> CGFloat {
+        let scale = UIScreen.main.scale
+        guard v > 0, scale > 0 else { return v }
+        return (v * scale).rounded(.down) / scale
+    }
+
     private func surfaceLayer(width: CGFloat, height: CGFloat) -> some View {
-        FSPlayerSurface(holder: holder, url: url, headers: headers, isLive: isLive)
+        FSPlayerSurface(holder: holder, url: url, headers: headers,
+                        isLive: isLive, aspectFill: effectiveAspectFill)
             .id(reloadTick)
             // 绿紫边（片C，未证实根因）：画面层黑底+clipped，渲染
             // 视图边缘若有半透明/越界像素只露黑不露异色；不改
             // scalingMode/gravity 口径（适应/填充用户设置照旧）。
+            // 像素对齐：旧版 width/height 参数根本没用于定尺寸、
+            // 靠 ZStack 撑满，geo 分数尺寸时容器/videoView/
+            // CAMetalLayer bounds 全分数、底边末行重采样可露
+            // 色边。现宽高向下取整到像素网格+左上对齐（居中
+            // 余量分两侧原点仍分数），余量 <1px 露黑底。
+            .frame(width: pixelSnapped(width), height: pixelSnapped(height))
             .background(Color.black)
             .clipped()
+            .frame(width: width, height: height, alignment: .topLeading)
             .ignoresSafeArea()
             .contentShape(Rectangle())
             .gesture(TapGesture(count: 2).onEnded {
@@ -1888,20 +1911,53 @@ private struct FSPlayerSurface: UIViewRepresentable {
     let url: URL
     let headers: [String: String]
     let isLive: Bool
+    let aspectFill: Bool  // 只供诊断日志标 scaling 口径，不驱动置值
 
     // 绿紫边硬化（未证实根因，只做可证边界）：容器与渲染视图
     // 全黑底+裁剪+不透明，边缘采样/越界像素不透出异色；
-    // contentsScale 钉屏幕倍率防分数倍率重采样。make 与
-    // updateUIView 每次重申（监工 13:19 FAIL：旧版只 make 硬化，
+    // contentsScale 钉屏幕倍率防分数倍率重采样。make force 与
+    // updateUIView 重申（监工 13:19 FAIL：旧版只 make 硬化，
     // videoView 晚建/重建、FS 内部换渲染子层后新视图/CAMetalLayer
-    // 子层未硬化）；只重申属性不重构管线，值未变不写
+    // 子层未硬化；现签名变立即、签名不变 1 秒节流周期重申，
+    // 子树 visited 去重）；只重申属性不重构管线，值未变不写
     // （updateUIView 高频，setter 若重构管线即周期卡顿源，
     // 同 applyHDRMapping 口径）。只硬化容器+videoView 本体与
     // 递归 CAMetalLayer 子层，不碰其它子视图底色（字幕等覆盖层
     // 透明底涂黑会遮画面）。
-    private func hardenSurface(container: UIView) {
+    private func diagSize(_ s: CGSize) -> String {
+        String(format: "%.2fx%.2f", s.width, s.height)
+    }
+
+    private func hardenSurface(container: UIView, force: Bool = false) {
         let scale = UIScreen.main.scale
+        // 去重节流（见 holder 字段注）：updateUIView 随 pos 500ms
+        // tick 高频进来，旧版每次全树递归两遍（videoView 子树
+        // +容器子树重叠）+拼诊断串。签名不变且距上次 <1 秒直接
+        // 返回；make 三处 force（prepare 后渲染视图可能才建，
+        // 签名未必变，不许被节流吞）。
+        let videoView0 = holder.player?.view
+        let signature = "\(ObjectIdentifier(container).hashValue)"
+            + "|\(diagSize(container.bounds.size))"
+            + "|\(videoView0.map { ObjectIdentifier($0).hashValue } ?? 0)"
+            + "|\(videoView0?.superview.map { ObjectIdentifier($0).hashValue } ?? 0)"
+            + "|\(holder.player.map { ObjectIdentifier($0).hashValue } ?? 0)"
+            + "|\(scale)|\(aspectFill ? "fill" : "fit")"
+        if !force, holder.surfaceHardenSignature == signature,
+           Date().timeIntervalSince(holder.surfaceHardenAt) < 1 {
+            return
+        }
+        holder.surfaceHardenSignature = signature
+        holder.surfaceHardenAt = Date()
+        var metalLayers: [CAMetalLayer] = []
+        // 子树去重：videoView 在容器内时两遍 walk 重叠，旧版
+        // 同一 metal 层硬化两遍、诊断 metal= 计数翻倍。visited
+        // 按层身份去重，append 与硬化各只一次；子层仍递归
+        // （首遍已覆盖其全部子层，次遍跳过不漏）。
+        var seenMetalLayers = Set<ObjectIdentifier>()
+        var hardenedLayers = Set<ObjectIdentifier>()
         func hardenLayer(_ layer: CALayer) {
+            guard hardenedLayers.insert(ObjectIdentifier(layer)).inserted
+            else { return }
             if layer.backgroundColor.map({ UIColor(cgColor: $0) != .black })
                 ?? true {
                 layer.backgroundColor = UIColor.black.cgColor
@@ -1909,6 +1965,24 @@ private struct FSPlayerSurface: UIViewRepresentable {
             if !layer.masksToBounds { layer.masksToBounds = true }
             if !layer.isOpaque { layer.isOpaque = true }
             if layer.contentsScale != scale { layer.contentsScale = scale }
+            // drawableSize 同步（有界）：旧版只改 contentsScale
+            // 不动 drawableSize，FS 若按旧倍率/分数 bounds 算过
+            // drawable，底边差 1px 时末行被拉伸采样可露色边。
+            // 只纠零值与 <=2px 的取整差；大差可能是 FS 有意按
+            // 视频分辨率渲染（性能口径），不强改、只记诊断
+            // 日志供真机看 drawable 与 bounds*scale 实际差多少。
+            if let metal = layer as? CAMetalLayer,
+               metal.bounds.width > 0, metal.bounds.height > 0 {
+                let want = CGSize(
+                    width: (metal.bounds.width * scale).rounded(),
+                    height: (metal.bounds.height * scale).rounded())
+                let cur = metal.drawableSize
+                let nearMiss = abs(cur.width - want.width) <= 2
+                    && abs(cur.height - want.height) <= 2
+                if cur != want && (cur == .zero || nearMiss) {
+                    metal.drawableSize = want
+                }
+            }
         }
         func hardenView(_ view: UIView) {
             if view.backgroundColor != .black { view.backgroundColor = .black }
@@ -1917,7 +1991,12 @@ private struct FSPlayerSurface: UIViewRepresentable {
             hardenLayer(view.layer)
         }
         func walkLayers(_ layer: CALayer) {
-            if layer is CAMetalLayer { hardenLayer(layer) }
+            if let metal = layer as? CAMetalLayer {
+                guard seenMetalLayers.insert(
+                    ObjectIdentifier(metal)).inserted else { return }
+                metalLayers.append(metal)
+                hardenLayer(layer)
+            }
             layer.sublayers?.forEach(walkLayers)
         }
         hardenView(container)
@@ -1945,11 +2024,59 @@ private struct FSPlayerSurface: UIViewRepresentable {
             walkLayers(videoView.layer)
         }
         walkLayers(container.layer)
+        logSurfaceDiag(container: container, metalLayers: metalLayers)
+    }
+
+    // 绿紫边诊断日志（接现有 NSLog 通道，同 [HDR]/[Buffer]）：
+    // 状态串变化且距上条 >=1 秒才记，updateUIView 高频重申
+    // 不刷屏；被节流的末态由后续 updateUIView 补记。
+    // pixelFormat/colorspace/contentsGravity/contentsRect/EDR
+    // 只读记录不置值：改 FS 的 Metal 管线格式/色域无证据、
+    // 可能破其渲染，contentsGravity 强设 aspect 可能与
+    // scalingMode 双重 letterbox，均等真机日志定根因再议。
+    private func logSurfaceDiag(container: UIView,
+                                metalLayers: [CAMetalLayer]) {
+        guard container.bounds.width > 0, container.bounds.height > 0,
+              let player = holder.player else { return }
+        // 节流前置：旧版先拼完整状态串（format/convert）再判
+        // 1 秒节流，被节流的调用白拼。先判时间再拼串；末态
+        // 由后续 >=1 秒的 updateUIView 补记（口径不变）。
+        guard Date().timeIntervalSince(holder.surfaceDiagAt) >= 1
+        else { return }
+        let scale = UIScreen.main.scale
+        let win = container.convert(container.bounds, to: nil)
+        var state = "scaling=\(aspectFill ? "fill" : "fit")"
+            + " natural=\(diagSize(player.naturalSize))"
+            + " container=\(diagSize(container.bounds.size))"
+            + " winFrame=\(String(format: "%.2f,%.2f %@", win.origin.x, win.origin.y, diagSize(win.size)))"
+            + " videoView=\(player.view.map { diagSize($0.bounds.size) } ?? "nil")"
+            + " screenScale=\(scale) metal=\(metalLayers.count)"
+        if let metal = metalLayers.first {
+            let want = CGSize(
+                width: (metal.bounds.width * scale).rounded(),
+                height: (metal.bounds.height * scale).rounded())
+            let rect = metal.contentsRect
+            state += " metalBounds=\(diagSize(metal.bounds.size))"
+                + " drawable=\(diagSize(metal.drawableSize))"
+                + " wantDrawable=\(diagSize(want))"
+                + " contentsScale=\(metal.contentsScale)"
+                + " contentsGravity=\(metal.contentsGravity.rawValue)"
+                + " contentsRect=\(String(format: "%.3f,%.3f,%.3f,%.3f", rect.origin.x, rect.origin.y, rect.size.width, rect.size.height))"
+                + " pixelFormat=\(metal.pixelFormat.rawValue)"
+                + " colorspace=\(metal.colorspace.map { String(describing: $0) } ?? "nil")"
+                + " edr=\(metal.wantsExtendedDynamicRangeContent ? "on" : "off")"
+                + " opaque=\(metal.isOpaque ? "yes" : "no")"
+                + " masks=\(metal.masksToBounds ? "yes" : "no")"
+        }
+        guard holder.surfaceDiagState != state else { return }
+        holder.surfaceDiagState = state
+        holder.surfaceDiagAt = Date()
+        NSLog("[SurfaceDiag] FS %@", state)
     }
 
     func makeUIView(context: Context) -> UIView {
         let container = UIView()
-        hardenSurface(container: container)
+        hardenSurface(container: container, force: true)
         let options = FSOptions.byDefault()
         // 伪装分片（.png 等）放行：研究实锤默认不支持，必须三项全开
         options.setFormatOptionValue("ALL", forKey: "allowed_extensions")
@@ -1986,14 +2113,15 @@ private struct FSPlayerSurface: UIViewRepresentable {
         }
         let player = FSPlayer(content: url.absoluteString, options: options)
         holder.player = player
-        hardenSurface(container: container)
+        hardenSurface(container: container, force: true)
         player.shouldAutoplay = true
         // autoResumeOnForeground 头文件协议有声明但 Swift 导入不存在（CI 实锤），删之；回前台续播走宿主中断恢复链
         player.prepareToPlay()
         // 渲染视图/CAMetalLayer 可能 prepare 时才建/重置，prepare
-        // 后再硬化一次（同 HDR 置值时机）；updateUIView 每次重申
-        // 兜晚建/重建，幂等不重构管线。
-        hardenSurface(container: container)
+        // 后再硬化一次（同 HDR 置值时机，force 不被节流吞）；
+        // updateUIView 签名变立即/签名不变 1 秒周期重申兜晚建/
+        // 重建，幂等不重构管线。
+        hardenSurface(container: container, force: true)
         // HDR 转 SDR 必须 prepare 后再置：旧版 prepare 前置
         // allowHDRDirectDisplay，渲染视图在 prepare 时才建/重置，
         // 置值被冲掉等于没接（真机 HDR 一点没转、字幕贼亮）。
