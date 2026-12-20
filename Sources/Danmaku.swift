@@ -2183,7 +2183,10 @@ struct DanmakuPanel: View {
             .padding(18)
             .frame(width: min(320, UIScreen.main.bounds.width - 48))
             .frame(maxHeight:.infinity)
-            .background(.regularMaterial) // 面板层统一 regular，与播放面板同材质
+            // 恒深色：regularMaterial 在浅色模式是白罩子、白字压白底
+            // （2026-12-21 录屏弹幕面板整片发白实锤），与播放面板同深色
+            .background(.regularMaterial)
+            .environment(\.colorScheme, .dark)
         }
         .transition(.move(edge:.trailing).combined(with:.opacity))
         .onAppear {

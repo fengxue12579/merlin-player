@@ -212,6 +212,17 @@ struct FontLibraryView: View {
 /// 面板（监工 FAIL：锁定钮/音量边缘条压面板、面板右缘竖滑被音量
 /// 条抢）。App.swift 路弹幕面板同法发信号（source="danmaku-app"
 /// 独立来源防与 Views2 宿主互相覆盖，13:19 残留收口）。
+/// 控制层显隐信号：三内核 showControls 变化时发，宿主锁定钮跟随
+/// 控制层显隐（2026-12-21 真机：控制层隐藏后锁钮独自常驻画面，
+/// 直播截图+录屏 119s 实锤）。已锁定例外：解锁钮必须留。
+enum PlayerControlsSignal {
+    static let name = Notification.Name("MerlinPlayerControlsVisible")
+    static func post(visible: Bool) {
+        NotificationCenter.default.post(name: name, object: nil,
+                                        userInfo: ["visible": visible])
+    }
+}
+
 enum PlayerPanelSignal {
     static let name = Notification.Name("MerlinPlayerPanelOpen")
     static func post(source: String, open: Bool) {
@@ -234,6 +245,8 @@ struct PlayerLockOverlay: View {
     // 面板开合来源集（fs/av/aether/danmaku/danmaku-app）：任一来源开着就撤边缘条/锁定钮；
     // 切内核旧面消失发 open=false 只清自己来源，不误清新面。
     @State private var panelSources: Set<String> = []
+    // 控制层显隐（内核信号）：默认显，进页内核 onAppear 补发当前态
+    @State private var controlsVisible = true
     // 边缘条提示代次：旧拖动结束的延时清提示不得清掉新拖动的提示
     @State private var stripHintGen = 0
     private var panelOpen: Bool { !panelSources.isEmpty }
@@ -283,7 +296,8 @@ struct PlayerLockOverlay: View {
             }
             // 面板开时锁定钮撤下不压面板；已锁定时面板本就打不开，
             // 若开面板后被锁，解锁钮必须留（effectivelyLocked 例外）
-            if lockEnabled && (!panelOpen || effectivelyLocked) {
+            if lockEnabled && (!panelOpen || effectivelyLocked)
+                && (controlsVisible || effectivelyLocked) {
                 VStack {
                     Spacer()
                     HStack {
@@ -303,6 +317,11 @@ struct PlayerLockOverlay: View {
                     .padding(.leading, 14)
                     Spacer()
                 }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: PlayerControlsSignal.name)) { note in
+            if let visible = note.userInfo?["visible"] as? Bool {
+                withAnimation(Theme.Motion.base) { controlsVisible = visible }
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: PlayerPanelSignal.name)) { note in

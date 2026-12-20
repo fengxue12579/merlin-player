@@ -242,33 +242,62 @@ struct TMDBHomeView: View {
         }
     }
 
-    // 靠齐8 首页顶部沉浸头图：首分区首条 backdrop 大图+标题，
-    // 点进详情（value 导航与分区卡同路）；无分区/无 backdrop
-    // 不占位（首条无图顺延找首个有 backdrop 的条目）
+    // 首页顶部沉浸头图轮播：首分区有 backdrop 的条目分页横滑
+    // （旧版只取首条一张、划不动就一页，2026-12-21 真机实锤）；
+    // 点进详情与分区卡同路，无 backdrop 不占位
+    @State private var heroIndex = 0
+    private var heroItems: [TMDBItem] {
+        var seen = Set<String>()
+        return (orderedSections.first?.1 ?? [])
+            .filter { $0.backdrop_path != nil && seen.insert($0.id).inserted }
+            .prefix(8).map { $0 }
+    }
     @ViewBuilder private var homeHero: some View {
-        if let item = orderedSections.first?.1.first(where: { $0.backdrop_path != nil }),
-           let path = item.backdrop_path {
-            NavigationLink(value: item) {
-                ZStack(alignment: .bottomLeading) {
-                    Color.clear.frame(height: 220)
-                        .overlay { PosterImage(urlString: "https://image.tmdb.org/t/p/w780" + path) }
-                        .clipped()
-                    LinearGradient(stops: [.init(color: .clear, location: 0.35),
-                                           .init(color: .black.opacity(0.75), location: 1)],
-                                   startPoint: .top, endPoint: .bottom)
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(item.displayTitle).font(.title3.bold())
-                            .foregroundStyle(.white).lineLimit(2)
-                        if let v = item.vote_average, v > 0 {
-                            Text(String(format: "★ %.1f  %@", v, item.year))
-                                .font(.caption).foregroundStyle(.white.opacity(0.85))
+        let items = heroItems
+        if !items.isEmpty {
+            VStack(spacing: 8) {
+                TabView(selection: $heroIndex) {
+                    ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
+                        NavigationLink(value: item) {
+                            ZStack(alignment: .bottomLeading) {
+                                Color.clear.frame(height: 220)
+                                    .overlay { PosterImage(urlString: "https://image.tmdb.org/t/p/w780" + (item.backdrop_path ?? "")) }
+                                    .clipped()
+                                LinearGradient(stops: [.init(color: .clear, location: 0.35),
+                                                       .init(color: .black.opacity(0.75), location: 1)],
+                                               startPoint: .top, endPoint: .bottom)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(item.displayTitle).font(.title3.bold())
+                                        .foregroundStyle(.white).lineLimit(2)
+                                    if let v = item.vote_average, v > 0 {
+                                        Text(String(format: "★ %.1f  %@", v, item.year))
+                                            .font(.caption).foregroundStyle(.white.opacity(0.85))
+                                    }
+                                }.padding(16)
+                            }
+                            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.xl))
                         }
-                    }.padding(16)
+                        .buttonStyle(.plain)
+                        .tag(idx)
+                    }
                 }
-                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.xl))
+                .tabViewStyle(.page(indexDisplayMode: .never))
+                .frame(height: 220)
+                if items.count > 1 {
+                    HStack(spacing: 6) {
+                        ForEach(items.indices, id: \.self) { i in
+                            Capsule()
+                                .fill(i == heroIndex ? Theme.accent : Color.secondary.opacity(0.35))
+                                .frame(width: i == heroIndex ? 16 : 6, height: 6)
+                        }
+                    }
+                    .animation(Theme.Motion.base, value: heroIndex)
+                }
             }
-            .buttonStyle(.plain)
             .padding(.horizontal, 16)
+            .onChange(of: items.count) { count in
+                if heroIndex >= count { heroIndex = 0 }
+            }
         }
     }
 
@@ -4353,7 +4382,6 @@ struct DirectPlayerPage: View {
     @StateObject private var danmaku = DanmakuController()
     @State private var showDanmakuPanel = false
     @State private var exitingPlayer = false
-    @Namespace private var directShrinkNS
     // 退出动画（Rex）：画面缩回+淡出后再退页，方向同步转回不闪黑
     private func closeDirect() {
         guard !exitingPlayer else { return }
@@ -4656,17 +4684,9 @@ struct DirectPlayerPage: View {
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
-            // 缩回锚点：详情式 16:9 海报区，退出时播放层 matchedGeometry
-            // 缩回此处再退页（push 页跨页 matched 不成立，页内锚点同 App 路）
-            VStack(spacing: 0) {
-                Color.black.aspectRatio(16 / 9, contentMode: .fit)
-                    .overlay { PosterImage(urlString: historyPoster).opacity(0.55) }
-                    .clipped()
-                    .matchedGeometryEffect(id: "direct-shrink", in: directShrinkNS,
-                                           isSource: exitingPlayer)
-                Spacer()
-            }
-            .opacity(exitingPlayer ? 1 : 0)
+            // 退出只淡出+微缩：旧版页内自锚 matchedGeometry（锚点在
+            // 本页 ZStack 内、整页又绑同一 id）旋转退出时双份播放层
+            // 并排（2026-12-21 录屏 79-80s 实锤），撤 matched 只留淡出
             if let resolveError {
                 resolveErrorOverlay(resolveError)
             } else if resolvingEpisode {
@@ -4696,8 +4716,8 @@ struct DirectPlayerPage: View {
             if validURL != nil, resolveError == nil, !probePending, !resolvingEpisode,
                initialResolved || resolveInitialURL == nil { PlayerLockOverlay() }
         }
-        .matchedGeometryEffect(id: "direct-shrink", in: directShrinkNS,
-                               isSource: !exitingPlayer)
+        .scaleEffect(exitingPlayer ? 0.96 : 1)
+        .opacity(exitingPlayer ? 0 : 1)
         .clipShape(RoundedRectangle(cornerRadius: exitingPlayer ? 16 : 0))
         .animation(Theme.Motion.drawer, value: showDanmakuPanel)
         // 弹幕面板信号给 PlayerLockOverlay 撤边缘条/锁定钮；独立
@@ -5866,6 +5886,8 @@ struct MerlinPlayerView: View {
             PlayerPanelSignal.post(source: "av", open: panel != nil || speedOpen)
         }
         .onDisappear { PlayerPanelSignal.post(source: "av", open: false) }
+        // 锁定钮跟随控制层显隐（Extras PlayerControlsSignal）
+        .onChange(of: showControls) { PlayerControlsSignal.post(visible: $0) }
         .onChange(of: coordinator.currentTime) { t in onTime?(Double(t)) }
         .onChange(of: coordinator.rate) { r in onRateChange?(Double(r)) }
         .onChange(of: coordinator.isPaused) { paused in
@@ -5878,6 +5900,7 @@ struct MerlinPlayerView: View {
         }
         .onAppear {
             scheduleHide()
+            PlayerControlsSignal.post(visible: showControls)
             // P2-8 倍速跨内核统一：默认倍速优先，旧 aether.rate 兜底；
             // 直播恒 1x，保存的点播倍速不作用到直播流（按钮藏了也锁）
             coordinator.rate = isLive ? 1

@@ -1747,14 +1747,24 @@ struct PosterImage: View {
             }
         }
     }
+    // 详情先正常后放大根治：scaledToFill 图会报超提案尺寸，
+    // 直接 frame(maxWidth:.infinity) 会把 ZStack/ScrollView 内容宽
+    // 撑到图宽（骨架无图正常、图到后整页放大滑不动点不了，
+    // 模块/Emby/猫源共用 PosterImage 故全中）。Color.clear 只认
+    // 父提案定框，图在 overlay 内 fill+裁切，永不推宽父级。
+    private func fillImage(_ ui: UIImage) -> some View {
+        Color.clear
+            .overlay(alignment: fillAlignment) {
+                Image(uiImage: ui).resizable().scaledToFill()
+            }
+            .clipped()
+            .contentShape(Rectangle())
+    }
     @ViewBuilder private var mainBody: some View {
         if let s = normalized, s.hasPrefix("image://"), let module {
             Group {
                 if let decodedImage, decodedImage.url == identity {
-                    Image(uiImage: decodedImage.image).resizable().scaledToFill()
-                        .frame(maxWidth: .infinity, maxHeight: .infinity,
-                               alignment: fillAlignment).clipped()
-                        .contentShape(Rectangle())
+                    fillImage(decodedImage.image)
                 } else { placeholder }
             }
             .task(id: identity + "|r\(retryGen)") {
@@ -1807,10 +1817,7 @@ struct PosterImage: View {
             // base64+解码只在 task 里做一次，旧版 body 每帧重解
             Group {
                 if let decodedImage, decodedImage.url == identity {
-                    Image(uiImage: decodedImage.image).resizable().scaledToFill()
-                        .frame(maxWidth: .infinity, maxHeight: .infinity,
-                               alignment: fillAlignment).clipped()
-                        .contentShape(Rectangle())
+                    fillImage(decodedImage.image)
                 } else { placeholder }
             }
             .task(id: identity) {
@@ -1829,11 +1836,7 @@ struct PosterImage: View {
             // 且无缓存滚动重复解码掉帧。
             Group {
                 if let decodedImage, decodedImage.url == identity {
-                    let ui = decodedImage.image
-                    Image(uiImage: ui).resizable().scaledToFill()
-                        .frame(maxWidth: .infinity, maxHeight: .infinity,
-                               alignment: fillAlignment).clipped()
-                        .contentShape(Rectangle())
+                    fillImage(decodedImage.image)
                 } else { placeholder }
             }
             .task(id: identity + "|r\(retryGen)") {

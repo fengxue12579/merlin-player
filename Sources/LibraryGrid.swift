@@ -456,11 +456,6 @@ struct LibraryCell<Icon: View>: View {
                 .multilineTextAlignment(.center)
                 .lineLimit(2)
                 .frame(height: 34, alignment: .top)
-            Text(subtitle.isEmpty ? " " : subtitle)
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .frame(height: 14)
             if let badge {
                 Text(badge)
                     .font(.caption2.bold())
@@ -474,14 +469,16 @@ struct LibraryCell<Icon: View>: View {
         .frame(maxWidth: .infinity)
         .padding(.vertical, 10)
         .padding(.horizontal, 4)
-        // 补-03 卡面 Theme.card 底+描边（旧透明底无边，格子糊在 bg 上）；
-        // 高亮（拖放中心）accentSoft+accent 粗边不变
-        .background(highlighted ? Theme.accentSoft : Theme.card,
+        // 无卡面罩子：图标+名称直接落在页面底上（2026-12-21 真机：
+        // 每格白罩子+Hamo 副标题累赘）；仅拖放高亮时显 accent 底边。
+        // subtitle 保留入参供无障碍/搜索，不再渲染
+        .background(highlighted ? Theme.accentSoft : Color.clear,
                     in: RoundedRectangle(cornerRadius: Theme.Radius.l))
         .overlay {
-            RoundedRectangle(cornerRadius: Theme.Radius.l)
-                .stroke(highlighted ? Theme.accent : Theme.separator,
-                        lineWidth: highlighted ? 2 : 1)
+            if highlighted {
+                RoundedRectangle(cornerRadius: Theme.Radius.l)
+                    .stroke(Theme.accent, lineWidth: 2)
+            }
         }
         .scaleEffect(highlighted ? 1.04 : 1)
         .animation(Theme.Motion.base, value: highlighted)
