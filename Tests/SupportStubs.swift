@@ -82,3 +82,14 @@ extension View {
         scrollTargetLayout()
     }
 }
+
+// Danmaku 弹幕基址探测引用 CatNode.base/ensureReady（定义在
+// Sources/CatNode.swift，拖 NodeMobile 不进测试 target）；桩回
+// 首选端口且不等待，纯逻辑用例不真连猫源。
+@MainActor
+final class CatNode {
+    static let shared = CatNode()
+    private init() {}
+    nonisolated static var base: String { "http://127.0.0.1:9988" }
+    func ensureReady(timeout: TimeInterval = 35) async -> Bool { false }
+}
