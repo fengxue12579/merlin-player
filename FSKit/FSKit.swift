@@ -175,6 +175,10 @@ private final class FSPlayerHolder {
     // 重置属性签名不变，靠 1 秒周期重申兜（同诊断节流口径）。
     var surfaceHardenSignature: String? = nil
     var surfaceHardenAt = Date.distantPast
+    // Metal colorspace 上次置值口径：只在开关变化/首帧强制时写，
+    // 不每 poll 与 FS 内部逐帧置值互抢（改 colorspace 可触发
+    // drawable 重分配，高频写即周期卡顿源）
+    var hdrColorspaceApplied: Bool? = nil
     // HDR 转 SDR（设置 settings.hdrToSDR 默认开）：FSPlayer 头文件
     // FSVideoRenderingProtocol.allowHDRDirectDisplay，置 false 强制
     // Metal 渲染器 HDR→SDR 色调映射（官方文档口径）；关设置恢复直出。
@@ -183,7 +187,7 @@ private final class FSPlayerHolder {
     // prepare 后+updateUIView+pollLoop 周期重申：切集/重建渲染
     // 视图/FS 每帧重置后置值不丢，播放中改设置也即时生效；
     // 日志只在状态变化时打。
-    func applyHDRMapping() {
+    func applyHDRMapping(forceColorspace: Bool = false) {
         guard let player else { return }
         let hdrToSDR = UserDefaults.standard.object(forKey: "settings.hdrToSDR") as? Bool ?? true
         // 自审P0：只认顶层view/layer，FS若是容器(渲染子视图在内)
@@ -212,16 +216,36 @@ private final class FSPlayerHolder {
         // 关转 SDR 恢复 EDR 直出。FS 是否每帧重置此旗未证实，
         // updateUIView 每次重申，真机看日志 edr 值+字幕亮度对照。
         var edrState = "n/a"
+        var colorspaceState = "n/a"
         if !metalLayers.isEmpty {
             for metal in metalLayers
             where metal.wantsExtendedDynamicRangeContent != !hdrToSDR {
                 metal.wantsExtendedDynamicRangeContent = !hdrToSDR
             }
             edrState = metalLayers[0].wantsExtendedDynamicRangeContent ? "on" : "off"
+            // 呈现色域与 EDR 同口径（2026-12-21 无变化根查补杠杆）：
+            // 只关 EDR、层仍标 extendedLinearSRGB 时，系统仍按扩展
+            // 范围合成，FS 色调映射后的 SDR 值被再抬亮、观感近无
+            // 变化。转 SDR 标 sRGB、原样标 extendedLinearSRGB；
+            // 只在开关变化/首帧强制时写（见 hdrColorspaceApplied）。
+            // 边界：colorspace 只是呈现标签、不是色调映射本身，
+            // FS shader 是否真映射仍须真机日志 conforms/allowDirect
+            // +画面对照，未证实不报修好。
+            if forceColorspace || hdrColorspaceApplied != hdrToSDR {
+                let target = CGColorSpace(
+                    name: hdrToSDR ? CGColorSpace.sRGB
+                                   : CGColorSpace.extendedLinearSRGB)
+                for metal in metalLayers
+                where metal.colorspace?.name != target?.name {
+                    metal.colorspace = target
+                }
+                hdrColorspaceApplied = hdrToSDR
+            }
+            colorspaceState = metalLayers[0].colorspace?.name as String? ?? "nil"
         }
         let state = "hdrToSDR=\(hdrToSDR ? "on" : "off") conforms=\(hdrView != nil ? "yes" : "NO")"
             + " allowDirect=\(hdrView.map { $0.allowHDRDirectDisplay ? "yes" : "no" } ?? "n/a")"
-            + " edr=\(edrState)"
+            + " edr=\(edrState) cs=\(colorspaceState)"
             + " view=\(player.view.map { NSStringFromClass($0.classForCoder) } ?? "nil")"
             + " hdrViews=\(hdrViews.count) metal=\(metalLayers.count)"
             + " player=\(ObjectIdentifier(player).hashValue)"
@@ -1862,7 +1886,14 @@ private struct FSPlayerTrialView: View {
                 onPlayingChange(nowPlaying)
             }
             if nowPlaying && pos > 0 { sawPlaying = true }
+            let wasFirstFrame = sawFirstFrame
             if p.naturalSize.width > 0 && p.naturalSize.height > 0 { sawFirstFrame = true }
+            // 首帧到才有真渲染层：prepare/update 时置的 HDR 映射可能
+            // 落在占位层上，首帧当 tick 强制重申（含 colorspace），
+            // 不等 tick%4 周期（旧版首帧后最长约 2 秒仍直出过亮）
+            if sawFirstFrame && !wasFirstFrame {
+                holder.applyHDRMapping(forceColorspace: true)
+            }
             // 片C 停滞文案接线：冻结秒数取看门狗同基线 lastPosAdvance
             // （下方看门狗分支在 pos 推进时刷新、抑制/暂停时重置）；
             // 只在整数变化时写 @State，冻结期 pos 不变也能驱动重绘。
