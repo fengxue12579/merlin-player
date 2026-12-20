@@ -845,7 +845,11 @@ private struct FSPlayerTrialView: View {
         VStack(spacing: 0) {
             topBar
             Spacer()
+            // 等待/stall 卡居中时撤中央钮留槽防压卡遮文案（同 Rex/Aether）
             centerControls
+                .opacity(wantsPlayback && (!sawFirstFrame || stallElapsed >= 4) ? 0 : 1)
+                .disabled(wantsPlayback && (!sawFirstFrame || stallElapsed >= 4))
+                .accessibilityHidden(wantsPlayback && (!sawFirstFrame || stallElapsed >= 4))
             Spacer()
             skipFloatingButton
             if !effectiveLive { progressBar } else { Color.clear.frame(height: 44) }
