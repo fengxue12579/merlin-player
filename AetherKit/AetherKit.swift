@@ -1566,7 +1566,15 @@ struct AetherTrialView: View {
                 VStack(spacing: 0) {
                     topBar
                     Spacer()
+                    // 等待卡居中时撤中央钮留槽防压卡遮文案（同 Rex/FS）；
+                    // 底栏播放键仍可暂停
                     centerControls
+                        .opacity(wantsPlayback && (!sawPlaying || phaseBuffering
+                                 || (blackScreenSuspect && !reportedVideoSize)) ? 0 : 1)
+                        .disabled(wantsPlayback && (!sawPlaying || phaseBuffering
+                                  || (blackScreenSuspect && !reportedVideoSize)))
+                        .accessibilityHidden(wantsPlayback && (!sawPlaying || phaseBuffering
+                                             || (blackScreenSuspect && !reportedVideoSize)))
                     Spacer()
                     skipFloatingButton
                     if !effectiveLive { progressBar } else { Color.clear.frame(height: 44) }
