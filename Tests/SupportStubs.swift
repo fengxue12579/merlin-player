@@ -59,3 +59,26 @@ final class HistoryStore {
     private init() {}
     func removeModule(_ moduleId: String) {}
 }
+
+// Danmaku 面板字体候选引用 FontLibraryStore.shared.allChoices（定义在
+// Sources/Extras.swift，拖 CoreText/文件导入不进测试 target）；桩只回
+// 系统预置，纯逻辑用例不调用面板。
+@MainActor
+final class FontLibraryStore {
+    static let shared = FontLibraryStore()
+    private init() {}
+    var allChoices: [(String, String)] { DanmakuController.fontChoices }
+}
+
+// Danmaku 字体横滚行引用横滚吸附共用 modifier（定义在
+// Sources/Views2.swift，不拖进测试 target）；桩与生产同实现，
+// 纯逻辑用例不渲染面板。
+extension View {
+    func horizontalScrollSnap(inset: CGFloat = 0) -> some View {
+        scrollTargetBehavior(.viewAligned)
+            .contentMargins(.horizontal, inset, for: .scrollContent)
+    }
+    func horizontalScrollSnapLayout() -> some View {
+        scrollTargetLayout()
+    }
+}

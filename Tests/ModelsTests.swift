@@ -118,6 +118,70 @@ final class ModelsTests: XCTestCase {
         XCTAssertEqual(r.headers?["X-Num"], "123")
     }
 
+    // MARK: 直播判定（真实字段优先，集数不参与）
+
+    func testResolveLiveExplicitFlagNormalizesType() throws {
+        // 主播名不含「直播」、type 报 video，显式 isLive 必须成立并折进 type
+        let r = try decode(ResolveResult.self,
+                           #"{"url":"https://x/a.m3u8","type":"video","isLive":true}"#)
+        XCTAssertTrue(r.isLiveContent)
+        XCTAssertEqual(r.type, "live")
+        let r2 = try decode(ResolveResult.self,
+                            #"{"url":"https://x/a.m3u8","is_live":"1"}"#)
+        XCTAssertTrue(r2.isLiveContent)
+    }
+
+    func testResolveLiveStreamFormAndDuration() throws {
+        // .flv/rtmp 流形态兜底；时长 >0 压流形态（点播 flv 文件不误判）
+        XCTAssertTrue(try decode(ResolveResult.self,
+                                 #"{"url":"https://x/room.flv?token=1"}"#).isLiveContent)
+        XCTAssertTrue(try decode(ResolveResult.self,
+                                 #"{"url":"rtmp://x/live/room"}"#).isLiveContent)
+        XCTAssertFalse(try decode(ResolveResult.self,
+                                  #"{"url":"https://x/movie.flv","duration":5400}"#).isLiveContent)
+        // 裸 m3u8 不猜；m3u8+duration 哨兵 0 认直播
+        XCTAssertFalse(try decode(ResolveResult.self,
+                                  #"{"url":"https://x/a.m3u8"}"#).isLiveContent)
+        XCTAssertTrue(try decode(ResolveResult.self,
+                                 #"{"url":"https://x/a.m3u8","duration":0}"#).isLiveContent)
+        // 显式 false 压流形态；type=web 不被归一覆盖
+        XCTAssertFalse(try decode(ResolveResult.self,
+                                  #"{"url":"https://x/room.flv","isLive":false}"#).isLiveContent)
+        let web = try decode(ResolveResult.self,
+                             #"{"url":"https://x/page","type":"web","isLive":true}"#)
+        XCTAssertEqual(web.type, "web")
+    }
+
+    func testDetailLiveNotByEpisodeCount() throws {
+        // 多线路多「集」的直播间：显式 isLive 成立（旧守卫 epCount>1 套选集）
+        let live = try decode(DetailResult.self, """
+        {"id":"d1","title":"主播名","isLive":true,"sources":[
+          {"name":"线路一","episodes":[{"name":"房间A"},{"name":"房间B"}]},
+          {"name":"线路二","episodes":[{"name":"房间A"},{"name":"房间B"}]}]}
+        """)
+        XCTAssertTrue(live.isLiveContent)
+        XCTAssertEqual(live.status, "直播") // 归一进 status 供详情页现行判据
+        // 单集电影不因 epCount==1 误判直播
+        let movie = try decode(DetailResult.self, """
+        {"id":"d2","title":"直播间里的故事","sources":[
+          {"name":"高清","episodes":[{"name":"正片"}]}]}
+        """)
+        XCTAssertFalse(movie.isLiveContent)
+        // 显式 false 压线路名兜底
+        let vod = try decode(DetailResult.self, """
+        {"id":"d3","title":"剧","isLive":false,"sources":[
+          {"name":"直播线路","episodes":[{"name":"第1集"}]}]}
+        """)
+        XCTAssertFalse(vod.isLiveContent)
+    }
+
+    func testItemLiveFlagNormalizesStatus() throws {
+        let item = try decode(Item.self,
+                              #"{"id":"i1","title":"主播名","type":"live"}"#)
+        XCTAssertTrue(item.isLiveContent)
+        XCTAssertEqual(item.status, "直播")
+    }
+
     // MARK: JSONValue
 
     func testJSONValueRoundTripAndFoundation() throws {
