@@ -2974,7 +2974,7 @@ struct SettingsView: View {
                         Text("转 SDR").tag(true)
                         Text("原样").tag(false)
                     }
-                    Text("HDR10 默认转 SDR、杜比视界保留原样。FSPlayer 已接正规色调映射（关 HDR 直出）；Aether/AVPlayer 为系统映射。")
+                    Text("HDR10 默认转 SDR、杜比视界保留原样；播放中切换即时重路由。FSPlayer 已接正规色调映射（关 HDR 直出）；Aether/AVPlayer 为系统映射。")
                         .font(.footnote).foregroundStyle(.secondary)
                     Toggle("下一集预加载", isOn: $nextEpisodePreload)
                     Text("剩余 3 分钟或到片尾标记附近时后台预备下一集（模块/Emby/猫源），切集更快起播；低电量/严重发热不预载。非 HLS 直链探不到时长时不预载。")
@@ -4436,6 +4436,9 @@ struct DirectPlayerPage: View {
         }
     }
     @State private var hdrNameRefutedURL: String? = nil  // 名称标 HDR 但流内实锤 SDR：纠回，名称只临时起始
+    // 同 App 路：宿主观察 HDR 开关，切换即时重算身份路由，
+    // 旧版直读 UserDefaults 不触发 body 重算、切开关无变化
+    @AppStorage(SettingsKey.hdrToSDR) private var hdrToSDRSetting = true
     @State private var lastGoodSampleTime: Double? = nil
     @State private var lastGoodSampleWall: Date? = nil
     @State private var recordedGoodKey: String? = nil
@@ -4500,7 +4503,7 @@ struct DirectPlayerPage: View {
     // 不经此函数（kernel 非 nil 时 effectiveStartKernel 不被采用）。
     private var effectiveStartKernel: String {
         if isDolbyContent { return "aether" }
-        if isHDR10Content && QualityBucket.hdrRouteFSEnabled
+        if isHDR10Content && hdrToSDRSetting
             && fsFailedURL != activeURL { return "fsplayer" }
         // 设置原样 HDR 全回 Aether（用户拍板）：身份同样压粘性与
         // Emby 写死 FS 起始，旧版原样仍落 FS（监工 FAIL）。怪流
@@ -4518,7 +4521,7 @@ struct DirectPlayerPage: View {
         // 卡顿记忆只跳坏内核且不选身份禁区：杜比禁 FS/重封装、HDR10
         // 转 SDR 时禁非 FS（身份分支在上已定案，此处为防改序的兜底）
         let avoiding: Set<String> = isDolbyContent ? ["fsplayer", "remux"]
-            : (isHDR10Content && QualityBucket.hdrRouteFSEnabled
+            : (isHDR10Content && hdrToSDRSetting
                ? ["aether", "avplayer", "remux"] : [])
         if let stall = StallMemory.preferredKernel(line: stallLine, selected: base,
                                                    avoiding: avoiding) {
@@ -4553,7 +4556,7 @@ struct DirectPlayerPage: View {
     // HDR10 身份直达 FS 转 SDR：压粘性/自动回退留下的 kernel 状态
     // （Aether/AV/重封装），只让本集显性手动、设置关、FS 已失败本 URL
     private var hdrRoutedFS: Bool {
-        isHDR10Content && QualityBucket.hdrRouteFSEnabled
+        isHDR10Content && hdrToSDRSetting
             && !explicitManualSelection
             && fsFailedURL != activeURL
     }

@@ -283,6 +283,179 @@ enum StreamProbe {
             result.mergeHDRIdentity(dolby: false, hdr: false, conclusive: true,
                                     basis: "mkv-colour-sdr-transfer=\(transfer)")
         }
+        // HEVC SPS VUI 兜底（2026-12-21 HDR 转 SDR 无变化根查）：
+        // 容器色标并不可靠——ffmpeg/mkvmerge 不少 MKV 根本不写
+        // EBML Colour、MP4 colr 在尾 moov 且 Range 探尾失败即漏、
+        // TS/HLS 分片无容器色标；旧版只认 colr/Colour+名称+Emby，
+        // 无标记 HDR 身份 unknown 留 Aether 过亮、开关怎么切都
+        // 无变化。SPS VUI colour_description 是码流自带真值
+        // （primaries 9 + transfer 16 PQ/18 HLG），hvcC/CodecPrivate
+        // 与 Annex B 分片头里都有。单调合并：HDR 升级压 SDR 候选，
+        // SDR 只认 BT709(1/1) 实锤纠回名称，不拿未知冒充。
+        if !result.isDolbyVision, !result.isHDR10,
+           let sps = scanHEVCSPSColour(b) {
+            if sps.primaries == 9, sps.transfer == 16 || sps.transfer == 18 {
+                result.mergeHDRIdentity(dolby: false, hdr: true, conclusive: true,
+                                        basis: "hevc-sps-vui-transfer=\(sps.transfer)")
+            } else if sps.primaries == 1, sps.transfer == 1 {
+                result.mergeHDRIdentity(dolby: false, hdr: false, conclusive: true,
+                                        basis: "hevc-sps-vui-sdr")
+            }
+        }
+    }
+
+    // MARK: HEVC SPS VUI 色彩解析
+    // 扫 0x42 0x01（SPS NAL 头：type 33<<1、layer 0、tid 1）候选，
+    // 逐个 RBSP 去仿真预防后全量解析 SPS 到 VUI colour_description；
+    // 结构校验（尺寸/chroma/位深/参考图集数域）挡随机撞字节误判。
+    // Python 原型同逻辑已在 ffmpeg 生成的 PQ/HLG/SDR MKV·MP4·TS
+    // 样本实测全对（primaries/transfer/尺寸），Swift 版同构移植。
+    private struct SPSBitReader {
+        let bytes: [UInt8]
+        var pos = 0
+        mutating func u(_ n: Int) -> Int? {
+            var v = 0
+            for _ in 0..<n {
+                let byte = pos >> 3
+                guard byte < bytes.count else { return nil }
+                v = (v << 1) | Int((bytes[byte] >> (7 - (pos & 7))) & 1)
+                pos += 1
+            }
+            return v
+        }
+        mutating func ue() -> Int? {
+            var zeros = 0
+            while true {
+                guard let bit = u(1) else { return nil }
+                if bit == 1 { break }
+                zeros += 1
+                if zeros > 31 { return nil }
+            }
+            guard let suffix = u(zeros) else { return nil }
+            return (1 << zeros) - 1 + suffix
+        }
+    }
+
+    private static func scanHEVCSPSColour(_ b: [UInt8])
+        -> (primaries: Int, transfer: Int)? {
+        guard b.count > 16 else { return nil }
+        var attempts = 0
+        for i in 0...(b.count - 2) where b[i] == 0x42 && b[i + 1] == 0x01 {
+            attempts += 1
+            if attempts > 128 { break }
+            // RBSP 去仿真预防：00 00 03 -> 00 00
+            var rbsp: [UInt8] = []
+            rbsp.reserveCapacity(1024)
+            var zeros = 0
+            for x in b[i..<min(b.count, i + 1024)] {
+                if zeros >= 2, x == 3 { zeros = 0; continue }
+                rbsp.append(x)
+                zeros = x == 0 ? zeros + 1 : 0
+            }
+            if let colour = parseHEVCSPSColour(rbsp) { return colour }
+        }
+        return nil
+    }
+
+    private static func parseHEVCSPSColour(_ nal: [UInt8])
+        -> (primaries: Int, transfer: Int)? {
+        var br = SPSBitReader(bytes: nal)
+        guard br.u(1) == 0, br.u(6) == 33, br.u(6) != nil,
+              let tid = br.u(3), tid != 0,
+              br.u(4) != nil, let maxSub = br.u(3), maxSub <= 6,
+              br.u(1) != nil else { return nil }
+        // profile_tier_level(general, maxSub)
+        func ptlProfile() -> Bool {
+            br.u(2) != nil && br.u(1) != nil && br.u(5) != nil
+                && br.u(32) != nil && br.u(4) != nil && br.u(44) != nil
+        }
+        guard ptlProfile(), br.u(8) != nil else { return nil }
+        var profilePresent: [Bool] = []
+        var levelPresent: [Bool] = []
+        for _ in 0..<maxSub {
+            guard let p = br.u(1), let l = br.u(1) else { return nil }
+            profilePresent.append(p == 1)
+            levelPresent.append(l == 1)
+        }
+        if maxSub > 0 {
+            for _ in maxSub..<8 where br.u(2) == nil { return nil }
+        }
+        for i in 0..<maxSub {
+            if profilePresent[i], !ptlProfile() { return nil }
+            if levelPresent[i], br.u(8) == nil { return nil }
+        }
+        guard let spsID = br.ue(), spsID <= 15,
+              let chroma = br.ue(), chroma <= 3 else { return nil }
+        if chroma == 3, br.u(1) == nil { return nil }
+        guard let width = br.ue(), let height = br.ue(),
+              (16...16384).contains(width), (16...16384).contains(height)
+        else { return nil }
+        if br.u(1) == 1 {  // conformance window
+            for _ in 0..<4 where br.ue() == nil { return nil }
+        }
+        guard let depthLuma = br.ue(), depthLuma <= 6,
+              let depthChroma = br.ue(), depthChroma <= 6,
+              let log2Poc = br.ue(), log2Poc <= 12 else { return nil }
+        guard let orderingPresent = br.u(1) else { return nil }
+        for _ in (orderingPresent == 1 ? 0 : maxSub)...maxSub {
+            guard br.ue() != nil, br.ue() != nil, br.ue() != nil
+            else { return nil }
+        }
+        for _ in 0..<6 where br.ue() == nil { return nil }
+        if br.u(1) == 1, br.u(1) == 1 { return nil }  // scaling list data 不解析
+        guard br.u(1) != nil, br.u(1) != nil else { return nil }  // amp/sao
+        if br.u(1) == 1 {  // pcm
+            guard br.u(4) != nil, br.u(4) != nil, br.ue() != nil,
+                  br.ue() != nil, br.u(1) != nil else { return nil }
+        }
+        guard let numShortTerm = br.ue(), numShortTerm <= 64 else { return nil }
+        var numDeltaPocs: [Int] = []
+        for idx in 0..<numShortTerm {
+            var inter = false
+            if idx > 0 {
+                guard let flag = br.u(1) else { return nil }
+                inter = flag == 1
+            }
+            if inter {
+                guard br.u(1) != nil, br.ue() != nil else { return nil }
+                var count = 0
+                for _ in 0...(numDeltaPocs[idx - 1]) {
+                    guard let used = br.u(1) else { return nil }
+                    var useDelta = 1
+                    if used == 0 {
+                        guard let d = br.u(1) else { return nil }
+                        useDelta = d
+                    }
+                    if used == 1 || useDelta == 1 { count += 1 }
+                }
+                numDeltaPocs.append(count)
+            } else {
+                guard let neg = br.ue(), let pos = br.ue(),
+                      neg <= 32, pos <= 32 else { return nil }
+                for _ in 0..<(neg + pos) {
+                    guard br.ue() != nil, br.u(1) != nil else { return nil }
+                }
+                numDeltaPocs.append(neg + pos)
+            }
+        }
+        if br.u(1) == 1 {  // long-term refs
+            guard let numLongTerm = br.ue(), numLongTerm <= 32 else { return nil }
+            for _ in 0..<numLongTerm {
+                guard br.u(log2Poc + 4) != nil, br.u(1) != nil else { return nil }
+            }
+        }
+        guard br.u(1) != nil, br.u(1) != nil,  // temporal mvp/strong intra
+              br.u(1) == 1 else { return nil }  // vui present
+        if br.u(1) == 1 {  // aspect ratio
+            guard let idc = br.u(8) else { return nil }
+            if idc == 255, br.u(16) == nil || br.u(16) == nil { return nil }
+        }
+        if br.u(1) == 1, br.u(1) == nil { return nil }  // overscan
+        guard br.u(1) == 1, br.u(3) != nil, br.u(1) != nil,
+              br.u(1) == 1,  // video signal + colour description present
+              let primaries = br.u(8), let transfer = br.u(8),
+              br.u(8) != nil else { return nil }
+        return (primaries, transfer)
     }
 
     // MARK: HLS 预探

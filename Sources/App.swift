@@ -2610,6 +2610,11 @@ struct PlayerPage: View {
     @State private var probeDolbyURL: String? = nil
     @State private var probeHDRURL: String? = nil  // 流内 PQ 实锤身份（与怪流 autoFSURL 分开，失败回 Aether）
     @State private var hdrNameRefutedURL: String? = nil  // 名称标 HDR 但流内实锤 SDR：纠回 Aether，名称只临时起始
+    // HDR 开关须被宿主观察：旧版只在 computed 里直读 UserDefaults，
+    // SwiftUI 不知设置变了、body 不重算，播放中/回页切开关路由不变
+    // （真机「转 SDR 无变化」一环）。@AppStorage 变化触发 body 重算，
+    // 身份路由即时在 FS 转 SDR / Aether 原样间重路由（续播位置起）。
+    @AppStorage(SettingsKey.hdrToSDR) private var hdrToSDRSetting = true
     @State private var lastSuccessSampleTime: Double? = nil
     @State private var lastSuccessSampleWall: Date? = nil
     // AV 直连失败自动降档只降一次（按 URL 记，防环）
@@ -2735,7 +2740,7 @@ struct PlayerPage: View {
         // 本集显性手动选仍尊重。分离音轨合流例外见 useRemux。
         !isLiveStream && resolved?.audio == nil
             && !explicitManualSelection
-            && QualityBucket.hdrRouteFSEnabled
+            && hdrToSDRSetting
             && isHDR10Content
             && fsFailedURL != currentURL?.absoluteString
     }
@@ -2764,7 +2769,7 @@ struct PlayerPage: View {
         resolved?.audio == nil
             && !explicitManualSelection
             && aetherFailedURL != currentURL?.absoluteString
-            && isHDR10Content && !QualityBucket.hdrRouteFSEnabled
+            && isHDR10Content && !hdrToSDRSetting
     }
     // 卡顿记忆身份禁区（两处调用同源）：杜比/HDR原样禁 FS·重封装
     // （旧版 HDR 原样 avoiding 为空，Aether 坏过就被选进 FS 死路，
@@ -2772,10 +2777,10 @@ struct PlayerPage: View {
     private var stallAvoiding: Set<String> {
         // 不认 hdrOriginalRoutedAether：onAppear/applyResolved 时
         // currentURL 为 nil，路由标志的失败位比较恒假、禁区会失效
-        if isDolbyContent || (isHDR10Content && !QualityBucket.hdrRouteFSEnabled) {
+        if isDolbyContent || (isHDR10Content && !hdrToSDRSetting) {
             return ["fsplayer", "remux"]
         }
-        if isHDR10Content && QualityBucket.hdrRouteFSEnabled {
+        if isHDR10Content && hdrToSDRSetting {
             return ["aether", "avplayer", "remux"]
         }
         return []
@@ -2793,7 +2798,7 @@ struct PlayerPage: View {
                 ? kernel == "fsplayer"
                 : hdrRoutedFS || probeRoutedFS
                     || (kernel == "fsplayer"
-                        && !(isHDR10Content && !QualityBucket.hdrRouteFSEnabled)))
+                        && !(isHDR10Content && !hdrToSDRSetting)))
     }
     private var useRemux: Bool {
         if remuxFailedURL != nil && remuxFailedURL == currentURL?.absoluteString { return false }

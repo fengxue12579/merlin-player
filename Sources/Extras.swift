@@ -669,7 +669,7 @@ struct DeepSettingsView: View {
                     Text("映射转 SDR").tag(true)
                     Text("原样直出").tag(false)
                 }
-                Text("HDR10 走 FSPlayer 正规色调+色域映射转 SDR，杜比视界保留原样走 Aether；改动下次起播生效。")
+                Text("HDR10 走 FSPlayer 正规色调+色域映射转 SDR，杜比视界保留原样走 Aether；播放中切换即时重路由（短暂重新起播）。")
                     .font(.footnote).foregroundStyle(.secondary)
                 Picker("默认画面模式", selection: $aspectFill) {
                     Text("适应").tag(false)
