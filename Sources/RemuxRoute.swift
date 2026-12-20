@@ -89,7 +89,19 @@ enum StreamProbe {
         // 慢源会把「切自动」卡在探测页远超预算。竞速先到先回，慢任务后台自生自灭。
         let result: StreamProbeResult = (try? await withCheckedThrowingContinuation { cont in
             let once = ResumeOnce<StreamProbeResult>(cont)
-            Task { once.resume(returning: await probeUncached(url: url, headers: headers, isLive: isLive)) }
+            Task {
+                let r = await probeUncached(url: url, headers: headers, isLive: isLive)
+                // 超时后慢探测仍在后台跑完：结果写回缓存，下次
+                // 进页/切回同 URL 直接命中，不重复深探抢带宽
+                // （监工FAIL:旧版超时结果被丢弃、每次进页重探）
+                if !r.inconclusive {
+                    cacheLock.lock()
+                    if cache.count > 64 { cache.removeAll() }
+                    cache[key] = (Date(), r)
+                    cacheLock.unlock()
+                }
+                once.resume(returning: r)
+            }
             Task {
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
                 var r = StreamProbeResult(); r.inconclusive = true; once.resume(returning: r)
@@ -3325,13 +3337,20 @@ struct RemuxPlayerView: View {
         localURL = nil
         errorText = nil
         statusText = "探测流形态…"
-        let probe = await StreamProbe.probe(url: url, headers: headers, isLive: isLive)
+        // 主/音频探测并行（监工FAIL二轮）：旧版串行各 3 秒预算，
+        // 分离音轨慢源探测期黑屏最长 6 秒。async let 同发，
+        // 总等待 = 两者较慢者（≤3 秒封顶不变）
+        async let mainProbeTask = StreamProbe.probe(
+            url: url, headers: headers, isLive: isLive)
+        async let audioProbeTask: StreamProbeResult? = {
+            guard let audioURL else { return nil }
+            return await StreamProbe.probe(
+                url: audioURL, headers: audioHeaders, isLive: isLive)
+        }()
+        let probe = await mainProbeTask
+        let audioProbe = await audioProbeTask
         if Task.isCancelled { return }
         statusText = probe.reason.isEmpty ? "重封装中…" : "重封装中（\(probe.reason)）…"
-        var audioProbe: StreamProbeResult? = nil
-        if let audioURL {
-            audioProbe = await StreamProbe.probe(url: audioURL, headers: audioHeaders, isLive: isLive)
-        }
         // P1-7 缓冲秒数接重封装现成入口 prerollSeconds：设置值五分之
         // 一钳 6...20 秒（默认 60→12 与旧版一致，续播减半快起播）；
         // 25 秒起播软上限不变，慢源不因大缓冲无限等。直播 preroll

@@ -989,7 +989,7 @@ struct CatSiteView: View {
                     Button("重试") { Task { await retryCurrent() } }
                 }
                 Spacer()
-            } else if items.isEmpty {
+            } else if items.isEmpty && !switching {
                 // 成功回包但为空（分类无内容/搜索无结果/首页无推荐无分类）：
                 // 旧版落空网格整页空白；认上下文给出口（与模块页同口径）
                 if searching {
@@ -1057,8 +1057,6 @@ struct CatSiteView: View {
                 // 切分类旧内容全隐（旧 0.35 压暗+骨架层 0.92 半透明背景，
                 // 旧封面/旧标题「推荐 N」透骨架残影数秒，真机实锤）；
                 // 失败 switching 落 false 旧条目原样恢复+错误横幅，不丢
-                .opacity(switching && !items.isEmpty ? 0 : 1)
-                .animation(nil, value: switching)
                 .allowsHitTesting(!switching)
                 if loading { ProgressView().padding(.bottom, 20) }
                 else if hasMore {
@@ -1075,8 +1073,12 @@ struct CatSiteView: View {
             }
             // 切分类骨架层（补-11，与模块页同口径）：switching 期叠
             // 骨架（秒数+细进度常驻），不只压暗旧内容
+            // 整表同隐（含标题行「推荐 N」）：旧版只隐网格，
+            // 标题行/页脚在骨架边缘残留（监工FAIL猫残留）
+            .opacity(switching ? 0 : 1)
+            .animation(nil, value: switching)
             .overlay {
-                if switching && !items.isEmpty {
+                if switching {
                     HomeSkeletonView(onRetry: { Task { await retryCurrent() } },
                                      showChipPlaceholder: false,
                                      textReserve: 54, resetKey: listGen,

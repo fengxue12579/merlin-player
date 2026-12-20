@@ -1601,12 +1601,12 @@ struct DanmakuOverlay: View {
     /// expiry 入轨时定死（长条在屏更久，不加速追尾）。
     private struct Assigned {
         let item: DanmakuItem
-        let lane: Int
+        var lane: Int
         let fs: Double
         let textW: CGFloat
         let isFixed: Bool
-        let start: Double // 实际入轨时刻，x/过期按此算
-        let expiry: Double
+        var start: Double // 实际入轨时刻，x/过期按此算；旋转重标
+        var expiry: Double
     }
 
     // 增量放置（映匣机制、自研实现，GPL 不抄代码）：游标只扫
@@ -1880,6 +1880,20 @@ struct DanmakuOverlay: View {
         // 旋转动画中间尺寸反复触发epoch,弹幕竖挤右侧/整簇pop-in
         // (f7)。只更新几何记录,active/queue原样保留
         if geometryChanged && !sourceChanged && !styleChanged {
+            // expiry 旋转重标（监工FAIL）：velocity=宽/scrollDur
+            // 随宽变，旧 expiry 按旧宽定死——横转竖速度减半、
+            // expiry 先到条在屏中消失；竖转横速度翻倍、条早已
+            // 出屏仍占轨挡新条。按进度比例换算 start/expiry，
+            // 相对位置不变、剩余时长按新宽重算；轨号钳新轨数
+            for i in laneBox.active.indices where !laneBox.active[i].isFixed {
+                let a = laneBox.active[i]
+                let oldDur = max(a.expiry - a.start, 0.001)
+                let progress = min(max((currentTime - a.start) / oldDur, 0), 1)
+                let newDur = Double(width + a.textW) / velocity
+                laneBox.active[i].start = currentTime - progress * newDur
+                laneBox.active[i].expiry = laneBox.active[i].start + newDur
+                laneBox.active[i].lane = min(a.lane, max(laneCount - 1, 0))
+            }
             laneBox.safeCacheAt = .distantPast
             laneBox.lastGeometryWidth = width
             laneBox.lastGeometryHeight = height
@@ -1958,10 +1972,18 @@ struct DanmakuOverlay: View {
                 // 可超 densityCap；固定超限等距抽样、滚动补余位
                 let fixedSorted = laneBox.active.filter { $0.isFixed }
                     .sorted { $0.start < $1.start }
-                let fixedKept = stridePick(fixedSorted,
-                                           min(fixedSorted.count, densityCap))
                 let scrollSorted = laneBox.active.filter { $0.isFixed == false }
                     .sorted { $0.start < $1.start }
+                // 固定占轨余量（监工FAIL二轮）：固定条旧版可占满
+                // densityCap、滚动余量为 0，密集固定段滚动整段
+                // 消失。滚动有候选时至少留 2/3 名额给滚动，固定
+                // 只用剩余；无滚动候选时固定可用满不浪费
+                let scrollReserve = min(scrollSorted.count,
+                                        max(densityCap * 2 / 3, 1))
+                let fixedKept = stridePick(
+                    fixedSorted,
+                    min(fixedSorted.count,
+                        max(densityCap - scrollReserve, 0)))
                 laneBox.active = fixedKept + stridePick(
                     scrollSorted, max(densityCap - fixedKept.count, 0))
                 laneBox.recentAdmitted = laneBox.active.map {
@@ -1990,10 +2012,23 @@ struct DanmakuOverlay: View {
                     laneBox.queue.append(it)
                 }
             }
-            // 固定条到时即入、无轨/超限丢弃不排队居中 pop-in
+            // 固定条到时即入、无轨/超限丢弃不排队居中 pop-in。
+            // 余量守卫同 epoch：滚动队列有货时固定不得吃满
+            // densityCap/startCap，至少留 1/3 给随后滚动释放，
+            // 防固定簇发把滚动队首堵到过期丢弃
+            // fixedActiveCap 认固定条自身计数（与 epoch 固定
+            // 1/3 份额同口径）：旧版认 active 总数，滚动已占
+            // >2/3 时固定条计数为 0 也被整段饿死；总密度
+            // 上限另行守卫不超 densityCap
+            let fixedActiveCap = laneBox.queue.isEmpty
+                ? densityCap : max(densityCap / 3, 1)
+            let fixedStartCap = laneBox.queue.isEmpty
+                ? startCap : max(startCap * 2 / 3, 1)
             for it in dueFixed {
                 if laneBox.active.count >= densityCap { break }
-                if laneBox.admissionStarts.count >= startCap { break }
+                if laneBox.active.filter({ $0.isFixed }).count
+                    >= fixedActiveCap { break }
+                if laneBox.admissionStarts.count >= fixedStartCap { break }
                 if isDuplicate(it, start: currentTime) { continue }
                 let fs = fontSize(of: it)
                 let textW = textWidth(of: it, fs: fs)

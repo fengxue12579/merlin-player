@@ -4590,6 +4590,11 @@ struct DirectPlayerPage: View {
             && hdrIdentity == .unknown
             && serverIdentityURL != activeURL
             && validURL != nil && probeDoneURL != activeURL
+            // 先起播（监工FAIL:探测整段挡起播黑屏干等）：起始
+            // Aether/auto 对杜比/HDR 均安全，先播、预探后台跑，
+            // 身份回来再路由切 FS；只有起始 FS/重封装/AV（杜比
+            // 进错内核风险）才等探测定案
+            && ["fsplayer", "remux", "avplayer"].contains(kernel ?? effectiveStartKernel)
     }
     private var activeURL: String { currentURL ?? urlString }
     private var activeVariantLabels: [String] {
@@ -5268,6 +5273,7 @@ struct DirectPlayerPage: View {
         }
     }
     func handlePlayingChange(_ playing: Bool) {
+        if playing { OrientationResolver.reassertOnFirstFrame() }
         danmakuPlaying = playing
         if !playing { lastGoodSampleTime = nil; lastGoodSampleWall = nil }
         // 成功记粘性改走 handlePlayerTime 的 2 秒推进门槛，不在此立即记
@@ -6366,6 +6372,10 @@ struct TracksPanel: View {
 enum OrientationResolver {
     private static var generation = 0
     private static var currentGeneration = 0
+    // token 栈：嵌套宿主（解析页+播放页/全屏 overlay）各 begin 一次，
+    // 内层消失只摘自己的 token，外层仍在不得 exit 转竖（监工FAIL:
+    // 旧版只认最新 token，内层 end 即延迟退出把外层播放页转竖）
+    private static var activeTokens: [Int] = []
     private static var desiredLandscape: Bool? = nil
     // 用户手动切过方向后自动旋转不再覆盖（进新播放页重置）
     private(set) static var manualOverride = false
@@ -6380,6 +6390,14 @@ enum OrientationResolver {
     static func beginPlayer(isLive: Bool) -> Int {
         generation += 1
         currentGeneration = generation
+        // 嵌套宿主 begin 不强转（监工FAIL二轮）：解析页/overlay/
+        // 切内核重挂时外层已定方向（竖屏视频/手动方向），内层
+        // begin 再 apply(.landscape) 会把竖屏/手动拽回横屏。
+        // 只有首个 token（真进播放）才定初始方向；isLive 变化
+        // 由 modifier 先摘旧 token 再 begin，仍走首 token 路径
+        let isFirstToken = activeTokens.isEmpty
+        activeTokens.append(generation)
+        guard isFirstToken, !manualOverride else { return generation }
         // 不清manualOverride:解析页->播放页换宿主/切集重挂begin会
         // 清掉用户手动方向随后被autoRotate拽回(f7);真退出exitPlayer清
         // 直播锁竖屏并立即请求转回；点播进页即请求横屏（影视横屏
@@ -6388,6 +6406,10 @@ enum OrientationResolver {
         // 转横）。竖屏视频尺寸回来后 autoRotate 纠回竖屏；设置关
         // 自动旋转只解锁不强转，尊重用户。切集/切内核新视图接管
         // 同样直接横屏，不转竖再转回。
+        applyInitialOrientation(isLive: isLive)
+        return generation
+    }
+    private static func applyInitialOrientation(isLive: Bool) {
         if isLive {
             apply(.portrait)
         } else if UserDefaults.standard.object(
@@ -6396,22 +6418,39 @@ enum OrientationResolver {
         } else {
             apply(.allButUpsideDown, request: false)
         }
-        return generation
+    }
+    // isLive 中途翻转（流形态纠正）定向：嵌套宿主在场时新
+    // token 非首 token、begin 不强转，旧版方向不随 isLive
+    // 更新（直播纠回点播仍锁竖/反之不锁竖）。手动方向不覆盖
+    static func reorientForLiveChange(isLive: Bool) {
+        guard !manualOverride, !activeTokens.isEmpty else { return }
+        applyInitialOrientation(isLive: isLive)
     }
     static func endPlayer(_ token: Int) {
-        guard token != 0, token == currentGeneration else { return }
+        guard token != 0 else { return }
+        activeTokens.removeAll { $0 == token }
+        // 还有外层宿主在播：只摘 token，不退出不转竖
+        guard activeTokens.isEmpty else { return }
+        // 乱序出栈（监工FAIL二轮）：嵌套宿主内层后 begin 先
+        // 消失、外层 token 最后摘时 token != currentGeneration，
+        // 旧守卫直接 return 永不退出，方向锁死横屏回列表。
+        // 改认调度时点代次：期间任何新 begin/exit 递增代次
+        // 即作废本次延迟退出，与摘的是哪个 token 无关
+        let scheduledGeneration = generation
         // 切集 .id 换视图时旧视图可能先消失、新视图后出现：立即 exitPlayer
         // 会先转竖、新页 begin 又不请求方向，横屏切集转竖。延迟 0.4s，
         // 期间新 beginPlayer 递增代次即作废本次退出；真退出播放页照常转竖。
         // 1.2s 盖慢网 resolve/probe 中间态（旧 0.4s 盖不住仍横→竖→横）
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
-            guard token == currentGeneration else { return }
+            guard scheduledGeneration == generation,
+                  activeTokens.isEmpty else { return }
             exitPlayer()
         }
     }
     static func exitPlayer() {
         generation += 1
         currentGeneration = generation
+        activeTokens = []
         manualOverride = false
         apply(.portrait)
     }
@@ -6434,6 +6473,21 @@ enum OrientationResolver {
               UserDefaults.standard.object(forKey: SettingsKey.autoRotate) as? Bool ?? true
         else { return }
         autoRotate(videoSize: videoSize)
+    }
+    // 首帧重申：apply 去重在场景已到位时不排重申，若随后被
+    // overlay 转场/系统恢复翻回竖屏且无新尺寸回调，方向卡死。
+    // 首帧/开始播放时再核一次：到位零打扰，未到位重发+重申链
+    private static var lastReassertGeneration = -1
+    static func reassertOnFirstFrame() {
+        // 只认首帧（监工FAIL二轮）：onPlayingChange 在缓冲恢复/
+        // 暂停续播时反复 true，旧版每次都重申锁方向，用户
+        // 物理旋转/手动切向后被反复拽回。每代次（每次 begin）
+        // 只重申一次，切集/切内核新 begin 后可再重申
+        guard lastReassertGeneration != generation else { return }
+        lastReassertGeneration = generation
+        let mask = AppDelegate.orientationLock
+        guard mask == .landscape || mask == .portrait else { return }
+        apply(mask)
     }
     // apply 代次：延迟重申只认最新一次 apply，手动切向/退出/新页
     // begin 后旧重申作废，不把用户新方向拽回去（竞态守卫）
@@ -6490,13 +6544,28 @@ struct PlayerOrientationModifier: ViewModifier {
     func body(content: Content) -> some View {
         content
             .onAppear {
-                if enabled { token = OrientationResolver.beginPlayer(isLive: isLive) }
+                // onAppear 可重复触发（cover 盖上再揭开）且不配
+                // onDisappear：旧 token 被覆盖泄漏在栈里永不摘，
+                // 退出后栈非空方向锁死。已有 token 不重复 begin
+                if enabled, token == 0 {
+                    token = OrientationResolver.beginPlayer(isLive: isLive)
+                }
             }
             .onChange(of: isLive) { live in
-                if enabled { token = OrientationResolver.beginPlayer(isLive: live) }
+                if enabled {
+                    // 先摘旧再 begin：新 token 成首 token 才能按
+                    // 新 isLive 定方向（嵌套 begin 不强转）；摘旧
+                    // 排的延迟退出被 begin 递增代次作废
+                    if token != 0 { OrientationResolver.endPlayer(token) }
+                    token = OrientationResolver.beginPlayer(isLive: live)
+                    OrientationResolver.reorientForLiveChange(isLive: live)
+                }
             }
             .onDisappear {
-                if enabled { OrientationResolver.endPlayer(token) }
+                if enabled {
+                    OrientationResolver.endPlayer(token)
+                    token = 0
+                }
             }
     }
 }

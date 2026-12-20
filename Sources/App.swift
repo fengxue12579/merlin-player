@@ -954,7 +954,7 @@ struct ModuleHomeView: View {
                         Button("重试") { Task { await retryCurrent() } }
                     }
                     Spacer()
-                } else if items.isEmpty {
+                } else if items.isEmpty && !switching {
                     // 成功回包但为空（分类无内容/搜索无结果/首页无推荐无分类）：
                     // 旧版落空网格整页空白；认上下文给出口
                     if searching {
@@ -1002,10 +1002,6 @@ struct ModuleHomeView: View {
                         // 回包后整块从下面弹上）；加载中旧内容压暗明示非新分类，
                         // 回包直接替换。generation 守卫不变，快速连切不串台。
                         // 压暗不带动画：chip 滑动+回顶+压暗三动画叠加是过渡瑕疵源（L-007）
-                        .opacity(switching && !items.isEmpty ? 0 : 1)
-                        // 压暗真去动画（自审P1）：switching在chip的
-                        // withAnimation内置位，注释去叠加不成立，显式钉死
-                        .animation(nil, value: switching)
                         .allowsHitTesting(!switching)
                         if loading { ProgressView().padding(.bottom, 20) }
                         else if hasMore {
@@ -1020,8 +1016,13 @@ struct ModuleHomeView: View {
                     // 细进度常驻）；旧网格 switching 期 opacity 0 +
                     // 骨架背景不透明，旧分类不透骨架残影（猫源片同病
                     // 同修法），回包整层撤下
+                    // 整表同隐含标题行，骨架与旧表不同时渲染
+                    // （监工FAIL模块双份：旧版只隐网格、标题行与
+                    // 骨架双份同屏）
+                    .opacity(switching ? 0 : 1)
+                    .animation(nil, value: switching)
                     .overlay {
-                        if switching && !items.isEmpty {
+                        if switching {
                             HomeSkeletonView(onRetry: { Task { await retryCurrent() } },
                                              showChipPlaceholder: false,
                                              resetKey: generation)
@@ -2849,6 +2850,9 @@ struct PlayerPage: View {
         !isLiveStream && resolved?.audio == nil && !explicitManualSelection
             && hdrIdentity == .unknown
             && currentURL != nil && probeDoneURL != currentURL?.absoluteString
+            // 先起播同 Views2：Aether/auto 起始不等探测，身份
+            // 回来再切；FS/重封装/AV 起始才挡（杜比防错进）
+            && ["fsplayer", "remux", "avplayer"].contains(kernel)
     }
     private var isLiveStream: Bool {
         // 直播判定单一口径 LiveClassifier（集数不参与）：预探清单实锤 >
@@ -2942,7 +2946,7 @@ struct PlayerPage: View {
             if showFullscreen {
                 ZStack {
                     fullscreenPlayerContent
-                        .matchedGeometryEffect(id: "player-shrink", in: playerShrinkNS)
+                        .transition(.opacity.combined(with: .scale(scale: 0.98)))
                     // 探测/解析期撤锁钮+边缘条（录屏实锤：黑屏探测页
                     // 左侧锁钮悬空、无播放可锁）；内核挂载后才显
                     if currentURL != nil && !probePending {
@@ -2983,8 +2987,7 @@ struct PlayerPage: View {
                         Color.black.aspectRatio(16 / 9, contentMode: .fit)
                             .overlay { PosterImage(urlString: detail.poster ?? sourceItem?.poster, module: module).opacity(0.55) }
                             .clipped()
-                            .matchedGeometryEffect(id: "player-shrink", in: playerShrinkNS,
-                                                   isSource: !showFullscreen)
+
                         Button {
                             withAnimation(Theme.Motion.base) { showFullscreen = true }
                         } label: {
@@ -3016,8 +3019,7 @@ struct PlayerPage: View {
                         }
                     }
                     .aspectRatio(16 / 9, contentMode: .fit)
-                    .matchedGeometryEffect(id: "player-shrink", in: playerShrinkNS,
-                                           isSource: !showFullscreen)
+
                 }
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
@@ -3093,7 +3095,7 @@ struct PlayerPage: View {
                                         danmakuInfoText: danmakuInfoText,
                                         onOpenDanmakuPanel: { showDanmakuPanel = true },
                                         onTime: { aetherTime = $0; notePlaybackTime(actualKernel: "remux", time: $0, urlString: url.absoluteString) },
-                                        onPlayingChange: { danmakuPlaying = $0 },
+                                        onPlayingChange: { if $0 { OrientationResolver.reassertOnFirstFrame() }; danmakuPlaying = $0 },
                                         onRateChange: { playbackRate = $0 },
                                         autoRouted: fsFailedURL == url.absoluteString, isLive: isLiveStream,
                                         fallbackLabel: resolved?.audio != nil
@@ -3191,7 +3193,7 @@ struct PlayerPage: View {
                                     }
                                 }
                             },
-                            onPlayingChange: { danmakuPlaying = $0 },
+                            onPlayingChange: { if $0 { OrientationResolver.reassertOnFirstFrame() }; danmakuPlaying = $0 },
                             onRateChange: { playbackRate = $0 },
                             onVideoSize: { size in
                                 OrientationResolver.autoRotateIfEnabled(videoSize: size, isLive: isLiveStream)
@@ -3312,7 +3314,7 @@ struct PlayerPage: View {
                                                     }
                                                 }
                                             },
-                                            onPlayingChange: { danmakuPlaying = $0 },
+                                            onPlayingChange: { if $0 { OrientationResolver.reassertOnFirstFrame() }; danmakuPlaying = $0 },
                                             onVideoSize: { size in
                                                 OrientationResolver.autoRotateIfEnabled(videoSize: size, isLive: isLiveStream)
                                             },
@@ -3339,7 +3341,7 @@ struct PlayerPage: View {
                                       danmakuInfoText: danmakuInfoText,
                                       onOpenDanmakuPanel: { showDanmakuPanel = true },
                                       onTime: { aetherTime = $0; notePlaybackTime(actualKernel: "avplayer", time: $0, urlString: url.absoluteString) },
-                                        onPlayingChange: { danmakuPlaying = $0 },
+                                        onPlayingChange: { if $0 { OrientationResolver.reassertOnFirstFrame() }; danmakuPlaying = $0 },
                                       onRateChange: { playbackRate = $0 },
                                       kernel: Binding(get: { kernel }, set: {
                                           manualKernelChosen($0)
