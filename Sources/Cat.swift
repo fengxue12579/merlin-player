@@ -1177,7 +1177,7 @@ struct CatSiteView: View {
             }
             .onChange(of: roots.firstIndex(where: { $0.id == selected?.id })) { idx in
                 if let idx {
-                    withAnimation(Theme.Motion.base) { proxy.scrollTo(idx, anchor: .center) }
+                    withAnimation(Theme.Motion.base) { proxy.scrollTo(idx, anchor: .leading) }
                 }
             }
         }
@@ -1760,17 +1760,38 @@ struct CatDetailView: View {
                         .padding(.trailing, 4)
                         .horizontalScrollSnapLayout()
                     }
+                    .defaultScrollAnchor(.leading)
                     .horizontalScrollSnap()
                     .detailHorizontalBleed()
                     // 定位锚 leading 不用 center：横滚 viewAligned 吸附
                     // 按卡缘对齐，center 停位与吸附打架、邻卡半裁停死；
                     // leading 选中卡贴左内边距整卡可见、吸附同口径
+                    // 同 TMDB/Emby/模块口径:区间内首屏(前2集)不滚停
+                    // 首集左对齐,首屏外才锚leading;旧版无条件滚,
+                    // 默认第1集也滚+吸附settle邻卡半裁错位(f7)
                     .onAppear {
-                        if let sel = selectedChoice { proxy.scrollTo(sel.key, anchor: .leading) }
+                        let slice = EpisodeRange.slice(total: choices.count, rangeIndex: episodeRange)
+                        if let sel = selectedChoice,
+                           let pos = slice.firstIndex(of: sel.index), pos >= 2 {
+                            proxy.scrollTo(sel.key, anchor: .leading)
+                        }
                     }
                     .onChange(of: selectedEpisodeKey) { _, newKey in
-                        guard let newKey else { return }
+                        let slice = EpisodeRange.slice(total: choices.count, rangeIndex: episodeRange)
+                        guard let newKey,
+                              let sel = selectedChoice, sel.key == newKey,
+                              let pos = slice.firstIndex(of: sel.index), pos >= 2 else { return }
                         withAnimation { proxy.scrollTo(newKey, anchor: .leading) }
+                    }
+                    // 换区间复位:ScrollView身份不变offset保留,旧区间滑多远
+                    // 新区间停多远集号错位;选中在新区间滚选中否则滚首集
+                    .onChange(of: episodeRange) { _, _ in
+                        let slice = EpisodeRange.slice(total: choices.count, rangeIndex: episodeRange)
+                        if let sel = selectedChoice, slice.contains(sel.index) {
+                            proxy.scrollTo(sel.key, anchor: .leading)
+                        } else if let first = choices.first(where: { slice.contains($0.index) }) {
+                            proxy.scrollTo(first.key, anchor: .leading)
+                        }
                     }
                 }
             }
@@ -1921,14 +1942,14 @@ struct CatDetailView: View {
                                                 .onAppear {
                                                     if let selId = effectiveSelectedResourceId,
                                                        bucketEntries.contains(where: { $0.id == selId }) {
-                                                        proxy.scrollTo(selId, anchor: .center)
+                                                        proxy.scrollTo(selId, anchor: .leading)
                                                     }
                                                 }
                                                 .onChange(of: effectiveSelectedResourceId) { _, newId in
                                                     guard let newId,
                                                           bucketEntries.contains(where: { $0.id == newId })
                                                     else { return }
-                                                    withAnimation { proxy.scrollTo(newId, anchor: .center) }
+                                                    withAnimation { proxy.scrollTo(newId, anchor: .leading) }
                                                 }
                                                 }
                                             }

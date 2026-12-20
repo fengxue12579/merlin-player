@@ -1112,7 +1112,7 @@ struct DanmakuOverlay: View {
             return laneBox.safeCache
         }
         let v = UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }.first?.windows.first?.safeAreaInsets ?? .zero
+            .compactMap { $0 as? UIWindowScene }.first?.keyWindow?.safeAreaInsets ?? .zero
         laneBox.safeCache = v
         laneBox.safeCacheAt = Date()
         return v
@@ -1799,7 +1799,8 @@ struct DanmakuOverlay: View {
             return nil
         }
         func place(_ a: Assigned) -> Placed {
-            let y = topOffset + CGFloat(a.lane) * CGFloat(laneH)
+            // 旋转后轨数变少:旧轨号钳到末轨,不落区域外挤压
+            let y = topOffset + CGFloat(min(a.lane, max(laneCount - 1, 0))) * CGFloat(laneH)
             if a.isFixed {
                 return Placed(item: a.item, x: max((width - a.textW) / 2, 0),
                               y: y, fontSize: a.fs, isFixed: true)
@@ -1874,9 +1875,19 @@ struct DanmakuOverlay: View {
         let sourceChanged = laneBox.epochSignature != signature
         let styleChanged = laneBox.epochStyle.isEmpty == false
             && laneBox.epochStyle != styleSig
+        // 纯几何变化(旋转)不走epoch全量历史重建:恒速x=width-
+        // (t-start)*width/scrollDur,相对位置随宽自动缩放;旧版
+        // 旋转动画中间尺寸反复触发epoch,弹幕竖挤右侧/整簇pop-in
+        // (f7)。只更新几何记录,active/queue原样保留
+        if geometryChanged && !sourceChanged && !styleChanged {
+            laneBox.safeCacheAt = .distantPast
+            laneBox.lastGeometryWidth = width
+            laneBox.lastGeometryHeight = height
+            laneBox.lastGeometryTopOffset = topOffset
+        }
         let epochNeeded = laneBox.lastTime == nil
             || laneBox.epochSeekGen != laneBox.seekGen
-            || sourceChanged || styleChanged || geometryChanged
+            || sourceChanged || styleChanged
 
         if epochNeeded {
             // 样式变化保位置：已上屏条按已走距离换算新恒速下
@@ -2181,7 +2192,7 @@ struct DanmakuPanel: View {
                 }
             }
             .padding(18)
-            .frame(width: min(320, UIScreen.main.bounds.width - 48))
+            .frame(width: UIScreen.main.bounds.width > UIScreen.main.bounds.height ? 280 : min(320, UIScreen.main.bounds.width - 48))
             .frame(maxHeight:.infinity)
             // 恒深色：regularMaterial 在浅色模式是白罩子、白字压白底
             // （2026-12-21 录屏弹幕面板整片发白实锤），与播放面板同深色

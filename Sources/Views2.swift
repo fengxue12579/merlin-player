@@ -3805,6 +3805,12 @@ struct EmbyDetailView: View {
                                           idx >= 2 else { return }
                                     withAnimation { proxy.scrollTo(newId, anchor: .leading) }
                                 }
+                                // 切季复位:旧季offset保留新季从中段开始
+                                .onChange(of: selectedSeason) { _, _ in
+                                    if let first = seasonEpisodes.first {
+                                        proxy.scrollTo(first.Id, anchor: .leading)
+                                    }
+                                }
                             }
                         }
                     }
@@ -5775,8 +5781,10 @@ struct MerlinPlayerView: View {
             // 与 RexOverlay.loadingLayer 去重：控制层显时 Rex 层出
             // 文案+出口钮，本层只在控制层隐藏时兜底文案（旧版两层
             // 菊花/文案同屏叠双份）
-            if coordinator.errorText == nil && coordinator.currentTime == 0
-                && coordinator.naturalSize == .zero && showControls == false {
+            // 兜底放宽:续播pos>0未出首帧/中途缓冲冻结+控制层隐藏
+            // 旧条件(currentTime==0)全漏,纯黑无反馈(f7)
+            if coordinator.errorText == nil && showControls == false
+                && (coordinator.naturalSize == .zero || coordinator.isWaiting) {
                 // 加载态与 Aether 同文案：直播「直播加载中」、点播菊花
                 VStack(spacing: 10) {
                     ProgressView().tint(.white)
@@ -6046,8 +6054,14 @@ struct MerlinPlayerView: View {
         let seconds = UserDefaults.standard.object(forKey: "controlHide") as? Int ?? 5
         hideTask = Task {
             try? await Task.sleep(nanoseconds: UInt64(max(2, seconds)) * 1_000_000_000)
-            if !Task.isCancelled && panel == nil && !speedOpen && !coordinator.isPaused {
+            // 缓冲/无首帧期不自动隐藏:RexOverlay等待卡绑控制层,
+            // 隐藏即整层卸载成纯黑干等(f7);等待中顺延再判
+            if !Task.isCancelled && panel == nil && !speedOpen && !coordinator.isPaused
+                && coordinator.naturalSize != .zero && !coordinator.isWaiting {
                 withAnimation(Theme.Motion.base) { showControls = false }
+            } else if !Task.isCancelled && panel == nil && !speedOpen
+                        && !coordinator.isPaused {
+                scheduleHide()
             }
         }
     }
@@ -6207,7 +6221,7 @@ struct MerlinPlayerView: View {
                 }
             }
             .padding(18)
-            .frame(width: min(320, UIScreen.main.bounds.width - 48))
+            .frame(width: UIScreen.main.bounds.width > UIScreen.main.bounds.height ? 280 : min(320, UIScreen.main.bounds.width - 48))
             .frame(maxHeight: .infinity)
             .background(.regularMaterial) // 面板层统一 regular，与弹幕面板同材质
         }
@@ -6366,7 +6380,8 @@ enum OrientationResolver {
     static func beginPlayer(isLive: Bool) -> Int {
         generation += 1
         currentGeneration = generation
-        manualOverride = false
+        // 不清manualOverride:解析页->播放页换宿主/切集重挂begin会
+        // 清掉用户手动方向随后被autoRotate拽回(f7);真退出exitPlayer清
         // 直播锁竖屏并立即请求转回；点播进页即请求横屏（影视横屏
         // 为主，百度等网盘资源 resolve/预探慢，旧版只解锁等视频
         // 尺寸回调才 autoRotate，竖屏小窗 loading 停留久再分段
@@ -6406,7 +6421,12 @@ enum OrientationResolver {
     }
     static func autoRotate(videoSize: CGSize) {
         guard !manualOverride, videoSize.width > 0, videoSize.height > 0 else { return }
-        apply(videoSize.width > videoSize.height ? .landscape : .portrait)
+        // 近方形/尺寸回调瞬时值不翻方向:宽高比须越过1.15才判横、
+        // 低于0.87才判竖,中间带保持现方向,防多内核尺寸回调交替
+        // 把界面来回转(f7方向乱转)
+        let ratio = videoSize.width / videoSize.height
+        if ratio > 1.15 { apply(.landscape) }
+        else if ratio < 0.87 { apply(.portrait) }
     }
     // 三路共用入口：直播不转、设置关不转、手动切过不覆盖
     static func autoRotateIfEnabled(videoSize: CGSize, isLive: Bool) {
@@ -6419,6 +6439,16 @@ enum OrientationResolver {
     // begin 后旧重申作废，不把用户新方向拽回去（竞态守卫）
     private static var applyGeneration = 0
     private static func apply(_ mask: UIInterfaceOrientationMask, request: Bool = true) {
+        // 同方向去重:已锁此方向且场景已到位时重复apply(嵌套宿主
+        // begin/尺寸回调/退出多路)不再发geometry请求,防旋转动画
+        // 被反复重启斜转;未到位(请求被吞)仍走重申不误杀
+        if request, AppDelegate.orientationLock == mask,
+           let cur = scene?.interfaceOrientation,
+           (mask == .landscape && cur.isLandscape)
+            || (mask == .portrait && cur.isPortrait) {
+            desiredLandscape = mask == .landscape
+            return
+        }
         AppDelegate.orientationLock = mask
         desiredLandscape = mask == .landscape ? true : mask == .portrait ? false : nil
         applyGeneration += 1

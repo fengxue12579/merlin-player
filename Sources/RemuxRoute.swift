@@ -81,14 +81,17 @@ enum StreamProbe {
             return hit.1
         }
         cacheLock.unlock()
-        // 总预算 8 秒封顶：超时放行原内核，不让预探挡播放。
+        // 总预算 3 秒封顶(f7黑屏等待:8秒探测整段黑屏干等):
+        // 超时放行原内核起播,不让预探挡播放;inconclusive不缓存,
+        // 下次进页重探。慢源HDR身份可能漏判留Aether(边界明说),
+        // 名称/Emby身份已定者不进探测等待不受影响。
         // 不用 withTaskGroup：它等全部子任务结束，取头 continuation 不响应取消，
-        // 慢源会把「切自动」卡在探测页远超 8 秒。竞速先到先回，慢任务后台自生自灭。
+        // 慢源会把「切自动」卡在探测页远超预算。竞速先到先回，慢任务后台自生自灭。
         let result: StreamProbeResult = (try? await withCheckedThrowingContinuation { cont in
             let once = ResumeOnce<StreamProbeResult>(cont)
             Task { once.resume(returning: await probeUncached(url: url, headers: headers, isLive: isLive)) }
             Task {
-                try? await Task.sleep(nanoseconds: 8_000_000_000)
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
                 var r = StreamProbeResult(); r.inconclusive = true; once.resume(returning: r)
             }
         }) ?? StreamProbeResult()

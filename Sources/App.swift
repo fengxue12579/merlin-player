@@ -126,7 +126,11 @@ struct FilterCollapseBar: View {
 extension Theme {
     // 骨架灰：与 bg 有区分、与卡片同位替换不跳版
     // run347 停线实锤：extension 不许存属性（static let 亦然），改计算属性
-    static var surfaceMuted: Color { Color.black.opacity(0.10) }
+    // 深色下黑10%比bg(0.07灰)还暗、骨架整片看不见=空白(f7实锤);
+    // 动态色:深色白14%、浅色黑10%,与bg/card同口径
+    static var surfaceMuted: Color { Color(UIColor { $0.userInterfaceStyle == .dark
+        ? UIColor.white.withAlphaComponent(0.14)
+        : UIColor.black.withAlphaComponent(0.10) }) }
 }
 
 // 骨架块：微光扫过，reduce motion 时静态
@@ -390,6 +394,23 @@ struct DetailSkeletonView: View {
                         }
                     }
                     EpisodeStillCardSkeleton()
+                    // 演员行骨架:真详情演员异步到齐整段出现,骨架期下半页
+                    // 空白+到齐顶版(f7 7-18s);与真卡同尺寸76圆+名条横滚
+                    VStack(alignment: .leading, spacing: 10) {
+                        SkeletonBlock(height: 20).frame(width: 72)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(alignment: .top, spacing: 14) {
+                                ForEach(0..<6, id: \.self) { _ in
+                                    VStack(spacing: 6) {
+                                        SkeletonBlock(height: 76, radius: 38)
+                                            .frame(width: 76)
+                                        SkeletonBlock(height: 10).frame(width: 56)
+                                    }
+                                    .frame(width: 84)
+                                }
+                            }
+                        }
+                    }
                 }
                 .padding(.horizontal, 20)
             }
@@ -458,6 +479,12 @@ struct PlayerLoadingView: View {
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
+            // 无海报/海报拉不到时不纯黑干等(f7黑屏):深色渐变底无条件垫,
+            // 海报只作增强叠加
+            LinearGradient(colors: [Color(red:0.10,green:0.09,blue:0.16),
+                                    Color.black],
+                           startPoint: .top, endPoint: .bottom)
+                .ignoresSafeArea().allowsHitTesting(false)
             if let poster, !poster.isEmpty {
                 PosterImage(urlString: poster, module: posterModule,
                             baseURL: posterBaseURL, transparentPlaceholder: true)
@@ -2282,6 +2309,12 @@ struct DetailView: View {
                     let slice = EpisodeRange.slice(total: epCount, rangeIndex: episodeRange)
                     guard let pos = slice.firstIndex(of: newIndex), pos >= 2 else { return }
                     withAnimation { proxy.scrollTo(newIndex, anchor: .leading) }
+                }
+                // 换区间复位同猫源:offset保留致集号错位
+                .onChange(of: episodeRange) { _, _ in
+                    let slice = EpisodeRange.slice(total: epCount, rangeIndex: episodeRange)
+                    proxy.scrollTo(slice.contains(episodeIndex) ? episodeIndex : slice.lowerBound,
+                                   anchor: .leading)
                 }
                 }
                 }
