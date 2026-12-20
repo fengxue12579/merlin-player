@@ -129,7 +129,7 @@ targets:
       # WidgetKit 只为 WidgetCenter.reloadAllTimelines（History.swift）。
       - target: MerlinWidget
         embed: true
-      - framework: WidgetKit.framework
+      - sdk: WidgetKit.framework
     entitlements:
       path: MerlinPlayer.entitlements
       properties:
@@ -181,8 +181,8 @@ targets:
           - Info.plist
           - MerlinWidget.entitlements
     dependencies:
-      - framework: WidgetKit.framework
-      - framework: SwiftUI.framework
+      - sdk: WidgetKit.framework
+      - sdk: SwiftUI.framework
     entitlements:
       path: WidgetKit/MerlinWidget.entitlements
       properties:
