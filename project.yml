@@ -129,7 +129,11 @@ targets:
       # WidgetKit 只为 WidgetCenter.reloadAllTimelines（History.swift）。
       - target: MerlinWidget
         embed: true
-      - framework: WidgetKit.framework
+      # 系统框架必须 sdk:（XcodeGen 按 SDKROOT 解析）；framework: 按
+      # 仓内文件路径解析，WidgetKit.framework 仓内不存在报 No such
+      # file。1.1.24 run374 扩展 target 已同改 sdk: 才过（run375
+      # 出包），主 target 此行漏改/回填漂移，1.1.25 上传复发。
+      - sdk: WidgetKit.framework
     entitlements:
       path: MerlinPlayer.entitlements
       properties:
