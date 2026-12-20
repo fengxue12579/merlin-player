@@ -139,6 +139,10 @@ struct CatItem: Codable, Identifiable, Hashable {
     var vod_score: String?
     var vod_douban_score: String?
     var id: String { vod_id }
+    // 列表 cell 身份：归属+id+封面+标题（见列表 ForEach 处）
+    func catCellIdentity(owner: String) -> String {
+        owner + "|" + vod_id + "|" + (vod_pic ?? "") + "|" + vod_name
+    }
     enum CodingKeys: String, CodingKey {
         case vod_id, vod_name, vod_pic, vod_remarks, vod_year, vod_content, vod_play_from, vod_play_url
         case vod_score, vod_douban_score
@@ -185,27 +189,86 @@ struct CatItem: Codable, Identifiable, Hashable {
 
 final class CatClient {
     let base: String
-    init(base: String) { self.base = base.hasSuffix("/") ? String(base.dropLast()) : base }
+    /// 回环基址一律归一到 CatNode 实际监听端口：catBase/历史记录里
+    /// 存的旧端口（9988 被占改听 2334/10088 后）不再把请求打到死端口。
+    /// 非回环（外部猫源服务）原样保留。
+    init(base: String) {
+        let trimmed = base.hasSuffix("/") ? String(base.dropLast()) : base
+        self.base = CatNode.isLoopbackBase(trimmed) ? CatNode.base : trimmed
+    }
+    private var isLoopback: Bool { CatNode.isLoopbackBase(base) }
+
+    // POST 只认 .cannotConnectToHost（连接未建立、请求必未到达）：
+    // .networkConnectionLost 等可能已到达服务端，重发会重复执行
+    // play/init 等动作（监工退修）。GET 幂等可放宽连接类+超时。
+    private static func isConnectionError(_ error: Error, isPost: Bool) -> Bool {
+        guard let e = error as? URLError else { return false }
+        if isPost { return e.code == .cannotConnectToHost }
+        switch e.code {
+        case .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed,
+             .networkConnectionLost, .timedOut:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// 冷启动竞态 + 自愈重试：回环请求先等服务就绪（未启动就拉起、
+    /// 启动中轮询 /check），连接类错误再等就绪重试，至多三次——
+    /// 第三次打的是自愈后的实际端口。旧版一发连接拒绝就报
+    /// 「猫源连接失败」，用户手动试三次、第三次服务起好才通。
+    private func withReadyRetry<T>(isPost: Bool,
+                                   _ op: (String) async throws -> T) async throws -> T {
+        guard isLoopback else { return try await op(base) }
+        if await CatNode.shared.running == false {
+            _ = await CatNode.shared.ensureReady()
+        }
+        var lastError: Error?
+        for attempt in 1...3 {
+            do {
+                return try await op(attempt == 1 ? base : CatNode.base)
+            } catch {
+                lastError = error
+                guard attempt < 3,
+                      Self.isConnectionError(error, isPost: isPost)
+                else { throw error }
+                CatClient.invalidateSitesCache()
+                _ = await CatNode.shared.ensureReady(timeout: attempt == 1 ? 35 : 15)
+                try? await Task.sleep(nanoseconds: UInt64(attempt) * 500_000_000)
+            }
+        }
+        throw lastError ?? JSError.message("猫源连接失败")
+    }
 
     private func get(_ path: String) async throws -> Data {
-        guard let url = URL(string: base + path) else { throw JSError.message("猫源地址无效") }
-        let (data, _) = try await URLSession.shared.data(from: url)
-        return data
+        try await withReadyRetry(isPost: false) { effectiveBase in
+            guard let url = URL(string: effectiveBase + path) else {
+                throw JSError.message("猫源地址无效")
+            }
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 20
+            let (data, _) = try await URLSession.shared.data(for: req)
+            return data
+        }
     }
     // 站源是 POST JSON 协议（沙箱实测，GET 返回 404）
     private func postOnce(_ site: CatSite, _ action: String, _ body: [String: Any],
                           timeout: TimeInterval) async throws -> (Data, Int) {
         let api = site.api ?? "/spider/\(site.key)/3"
-        guard let url = URL(string: base + api + "/" + action) else {
-            throw JSError.message("猫源地址无效")
+        // POST 只对 .cannotConnectToHost 重试（请求没到服务端）；其余可能已
+        // 到达，不重发防 play 等动作重复执行
+        return try await withReadyRetry(isPost: true) { effectiveBase in
+            guard let url = URL(string: effectiveBase + api + "/" + action) else {
+                throw JSError.message("猫源地址无效")
+            }
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.timeoutInterval = timeout
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            return (data, (resp as? HTTPURLResponse)?.statusCode ?? 0)
         }
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.timeoutInterval = timeout
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try JSONSerialization.data(withJSONObject: body)
-        let (data, resp) = try await URLSession.shared.data(for: req)
-        return (data, (resp as? HTTPURLResponse)?.statusCode ?? 0)
     }
     // 按现行 /config 核对站源：先按 key、再按站名（key 改过时靠站名找回）。
     // 继续观看的旧记录只有 key/name、api 靠猜，站方 api 不一致即 404，必须先对表。
@@ -237,6 +300,11 @@ final class CatClient {
     // /config 短缓存：旧记录每次 post 都要对表，detail 多形态试探不能每发都拉配置
     private static var sitesCache: [String: (Date, [CatSite])] = [:]
     private static let sitesCacheLock = NSLock()
+    static func invalidateSitesCache() {
+        sitesCacheLock.lock()
+        sitesCache.removeAll()
+        sitesCacheLock.unlock()
+    }
     func sites() async throws -> [CatSite] {
         CatClient.sitesCacheLock.lock()
         let cached = CatClient.sitesCache[base]
@@ -953,7 +1021,7 @@ struct CatSiteView: View {
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 12),
                                     GridItem(.flexible(), spacing: 12),
                                     GridItem(.flexible(), spacing: 12)], spacing: 16) {
-                    ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
+                    ForEach(Array(items.enumerated()), id: \.offset) { idx, item in
                         NavigationLink { CatDetailView(base: base, site: site, item: item) } label: {
                             VStack(alignment: .leading, spacing: 6) {
                                 Color.clear
@@ -971,6 +1039,10 @@ struct CatSiteView: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(PressableButtonStyle())
+                        // 身份键带归属+封面+标题：旧版 ForEach 只认 vod_id，
+                        // 同 id 跨分类/换图复用旧 cell 残留旧封面状态；
+                        // 归属变整格重建，分页 append 归属/内容不变不重建
+                        .id(item.catCellIdentity(owner: itemsOwnerTitle))
                         .onAppear {
                             // 提前 9 条触发；首页态走 continueHome 先探首分类重合度再续拉
                             // （旧版首页禁续拉，推荐第一批滚到底停死；直接 append 第 2 页又会串台），
@@ -982,8 +1054,10 @@ struct CatSiteView: View {
                         }
                     }
                 }.padding(16)
-                // 1.1.22 与模块路一致：去 offset 弹入，加载中旧内容压暗，回包直换
-                .opacity(switching && !items.isEmpty ? 0.35 : 1)
+                // 切分类旧内容全隐（旧 0.35 压暗+骨架层 0.92 半透明背景，
+                // 旧封面/旧标题「推荐 N」透骨架残影数秒，真机实锤）；
+                // 失败 switching 落 false 旧条目原样恢复+错误横幅，不丢
+                .opacity(switching && !items.isEmpty ? 0 : 1)
                 .animation(nil, value: switching)
                 .allowsHitTesting(!switching)
                 if loading { ProgressView().padding(.bottom, 20) }
@@ -1008,7 +1082,9 @@ struct CatSiteView: View {
                                      textReserve: 54, resetKey: listGen,
                                      fixedColumns: 3)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(Theme.bg.opacity(0.92))
+                        // 不透明全覆盖：骨架块本身 surfaceMuted=黑 0.10
+                        // 半透明，背景再 0.92 必然透出下层旧网格/旧标题
+                        .background(Theme.bg)
                 }
             }
             .onChange(of: switching) { now in
@@ -1324,11 +1400,20 @@ struct CatDetailView: View {
             || LiveClassifier.nameIndicatesLive(remarks)
     }
     var body: some View {
-        DetailHost(backdropURL: effectivePic, baseURL: base) {
+        // 骨架期不给 backdrop 海报：DetailBackdrop 是整屏模糊海报
+        // (opacity 0.35+scale 1.4)，骨架块黑 0.10 半透明，整屏巨图
+        // 透骨架卡残影；头图海报仍在 DetailHeroHeader 定高框内显，
+        // 详情到齐 backdrop 再淡入取色
+        DetailHost(backdropURL: (detailLoading && groups.isEmpty) ? nil : effectivePic,
+                   baseURL: base) {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 DetailHeroHeader(title: item.vod_name, meta: catMetaLine) {
+                    // 定框裁切：海报只在头图框（屏高 0.42，Views2 定高）
+                    // 内 aspectFill，溢出 clipped 不撑宽/不溢下半页
                     PosterImage(urlString: effectivePic, baseURL: base)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .clipped()
                 }
                 VStack(alignment: .leading, spacing: 20) {
                 // 九段模板：头图→播放行+收藏→简介→评分行→(选季猫源无数据隐藏)→选集横滚
@@ -1396,9 +1481,16 @@ struct CatDetailView: View {
                 // 点击同帧转场到解析页：阶段文案+超时诊断+重试/取消，地址回来原位换播放器；
                 // 解析失败停在 error 态（stage 显错误），重试重走 beginPlay
                 PlayerLoadingView(title: playError == nil ? p.title : playTitle,
-                                  stage: playError ?? "解析地址…", timeout: 10,
+                                  stage: playError ?? "解析地址…",
+                                  poster: effectivePic, posterBaseURL: base,
+                                  timeout: 10,
                                   onCancel: { resolvingTitle = nil; playError = nil; resolveGen += 1 },
                                   onRetry: { if let ep = resolvingEp { beginPlay(ep, force: true) } })
+                // 解析期即按点播请求横屏（直播自报才锁竖）：旧版解析页
+                // 无方向宿主、竖屏 loading 等地址回来进播放页再等尺寸
+                // 转横；换 DirectPlayerPage 时其 beginPlayer 递增代次，
+                // 本页 endPlayer 延迟退出作废，不横→竖→横
+                .playerOrientation(isLive: playIsLive ?? false)
             } else {
             NavigationStack {
                 DirectPlayerPage(title: p.title, urlString: p.url,
@@ -1440,6 +1532,21 @@ struct CatDetailView: View {
         var number: Int?
         var index: Int
         var id: String { key }
+    }
+    // 集号单一真源：DanmakuTitle 解析优先，漏形态（「10集·1.1GB」
+    // 无「第」、集名头数字）Cat 侧补认，仍无才按序。旧版 number 为
+    // nil 时占位/角标用 index+1、卡下标题却是真实集名，两处必错位
+    // （占位第1集 vs 标题第10集）；占位/角标/标题同认此值
+    private static func displayEpisodeNumber(name: String, index: Int) -> Int {
+        if let n = DanmakuTitle.episodeNumber(in: name) { return n }
+        for pat in [#"(\d+)\s*[集话回]"#, #"(?i)\bEP?\s*0*(\d{1,4})\b"#,
+                    #"^\s*0*(\d{1,4})\s*[.·、:：\-]"#] {
+            if let r = name.range(of: pat, options: .regularExpression) {
+                let digits = name[r].filter { $0.isNumber }
+                if let n = Int(digits), n > 0 { return n }
+            }
+        }
+        return index + 1
     }
     private static func episodeKey(name: String) -> String {
         if let n = DanmakuTitle.episodeNumber(in: name) { return "n\(n)" }
@@ -1625,6 +1732,8 @@ struct CatDetailView: View {
                                     qualityTab = "全部"
                                     selectedResourceId = nil
                                 } label: {
+                                    let epNo = Self.displayEpisodeNumber(
+                                        name: choice.name, index: choice.index)
                                     // 共用选集剧照卡 196x110（旧 168x94 手写卡）；
                                     // 猫源无单集剧照/日期/时长/简介数据，传空图
                                     // 走集号占位（BUG-44：旧版退详情海报，
@@ -1633,11 +1742,16 @@ struct CatDetailView: View {
                                     EpisodeStillCard(
                                         imageURL: nil,
                                         baseURL: base,
-                                        fallbackEpisode: choice.number ?? (choice.index + 1),
+                                        fallbackEpisode: epNo,
                                         primaryReason: "无单集剧照",
-                                        badge: "\(choice.number ?? (choice.index + 1))",
+                                        badge: "\(epNo)",
                                         title: choice.name,
                                         selected: selectedChoice?.key == choice.key)
+                                    // 卡身份带集 key+集号：LazyHStack 跳滚到
+                                    // 已选集时槽位复用，旧卡占位集号残留
+                                    // 与新卡标题错位（第1集 vs 第10集）；
+                                    // 身份变整卡重建不串占位
+                                    .id("epcard|\(choice.key)|\(epNo)")
                                 }
                                 .buttonStyle(PressableButtonStyle())
                                 .id(choice.key)
@@ -1648,12 +1762,15 @@ struct CatDetailView: View {
                     }
                     .horizontalScrollSnap()
                     .detailHorizontalBleed()
+                    // 定位锚 leading 不用 center：横滚 viewAligned 吸附
+                    // 按卡缘对齐，center 停位与吸附打架、邻卡半裁停死；
+                    // leading 选中卡贴左内边距整卡可见、吸附同口径
                     .onAppear {
-                        if let sel = selectedChoice { proxy.scrollTo(sel.key, anchor: .center) }
+                        if let sel = selectedChoice { proxy.scrollTo(sel.key, anchor: .leading) }
                     }
                     .onChange(of: selectedEpisodeKey) { _, newKey in
                         guard let newKey else { return }
-                        withAnimation { proxy.scrollTo(newKey, anchor: .center) }
+                        withAnimation { proxy.scrollTo(newKey, anchor: .leading) }
                     }
                 }
             }
@@ -1823,7 +1940,7 @@ struct CatDetailView: View {
                     }
                 }
             }
-            .sheet(item: $lineSheet) { ResourceLineListSheet(data: $0) }
+            .resourceLineSheet($lineSheet)
         }
     }
     private var catMetaLine: String {

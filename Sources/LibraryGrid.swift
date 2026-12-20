@@ -571,6 +571,30 @@ func libraryEntryDestination(_ entry: LibraryEntry) -> some View {
 
 // MARK: 媒体库（方块网格 + 文件夹）
 
+/// 文件夹源格图标的锚点（folderId → 图标 bounds）。
+/// 开合动画不用 matchedGeometryEffect：旧实现只把卡片本体绑形变、
+/// 标题行只做原地 opacity transition、卡内固定宽度网格不随形变
+/// frame 缩放而溢出裁剪外，收回时标题/「整理」残留、成员图标
+/// 半透明散射到网格上（2026-12-20 20:51 真机录屏）。改实测源格
+/// frame，展开层（标题+卡+成员同一层）整体 scale+offset 缩回
+/// 源格位置后才卸载，成员不单独飞散、标题不残留。
+private struct FolderCellAnchorKey: PreferenceKey {
+    static var defaultValue: [String: Anchor<CGRect>] = [:]
+    static func reduce(value: inout [String: Anchor<CGRect>],
+                       nextValue: () -> [String: Anchor<CGRect>]) {
+        value.merge(nextValue()) { _, new in new }
+    }
+}
+
+/// 展开层实测尺寸（标题+卡），算缩回源格的 scale 用。
+private struct FolderCardSizeKey: PreferenceKey {
+    static var defaultValue: CGSize = .zero
+    static func reduce(value: inout CGSize, nextValue: () -> CGSize) {
+        let next = nextValue()
+        if next != .zero { value = next }
+    }
+}
+
 struct LibraryView: View {
     @EnvironmentObject var store: ModuleStore
     @EnvironmentObject var embyStore: EmbyStore
@@ -600,29 +624,76 @@ struct LibraryView: View {
     @State private var createName = ""
     @State private var selectedForCreate: Set<String> = []
 
-    @Namespace private var folderNS
+    // 文件夹开合状态机（单入口，所有路径统一走 open/close）：
+    // openFolderId = 展开层已挂载（含收回动画中）；folderExpanded =
+    // 展开目标态（false 时整层缩在源格位置）；folderClosing = 收回
+    // 动画中（可反向重开）；closingFolderId = 收回后要改数据
+    // （解散/删除），期间禁重开。收回先动画、后卸载、最后改数据，
+    // 不再同事务改 openFolderId 让过渡层与网格层双份渲染。
+    @State private var folderExpanded = false
+    @State private var folderClosing = false
+    @State private var folderCardSize: CGSize = .zero
+    @State private var folderAnimGeneration = 0
+    @State private var closingFolderId: String? = nil
 
-    // 文件夹开合单动画入口：所有开合路径（点格/编辑落点/长按菜单/
-    // 点卡外/删除解散）统一走这里，一次 withAnimation 事务驱动
-    // matchedGeometry 形变 + 背景/标题 opacity，不再各写各的动画。
     private func openFolder(_ id: String) {
         guard closingFolderId != id else { return }
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        withAnimation(reduceMotion ? nil : Theme.Motion.base) {
-            openFolderId = id
+        folderAnimGeneration += 1
+        if openFolderId == id {
+            // 收回动画中重开同夹：反向展开，不卸载不重测
+            folderClosing = false
+            withAnimation(reduceMotion ? nil : Theme.Motion.base) {
+                folderExpanded = true
+            }
+            return
+        }
+        // 先以缩回态挂载，实测到展开层尺寸后由 onPreferenceChange
+        // 触发展开动画（首帧在源格位置，不闪大卡）
+        folderClosing = false
+        folderExpanded = reduceMotion
+        folderCardSize = .zero
+        openFolderId = id
+        // 兜底：尺寸 preference 若未回调也不许卡在缩回态（scale 有
+        // geo 宽度近似值，照样从源格位置展开）
+        let generation = folderAnimGeneration
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+            guard generation == folderAnimGeneration, openFolderId == id,
+                  !folderExpanded, !folderClosing, !reduceMotion else { return }
+            withAnimation(Theme.Motion.base) { folderExpanded = true }
         }
     }
 
     private func closeFolder() {
-        withAnimation(reduceMotion ? nil : Theme.Motion.base) {
-            openFolderId = nil
+        guard openFolderId != nil, !folderClosing else { return }
+        if reduceMotion {
+            resetFolderOverlay()
+            return
+        }
+        folderClosing = true
+        folderAnimGeneration += 1
+        let generation = folderAnimGeneration
+        withAnimation(Theme.Motion.base) {
+            folderExpanded = false
+        }
+        // spring（response 0.34）+ 末段淡出约 0.45s 落定后才卸载；
+        // 提前卸载就是旧版散乱残影的来源之一
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+            guard generation == folderAnimGeneration else { return }
+            resetFolderOverlay()
         }
     }
 
-    // 文件夹 closing：解散/删除若与关浮层同事务，源格与浮层数据源
-    // 同帧消失，matchedGeometry 缩回无落点被截断闪消（冻结退修）。
-    // 先关浮层缩回源格，动画完成后再改数据；closing 期间禁重开同夹。
-    @State private var closingFolderId: String? = nil
+    private func resetFolderOverlay() {
+        folderAnimGeneration += 1
+        openFolderId = nil
+        folderExpanded = false
+        folderClosing = false
+        folderCardSize = .zero
+    }
+
+    // 解散/删除若与关浮层同事务，源格与浮层数据源同帧消失，缩回
+    // 无落点被截断闪消。先关浮层缩回源格，卸载后再改数据。
     private func mutateFolderAfterClose(_ folder: LibraryFolder,
                                         _ mutate: @escaping () -> Void) {
         guard openFolderId == folder.id else {
@@ -632,9 +703,22 @@ struct LibraryView: View {
         closingFolderId = folder.id
         closeFolder()
         DispatchQueue.main.asyncAfter(
-            deadline: .now() + (reduceMotion ? 0 : 0.38)) {
+            deadline: .now() + (reduceMotion ? 0 : 0.5)) {
             closingFolderId = nil
             withAnimation(reduceMotion ? nil : Theme.Motion.base) { mutate() }
+        }
+    }
+
+    /// 打开中的文件夹只剩 2 个成员时，移出/移入别夹/删除成员都会
+    /// 触发自动解散：先收回动画再改数据，不让浮层数据源先消失。
+    private func mutateAfterCloseIfOpenFolderDissolves(
+        entryId: String, _ mutate: @escaping () -> Void) {
+        if let folderId = openFolderId, closingFolderId == nil,
+           let folder = layout.folder(id: folderId),
+           folder.memberIds.contains(entryId), folder.memberIds.count <= 2 {
+            mutateFolderAfterClose(folder, mutate)
+        } else {
+            mutate()
         }
     }
 
@@ -687,12 +771,14 @@ struct LibraryView: View {
                         }
                     }
                 }
-                if let folderId = openFolderId, let folder = layout.folder(id: folderId) {
-                    // 单动画事务：matchedGeometry 形变 + 背景/标题 opacity
-                    // 同一 withAnimation（openFolder/closeFolder），
-                    // 格子按钮已去 Pressable 缩放，不再双动画叠加残影
-                    folderOverlay(folder)
-                        .zIndex(10)
+            }
+            // 展开层挂在网格之上，源格锚点经 preference 传入算缩回落点
+            .overlayPreferenceValue(FolderCellAnchorKey.self) { anchors in
+                Group {
+                    if let folderId = openFolderId,
+                       let folder = layout.folder(id: folderId) {
+                        folderOverlay(folder, sourceAnchor: anchors[folderId])
+                    }
                 }
             }
             .navigationTitle("媒体库")
@@ -792,8 +878,11 @@ struct LibraryView: View {
             .onAppear { layout.reconcile(validIds: validIds) }
             .onChange(of: validIds) { ids in layout.reconcile(validIds: ids) }
             .onChange(of: layout.folders) { _ in
-                if let folderId = openFolderId, layout.folder(id: folderId) == nil {
-                    closeFolder()
+                // 数据源已消失（外部解散/删除）无从缩回，硬重置状态，
+                // 不留 folderExpanded 残态影响下一次打开
+                if let folderId = openFolderId, layout.folder(id: folderId) == nil,
+                   closingFolderId != folderId {
+                    resetFolderOverlay()
                 }
             }
     ) }
@@ -1022,7 +1111,7 @@ struct LibraryView: View {
         let highlighted = editing && hoverToken == token &&
             hoverZone == .center && draggingToken != token &&
             !(draggingToken.map { LibraryLayoutStore.isFolderToken($0) } ?? false)
-        // 打开中冻结本格抖动：源格在浮层下继续转会让形变落点错位
+        // 打开中冻结本格抖动：源格在浮层下继续转会让缩回落点错位
         let cellJiggle = openFolderId == folder.id
             ? 0 : jiggleAngle(index: index, phase: phase)
         let cell = LibraryCell(title: folder.name,
@@ -1033,10 +1122,12 @@ struct LibraryView: View {
                                highlighted: highlighted) {
             LibraryFolderIcon(folder: folder, entriesById: entriesById,
                               size: iconSize(width: width))
-                .matchedGeometryEffect(id: "folder-\(folder.id)", in: folderNS,
-                                       isSource: openFolderId != folder.id)
+                // 上报图标 frame 作展开层缩回落点（锚点不触发状态更新）
+                .anchorPreference(key: FolderCellAnchorKey.self, value: .bounds) {
+                    [folder.id: $0]
+                }
         }
-        // 拖拽预览不带 matchedGeometry：预览与源格同 id 双注册是残影源之一
+        // 拖拽预览不带锚点：预览与源格同 id 双注册会抢落点
         let previewCell = LibraryCell(title: folder.name,
                                       subtitle: "\(folder.memberIds.count) 个条目",
                                       iconSize: iconSize(width: width),
@@ -1051,12 +1142,9 @@ struct LibraryView: View {
                 openFolder(folder.id)
             } label: {
                 cell
-                    // 打开中源格整格透明：图标已由 matchedGeometry 接管，
-                    // 标题/副标题不参与形变会透出残影（监工 FAIL 子项）
-                    .opacity(openFolderId == folder.id ? 0 : 1)
             }
-            // plain：Pressable 的 scale+opacity 与 matchedGeometry 同跑
-            // 是开合残影的第二动画，文件夹格不用（触感在 openFolder 给）
+            // plain：Pressable 的 scale+opacity 与开合动画同跑是残影
+            // 第二动画，文件夹格不用（触感在 openFolder 给）
             .buttonStyle(.plain)
             if editing && context != .search {
                 dropZones(token: token, onTap: { openFolder(folder.id) }) { dragged, target, zone in
@@ -1083,6 +1171,14 @@ struct LibraryView: View {
                     }
             }
         }
+        // 展开中源格整格透明（含删除角标，旧版角标是格外兄弟视图
+        // 不随格透明、编辑态打开会悬浮残留）；收回末段展开层缩到
+        // 源格位置并淡出时源格才延迟淡回，不与成员图标双份重叠。
+        // 挂载首帧 folderExpanded=false 源格仍显，展开触发才隐藏。
+        .opacity(openFolderId == folder.id && folderExpanded ? 0 : 1)
+        .animation(folderExpanded ? .easeOut(duration: 0.08)
+                                  : .easeIn(duration: 0.14).delay(0.22),
+                   value: folderExpanded)
         .contextMenu { folderMenu(folder) }
         .accessibilityLabel("文件夹 \(folder.name)，\(folder.memberIds.count) 个条目")
     }
@@ -1201,7 +1297,13 @@ alertMessage = error.localizedDescription
             } else {
                 ForEach(layout.folders) { folder in
                     Button {
-                        layout.addToFolder(entryId: entry.id, folderId: folder.id)
+                        if folder.id == openFolderId {
+                            layout.addToFolder(entryId: entry.id, folderId: folder.id)
+                        } else {
+                            mutateAfterCloseIfOpenFolderDissolves(entryId: entry.id) {
+                                layout.addToFolder(entryId: entry.id, folderId: folder.id)
+                            }
+                        }
                     } label: {
                         let isCurrent = layout.folder(containing: entry.id)?.id == folder.id
                         Label(folder.name, systemImage: isCurrent ? "checkmark" : "folder")
@@ -1213,7 +1315,9 @@ alertMessage = error.localizedDescription
         }
         if let folder = layout.folder(containing: entry.id) {
             Button {
-                layout.removeFromFolder(entryId: entry.id)
+                mutateAfterCloseIfOpenFolderDissolves(entryId: entry.id) {
+                    layout.removeFromFolder(entryId: entry.id)
+                }
             } label: {
                 Label("移出「\(folder.name)」", systemImage: "tray.and.arrow.up")
             }
@@ -1289,6 +1393,14 @@ alertMessage = error.localizedDescription
         // 固定格（网盘）不可删：任何入口到这里都直接返回，不摘布局
         // （删夹时固定格由 deleteFolderAll 恢复到顶层，见下）
         guard !entry.isFixed else { return }
+        // 打开中的文件夹删成员致解散时先收回再删（删夹整批走
+        // mutateFolderAfterClose，届时 openFolderId 已 nil 直删）
+        mutateAfterCloseIfOpenFolderDissolves(entryId: entry.id) {
+            performDeleteEntry(entry)
+        }
+    }
+
+    private func performDeleteEntry(_ entry: LibraryEntry) {
         layout.removeEntry(entry.id)
         switch entry.payload {
         case .module(let m):
@@ -1318,8 +1430,23 @@ alertMessage = error.localizedDescription
     // MARK: 文件夹毛玻璃大卡浮层（录屏样式）
     // 背景模糊变暗、标题在卡上方、卡内 3 列图标网格；点卡外关闭。
     // 浮层在主 NavigationStack 同层级：点条目 push 进模块，返回仍在文件夹里。
-    private func folderOverlay(_ folder: LibraryFolder) -> some View {
+    // 开合：标题+卡+成员同一层整体 scale+offset 在源格位置与居中
+    // 位置之间 spring（Theme.Motion.base 开合统一）；内容只在收回
+    // 末段淡出、背景独立淡入淡出，不再标题原地残留/成员散射。
+    private func folderOverlay(_ folder: LibraryFolder,
+                               sourceAnchor: Anchor<CGRect>?) -> some View {
         GeometryReader { geo in
+            // 源格图标在浮层坐标系的 frame；锚点缺失（搜索切换等）
+            // 退化为屏幕中心小缩放，不飞向错误位置
+            let sourceRect = sourceAnchor.map { geo[$0] }
+                ?? CGRect(x: geo.size.width / 2 - 36,
+                          y: geo.size.height / 2 - 36, width: 72, height: 72)
+            let cardWidth = folderCardSize.width > 0
+                ? folderCardSize.width : geo.size.width - 44
+            let collapsedScale = min(max(sourceRect.width / cardWidth, 0.05), 0.6)
+            let collapsedOffset = CGSize(
+                width: sourceRect.midX - geo.size.width / 2,
+                height: sourceRect.midY - geo.size.height / 2)
             ZStack {
                 Rectangle()
                     .fill(.ultraThinMaterial)
@@ -1327,8 +1454,8 @@ alertMessage = error.localizedDescription
                     .ignoresSafeArea()
                     .onTapGesture { closeFolder() }
                     .accessibilityLabel("关闭文件夹")
-                    // 背景与形变同事务淡入淡出，不再一帧全显/全消
-                    .transition(.opacity)
+                    .opacity(folderExpanded ? 1 : 0)
+                    .animation(.easeOut(duration: 0.25), value: folderExpanded)
                 VStack(spacing: 14) {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Button {
@@ -1353,7 +1480,6 @@ alertMessage = error.localizedDescription
                         .buttonStyle(PressableButtonStyle())
                     }
                     .padding(.horizontal, 6)
-                    .transition(.opacity)
                     ScrollView {
                         VStack(spacing: 12) {
                             folderGrid(folder, width: geo.size.width - 80)
@@ -1366,21 +1492,42 @@ alertMessage = error.localizedDescription
                         }
                         .padding(18)
                     }
-                    // 定宽：形变期间卡内网格宽度恒定，不随动画帧重排跳位
+                    // 定宽：动画期间卡内网格宽度恒定，整体缩放不重排
                     .frame(width: geo.size.width - 44)
                     .frame(maxHeight: geo.size.height * 0.58)
                     .background(.regularMaterial,
                                 in: RoundedRectangle(cornerRadius: 28))
-                    // 内容裁进圆角：形变中网格 pop 溢出圆角（监工 FAIL 子项）
                     .clipShape(RoundedRectangle(cornerRadius: 28))
                     .overlay(RoundedRectangle(cornerRadius: 28)
                         .stroke(Color.white.opacity(0.35), lineWidth: 1))
                     .shadow(color: .black.opacity(0.25), radius: 24, y: 12)
-                    .matchedGeometryEffect(id: "folder-\(folder.id)", in: folderNS,
-                                           isSource: true)
                 }
+                // 实测展开层尺寸供缩回 scale；首测到尺寸才触发展开
+                .background {
+                    GeometryReader { cardGeo in
+                        Color.clear.preference(key: FolderCardSizeKey.self,
+                                               value: cardGeo.size)
+                    }
+                }
+                // 内容淡入快、收回末段才淡出（缩到源格附近与源格
+                // 交叉淡化）；opacity 动画只挂内层，不抢外层形变曲线
+                .opacity(folderExpanded ? 1 : 0)
+                .animation(folderExpanded ? .easeOut(duration: 0.12)
+                                          : .easeIn(duration: 0.16).delay(0.2),
+                           value: folderExpanded)
                 .padding(.horizontal, 22)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+                .scaleEffect(folderExpanded ? 1 : collapsedScale)
+                .offset(folderExpanded ? .zero : collapsedOffset)
+                .allowsHitTesting(folderExpanded)
+            }
+            .onPreferenceChange(FolderCardSizeKey.self) { size in
+                guard size != .zero else { return }
+                if folderCardSize != size { folderCardSize = size }
+                if openFolderId == folder.id, !folderExpanded, !folderClosing,
+                   !reduceMotion {
+                    withAnimation(Theme.Motion.base) { folderExpanded = true }
+                }
             }
         }
     }
@@ -1432,7 +1579,9 @@ alertMessage = error.localizedDescription
                                               hoverToken: $hoverToken,
                                               hoverZone: $hoverZone) { dragged, _, _ in
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    layout.removeFromFolder(entryId: dragged)
+                    mutateAfterCloseIfOpenFolderDissolves(entryId: dragged) {
+                        layout.removeFromFolder(entryId: dragged)
+                    }
                 })
         .accessibilityLabel("移出文件夹区域")
     }

@@ -433,7 +433,8 @@ struct TMDBHomeView: View {
     private struct CachedSection: Codable { var name: String; var items: [TMDBItem] }
     private func load(force: Bool = false) async {
         // 短时缓存 + stale-while-revalidate（P1-1）：先显缓存，30 分钟内不重复拉 18 分区
-        let cacheKey = "home.tmdbCache.v2" , cacheDateKey = "home.tmdbCache.date"
+        // v2：平台分区新增，旧缓存无此五区须重拉
+        let cacheKey = "home.tmdbCache.v2", cacheDateKey = "home.tmdbCache.date"
         // 缓存绑 Key 指纹（只存哈希）：换 Key 不显旧 Key 的分区
         let fingerprint = String(HamoFile.sha256(tmdbKey).prefix(16))
         if UserDefaults.standard.string(forKey: "home.tmdbCache.fingerprint") != fingerprint {
@@ -1001,12 +1002,16 @@ struct ResourceGroupHeader: View {
     var font: Font = .headline
     var body: some View {
         HStack(spacing: 8) {
-            Text(title).font(font)
-            ResourceStrategyBadge(label: strategy)
+            // 长服务器名/组名只截断标题本身：旧版无 lineLimit，
+            // Emby 资源头标题理想宽可把徽标+计数推出页宽整行裁
+            Text(title).font(font).lineLimit(1).truncationMode(.tail)
+                .layoutPriority(-1)
+            ResourceStrategyBadge(label: strategy).fixedSize()
             Text(shown == total ? "\(total)" : "\(shown)/\(total)")
-                .font(.caption).foregroundStyle(.secondary)
+                .font(.caption).foregroundStyle(.secondary).fixedSize()
             Spacer(minLength: 0)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 // Rex 画质 tab：全部/4K/1080P/720P/其他，只显实际有资源的档位+计数，
@@ -1194,6 +1199,10 @@ struct DetailBackdrop: View {
                                startPoint: .top, endPoint: .bottom)
                     .transition(.opacity)
             }
+            // 无图不渲染占位层：榜单/人物未加载/猫源骨架期 backdrop
+            // 为 nil，旧版整屏 surfaceMuted 占位+图标模糊透底，
+            // 非沉浸页底色被洗灰；无图只留 Theme.bg+渐变
+            if let urlString, !urlString.isEmpty {
             PosterImage(urlString: urlString, module: module, baseURL: baseURL,
                         onLoaded: { [urlString] ui in
                             // 事件驱动取色：海报落位即算主色（后台采样），
@@ -1214,6 +1223,7 @@ struct DetailBackdrop: View {
                 .blur(radius: 60)
                 .opacity(tint == nil || tintURL != urlString ? 0.35 : 0.18)
                 .scaleEffect(1.4)
+            }
             LinearGradient(colors: [.clear, Theme.bg.opacity(0.72), Theme.bg],
                            startPoint: .top, endPoint: .bottom)
         }
@@ -1242,30 +1252,51 @@ struct DetailBackdrop: View {
 // 宿主层只此一处：DetailBackdrop 背景、ignoresSafeArea(.top)、空标题
 // inline、导航毛玻璃、藏 tabBar、edgeSwipeBack。改宿主口径只改这里，
 // 四处同步；各详情根不得再手写同款修饰（grep 四处 DetailHost( 为证）。
+// 宿主统一续：榜单（Extras RankingView）与人物页（PersonView /
+// ModulePersonView，Emby 演员入口同路）旧版各自手写背景/标题/
+// edgeSwipeBack 且内层无 detailPageWidth 钉宽，宽子视图在竖滚
+// 不定宽 proposal 下居中溢出整页裁；现同迁本宿主，immersive=false
+// 只关沉浸头图口径（不 ignoresSafeArea 顶、不缩放淡入、显标题），
+// 父提案定宽/钉宽/裁切与四详情同一单源。
 // BUG-35：部署 17.4 无 navigationTransition(.zoom)（iOS 18 才有）；真
 // zoom 还需每张源卡片 matchedTransitionSource + 共享 namespace，入口
 // 遍布多文件、本片不改全部源卡片，故不做 availability-gated 假 zoom
-// （无 matched 源时该修饰不产生 zoom 效果，写了是假修）。替代口径仿
-// LibraryGrid EntryZoomIn：内容 0.98→1 + 淡入、Theme.Motion.base
-// spring，entered 闩锁只首帧一次（从播放页返回 onAppear 重触发不
-// 重播），accessibilityReduceMotion 直接落位无动画。幅度小、与系统
-// push 并行不打架；backdrop 不缩放，防缩小时边缘露底。
+// （无 matched 源时该修饰不产生 zoom 效果，写了是假修）。替代过渡
+// 只留淡入（旧 0.98→1 缩放 spring 可过冲>1，与整页放大裁切真机
+// 现象同形，整页裁切未关闭前不保留任何宿主缩放），entered 闩锁
+// 只首帧一次，accessibilityReduceMotion 直接落位无动画。
 struct DetailHost<Content: View>: View {
     var backdropURL: String?
     var module: JSModule? = nil
     var baseURL: String? = nil
+    var title: String = ""
+    var immersive: Bool = true
     @ViewBuilder var content: () -> Content
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var entered = false
     var body: some View {
+        // 宿主定宽单源（整页放大裁切真机回归，1.1.23 继续播放入口
+        // 起、1.1.24 所有入口）：旧链三件叠加——GeometryReader 量宽
+        // 经 environment 下发钉死、bleed 行 frame(宿主宽)+offset(-20)
+        // +maxWidth 外扩、宿主 0.98→1 缩放。真机帧证据为内容按
+        // 栏宽+40 居中排版、左右 padding 被溢出吃掉、选集行拉不动，
+        // 首页/媒体库不走本宿主故正常。现全拆：宿主只认导航栈父
+        // 提案（maxWidth/maxHeight infinity 左上锚+硬裁），不量宽、
+        // 不下发宽度、不缩放；横滚行收回栏内宽（detailHorizontalBleed
+        // 不再外扩），页内任何子视图理想宽超栏只在栏内截断/裁切，
+        // 不推宽整页。Rex 横滚到屏边 bleed 暂让位于不裁切，待真机
+        // 确认整页正常后再单独评估恢复。
         ZStack {
             DetailBackdrop(urlString: backdropURL, module: module, baseURL: baseURL)
             content()
-                .scaleEffect(entered || reduceMotion ? 1 : 0.98)
-                .opacity(entered || reduceMotion ? 1 : 0)
+                .frame(maxWidth: .infinity, maxHeight: .infinity,
+                       alignment: .topLeading)
+                .clipped()
+                .opacity(!immersive || entered || reduceMotion ? 1 : 0)
         }
-        .ignoresSafeArea(edges: .top)
-        .navigationTitle("")
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .ignoresSafeArea(edges: immersive ? .top : [])
+        .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(.ultraThinMaterial, for: .navigationBar) // 沉浸头图导航毛玻璃
         .toolbar(.hidden, for: .tabBar)
@@ -1308,12 +1339,16 @@ struct DetailHeroHeader<ImageContent: View>: View {
                     Text(title).font(.title2.bold()).foregroundStyle(.white)
                         .shadow(color: .black.opacity(0.6), radius: 6, y: 2)
                         .multilineTextAlignment(.center).lineLimit(3)
+                        .frame(maxWidth: .infinity)
                         .padding(.horizontal, 28)
                     if !meta.isEmpty {
+                        // Emby meta 含服务器名，长名只截断胶囊内文本，
+                        // 不把胶囊撑出页宽（整页裁切同族）
                         Text(meta).font(.subheadline).foregroundStyle(.secondary)
-                            .lineLimit(1)
+                            .lineLimit(1).truncationMode(.tail)
                             .padding(.horizontal, 12).padding(.vertical, 5)
                             .background(.ultraThinMaterial, in: Capsule())
+                            .padding(.horizontal, 20)
                     }
                 }
                 .padding(.bottom, 8)
@@ -1325,26 +1360,40 @@ struct DetailHeroHeader<ImageContent: View>: View {
     }
 }
 
-extension View {
-    // 详情横滚全宽到边：抵消页面 20 边距，内容首尾仍留 20 内边距，
-    // 滑动时卡片能滑到屏幕边缘不被空条阻隔（Rex 规格）
-    func detailHorizontalBleed() -> some View {
-        // 先钉横滚框宽=内栏宽再负边距外扩到屏边：框宽不随内容长，
-        // bleed 只扩可视区不扩详情页布局宽（横滚溢出整页右移的来源）
-        frame(maxWidth: .infinity)
-            .padding(.horizontal, -20)
-            .contentMargins(.horizontal, 20, for: .scrollContent)
+// 详情页宽：只认父提案宽（宿主 maxWidth infinity 左锚），内容栈
+// frame(maxWidth:.infinity, alignment:.leading) 报提案宽、宽子视图
+// 左锚裁右，不居中溢出。旧实测宽 environment/containerRelativeFrame
+// 两版均真机整页裁，已废弃不留回退分支。
+private struct DetailPageWidthModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .clipped()
+    }
+}
+// 详情横滚行：收回栏内宽（父 padded 栈提案宽），首卡与栏左缘
+// 对齐、滑动在栏内裁切。旧 bleed 外扩（frame 宿主宽+offset-20+
+// contentMargins 20 / 更早负 padding）是整页按栏宽+40 排版居中
+// 裁切与选集拉不动的嫌疑源，整页裁切关闭前不恢复到边 bleed。
+private struct DetailHorizontalBleedModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentMargins(.horizontal, 0, for: .scrollContent)
             .scrollClipDisabled(false)
+    }
+}
+extension View {
+    func detailHorizontalBleed() -> some View {
+        modifier(DetailHorizontalBleedModifier())
     }
     // 横滚吸附共用（全量横滚行统一口径，勿再逐行手写
     // scrollTargetBehavior/scrollTargetLayout）：ScrollView 侧套
     // horizontalScrollSnap、内容栈侧套 horizontalScrollSnapLayout，
-    // 两半缺一不吸附（旧版只有 App 选集行两半齐，资源行只挂
-    // layout 无 behavior、其余行全无，停位半卡截断）。
-    // inset=该行原首尾内边距：改走 contentMargins 后吸附停位与
-    // 首卡左缘对齐该边距；套用时须去掉内容栈同值 horizontal
-    // padding 防双倍边距。detailHorizontalBleed 行 inset 传 0，
-    // bleed 自带 contentMargins 20 且在其后覆盖，不双写。
+    // 两半缺一不吸附。inset=该行原首尾内边距：改走 contentMargins
+    // 后吸附停位与首卡左缘对齐该边距；套用时须去掉内容栈同值
+    // horizontal padding 防双倍边距。detailHorizontalBleed 行
+    // inset 传 0（栏内宽口径，contentMargins 0）。
     func horizontalScrollSnap(inset: CGFloat = 0) -> some View {
         scrollTargetBehavior(.viewAligned)
             .contentMargins(.horizontal, inset, for: .scrollContent)
@@ -1352,18 +1401,8 @@ extension View {
     func horizontalScrollSnapLayout() -> some View {
         scrollTargetLayout()
     }
-    // L-007 裁切：详情外层 VStack 宽度钉死为滚动容器宽。旧版宽度由最宽
-    // 子视图决定（横滚 bleed/长简介/头图任一超宽，整页居中溢出两侧同裁，
-    // 继续观看入口与半糖直播详情实锤）；钉死后子视图只在容器宽内排版。
     func detailPageWidth() -> some View {
-        // 四详情+骨架已全接（TMDB/Emby 本文件、Hamo App、猫源 Cat，
-        // grep 复核）；仍右移左裁说明单 maxWidth 钉不住：ScrollView
-        // proposal 不定宽时 frame 跟最宽子视图走。containerRelative
-        // 按滚动容器可见宽钉死（横屏容器即安全区内宽），clipped 兜底
-        // 子视图视觉溢出不推页。真机横屏右缘待验。
-        containerRelativeFrame(.horizontal, alignment: .leading)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .clipped()
+        modifier(DetailPageWidthModifier())
     }
 }
 
@@ -1419,7 +1458,10 @@ struct ResourceLineCard: View {
             let cardBucket = QualityBucket.bucket(option.badgeText + " " + option.desc)
             let cardBadges = QualityBucket.codecBadges(option.badgeText)
             let cardSize = QualityBucket.parseSize(option.badgeText + " " + option.desc)
-            let cardParts: [String] = (cardBucket != "其他" ? [cardBucket] : []) + cardBadges + (cardSize > 0 ? [ByteCountFormatter.string(fromByteCount: Int64(cardSize), countStyle: .file)] : [])
+            let cardParts: [String] = (cardBucket != "其他" ? [cardBucket] : [])
+                + cardBadges
+                + (cardSize > 0 ? [ByteCountFormatter.string(
+                    fromByteCount: Int64(cardSize), countStyle: .file)] : [])
             let cardMeta = cardParts.joined(separator: " · ")
             Text(cardMeta.isEmpty
                  ? (option.desc.isEmpty ? option.path : option.desc)
@@ -1462,10 +1504,18 @@ struct ResourceLineSheetData: Identifiable {
 }
 struct ResourceLineListSheet: View {
     let data: ResourceLineSheetData
+    // 点行即播的宿主回调：宿主先关小窗、onDismiss 后再全屏呈现播放页。
+    // 旧版 destination 在 sheet 自己的 NavigationStack 里 push，
+    // 播放页困在 detent 小窗内、再叠 showFullscreen 展开动画与
+    // 等视频尺寸才转横屏，选清晰度点百度资源时序全乱（竖屏小窗
+    // loading 停留久、转全屏转横屏分三段）。
+    var onPlay: ((ResourceLineOption) -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
     @State private var selectedId: String?
-    init(data: ResourceLineSheetData) {
+    init(data: ResourceLineSheetData,
+         onPlay: ((ResourceLineOption) -> Void)? = nil) {
         self.data = data
+        self.onPlay = onPlay
         _selectedId = State(initialValue: data.selectedId ?? data.options.first?.id)
     }
     var body: some View {
@@ -1473,24 +1523,20 @@ struct ResourceLineListSheet: View {
             ScrollView {
                 VStack(spacing: 12) {
                     ForEach(data.options) { option in
-                        if let destination = data.destination {
-                            NavigationLink { destination(option) } label: {
-                                row(option)
-                            }
-                            .buttonStyle(PressableButtonStyle())
-                            .simultaneousGesture(TapGesture().onEnded {
-                                selectedId = option.id
-                                data.onSelect(option)
-                            })
-                        } else {
-                            Button {
-                                selectedId = option.id
-                                data.onSelect(option)
+                        Button {
+                            selectedId = option.id
+                            data.onSelect(option)
+                            if let onPlay {
+                                // 只登记待播并关小窗；全屏呈现/解析
+                                // 触发都在宿主 sheet onDismiss 后，
+                                // 不与退场动画同帧竞争呈现层
+                                onPlay(option)
+                            } else {
                                 dismiss()
                                 data.action?(option)
-                            } label: { row(option) }
-                            .buttonStyle(PressableButtonStyle())
-                        }
+                            }
+                        } label: { row(option) }
+                        .buttonStyle(PressableButtonStyle())
                     }
                 }
                 .padding(16)
@@ -1562,6 +1608,50 @@ struct ResourceLineListSheet: View {
     }
 }
 
+// 资源小窗→全屏时序单一真源（四详情共用）：点行登记待播→关
+// sheet→onDismiss 后宿主 fullScreenCover 真全屏呈现（destination
+// 路）或再触发解析（猫源 action 路，旧版 dismiss+action 同 tick，
+// fullScreenCover 与 sheet 退场同帧竞争、呈现被吞/延迟）。
+struct ResourcePlayRequest: Identifiable {
+    let id = UUID()
+    let view: AnyView
+}
+struct ResourceLineSheetModifier: ViewModifier {
+    @Binding var sheet: ResourceLineSheetData?
+    @State private var pendingView: ResourcePlayRequest?
+    @State private var pendingAction: (() -> Void)?
+    @State private var playCover: ResourcePlayRequest?
+    func body(content: Content) -> some View {
+        content
+            .sheet(item: $sheet, onDismiss: {
+                if let pendingView {
+                    self.pendingView = nil
+                    playCover = pendingView
+                } else if let pendingAction {
+                    self.pendingAction = nil
+                    pendingAction()
+                }
+            }) { data in
+                ResourceLineListSheet(data: data, onPlay: { option in
+                    if let destination = data.destination {
+                        pendingView = ResourcePlayRequest(
+                            view: destination(option))
+                    } else if let action = data.action {
+                        pendingAction = { action(option) }
+                    }
+                    sheet = nil
+                })
+            }
+            .fullScreenCover(item: $playCover) { $0.view }
+    }
+}
+extension View {
+    func resourceLineSheet(
+        _ sheet: Binding<ResourceLineSheetData?>
+    ) -> some View {
+        modifier(ResourceLineSheetModifier(sheet: sheet))
+    }
+}
 
 // MARK: - 选集剧照卡（共用组件）
 // TMDB/Emby 两详情选集横滚同壳抽共用：196x110 剧照（旧 168x94
@@ -1740,7 +1830,7 @@ struct TMDBDetailView: View {
                                 PlayerPage(module: target.module, detail: target.detail, source: target.source, episode: target.episode, sourceItem: target.item)
                             } label: {
                                 Label(selectedEpisode.map { "播放第\($0.episode_number)集" } ?? "播放", systemImage: "play.fill")
-                                    .font(.headline)
+                                    .font(.headline).lineLimit(1)
                                     .frame(maxWidth: .infinity).padding(.vertical, 16)
                                     .background(Color.white, in: Capsule())
                                     .foregroundStyle(.black)
@@ -1751,7 +1841,7 @@ struct TMDBDetailView: View {
                                 EmbyDetailView(server: em.0, item: em.1, focusSeason: selectedSeason, focusEpisode: selectedEpisode?.episode_number)
                             } label: {
                                 Label("播放（Emby）", systemImage: "play.fill")
-                                    .font(.headline)
+                                    .font(.headline).lineLimit(1)
                                     .frame(maxWidth: .infinity).padding(.vertical, 16)
                                     .background(Color.white, in: Capsule())
                                     .foregroundStyle(.black)
@@ -1759,7 +1849,7 @@ struct TMDBDetailView: View {
                             .buttonStyle(PressableButtonStyle())
                         } else {
                             Label(episodesLoading ? "加载集数中…" : (matching ? "匹配资源中…" : (selectedEpisode != nil && !matches.isEmpty ? "该集暂无资源" : "暂无资源")), systemImage: "play.fill")
-                                .font(.headline)
+                                .font(.headline).lineLimit(1)
                                 .frame(maxWidth: .infinity).padding(.vertical, 16)
                                 .background(Color.gray.opacity(0.35), in: RoundedRectangle(cornerRadius: Theme.Radius.xl))
                                 .foregroundStyle(.white)
@@ -1852,16 +1942,28 @@ struct TMDBDetailView: View {
                                 .padding(.trailing, 4)
                                 .horizontalScrollSnapLayout()
                             }
+                            .defaultScrollAnchor(.leading)
                             .horizontalScrollSnap()
                             .detailHorizontalBleed()
+                            // 初始定位：首屏内（第 1/2 集）不滚、停首集
+                            // 左对齐；选中在首屏外才滚入且锚 leading
+                            // 与吸附停位同口径。旧 onAppear/onChange
+                            // 无条件 scrollTo(.center)：集数异步到齐
+                            // 默认选中第 1 集也触发居中滚，viewAligned
+                            // 吸附再 settle 到邻卡，初始停第 4/5 集
+                            // 邻卡半裁（1.1.24 真机）。
                             .onAppear {
-                                if let sel = selectedEpisode {
-                                    proxy.scrollTo(sel.id, anchor: .center)
+                                if let sel = selectedEpisode,
+                                   let idx = episodes.firstIndex(where: { $0.id == sel.id }),
+                                   idx >= 2 {
+                                    proxy.scrollTo(sel.id, anchor: .leading)
                                 }
                             }
                             .onChange(of: selectedEpisode?.id) { _, newId in
-                                guard let newId else { return }
-                                withAnimation { proxy.scrollTo(newId, anchor: .center) }
+                                guard let newId,
+                                      let idx = episodes.firstIndex(where: { $0.id == newId }),
+                                      idx >= 2 else { return }
+                                withAnimation { proxy.scrollTo(newId, anchor: .leading) }
                             }
                             }
                         }
@@ -2213,7 +2315,7 @@ struct TMDBDetailView: View {
                 }
             }
         }
-        .sheet(item: $lineSheet) { ResourceLineListSheet(data: $0) }
+        .resourceLineSheet($lineSheet)
     }
     private var castSection: some View {
         Group {
@@ -3566,7 +3668,7 @@ struct EmbyDetailView: View {
                                     playLink(ep: ep, label: "播放\(episodeLabel(ep))")
                                 } else {
                                     Label(loading ? "加载集数中…" : "暂无集数", systemImage: "play.fill")
-                                        .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 16)
+                                        .font(.headline).lineLimit(1).frame(maxWidth: .infinity).padding(.vertical, 16)
                                         .background(Color.gray.opacity(0.35), in: RoundedRectangle(cornerRadius: Theme.Radius.xl))
                                         .foregroundStyle(.white)
                                 }
@@ -3656,16 +3758,23 @@ struct EmbyDetailView: View {
                                     .padding(.trailing, 4)
                                     .horizontalScrollSnapLayout()
                                 }
+                                .defaultScrollAnchor(.leading)
                                 .horizontalScrollSnap()
                                 .detailHorizontalBleed()
+                                // 初始定位同 TMDB 口径：首屏内不滚，
+                                // 首屏外锚 leading 滚入，不居中推邻卡
                                 .onAppear {
-                                    if let id = selectedEpisode?.Id {
-                                        proxy.scrollTo(id, anchor: .center)
+                                    if let id = selectedEpisode?.Id,
+                                       let idx = seasonEpisodes.firstIndex(where: { $0.Id == id }),
+                                       idx >= 2 {
+                                        proxy.scrollTo(id, anchor: .leading)
                                     }
                                 }
                                 .onChange(of: selectedEpisodeId) { _, newId in
-                                    guard let newId else { return }
-                                    withAnimation { proxy.scrollTo(newId, anchor: .center) }
+                                    guard let newId,
+                                          let idx = seasonEpisodes.firstIndex(where: { $0.Id == newId }),
+                                          idx >= 2 else { return }
+                                    withAnimation { proxy.scrollTo(newId, anchor: .leading) }
                                 }
                             }
                         }
@@ -3718,7 +3827,7 @@ struct EmbyDetailView: View {
                             .detailHorizontalBleed()
                         }
                         .task(id: ep.Id) { await loadVariants(epId: ep.Id) }
-                        .sheet(item: $lineSheet) { ResourceLineListSheet(data: $0) }
+                        .resourceLineSheet($lineSheet)
                     }
                     // 段8/9/10 演员/剧照/相似横滚：无数据整段隐藏
                     embyCastSection
@@ -3742,7 +3851,12 @@ struct EmbyDetailView: View {
         var Name: String
         var Role: String?
         var type: String?
-        var PrimaryImageTag: String?; enum CodingKeys: String, CodingKey { case Id, Name, Role, PrimaryImageTag; case type = "Type" }; var id: String { Id }
+        var PrimaryImageTag: String?
+        var id: String { Id }
+        enum CodingKeys: String, CodingKey {
+            case Id, Name, Role, PrimaryImageTag
+            case type = "Type"
+        }
     }
     private struct EmbyPeopleResponse: Decodable {
         var People: [EmbyPersonEntry]?
@@ -3914,7 +4028,7 @@ struct EmbyDetailView: View {
             playerPage(ep: ep, mediaSourceId: variantsForId == ep.Id ? chosenVariant?.id : nil)
         } label: {
             Label(label, systemImage: "play.fill")
-                .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 16)
+                .font(.headline).lineLimit(1).frame(maxWidth: .infinity).padding(.vertical, 16)
                 .background(Color.white, in: Capsule())
                 .foregroundStyle(.black)
         }
@@ -4559,11 +4673,11 @@ struct DirectPlayerPage: View {
                 // 解析黑屏出口真接线：重试=同集重走 selectEpisode
                 // （resolveGeneration 递增作废旧回包），返回=closeDirect
                 PlayerLoadingView(title: activeTitle, stage: "切集取流中…",
-                                  timeout: 15, onCancel: { closeDirect() },
+                                  poster: historyPoster, timeout: 15, onCancel: { closeDirect() },
                                   onRetry: { selectEpisode(curEp) })
             } else if resolveInitialURL != nil && !initialResolved {
                 PlayerLoadingView(title: activeTitle, stage: initialDiag.isEmpty ? "向服务器取流…" : initialDiag,
-                                  timeout: 15, onCancel: { closeDirect() },
+                                  poster: historyPoster, timeout: 15, onCancel: { closeDirect() },
                                   onRetry: { initialRetryGeneration += 1 })
             } else if let url = validURL {
                 kernelBranch(url: url)
@@ -4578,9 +4692,9 @@ struct DirectPlayerPage: View {
             if showDanmakuPanel {
                 DanmakuPanel(controller: danmaku) { showDanmakuPanel = false }
             }
-            if validURL != nil, resolveError == nil {
-                PlayerLockOverlay()
-            }
+            // 探测/取流期撤锁钮+边缘条（同 App 路；录屏左侧锁钮悬空）
+            if validURL != nil, resolveError == nil, !probePending, !resolvingEpisode,
+               initialResolved || resolveInitialURL == nil { PlayerLockOverlay() }
         }
         .matchedGeometryEffect(id: "direct-shrink", in: directShrinkNS,
                                isSource: !exitingPlayer)
@@ -4595,6 +4709,7 @@ struct DirectPlayerPage: View {
         }
         // 方向宿主层：挂直连页外层，切集/切内核只换内层视图不触发方向退出
         .playerOrientation(isLive: isLive)
+        .statusBarHidden(true) // 直连/猫源/Emby 同模块路藏状态栏（录屏浅灰条）
         .navigationTitle(activeTitle)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
@@ -4766,7 +4881,8 @@ struct DirectPlayerPage: View {
 
     @ViewBuilder private func kernelBranch(url: URL) -> some View {
         if probePending {
-                    PlayerLoadingView(title: activeTitle, stage: "探测流形态…", timeout: 8,
+                    PlayerLoadingView(title: activeTitle, stage: "探测流形态…",
+                                      poster: historyPoster, timeout: 8,
                                       onCancel: { closeDirect() },
                                       onRetry: { probeGeneration += 1 },
                                       extraActionLabel: "跳过探测直接播",
@@ -6225,12 +6341,19 @@ enum OrientationResolver {
         generation += 1
         currentGeneration = generation
         manualOverride = false
-        // 直播锁竖屏并立即请求转回；点播解锁靠转手机/全屏按钮/Aether 无尺寸 API 不猜方向。
-        // 切集/切内核新视图接管时若此前已横屏，保留横屏请求不转竖再转回
-        if !isLive, desiredLandscape == true {
+        // 直播锁竖屏并立即请求转回；点播进页即请求横屏（影视横屏
+        // 为主，百度等网盘资源 resolve/预探慢，旧版只解锁等视频
+        // 尺寸回调才 autoRotate，竖屏小窗 loading 停留久再分段
+        // 转横）。竖屏视频尺寸回来后 autoRotate 纠回竖屏；设置关
+        // 自动旋转只解锁不强转，尊重用户。切集/切内核新视图接管
+        // 同样直接横屏，不转竖再转回。
+        if isLive {
+            apply(.portrait)
+        } else if UserDefaults.standard.object(
+            forKey: SettingsKey.autoRotate) as? Bool ?? true {
             apply(.landscape)
         } else {
-            apply(isLive ? .portrait : .allButUpsideDown, request: isLive)
+            apply(.allButUpsideDown, request: false)
         }
         return generation
     }
@@ -6266,12 +6389,41 @@ enum OrientationResolver {
         else { return }
         autoRotate(videoSize: videoSize)
     }
+    // apply 代次：延迟重申只认最新一次 apply，手动切向/退出/新页
+    // begin 后旧重申作废，不把用户新方向拽回去（竞态守卫）
+    private static var applyGeneration = 0
     private static func apply(_ mask: UIInterfaceOrientationMask, request: Bool = true) {
         AppDelegate.orientationLock = mask
         desiredLandscape = mask == .landscape ? true : mask == .portrait ? false : nil
-        guard request, let scene else { return }
+        applyGeneration += 1
+        let gen = applyGeneration
+        guard request else { return }
+        requestGeometry(mask)
+        // 录屏实锤竞态：进页 beginPlayer 与 push/fullScreenCover/
+        // 全屏 overlay 动画同帧发 geometry 请求会被系统吞掉，探测
+        // 期整段竖屏黑屏、探测完 autoRotate 重申才斜转横屏。转场
+        // 落定后 0.45/1.1 秒各重申一次（仍与期望不符才发，已转
+        // 到位零打扰）；代次+期望双守卫防覆盖手动/退出新方向。
+        for delay in [0.45, 1.1] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                guard gen == applyGeneration,
+                      AppDelegate.orientationLock == mask else { return }
+                let wantLandscape = mask == .landscape
+                let wantPortrait = mask == .portrait
+                guard wantLandscape || wantPortrait,
+                      let cur = scene?.interfaceOrientation,
+                      cur.isLandscape != wantLandscape else { return }
+                requestGeometry(mask)
+            }
+        }
+    }
+    private static func requestGeometry(_ mask: UIInterfaceOrientationMask) {
+        guard let scene else { return }
+        // 先刷新 supported orientations 再发请求（旧序请求在前，
+        // 系统按旧 mask 评估可吞掉本次旋转）
+        scene.windows.first?.rootViewController?
+            .setNeedsUpdateOfSupportedInterfaceOrientations()
         scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask))
-        scene.windows.first?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
     }
 }
 

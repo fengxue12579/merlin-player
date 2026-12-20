@@ -47,7 +47,7 @@ final class FontLibraryStore: ObservableObject {
         }
         // kCTFontManagerErrorAlreadyRegistered=105：重复注册属正常
         if CFErrorGetCode(error) == 105 { return nil }
-        return "字体注册失败：\((CFErrorCopyDescription(error) as String))"
+        return "字体注册失败：\(CFErrorCopyDescription(error) as String)"
     }
 
     /// 启动/进播放前注册全部导入字体；真失败回显 lastError 不吞。
@@ -516,6 +516,10 @@ struct RankingView: View {
     ]
 
     var body: some View {
+        // 宿主统一：榜单旧版自写背景/标题、内层无钉宽，tab 横滚+
+        // List 行宽子视图可居中溢出整页裁；迁 DetailHost 非沉浸
+        // 变体，父提案定宽/detailPageWidth/硬裁与四详情同一单源
+        DetailHost(backdropURL: nil, title: "榜单", immersive: false) {
         VStack(spacing: 0) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
@@ -557,6 +561,7 @@ struct RankingView: View {
                                 .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.s))
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(item.displayTitle).font(.headline).lineLimit(2)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
                                 HStack(spacing: 8) {
                                     if let v = item.vote_average, v > 0 {
                                         Text(String(format: "★ %.1f", v))
@@ -567,8 +572,11 @@ struct RankingView: View {
                                     }
                                 }
                                 .font(.caption).foregroundStyle(.secondary)
+                                .lineLimit(1).truncationMode(.tail)
                             }
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .listRowBackground(Color.clear)
                 }
@@ -576,9 +584,8 @@ struct RankingView: View {
                 .refreshable { await load() }
             }
         }
-        .background(Theme.bg.ignoresSafeArea())
-        .navigationTitle("榜单")
-        .navigationBarTitleDisplayMode(.inline)
+        .detailPageWidth()
+        }
         .task(id: tab) { await load() }
     }
 

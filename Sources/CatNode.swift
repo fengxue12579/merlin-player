@@ -42,7 +42,32 @@ final class CatNode: ObservableObject {
 
     static let md5URL = "https://raw.githubusercontent.com/fiihxrt/cat/refs/heads/main/index.js.md5"
     static let jsURL = "https://raw.githubusercontent.com/fiihxrt/cat/refs/heads/main/index.js"
-    static let base = "http://127.0.0.1:9988"
+    static let preferredBase = "http://127.0.0.1:9988"
+    /// 实际监听基址：9988 被占时脚本会自行改听 2334（活体实测），
+    /// boot 的 factory 包装还会续试 10088…并经 9989 上报实际端口。
+    /// 客户端一律认这里，不再写死 9988 把已自愈的服务判成连接失败。
+    nonisolated static var base: String {
+        let saved = UserDefaults.standard.string(forKey: "cat.actualBase") ?? ""
+        return isLoopbackBase(saved) ? saved : preferredBase
+    }
+    nonisolated static func isLoopbackBase(_ raw: String) -> Bool {
+        guard let u = URL(string: raw), u.scheme?.lowercased() == "http",
+              let host = u.host?.lowercased(),
+              ["127.0.0.1", "localhost", "::1"].contains(host),
+              let port = u.port, (1024...65535).contains(port),
+              port != 9989, port != 9999 else { return false }
+        return true
+    }
+    nonisolated static func setActualBase(port: Int) {
+        guard (1024...65535).contains(port), port != 9989, port != 9999 else { return }
+        let value = "http://127.0.0.1:\(port)"
+        let d = UserDefaults.standard
+        d.set(value, forKey: "cat.actualBase")
+        // 已有猫源入口才同步地址；用户删过入口（catBase 已清）不借自愈复活
+        if let existing = d.string(forKey: "catBase"), !existing.isEmpty {
+            d.set(value, forKey: "catBase")
+        }
+    }
 
     // 上限（字段/大小）：profile 归一化后 ≤256KB、深度 ≤8、总字段 ≤1024、
     // 单字典 ≤256 键、键长 ≤128、单字符串 ≤32KB；9989 单请求 ≤1MB、头 ≤16KB；
@@ -118,6 +143,7 @@ final class CatNode: ObservableObject {
             defaults.set(true, forKey: "cat.pendingConfirmed")
             defaults.removeObject(forKey: "cat.failedSHA")
             defaults.set(expected, forKey: "cat.md5")
+            UserDefaults.standard.set(Self.base, forKey: "catBase")
             if running || started {
                 status = "脚本已下载校验（SHA256 \(sha.prefix(12))…），重启 App 后生效（新版启动失败将自动回滚旧版）"
                 if started { ensureWatchdog() }
@@ -149,6 +175,55 @@ final class CatNode: ObservableObject {
         status = "启动中…"
         restartAttempts = 0
         startNode()
+    }
+
+    /// 等待就绪（冷启动竞态修复）：脚本 require+start 活体约 9 秒才监听，
+    /// 旧版用户立即进猫源时 CatClient 一发 /config 撞连接拒绝就报失败，
+    /// 要手动试到服务起好才行。现请求层先在这里等：未启动就拉起，
+    /// 已启动就轮询 /check，线程退出靠 nodeThreadDidFinish 自动重启，
+    /// 直到就绪或超时。并发调用只轮询不重复拉起（startIfDownloaded 有守卫）。
+    func ensureReady(timeout: TimeInterval = 35) async -> Bool {
+        if await checkAlive() {
+            markRunning()
+            return true
+        }
+        // 无脚本/坏脚本已判定失败：立即返回不干等满超时，
+        // 否则没装猫源时每个请求都挂 35 秒
+        let hasScript = FileManager.default.fileExists(atPath: currentURL.path)
+            || (UserDefaults.standard.bool(forKey: "cat.pendingConfirmed")
+                && FileManager.default.fileExists(atPath: pendingURL.path))
+        if !hasScript, !importing, !started, nodeThreadFinished { return false }
+        if !importing,
+           let failed = UserDefaults.standard.string(forKey: "cat.failedSHA"),
+           fileSHA256(currentURL) == failed,
+           !UserDefaults.standard.bool(forKey: "cat.pendingConfirmed") {
+            return false
+        }
+        startIfDownloaded()
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if Task.isCancelled { return false }
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            if await checkAlive() {
+                markRunning()
+                return true
+            }
+            // 线程已退出且自动重启次数耗尽：再拉一次（重置计数）自愈，
+            // 不让请求层干等到超时；startIfDownloaded 内有失败脚本守卫
+            if !started, nodeThreadFinished, restartAttempts >= 5 {
+                startIfDownloaded()
+            }
+        }
+        return await checkAlive()
+    }
+
+    private func markRunning() {
+        running = true
+        restartAttempts = 0
+        confirmCandidateIfNeeded()
+        let s = runningStatus()
+        if status != s { status = s }
+        ensureWatchdog()
     }
 
     // MARK: - 双槽转正 / 回滚 / 钉扎确认
@@ -468,9 +543,74 @@ final class CatNode: ObservableObject {
         var catBootAt = 0;
         var catRestartTimer = null;
         var catGiveUpUntil = 0;
+        var catActualPort = 9988;
+        function reportCatListening(port) {
+          catActualPort = port;
+          try {
+            var data = JSON.stringify({action: 'catListening', port: port});
+            var req = require('http').request(
+              {hostname: '127.0.0.1', port: 9989, path: '/msg', method: 'POST',
+               headers: {'Content-Type': 'application/json',
+                         'Content-Length': Buffer.byteLength(data)}},
+              function(res) { res.resume(); });
+            req.on('error', function() {});
+            req.end(data);
+          } catch (e) {}
+        }
+        // 主服务端口自愈：脚本请求 9988，被占时它自己会改听 2334
+        // （活体实测），旧客户端写死 9988 永远连不上。factory 包装
+        // 统一接管 listen：只绑回环、EADDRINUSE 续试候选端口、
+        // 成功后上报实际端口给 Swift，心跳/重启探活也认实际端口。
         globalThis.catServerFactory = function(handler){
           var srv = require('http').createServer(handler);
-          srv.on('error', function(e){ console.log('cat server error', e && e.name, e && e.code); scheduleCatRestart(); });
+          var origListen = srv.listen.bind(srv);
+          srv.listen = function() {
+            var args = Array.prototype.slice.call(arguments);
+            var cb = null;
+            if (typeof args[args.length - 1] === 'function') cb = args.pop();
+            var requested = 9988;
+            if (args[0] && typeof args[0] === 'object') {
+              requested = Number(args[0].port) || 9988;
+            } else {
+              requested = Number(args[0]) || 9988;
+            }
+            var candidates = [requested, 9988, 2334, 10088, 10089, 10090, 10091]
+              .filter(function(v, i, a) {
+                return v !== 9989 && v !== 9999 && a.indexOf(v) === i;
+              });
+            var idx = 0;
+            function attempt() {
+              var port = candidates[idx++];
+              function onError(e) {
+                srv.removeListener('listening', onListening);
+                if (e && e.code === 'EADDRINUSE' && idx < candidates.length) {
+                  console.log('cat port in use, trying next', port);
+                  attempt();
+                  return;
+                }
+                console.log('cat server error', e && e.name, e && e.code);
+                if (cb) cb(e);
+                scheduleCatRestart();
+              }
+              function onListening() {
+                srv.removeListener('error', onError);
+                srv.on('error', function(e) {
+                  console.log('cat server error', e && e.name, e && e.code);
+                  scheduleCatRestart();
+                });
+                var addr = srv.address();
+                var actual = (addr && addr.port) ? addr.port : port;
+                console.log('cat listening', actual);
+                reportCatListening(actual);
+                if (cb) cb(null, 'http://127.0.0.1:' + actual);
+              }
+              srv.once('error', onError);
+              srv.once('listening', onListening);
+              try { origListen(port, '127.0.0.1'); } catch (e) { onError(e); }
+            }
+            attempt();
+            return srv;
+          };
           srv.on('close', function(){ console.log('cat server close'); scheduleCatRestart(); });
           return srv;
         };
@@ -526,7 +666,7 @@ final class CatNode: ObservableObject {
               probeDone = true;
               if (alive) { catTries = 0; catGiveUpUntil = 0; } else bootCat();
             }
-            var req = require('http').get('http://127.0.0.1:9988/check', function(res) {
+            var req = require('http').get('http://127.0.0.1:' + catActualPort + '/check', function(res) {
               var body = '';
               res.on('data', function(c) { body += c; });
               res.on('end', function() { probeResult(body.indexOf('true') >= 0); });
@@ -553,7 +693,7 @@ final class CatNode: ObservableObject {
               process.exit(1);
             }
           }
-          var r = require('http').get('http://127.0.0.1:9988/check', function (res) {
+          var r = require('http').get('http://127.0.0.1:' + catActualPort + '/check', function (res) {
             var b = '';
             res.on('data', function (c) { b += c; });
             res.on('end', function () { hb(b.indexOf('true') >= 0); });
@@ -579,12 +719,26 @@ final class CatNode: ObservableObject {
         Task { await pollCheck(gen: gen) }
     }
 
+    /// 探活认实际端口，并兜底扫脚本自愈端口（9988/2334/10088-10091）：
+    /// 9989 上报丢失时也能找回已改听的服务并更新实际基址。
+    /// 只认 HTTP 200 且回包 {"run":true}，占端口的别的服务不误认。
     private func checkAlive() async -> Bool {
-        guard let url = URL(string: Self.base + "/check") else { return false }
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 5
-        guard let (data, _) = try? await URLSession.shared.data(for: req) else { return false }
-        return String(data: data, encoding: .utf8)?.contains("true") == true
+        var ports: [Int] = []
+        if let p = URL(string: Self.base)?.port { ports.append(p) }
+        for p in [9988, 2334, 10088, 10089, 10090, 10091] where !ports.contains(p) { ports.append(p) }
+        for port in ports {
+            guard let url = URL(string: "http://127.0.0.1:\(port)/check") else { continue }
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 1.5
+            req.cachePolicy = .reloadIgnoringLocalCacheData
+            guard let (data, resp) = try? await URLSession.shared.data(for: req),
+                  (resp as? HTTPURLResponse)?.statusCode == 200,
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  (obj["run"] as? Bool) == true else { continue }
+            Self.setActualBase(port: port)
+            return true
+        }
+        return false
     }
 
     private func pollCheck(gen: Int) async {
@@ -592,11 +746,7 @@ final class CatNode: ObservableObject {
             guard gen == generation else { return }
             if await checkAlive() {
                 guard gen == generation else { return }
-                running = true
-                restartAttempts = 0
-                confirmCandidateIfNeeded()
-                status = runningStatus()
-                ensureWatchdog()
+                markRunning()
                 return
             }
             try? await Task.sleep(nanoseconds: 1_000_000_000)
@@ -681,11 +831,7 @@ final class CatNode: ObservableObject {
                       self.started || !self.nodeThreadFinished else { continue }
                 if alive {
                     failStreak = 0
-                    self.running = true
-                    self.restartAttempts = 0
-                    self.confirmCandidateIfNeeded()
-                    let s = self.runningStatus()
-                    if self.status != s { self.status = s }
+                    self.markRunning()
                 } else {
                     failStreak += 1
                     self.running = false
@@ -880,6 +1026,17 @@ final class CatNode: ObservableObject {
               obj.count <= 16
         else { return }
         let action = obj["action"] as? String ?? ""
+        if action == "catListening" {
+            // boot factory 上报实际监听端口（9988 被占改听时）：
+            // 更新基址并置运行态，请求层下一次重试即打新端口
+            if let port = (obj["port"] as? NSNumber)?.intValue {
+                Self.setActualBase(port: port)
+                Task { @MainActor in
+                    if await self.checkAlive() { self.markRunning() }
+                }
+            }
+            return
+        }
         guard action == "saveProfile", let opt = obj["opt"] else { return }
         // opt 可能是对象，也可能是 JSON 字符串；两种都只按 JSON 数据校验后持久化，
         // 否则网盘（UC/夸克等）配置重启就丢、资源加载不出。

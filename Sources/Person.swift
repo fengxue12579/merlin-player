@@ -22,6 +22,11 @@ struct PersonView: View {
     }
 
     var body: some View {
+        // 宿主统一：人物页（Emby 演员入口同路）旧版自写背景/标题/
+        // edgeSwipeBack、内层无钉宽，长简介/出生地可推宽整页裁；
+        // 迁 DetailHost 非沉浸变体与四详情同一父提案定宽/钉宽/硬裁
+        DetailHost(backdropURL: person?.profile_path.map { "https://image.tmdb.org/t/p/w500" + $0 },
+                   title: name, immersive: false) {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 if loading { ProgressView().frame(maxWidth: .infinity) }
@@ -77,6 +82,7 @@ struct PersonView: View {
                                 Text(place).font(.subheadline).foregroundStyle(.secondary)
                             }
                         }
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     if let bio = person.biography, !bio.isEmpty {
                         Text(bio).font(.subheadline).foregroundStyle(.secondary)
@@ -101,8 +107,9 @@ struct PersonView: View {
                 }
             }
             .padding(20)
+            .detailPageWidth()
         }
-        .background { DetailBackdrop(urlString: person?.profile_path.map { "https://image.tmdb.org/t/p/w500" + $0 }) }
+        }
         // 骨架超时出口补齐（数据组在制片3）：演员页旧版只有转圈
         // 干等，超8秒显已等待+重试，与首页/详情骨架同口径
         .overlay(alignment: .bottom) {
@@ -110,8 +117,6 @@ struct PersonView: View {
                 SlowLoadingOverlay(onRetry: { Task { await load() } })
             }
         }
-        .navigationBarTitleDisplayMode(.inline)
-        .edgeSwipeBack()
         .task { await load() }
     }
 
@@ -346,6 +351,9 @@ struct ModulePersonView: View {
     @State private var loadGen = 0
 
     var body: some View {
+        // 宿主统一同 PersonView：非沉浸 DetailHost 单源父提案定宽/钉宽/硬裁
+        DetailHost(backdropURL: person?.avatar ?? cast.avatar, module: module,
+                   title: cast.name, immersive: false) {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 if loading { ProgressView().frame(maxWidth: .infinity) }
@@ -359,6 +367,7 @@ struct ModulePersonView: View {
                             Text(s).font(.subheadline).foregroundStyle(.secondary)
                         }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 if !credits.isEmpty {
                     Text("出演作品").font(.title3.bold())
@@ -393,9 +402,9 @@ struct ModulePersonView: View {
                 }
             }
             .padding(20)
+            .detailPageWidth()
         }
-        // 靠齐4 模块人物页背景随头像（与 TMDB 人物页同 DetailBackdrop）
-        .background { DetailBackdrop(urlString: person?.avatar ?? cast.avatar, module: module) }
+        }
         // 骨架超时出口补齐（数据组在制片3）：模块演员页旧版
         // 只有转圈干等，超8秒显已等待+重试，与详情骨架同口径
         .overlay(alignment: .bottom) {
@@ -403,9 +412,6 @@ struct ModulePersonView: View {
                 SlowLoadingOverlay(onRetry: { Task { await load() } })
             }
         }
-        .navigationTitle(cast.name)
-        .navigationBarTitleDisplayMode(.inline)
-        .edgeSwipeBack()
         .task { await load() }
     }
 

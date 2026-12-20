@@ -443,6 +443,11 @@ struct EpisodeStillPlaceholder: View {
 struct PlayerLoadingView: View {
     let title: String
     let stage: String
+    // 海报底（录屏实锤：探测期纯黑+灰菊花干等 3.7 秒）：详情海报
+    // 模糊压暗垫底，解析/探测/切集三阶段同口径，不再整屏黑
+    var poster: String? = nil
+    var posterModule: JSModule? = nil
+    var posterBaseURL: String? = nil
     var timeout: Double = 10
     var onCancel: (() -> Void)? = nil
     var onRetry: (() -> Void)? = nil
@@ -453,6 +458,18 @@ struct PlayerLoadingView: View {
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
+            if let poster, !poster.isEmpty {
+                PosterImage(urlString: poster, module: posterModule,
+                            baseURL: posterBaseURL, transparentPlaceholder: true)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .clipped()
+                    .scaleEffect(1.12)
+                    .ignoresSafeArea()
+                    .blur(radius: 28)
+                    .overlay(Color.black.opacity(0.55).ignoresSafeArea())
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
             VStack(spacing: 0) {
                 HStack(spacing: 12) {
                     if let onCancel {
@@ -473,8 +490,15 @@ struct PlayerLoadingView: View {
                 .padding(.top, 12)
                 Spacer()
                 VStack(spacing: 16) {
-                    ProgressView().tint(.white).controlSize(.large)
+                    // 加载图标与三内核缓冲卡同款像素条（旧版系统菊花
+                    // 灰小如星号，与播放期等待屏割裂，录屏实锤）
+                    PixelWaitBar()
                     Text(stage).font(.subheadline).foregroundStyle(.white.opacity(0.9))
+                    if elapsed >= 1 && elapsed <= timeout {
+                        Text("已等待 \(Int(elapsed)) 秒")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.white.opacity(0.65))
+                    }
                     if elapsed > timeout {
                         Text("已等待 \(Int(elapsed)) 秒，仍在「\(stage)」：可能是源站慢或网络不通，可重试或换线路")
                             .font(.footnote).foregroundStyle(.orange)
@@ -520,6 +544,9 @@ struct PlayerLoadingView: View {
                 elapsed = Date().timeIntervalSince(started)
             }
         }
+        // 探测/解析期同播放期藏状态栏（直连/猫源入口旧版漏藏，
+        // 顶部浅灰状态条压黑屏，录屏实锤；模块路宿主已藏不冲突）
+        .statusBarHidden(true)
     }
 }
 
@@ -534,6 +561,9 @@ struct ExpandableText: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(text).font(.subheadline).foregroundStyle(color)
                     .lineLimit(2).multilineTextAlignment(.leading)
+                    // 简介必须在栏宽内换行不撑页：禁横向 fixedSize
+                    // 理想宽（长简介单行理想宽曾参与整页宽度协商）
+                    .fixedSize(horizontal: false, vertical: true)
                 if text.count > 60 {
                     Text("更多").font(.subheadline.bold()).foregroundStyle(Theme.accent)
                 }
@@ -945,7 +975,7 @@ struct ModuleHomeView: View {
                         // 回包后整块从下面弹上）；加载中旧内容压暗明示非新分类，
                         // 回包直接替换。generation 守卫不变，快速连切不串台。
                         // 压暗不带动画：chip 滑动+回顶+压暗三动画叠加是过渡瑕疵源（L-007）
-                        .opacity(switching && !items.isEmpty ? 0.35 : 1)
+                        .opacity(switching && !items.isEmpty ? 0 : 1)
                         // 压暗真去动画（自审P1）：switching在chip的
                         // withAnimation内置位，注释去叠加不成立，显式钉死
                         .animation(nil, value: switching)
@@ -960,15 +990,16 @@ struct ModuleHomeView: View {
                     }
                     .refreshable { await loadHome(forceRefresh: true) }
                     // 切分类骨架层（补-11）：switching 期叠骨架（秒数+
-                    // 细进度常驻），旧版只压暗旧内容、慢源像卡死；
-                    // 骨架半透底下旧网格压暗可见，回包整层撤下
+                    // 细进度常驻）；旧网格 switching 期 opacity 0 +
+                    // 骨架背景不透明，旧分类不透骨架残影（猫源片同病
+                    // 同修法），回包整层撤下
                     .overlay {
                         if switching && !items.isEmpty {
                             HomeSkeletonView(onRetry: { Task { await retryCurrent() } },
                                              showChipPlaceholder: false,
                                              resetKey: generation)
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                .background(Theme.bg.opacity(0.92))
+                                .background(Theme.bg)
                         }
                     }
                     .onChange(of: switching) { now in
@@ -2200,6 +2231,11 @@ struct DetailView: View {
                         ForEach(EpisodeRange.slice(total: epCount, rangeIndex: episodeRange),
                                 id: \.self) { i in
                             let name = d.sources.first { $0.episodes.indices.contains(i) }?.episodes[i].name ?? "第\(i + 1)集"
+                            // 真实集号单一真源：集名解析优先（与
+                            // selectedEpisodeNumber 同口径），无集号
+                            // 才退序号；旧角标/占位恒 i+1，集名带
+                            // 真实集号时错位（猫源片同类转交）
+                            let epNumber = DanmakuTitle.episodeNumber(in: name) ?? (i + 1)
                             Button { episodeIndex = i; expandedResourceGroups = []; qualityTab = "全部"; selectedResourceId = nil } label: {
                                 // 共用选集剧照卡 196x110（旧 168 宽手写卡）；
                                 // 单集剧照优先（协议 episode.still，跨线路取首个
@@ -2214,9 +2250,9 @@ struct DetailView: View {
                                 EpisodeStillCard(
                                     imageURL: still,
                                     module: module,
-                                    fallbackEpisode: i + 1,
+                                    fallbackEpisode: epNumber,
                                     primaryReason: still == nil ? "无单集剧照" : nil,
-                                    badge: "\(i + 1)",
+                                    badge: "\(epNumber)",
                                     title: name,
                                     selected: i == episodeIndex)
                             }
@@ -2227,11 +2263,22 @@ struct DetailView: View {
                     .padding(.trailing, 4)
                     .horizontalScrollSnapLayout()
                 }
+                .defaultScrollAnchor(.leading)
                 .horizontalScrollSnap()
                 .detailHorizontalBleed()
-                .onAppear { proxy.scrollTo(episodeIndex, anchor: .center) }
+                // 初始定位同 TMDB/Emby 口径：区间内首屏（前 2 集）
+                // 不滚停首集左对齐，首屏外锚 leading 滚入；
+                // 旧无条件 center 初始推邻卡半裁
+                .onAppear {
+                    let slice = EpisodeRange.slice(total: epCount, rangeIndex: episodeRange)
+                    if let pos = slice.firstIndex(of: episodeIndex), pos >= 2 {
+                        proxy.scrollTo(episodeIndex, anchor: .leading)
+                    }
+                }
                 .onChange(of: episodeIndex) { _, newIndex in
-                    withAnimation { proxy.scrollTo(newIndex, anchor: .center) }
+                    let slice = EpisodeRange.slice(total: epCount, rangeIndex: episodeRange)
+                    guard let pos = slice.firstIndex(of: newIndex), pos >= 2 else { return }
+                    withAnimation { proxy.scrollTo(newIndex, anchor: .leading) }
                 }
                 }
                 }
@@ -2390,22 +2437,27 @@ struct DetailView: View {
                                     .detailHorizontalBleed()
                                     // 选中卡滚入屏：初现/选中变化/tab 变化后
                                     // 目标在本行才滚，不抢其他行滚动位置
+                                    // 资源卡定位同选集口径：首屏内不滚，
+                                    // 首屏外锚 leading，不居中推邻卡
                                     .onAppear {
                                         if let selId = effectiveSelectedResourceId,
-                                           shownEntries.contains(where: { $0.0 == selId }) {
-                                            proxy.scrollTo(selId, anchor: .center)
+                                           let pos = shownEntries.firstIndex(where: { $0.0 == selId }),
+                                           pos >= 2 {
+                                            proxy.scrollTo(selId, anchor: .leading)
                                         }
                                     }
                                     .onChange(of: effectiveSelectedResourceId) { _, newId in
                                         guard let newId,
-                                              shownEntries.contains(where: { $0.0 == newId })
+                                              let pos = shownEntries.firstIndex(where: { $0.0 == newId }),
+                                              pos >= 2
                                         else { return }
-                                        withAnimation { proxy.scrollTo(newId, anchor: .center) }
+                                        withAnimation { proxy.scrollTo(newId, anchor: .leading) }
                                     }
                                     .onChange(of: expanded) { _, _ in
                                         if let selId = effectiveSelectedResourceId,
-                                           shownEntries.contains(where: { $0.0 == selId }) {
-                                            withAnimation { proxy.scrollTo(selId, anchor: .center) }
+                                           let pos = shownEntries.firstIndex(where: { $0.0 == selId }),
+                                           pos >= 2 {
+                                            withAnimation { proxy.scrollTo(selId, anchor: .leading) }
                                         }
                                     }
                                     }
@@ -2419,7 +2471,7 @@ struct DetailView: View {
                 Text("无播放资源（站方未返回集数）").foregroundStyle(.secondary)
             }
         }
-        .sheet(item: $lineSheet) { ResourceLineListSheet(data: $0) }
+        .resourceLineSheet($lineSheet)
     }
 
     private func castSection(_ d: DetailResult) -> some View {
@@ -2850,7 +2902,11 @@ struct PlayerPage: View {
                 ZStack {
                     fullscreenPlayerContent
                         .matchedGeometryEffect(id: "player-shrink", in: playerShrinkNS)
-                    PlayerLockOverlay()
+                    // 探测/解析期撤锁钮+边缘条（录屏实锤：黑屏探测页
+                    // 左侧锁钮悬空、无播放可锁）；内核挂载后才显
+                    if currentURL != nil && !probePending {
+                        PlayerLockOverlay()
+                    }
                 }
                 // 弹幕面板开合信号给宿主 PlayerLockOverlay：面板开时
                 // 边缘条/锁定钮撤下不压面板（旧版 App 路未发信号，
@@ -2981,7 +3037,9 @@ struct PlayerPage: View {
                 if let url = currentURL {
                     if probePending {
                         PlayerLoadingView(title: "\(detail.title) · \(episode.name)",
-                                          stage: "探测流形态…", timeout: 8,
+                                          stage: "探测流形态…",
+                                          poster: detail.poster ?? sourceItem?.poster,
+                                          posterModule: module, timeout: 8,
                                           onCancel: { closeFullscreen() },
                                           onRetry: { probeDoneURL = nil; probeGeneration += 1 },
                                           extraActionLabel: "跳过探测直接播",
@@ -3332,7 +3390,9 @@ struct PlayerPage: View {
                 } else {
                     // 解析不等转场：进全屏立即显阶段，>10 秒出诊断+重试（BUG-22）
                     PlayerLoadingView(title: "\(detail.title) · \(episode.name)",
-                                      stage: "解析地址…", timeout: 10,
+                                      stage: "解析地址…",
+                                      poster: detail.poster ?? sourceItem?.poster,
+                                      posterModule: module, timeout: 10,
                                       onCancel: { closeFullscreen() },
                                       onRetry: { Task { await resolve() } })
                 }

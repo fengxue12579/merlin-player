@@ -164,7 +164,20 @@ struct RexOverlay: View {
                 topBar
                 // Spacer 不吃点按：中部空白落回画面层手势，不挡单击显隐/双击暂停
                 Spacer().allowsHitTesting(false)
-                centerControls
+                // 缓冲/未首帧等待卡居中时撤中央钮留槽（录屏实锤：
+                // 暂停钮压住等待卡、文案被遮）；底栏播放键仍可暂停。
+                // TimelineView 秒 tick 让冻结满 5 秒的 stall 态也能
+                // 当帧撤钮（冻结期无 published 变化驱动重绘）
+                TimelineView(.periodic(from: loadStartAt, by: 1)) { ctx in
+                    let noFrame = coordinator.naturalSize.width <= 0
+                    let frozen = ctx.date.timeIntervalSince(lastAdvanceAt)
+                    let waitCard = coordinator.isPaused == false
+                        && (noFrame || frozen >= 5)
+                    centerControls
+                        .opacity(waitCard ? 0 : 1)
+                        .disabled(waitCard)
+                        .accessibilityHidden(waitCard)
+                }
                 Spacer().allowsHitTesting(false)
                 skipFloatingButton
                 if !effectiveLive { progressBar } else { Color.clear.frame(height: 44) }
