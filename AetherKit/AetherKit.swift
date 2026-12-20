@@ -716,6 +716,7 @@ struct AetherTrialView: View {
         // （同 FSKit 口径，source="aether" 独立来源防误清 fs/av/danmaku/danmaku-app）。
         .onChange(of: panel) { _ in postPanelSignal() }
         .onChange(of: showSpeed) { _ in postPanelSignal() }
+        .onChange(of: showControls) { _ in postControlsSignal() }
         .animation(AetherTheme.Motion.fast, value: seekHintText)
         .ignoresSafeArea()
         }
@@ -723,6 +724,7 @@ struct AetherTrialView: View {
             // 补发当前面板/倍速态（同宿主弹幕面板口径）：overlay 条件
             // 重挂时 onChange 不触发，不补发边缘条/锁定钮压回面板
             postPanelSignal()
+            postControlsSignal()
             networkMonitor.start()
             loadStart = Date()
             if engine == nil { do { engine = try AetherEngine() } catch { failed = true; failMsg = String(describing: error) } }
@@ -832,6 +834,12 @@ struct AetherTrialView: View {
         .onChange(of: networkMonitor.restoredTick) { _ in
             attemptResume(clearing: .network)
         }
+    }
+    // 锁定钮跟随控制层显隐：通知名与 Extras.PlayerControlsSignal 同字面
+    private func postControlsSignal() {
+        NotificationCenter.default.post(
+            name: Notification.Name("MerlinPlayerControlsVisible"), object: nil,
+            userInfo: ["visible": showControls])
     }
     private func postPanelSignal(open: Bool? = nil) {
         NotificationCenter.default.post(
