@@ -433,7 +433,7 @@ struct TMDBHomeView: View {
     private struct CachedSection: Codable { var name: String; var items: [TMDBItem] }
     private func load(force: Bool = false) async {
         // 短时缓存 + stale-while-revalidate（P1-1）：先显缓存，30 分钟内不重复拉 18 分区
-        let cacheKey = "home.tmdbCache.v2" // v2：平台分区新增，旧缓存无此五区须重拉, cacheDateKey = "home.tmdbCache.date"
+        let cacheKey = "home.tmdbCache.v2" , cacheDateKey = "home.tmdbCache.date"
         // 缓存绑 Key 指纹（只存哈希）：换 Key 不显旧 Key 的分区
         let fingerprint = String(HamoFile.sha256(tmdbKey).prefix(16))
         if UserDefaults.standard.string(forKey: "home.tmdbCache.fingerprint") != fingerprint {
@@ -1419,13 +1419,7 @@ struct ResourceLineCard: View {
             let cardBucket = QualityBucket.bucket(option.badgeText + " " + option.desc)
             let cardBadges = QualityBucket.codecBadges(option.badgeText)
             let cardSize = QualityBucket.parseSize(option.badgeText + " " + option.desc)
-            var cardParts: [String] = []
-            if cardBucket != "其他" { cardParts.append(cardBucket) }
-            cardParts += cardBadges
-            if cardSize > 0 {
-                cardParts.append(ByteCountFormatter.string(
-                    fromByteCount: Int64(cardSize), countStyle: .file))
-            }
+            let cardParts: [String] = (cardBucket != "其他" ? [cardBucket] : []) + cardBadges + (cardSize > 0 ? [ByteCountFormatter.string(fromByteCount: Int64(cardSize), countStyle: .file)] : [])
             let cardMeta = cardParts.joined(separator: " · ")
             Text(cardMeta.isEmpty
                  ? (option.desc.isEmpty ? option.path : option.desc)
@@ -3747,9 +3741,8 @@ struct EmbyDetailView: View {
         var Id: String
         var Name: String
         var Role: String?
-        var Type: String?
-        var PrimaryImageTag: String?
-        var id: String { Id }
+        var type: String?
+        var PrimaryImageTag: String?; enum CodingKeys: String, CodingKey { case Id, Name, Role, PrimaryImageTag; case type = "Type" }; var id: String { Id }
     }
     private struct EmbyPeopleResponse: Decodable {
         var People: [EmbyPersonEntry]?
@@ -3785,7 +3778,7 @@ struct EmbyDetailView: View {
                     + "&Fields=Overview,ProductionYear,CommunityRating")
         let p = await people
         embyPeople = (p?.People ?? []).filter {
-            $0.Type == "Actor" || $0.Type == "Director" || $0.Type == nil
+            $0.type == "Actor" || $0.type == "Director" || $0.type == nil
         }
         let selfId = item.Id
         embySimilar = (await similar)?.Items.filter { $0.Id != selfId } ?? []
