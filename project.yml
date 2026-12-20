@@ -129,7 +129,7 @@ targets:
       # WidgetKit 只为 WidgetCenter.reloadAllTimelines（History.swift）。
       - target: MerlinWidget
         embed: true
-      - sdk: WidgetKit.framework
+      - framework: WidgetKit.framework
     entitlements:
       path: MerlinPlayer.entitlements
       properties:
@@ -157,8 +157,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.merlin.player
-        MARKETING_VERSION: "1.1.24"
-        CURRENT_PROJECT_VERSION: "37"
+        MARKETING_VERSION: "1.1.25"
+        CURRENT_PROJECT_VERSION: "38"
         SWIFT_VERSION: "5.0"
         SWIFT_OBJC_BRIDGING_HEADER: Sources/BridgingHeader.h
         ENABLE_BITCODE: NO
@@ -197,8 +197,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.merlin.player.widget
-        MARKETING_VERSION: "1.1.24"
-        CURRENT_PROJECT_VERSION: "37"
+        MARKETING_VERSION: "1.1.25"
+        CURRENT_PROJECT_VERSION: "38"
         SWIFT_VERSION: "5.0"
         IPHONEOS_DEPLOYMENT_TARGET: "17.4"
         TARGETED_DEVICE_FAMILY: "1"
