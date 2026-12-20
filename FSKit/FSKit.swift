@@ -1,5 +1,6 @@
 import AVKit
 import Network
+import QuartzCore
 import SwiftUI
 import UIKit
 @_implementationOnly import FSPlayer
@@ -70,7 +71,10 @@ public struct FSExternalSubtitle {
     // 自动回退出口：宿主按 URL 防环后才传入；nil 时失败落错误页手动选，不静默换内核
     onFailure: ((String) -> Void)? = nil,
     // P1-播4：与宿主 onTime 落盘同 key，PiP session 退页后周期落盘
-    progressKey: String = ""
+    progressKey: String = "",
+    // 杜比视界进 FS 的唯一放行：宿主本集显性手动选 FS。自动/粘性/
+    // 回退误入时 FS 内检出杜比视频轨即 autoFail 回宿主落 AV/Aether
+    allowDolbyVision: Bool = false
 ) -> AnyView {
     var v = FSPlayerTrialView(url: url, headers: headers, title: title, isLive: isLive,
                               startAt: startAt, onClose: onClose, onKernel: onKernel, onTime: onTime,
@@ -89,6 +93,7 @@ public struct FSExternalSubtitle {
     v.onMarkIntro = onMarkIntro; v.onMarkOutro = onMarkOutro; v.onResetSkip = onResetSkip
     v.skipOutro = skipOutro; v.onFailure = onFailure
     v.progressKey = progressKey
+    v.allowDolbyVision = allowDolbyVision
     return AnyView(v)
 }
 
@@ -117,6 +122,41 @@ private struct FSPressableButtonStyle: ButtonStyle {
     }
 }
 
+// 等待屏小组件（补-06+13/17）：独立 target 不能引主模块
+// PixelWaitBar/WaitStageText，此处复制同规格小视图。
+/// 像素条：7 个小方块依次点亮（accent），未亮 accentSoft，替菊花。
+private struct FSPixelWaitBar: View {
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 0.18)) { ctx in
+            let lit = Int(ctx.date.timeIntervalSinceReferenceDate / 0.18) % 8
+            HStack(spacing: 5) {
+                ForEach(0..<7, id: \.self) { i in
+                    RoundedRectangle(cornerRadius: 2)
+                        .fill(i < lit ? FSTheme.accent : FSTheme.accentSoft)
+                        .frame(width: 9, height: 9)
+                }
+            }
+            .padding(.horizontal, 10).padding(.vertical, 7)
+            .background(FSTheme.accentSoft, in: Capsule())
+        }
+        .accessibilityLabel("加载中")
+    }
+}
+/// 当前等待段 + 本段已等待秒（补-17）。
+private struct FSWaitStageText: View {
+    let stage: String
+    let since: Date
+    var body: some View {
+        if !stage.isEmpty {
+            TimelineView(.periodic(from: since, by: 1)) { ctx in
+                Text("\(stage) · 本段 \(max(0, Int(ctx.date.timeIntervalSince(since)))) 秒")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.white.opacity(0.75))
+            }
+        }
+    }
+}
+
 private struct FSTrack: Identifiable {
     var id: Int          // stream_idx，exchangeSelectedStream 入参
     var type: String     // audio / timedtext / video
@@ -125,6 +165,63 @@ private struct FSTrack: Identifiable {
 
 private final class FSPlayerHolder {
     var player: FSPlayer?
+    var hdrLogState: String? = nil  // HDR 映射置值日志去重（重申不刷屏）
+    // HDR 转 SDR（设置 settings.hdrToSDR 默认开）：FSPlayer 头文件
+    // FSVideoRenderingProtocol.allowHDRDirectDisplay，置 false 强制
+    // Metal 渲染器 HDR→SDR 色调映射（官方文档口径）；关设置恢复直出。
+    // 杜比视界免费版不支持 P5、走 Aether 路由；误入 FS 由
+    // refreshTracks 杜比内检回宿主（allowDolbyVision 放行除外）。
+    // prepare 后+updateUIView+pollLoop 周期重申：切集/重建渲染
+    // 视图/FS 每帧重置后置值不丢，播放中改设置也即时生效；
+    // 日志只在状态变化时打。
+    func applyHDRMapping() {
+        guard let player else { return }
+        let hdrToSDR = UserDefaults.standard.object(forKey: "settings.hdrToSDR") as? Bool ?? true
+        // 自审P0：只认顶层view/layer，FS若是容器(渲染子视图在内)
+        // 两处cast同时失败转SDR整体静默no-op。递归遍历子视图/子层
+        // 找全部conforming view与CAMetalLayer逐个置值；值未变不写
+        // （updateUIView高频重申，setter若重构管线即周期卡顿源）。
+        var hdrViews: [FSVideoRenderingProtocol] = []
+        var metalLayers: [CAMetalLayer] = []
+        func walkView(_ v: UIView) {
+            if let h = v as? FSVideoRenderingProtocol { hdrViews.append(h) }
+            v.subviews.forEach(walkView)
+        }
+        func walkLayer(_ l: CALayer) {
+            if let m = l as? CAMetalLayer { metalLayers.append(m) }
+            l.sublayers?.forEach(walkLayer)
+        }
+        if let root = player.view { walkView(root); walkLayer(root.layer) }
+        for h in hdrViews where h.allowHDRDirectDisplay != !hdrToSDR {
+            h.allowHDRDirectDisplay = !hdrToSDR
+        }
+        let hdrView = hdrViews.first
+        // FS 内嵌字幕由 FSPlayer 在其渲染视图内绘制，无字幕样式 API
+        // 可调亮度（头文件实查无此接口，不编造）。宿主侧真杠杆是
+        // CAMetalLayer EDR 呈现：转 SDR 时关 wantsExtendedDynamicRange
+        // Content，整层按 SDR 呈现，字幕白位不再被 EDR 顶到超亮；
+        // 关转 SDR 恢复 EDR 直出。FS 是否每帧重置此旗未证实，
+        // updateUIView 每次重申，真机看日志 edr 值+字幕亮度对照。
+        var edrState = "n/a"
+        if !metalLayers.isEmpty {
+            for metal in metalLayers
+            where metal.wantsExtendedDynamicRangeContent != !hdrToSDR {
+                metal.wantsExtendedDynamicRangeContent = !hdrToSDR
+            }
+            edrState = metalLayers[0].wantsExtendedDynamicRangeContent ? "on" : "off"
+        }
+        let state = "hdrToSDR=\(hdrToSDR ? "on" : "off") conforms=\(hdrView != nil ? "yes" : "NO")"
+            + " allowDirect=\(hdrView.map { $0.allowHDRDirectDisplay ? "yes" : "no" } ?? "n/a")"
+            + " edr=\(edrState)"
+            + " view=\(player.view.map { NSStringFromClass($0.classForCoder) } ?? "nil")"
+            + " hdrViews=\(hdrViews.count) metal=\(metalLayers.count)"
+            + " player=\(ObjectIdentifier(player).hashValue)"
+        if hdrLogState != state {
+            hdrLogState = state
+            NSLog("[HDR] %@", state)
+        }
+    }
+
     func shutdown() {
         player?.stop()
         player?.shutdown()
@@ -154,6 +251,13 @@ private enum FSPiPSession {
         var dict = UserDefaults.standard.dictionary(forKey: "progress.v1") as? [String: Int] ?? [:]
         dict[progressKey] = Int(pos)
         UserDefaults.standard.set(dict, forKey: "progress.v1")
+        var total = p.duration
+        if total > 36_000 { total /= 1000 }
+        if total.isFinite, total > 0 {
+            var dd = UserDefaults.standard.dictionary(forKey: "progressDuration.v1") as? [String: Int] ?? [:]
+            dd[progressKey] = Int(total)
+            UserDefaults.standard.set(dd, forKey: "progressDuration.v1")
+        }
     }
     static func startProgressSaving() {
         progressTask?.cancel()
@@ -207,6 +311,7 @@ private struct FSPlayerTrialView: View {
     var skipOutro: Double = 0
     var onFailure: ((String) -> Void)? = nil
     var progressKey: String = ""   // P1-播4 PiP 落盘身份（同宿主 onTime key）
+    var allowDolbyVision = false   // 仅宿主本集显性手动选 FS 时为 true
 
     @State private var holder = FSPlayerHolder()
     @State private var playing = true
@@ -230,6 +335,9 @@ private struct FSPlayerTrialView: View {
     @State private var sawFirstFrame = false
     @State private var retryResumeAt: Double? = nil
     @State private var loadElapsed = 0
+    // 片C 中途停滞文案：首帧后进度冻结秒数（poll 写、≥4 显示缓冲层，
+    // 看门狗点播15/直播8秒自动回退不变，文案只填回退前黑屏空白）
+    @State private var stallElapsed = 0
     @State private var reloadTick = 0
     @State private var didSeekStart = false
     @State private var didSkipOutro = false
@@ -256,10 +364,31 @@ private struct FSPlayerTrialView: View {
     @State private var selectedSubtitle: Int? = nil
     @State private var selectedExternal: Int? = nil
     @State private var mountedExternal = false
+    @AppStorage("chrome.showCast") private var showCastBtn = true
+    @AppStorage("chrome.showDanmaku") private var showDanmakuBtn = true
+    @AppStorage("chrome.showPiP") private var showPiPBtn = true
+    @AppStorage("chrome.showTracks") private var showTracksBtn = true
     @AppStorage("showShortcuts") private var showShortcuts = false
     @AppStorage("seekSeconds") private var seekSeconds = 15
     @AppStorage("settings.autoSkip") private var autoSkip = true
     @AppStorage("settings.nextEpisodePreload") private var preloadNext = true
+    // 手势开关与设置页/AetherKit/AV 路同 key（Extras DeepSettingsView）：
+    // 关掉后本内层双击/横滑不再动作，单击显隐与按钮不受影响。
+    // 旧版 FS 内层未接，设置关了 FS 仍双击暂停/横滑 seek（监工 FAIL）。
+    @AppStorage("gesture.doubleTap") private var gestureDoubleTap = true
+    @AppStorage("gesture.horizontalSeek") private var gestureHorizontalSeek = true
+    // 靠齐3 底栏按钮可配 + 补-08 长按倍速（Extras 设置同 key，默认开/2x）
+    @AppStorage("chrome.showQuality") private var showQualityBtn = true
+    @AppStorage("chrome.showEpisodes") private var showEpisodesBtn = true
+    @AppStorage("chrome.showSpeed") private var showSpeedBtn = true
+    @AppStorage("chrome.showNext") private var showNextBtn = true
+    @AppStorage("chrome.showFullscreen") private var showFullscreenBtn = true
+    @AppStorage("gesture.longPress") private var gestureLongPress = true
+    @AppStorage("gesture.longPressRate") private var gestureLongPressRate = 2.0
+    @State private var longPressActive = false
+    @State private var longPressEndedAt = Date.distantPast
+    @State private var waitStage = ""
+    @State private var waitStageSince = Date()
     @State private var dismissedIntro = false
     @State private var dismissedOutro = false
     @State private var introOverride: Double? = nil // 本页新标片头当场生效（宿主 UD key 与 showKey 可能不一）
@@ -272,8 +401,36 @@ private struct FSPlayerTrialView: View {
         introOverride ?? Double(UserDefaults.standard.integer(forKey: "skipIntro." + showKey))
     }
     private var effectiveSkipOutro: Double { outroOverride ?? skipOutro }
+    // 直播形态兜底（与 RexOverlay 同口径，FSKit 独立 target 不能引
+    // Models.LiveClassifier，此处同规则复刻）：宿主 isLive 之外再认
+    // 流形态——rtmp/rtsp 恒直播；.flv/.m3u8 先按直播呈现、总时长
+    // 实锤 >0 点播纠回（.flv 纠回含宿主按形态误报；宿主实锤 m3u8
+    // DVR 窗口时长不纠回）。集数不参与；纯时长未知无形态证据不推
+    // 直播。旧版 effectiveLive=isLive，无自报 m3u8/.flv 直播漏判，
+    // 倍速钮可点真改速、选集/进度全显（监工 FAIL）。
+    private var streamForm: (definite: Bool, flv: Bool, ambiguous: Bool) {
+        let lower = url.absoluteString.lowercased()
+        if lower.hasPrefix("rtmp://") || lower.hasPrefix("rtmps://")
+            || lower.hasPrefix("rtsp://") { return (true, false, false) }
+        let path = lower.split(whereSeparator: { $0 == "?" || $0 == "#" })
+            .first.map(String.init) ?? lower
+        if path.hasSuffix(".flv") { return (false, true, true) }
+        if path.hasSuffix(".m3u8") { return (false, false, true) }
+        return (false, false, false)
+    }
+    private var effectiveLive: Bool {
+        let form = streamForm
+        if form.definite { return true }
+        let vodEvidence = dur > 0 && dur.isFinite
+        if form.flv && vodEvidence { return false }
+        if isLive { return true }
+        return form.ambiguous && !vodEvidence && (pos > 0 || sawFirstFrame)
+    }
+    @State private var rateBeforeLive: Float? = nil // 直播锁存点播倍速，纠回点播恢复（不写 UD）
+    // 直播恒适应防竖屏填充裁切（BUG-41），设置值保留不写 UD
+    private var effectiveAspectFill: Bool { effectiveLive ? false : aspectFill }
     private func validNeedles(total: Double) -> (intro: Double?, outroStart: Double?) {
-        guard total > 60, !isLive else { return (nil, nil) }
+        guard total > 60, !effectiveLive else { return (nil, nil) }
         let intro = (skipIntroMark > 0 && skipIntroMark < total - 30) ? skipIntroMark : nil
         let outro = (effectiveSkipOutro > 0 && effectiveSkipOutro < total - 30) ? total - effectiveSkipOutro : nil
         if let intro, let outro, intro >= outro { return (intro, nil) }
@@ -295,9 +452,51 @@ private struct FSPlayerTrialView: View {
             // P1-播4：切后台小窗期间 pollLoop 可能被挂起，session 周期落盘
             FSPiPSession.holder = holder
             FSPiPSession.progressKey = progressKey
-            FSPiPSession.progressIsLive = isLive
+            FSPiPSession.progressIsLive = effectiveLive
             FSPiPSession.startProgressSaving()
         }
+    }
+
+    // 补-17 当前等待段（真实信号分段）：播放器未建=解析，已建但
+    // 时长/位置皆 0=连接，已有时长或位置仍无首帧=首帧，首帧后
+    // 进度冻结=缓冲。FS 字幕由 FSPlayer 内绘、无样式 API（见
+    // holder.applyHDRMapping 注释），靠齐2 字体在此层无接线点。
+    private var currentWaitStage: String {
+        if failed { return "" }
+        if stallElapsed >= 4 { return "缓冲" }
+        guard !sawFirstFrame else { return "" }
+        if holder.player == nil { return "解析" }
+        if dur <= 0 && pos <= 0 { return "连接" }
+        return "首帧"
+    }
+    private func noteWaitStage(_ stage: String) {
+        guard stage != waitStage else { return }
+        if !waitStage.isEmpty {
+            NSLog("[WaitStage] FS %@ elapsed=%.1fs -> %@", waitStage,
+                  Date().timeIntervalSince(waitStageSince),
+                  stage.isEmpty ? "done" : stage)
+        }
+        waitStage = stage
+        waitStageSince = Date()
+        if !stage.isEmpty { NSLog("[WaitStage] FS %@ start", stage) }
+    }
+    // 补-08 长按临时倍速：只改播放器倍速+上报宿主，不写 rate
+    // 偏好/UD，松手恢复 rate；直播/面板/倍速浮层不生效。
+    private func beginLongPressRate() {
+        guard gestureLongPress, !effectiveLive, !longPressActive,
+              panel == nil, !showSpeed, !failed else { return }
+        longPressActive = true
+        holder.player?.playbackRate = Float(gestureLongPressRate)
+        onRateChange?(gestureLongPressRate)
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+    }
+    private func endLongPressRate() {
+        guard longPressActive else { return }
+        longPressActive = false
+        longPressEndedAt = Date()
+        let restore: Float = effectiveLive ? 1 : rate
+        holder.player?.playbackRate = restore
+        onRateChange?(Double(restore))
     }
 
     init(url: URL, headers: [String: String], title: String, isLive: Bool, startAt: Double,
@@ -319,18 +518,55 @@ private struct FSPlayerTrialView: View {
                 Color.black
                 surfaceLayer(width: geo.size.width, height: geo.size.height)
                 if failed { errorLayer }
-                else if !sawPlaying && pos == 0 { loadingLayer }
+                // 片C：旧判据 !sawPlaying&&pos==0 有两漏——续播 pos>0
+                // 未出首帧、进度先走（有声黑屏）sawPlaying 先真，两种
+                // 都黑屏无文案。改认首帧信号 sawFirstFrame 本身；
+                // 首帧后冻结走 stallElapsed 缓冲层。
+                else if !sawFirstFrame { loadingLayer }
+                else if stallElapsed >= 4 { stallLayer }
                 if let seekHintText { seekHintLayer(seekHintText) }
+                if longPressActive {
+                    Text("\(String(format: "%.2gx", gestureLongPressRate)) 长按倍速")
+                        .font(.headline.monospacedDigit()).foregroundStyle(.white)
+                        .padding(.horizontal, 18).padding(.vertical, 10)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .offset(y: -110).allowsHitTesting(false)
+                }
                 if showControls && !failed { controlsLayer(geo: geo) }
                 if let panel { panelView(panel, width: geo.size.width) }
-                if showSpeed && showControls { speedLayer(geo: geo) }
+                if showSpeed && showControls && !effectiveLive { speedLayer(geo: geo) }
             }
             .animation(FSTheme.Motion.base, value: showControls)
         .onChange(of: pos) { t in
             if skipIntroMark > 0, t >= skipIntroMark { sawPastIntro = true }
         }
             .animation(FSTheme.Motion.base, value: showSpeed)
+        .onChange(of: effectiveLive) { live in
+            // 直播成立即锁（同 RexOverlay）：关倍速/选集/跳过面板，
+            // 倍速回 1、画面回适应，锁前倍速存 state 不写 UD；
+            // .flv/m3u8 点播纠回时恢复倍速（旧版只锁不恢复）。
+            FSPiPSession.progressIsLive = live
+            if live { endLongPressRate() }
+            if live {
+                if showSpeed { setSpeed(false) }
+                if panel == "episodes" || panel == "skip" { panel = nil }
+                if rateBeforeLive == nil { rateBeforeLive = rate }
+                holder.player?.playbackRate = 1
+                onRateChange?(1)
+            } else if let r = rateBeforeLive {
+                rate = r; rateBeforeLive = nil
+                holder.player?.playbackRate = r
+                onRateChange?(Double(r))
+            }
+            applyScaling()
+        }
+            .onChange(of: currentWaitStage) { noteWaitStage($0) }
             .animation(FSTheme.Motion.drawer, value: panel)
+            // 面板/倍速开合信号给宿主 PlayerLockOverlay（Extras）：面板开时
+            // 宿主边缘条/锁定钮撤下，不压右抽屉面板。FSKit 独立 target
+            // 不能引主模块常量，通知名与 Extras.PlayerPanelSignal 同字面。
+            .onChange(of: panel) { _ in postPanelSignal() }
+            .onChange(of: showSpeed) { _ in postPanelSignal() }
             .animation(FSTheme.Motion.fast, value: seekHintText)
             .ignoresSafeArea()
         }
@@ -350,16 +586,19 @@ private struct FSPlayerTrialView: View {
                 FSPiPSession.holder = nil
             }
             FSPiPSession.progressKey = progressKey
-            FSPiPSession.progressIsLive = isLive
+            FSPiPSession.progressIsLive = effectiveLive
         }
         .onDisappear {
+            endLongPressRate()
+            noteWaitStage("")
+            postPanelSignal(open: false)
             networkMonitor.stop()
             hideTask?.cancel()
             if holder.player?.isPictureInPictureActive == true && !closedExplicitly {
                 FSPiPSession.holder = holder
                 // P1-播4：退页小窗续播，session 每 5 秒落盘+关窗存最后位置
                 FSPiPSession.progressKey = progressKey
-                FSPiPSession.progressIsLive = isLive
+                FSPiPSession.progressIsLive = effectiveLive
                 FSPiPSession.startProgressSaving()
             } else if autoPiPEnabled && sawPlaying && wantsPlayback && playing
                         && !closedExplicitly && !failed {
@@ -368,7 +607,7 @@ private struct FSPlayerTrialView: View {
                 FSPiPSession.holder = holder
                 // P1-播4：自动小窗同样周期落盘（起窗失败时首 tick 存后自停）
                 FSPiPSession.progressKey = progressKey
-                FSPiPSession.progressIsLive = isLive
+                FSPiPSession.progressIsLive = effectiveLive
                 FSPiPSession.startProgressSaving()
                 let held = holder
                 let gen = myGeneration
@@ -418,31 +657,57 @@ private struct FSPlayerTrialView: View {
         }
     }
 
+    private func postPanelSignal(open: Bool? = nil) {
+        NotificationCenter.default.post(
+            name: Notification.Name("MerlinPlayerPanelOpen"), object: nil,
+            userInfo: ["source": "fs", "open": open ?? (panel != nil || showSpeed)])
+    }
+
     private func surfaceLayer(width: CGFloat, height: CGFloat) -> some View {
         FSPlayerSurface(holder: holder, url: url, headers: headers, isLive: isLive)
             .id(reloadTick)
+            // 绿紫边（片C，未证实根因）：画面层黑底+clipped，渲染
+            // 视图边缘若有半透明/越界像素只露黑不露异色；不改
+            // scalingMode/gravity 口径（适应/填充用户设置照旧）。
+            .background(Color.black)
+            .clipped()
             .ignoresSafeArea()
             .contentShape(Rectangle())
-            .gesture(TapGesture(count: 2).onEnded { togglePlay() }
+            .gesture(TapGesture(count: 2).onEnded {
+                    guard gestureDoubleTap else { return }
+                    togglePlay()
+                }
                 .exclusively(before: TapGesture().onEnded {
+                    // 长按松手不触发单击显隐（tap/drag onEnded 顺序不定双守卫）
+                    guard !longPressActive,
+                          Date().timeIntervalSince(longPressEndedAt) > 0.35 else { return }
                     if showControls { showSpeed = false }
                     withAnimation(FSTheme.Motion.base) { showControls.toggle() }
                     if showControls { scheduleHide() }
                 }))
             .simultaneousGesture(DragGesture(minimumDistance: 30)
                 .onChanged { v in
-                    guard v.startLocation.y <= height - 150, !isLive, dur > 0 else { return }
+                    if abs(v.translation.width) > 30 { endLongPressRate() }
+                    guard v.startLocation.y <= height - 150,
+                          gestureHorizontalSeek, !effectiveLive, dur > 0 else { return }
                     let target = min(max(pos + v.translation.width / 5, 0), dur)
                     let delta = Int(target - pos)
                     seekHintText = "\(delta >= 0 ? "+" : "")\(delta)s  \(fmt(target)) / \(fmt(dur))"
                 }
                 .onEnded { v in
-                    guard v.startLocation.y <= height - 150, !isLive, dur > 0 else {
+                    guard v.startLocation.y <= height - 150,
+                          gestureHorizontalSeek, !effectiveLive, dur > 0 else {
                         seekHintText = nil; return
                     }
                     seek(to: min(max(pos + v.translation.width / 5, 0), dur))
                     Task { try? await Task.sleep(nanoseconds: 600_000_000); seekHintText = nil }
                 })
+            // 补-08 长按倍速：simultaneous 不抢单击/双击/横滑，横滑
+            // 位移超阈值取消（上方 Drag onChanged），松手恢复。
+            .simultaneousGesture(LongPressGesture(minimumDuration: 0.45, maximumDistance: 20)
+                .onEnded { _ in beginLongPressRate() })
+            .simultaneousGesture(DragGesture(minimumDistance: 0)
+                .onEnded { _ in endLongPressRate() })
     }
 
     private var errorLayer: some View {
@@ -470,17 +735,73 @@ private struct FSPlayerTrialView: View {
     }
 
     private var loadingLayer: some View {
+        // 阶段文案三内核同口径：直播也带已等待秒数；进度已走>5 秒
+        // 仍无首帧=疑似黑屏诊断（纯音频源同形态，只诊断、30 秒
+        // 看门狗照旧），不再假装还在连接。
         VStack(spacing: 10) {
-            ProgressView().tint(.white)
-            Text(isLive ? "直播加载中" : "连接源站 · 缓冲中…")
-                .font(.footnote).foregroundStyle(.white.opacity(0.9))
+            if pos <= 5 { FSPixelWaitBar() }
+            FSWaitStageText(stage: currentWaitStage, since: waitStageSince)
+            Text(pos > 5
+                 ? "疑似黑屏：进度在走但无画面，可切内核或关闭"
+                 : (effectiveLive ? "直播加载中" : "连接源站 · 缓冲中…"))
+                .font(.footnote)
+                .foregroundStyle(pos > 5 ? .orange : .white.opacity(0.9))
+                .multilineTextAlignment(.center).padding(.horizontal, 32)
             if loadElapsed > 15 {
                 Text("已等待 \(loadElapsed) 秒仍无首帧：源站慢或流形态异常，可切内核或关闭")
                     .font(.footnote).foregroundStyle(.orange)
                     .multilineTextAlignment(.center).padding(.horizontal, 32)
+            } else if loadElapsed > 3 && pos <= 5 {
+                Text("已等待 \(loadElapsed) 秒")
+                    .font(.footnote).foregroundStyle(.white.opacity(0.7))
+            }
+            // 起播/黑屏出口真接线（扩围退修）：等待>8 秒或疑似黑屏
+            // 出重试（retry 真重建）/切 Aether/返回，毛玻璃恒深色；
+            // 旧版只有文案、控制层隐藏后困黑屏
+            if loadElapsed > 8 || pos > 5 {
+                HStack(spacing: 12) {
+                    Button("重试") { retry() }
+                    Button("切 Aether") { switchKernel("aether") }
+                    Button("返回") { close() }
+                }
+                .font(.subheadline.bold()).foregroundStyle(.white)
+                .padding(.horizontal, 18).padding(.vertical, 10)
+                .background(.regularMaterial, in: Capsule())
+                .environment(\.colorScheme, .dark)
             }
         }
-        .allowsHitTesting(false)
+        .padding(.horizontal, 22).padding(.vertical, 18)
+        .background(.regularMaterial,
+                    in: RoundedRectangle(cornerRadius: 20))
+        .overlay(RoundedRectangle(cornerRadius: 20)
+            .stroke(FSTheme.accentSoft, lineWidth: 1))
+        .environment(\.colorScheme, .dark)
+        .transition(.opacity)
+    }
+
+    private var stallLayer: some View {
+        VStack(spacing: 10) {
+            FSPixelWaitBar()
+            FSWaitStageText(stage: currentWaitStage, since: waitStageSince)
+            Text("缓冲中…画面已停 \(stallElapsed) 秒")
+                .font(.footnote).foregroundStyle(.white.opacity(0.9))
+            if stallElapsed >= 15 {
+                HStack(spacing: 12) {
+                    Button("重试") { retry() }
+                    Button("返回") { close() }
+                }
+                .font(.subheadline.bold()).foregroundStyle(.white)
+                .padding(.horizontal, 18).padding(.vertical, 10)
+                .background(.regularMaterial, in: Capsule())
+                .environment(\.colorScheme, .dark)
+            }
+        }
+        .padding(.horizontal, 22).padding(.vertical, 18)
+        .background(.regularMaterial,
+                    in: RoundedRectangle(cornerRadius: 20))
+        .overlay(RoundedRectangle(cornerRadius: 20)
+            .stroke(FSTheme.accentSoft, lineWidth: 1))
+        .environment(\.colorScheme, .dark)
         .transition(.opacity)
     }
 
@@ -504,7 +825,7 @@ private struct FSPlayerTrialView: View {
             centerControls
             Spacer()
             skipFloatingButton
-            if !isLive { progressBar } else { Color.clear.frame(height: 44) }
+            if !effectiveLive { progressBar } else { Color.clear.frame(height: 44) }
             bottomBar
         }
         .padding(.top, max(12, geo.safeAreaInsets.top + 4))
@@ -549,10 +870,10 @@ private struct FSPlayerTrialView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .layoutPriority(-1)
                 Text("LIVE").font(.caption.bold()).foregroundStyle(.white).lineLimit(1)
-                    .frame(width: 44, height: 22)
+                    .frame(width: effectiveLive ? 44 : 0, height: 22)
                     .background(FSTheme.live, in: Capsule())
-                    .opacity(isLive ? 1 : 0)
-                    .accessibilityHidden(isLive == false)
+                    .opacity(effectiveLive ? 1 : 0)
+                    .accessibilityHidden(effectiveLive == false)
                 if true { // 窄屏也保留档位胶囊+时钟（定版），槽位常驻不跳位
                     Text(infoText ?? " ").font(.caption2.monospacedDigit()).lineLimit(1)
                         .truncationMode(.tail)
@@ -560,24 +881,25 @@ private struct FSPlayerTrialView: View {
                         .background(.ultraThinMaterial, in: Capsule())
                         .foregroundStyle(.white)
                         .opacity(geo.size.width >= 700 && infoText != nil ? 1 : 0)
+                    // 窄屏收时钟：顶栏钮多挤标题，宽屏照显
                     Text(clockText).font(.subheadline.monospacedDigit())
                         .foregroundStyle(.white).lineLimit(1)
-                        .frame(width: 48)
+                        .frame(width: geo.size.width >= 700 ? 48 : 0)
+                        .opacity(geo.size.width >= 700 ? 1 : 0)
                 }
                 if geo.size.width >= 700 {
                     Text(statusText).font(.caption2.monospacedDigit()).lineLimit(1)
                         .frame(width: 104, height: 24)
                         .background(.ultraThinMaterial, in: Capsule()).foregroundStyle(.white)
-                    glassButton("captions.bubble") { pokeControls(); refreshTracks(); openPanel("tracks") }
-                        .accessibilityLabel("字幕音轨")
-                    glassButton("arrow.up.left.and.arrow.down.right") { pokeControls(); onFullscreen() }
-                        .accessibilityLabel("全屏旋转")
-                    glassButton("pip.enter") { pokeControls(); startPiP() }
+                    if showTracksBtn { glassButton("captions.bubble") { pokeControls(); refreshTracks(); openPanel("tracks") }
+                        .accessibilityLabel("字幕音轨") }
+                    if showFullscreenBtn { glassButton("arrow.up.left.and.arrow.down.right") { pokeControls(); onFullscreen() }
+                        .accessibilityLabel("全屏旋转") }
+                    if showPiPBtn { glassButton("pip.enter") { pokeControls(); startPiP() }
                         .opacity(pipSupported ? 1 : 0.35).disabled(pipSupported == false)
-                        .accessibilityLabel("画中画")
+                        .accessibilityLabel("画中画") }
                 }
-                KernelAirPlayButton().frame(width: 44, height: 44)
-                    .accessibilityLabel("AirPlay 投屏")
+                if showCastBtn { KernelAirPlayButton().frame(width: 44, height: 44).accessibilityLabel("AirPlay 投屏") }
                 Button {
                         pokeControls()
                         if let onOpenDanmakuPanel { onOpenDanmakuPanel() } else { openPanel("danmaku") }
@@ -593,39 +915,13 @@ private struct FSPlayerTrialView: View {
                     .buttonStyle(FSPressableButtonStyle())
                     .accessibilityLabel("弹幕")
                     .accessibilityAddTraits(danmakuOn ? .isSelected : [])
+                .frame(width: showDanmakuBtn ? 44 : 0, height: 44).clipped().opacity(showDanmakuBtn ? 1 : 0).disabled(!showDanmakuBtn).accessibilityHidden(!showDanmakuBtn)
                     .disabled(onOpenDanmakuPanel == nil && onToggleDanmaku == nil)
                     .opacity(onOpenDanmakuPanel == nil && onToggleDanmaku == nil ? 0.35 : 1)
-                Menu {
-                    Button { pokeControls(); openPanel("kernel") } label: {
-                        Label("内核：\("FSPlayer")", systemImage: "cpu")
-                    }
-                    Button {
-                        aspectFill.toggle()
-                        UserDefaults.standard.set(aspectFill, forKey: "settings.aspectFill")
-                        applyScaling(); pokeControls()
-                    } label: {
-                        Label(aspectFill ? "画面：填充" : "画面：适应", systemImage: "aspectratio")
-                    }
-                    Button { pokeControls(); openPanel("skip") } label: {
-                        Label("跳过片头 / 片尾", systemImage: "forward.end")
-                    }
-                    Toggle(isOn: $autoSkip) { Label("自动跳过片头片尾", systemImage: "wand.and.stars") }
-                    Toggle(isOn: $preloadNext) { Label("下一集预加载", systemImage: "arrow.down.circle") }
-                    Button { pokeControls(); onFullscreen() } label: {
-                        Label("全屏 / 旋转", systemImage: "arrow.up.left.and.arrow.down.right")
-                    }
-                    Button { pokeControls(); refreshTracks(); openPanel("tracks") } label: {
-                        Label("字幕 / 音轨", systemImage: "captions.bubble")
-                    }
-                    Button { pokeControls(); openPanel("info") } label: {
-                        Label("播放信息", systemImage: "info.circle")
-                    }
-                    if pipSupported {
-                        Button { pokeControls(); startPiP() } label: {
-                            Label("画中画", systemImage: "pip.enter")
-                        }
-                    }
-                } label: {
+                // 更多菜单转毛玻璃面板（扩围退修）：系统 Menu 浅色白卡
+                // 无法 regularMaterial；改走 panelView("more") 深色
+                // regularMaterial，三内核同口径，项一一对应真接线
+                Button { pokeControls(); openPanel("more") } label: {
                     Image(systemName: "ellipsis").font(.headline.bold()).foregroundStyle(.white)
                         .frame(width: 44, height: 44)
                         .background(.ultraThinMaterial, in: Circle())
@@ -648,14 +944,15 @@ private struct FSPlayerTrialView: View {
                     pokeControls()
                     seek(to: max(pos - Double(seekSeconds), 0))
                 }
-                .opacity(showShortcuts && isLive == false ? 1 : 0)
-                .disabled(showShortcuts == false || isLive)
-                .accessibilityHidden(showShortcuts == false || isLive)
+                .opacity(showShortcuts && effectiveLive == false ? 1 : 0)
+                .disabled(showShortcuts == false || effectiveLive)
+                .accessibilityHidden(showShortcuts == false || effectiveLive)
             Button { togglePlay(); pokeControls() } label: {
                 Image(systemName: playing ? "pause.fill" : "play.fill")
-                    .font(.title3).foregroundStyle(.white)
-                    .frame(width: 44, height: 44)
+                    .font(.title2).foregroundStyle(.white)
+                    .frame(width: 56, height: 56)
                     .background(.ultraThinMaterial, in: Circle())
+                    .overlay(Circle().stroke(.white.opacity(0.25), lineWidth: 0.5))
                     .contentShape(Rectangle())
             }
             .accessibilityLabel(playing ? "暂停" : "播放")
@@ -664,9 +961,9 @@ private struct FSPlayerTrialView: View {
                     pokeControls()
                     seek(to: dur > 0 ? min(pos + Double(seekSeconds), dur) : pos + Double(seekSeconds))
                 }
-                .opacity(showShortcuts && isLive == false ? 1 : 0)
-                .disabled(showShortcuts == false || isLive)
-                .accessibilityHidden(showShortcuts == false || isLive)
+                .opacity(showShortcuts && effectiveLive == false ? 1 : 0)
+                .disabled(showShortcuts == false || effectiveLive)
+                .accessibilityHidden(showShortcuts == false || effectiveLive)
         }
         .transition(.opacity)
     }
@@ -796,34 +1093,53 @@ private struct FSPlayerTrialView: View {
             }
             .buttonStyle(FSPressableButtonStyle())
             .accessibilityLabel(playing ? "暂停" : "播放")
-            Button { pokeControls(); onNext?() } label: {
+            if showNextBtn { Button { pokeControls(); onNext?() } label: {
                 Image(systemName: "forward.end.fill").font(.title3).foregroundStyle(.white)
                     .frame(width: 44, height: 44).contentShape(Rectangle())
-                    .opacity(onNext != nil && !isLive ? 1 : 0.35)
+                    .opacity(effectiveLive ? 0 : (onNext != nil ? 1 : 0.35)) // 直播不显下一集，留槽不移位
                     .shadow(color: .black.opacity(0.5), radius: 2, y: 1)
             }
             .buttonStyle(FSPressableButtonStyle())
-            .disabled(onNext == nil || isLive)
+            .disabled(onNext == nil || effectiveLive)
             .accessibilityLabel("下一集")
+            .accessibilityHidden(effectiveLive)
+            }
             Spacer(minLength: 8)
-            Button { pokeControls(); openPanel("variants") } label: {
+            if showQualityBtn { Button { pokeControls(); openPanel("variants") } label: {
                 textButton(variantLabels.indices.contains(currentVariant) ? variantLabels[currentVariant] : "清晰度", width: 72, selected: panel == "variants",
                            enabled: variantLabels.count > 1)
             }
             .buttonStyle(FSPressableButtonStyle())
             .disabled(variantLabels.count <= 1)
-            Button { pokeControls(); openPanel("episodes") } label: {
+            }
+            if showEpisodesBtn { Button { pokeControls(); openPanel("episodes") } label: {
                 textButton("选集", width: 52, selected: panel == "episodes",
-                           enabled: !episodeNames.isEmpty && !isLive)
+                           enabled: !episodeNames.isEmpty && !effectiveLive)
             }
             .buttonStyle(FSPressableButtonStyle())
-            .disabled(episodeNames.isEmpty || isLive)
-            Button { pokeControls(); setSpeed(!showSpeed) } label: {
+            .disabled(episodeNames.isEmpty || effectiveLive)
+            .opacity(effectiveLive ? 0 : 1) // 直播底栏不显选集（新视频实锤），留槽不移位
+            .accessibilityHidden(effectiveLive)
+            }
+            if showSpeedBtn { Button { pokeControls(); setSpeed(!showSpeed) } label: {
                 textButton(rate == 1 ? "倍速" : String(format: "%.2gx", rate), width: 60,
-                           selected: showSpeed || rate != 1, enabled: !isLive)
+                           selected: showSpeed || rate != 1, enabled: !effectiveLive)
             }
             .buttonStyle(FSPressableButtonStyle())
-            .disabled(isLive)
+            .disabled(effectiveLive)
+            .opacity(effectiveLive ? 0 : 1) // 直播不显倍速死钮，留槽不移位（监工04:19）
+            .accessibilityHidden(effectiveLive)
+            }
+            if showFullscreenBtn {
+                Button { pokeControls(); onFullscreen() } label: {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .font(.title3).foregroundStyle(.white)
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                        .shadow(color: .black.opacity(0.5), radius: 2, y: 1)
+                }
+                .buttonStyle(FSPressableButtonStyle())
+                .accessibilityLabel("全屏")
+            }
         }
         .padding(.horizontal, 12)
         .padding(.bottom, 10)
@@ -859,6 +1175,7 @@ private struct FSPlayerTrialView: View {
             VStack(spacing: 2) {
                 ForEach([Float(0.5), 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3], id: \.self) { r in
                     Button {
+                        guard !effectiveLive else { setSpeed(false); return } // 倍速死控件封口：选档动作本身守卫
                         rate = r
                         onRateChange?(Double(r))
                         UserDefaults.standard.set(Double(r), forKey: "aether.rate")
@@ -888,13 +1205,29 @@ private struct FSPlayerTrialView: View {
         .frame(width: 132)
         .frame(maxHeight: 330)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: FSTheme.Radius.l))
+        .environment(\.colorScheme, .dark) // 倍速面板恒深色玻璃：旧版漏此行，浅色模式白卡+白字割裂（Rex 面板同口径）
         .shadow(color: .black.opacity(0.25), radius: 16, y: 6)
     }
 
     // MARK: - 面板（SidePanel 同规格）
 
+    private func moreRow(_ label: String, icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                Image(systemName: icon).frame(width: 22)
+                Text(label).lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .foregroundStyle(.white)
+            .padding(12)
+            .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: FSTheme.Radius.m))
+            .contentShape(Rectangle())
+        }
+    }
+
     private func panelTitle(_ kind: String) -> String {
         switch kind {
+        case "more": return "更多"
         case "episodes": return "选集"
         case "variants": return "清晰度"
         case "kernel": return "内核"
@@ -929,13 +1262,56 @@ private struct FSPlayerTrialView: View {
             .frame(maxHeight: .infinity)
             .background(.regularMaterial)
         }
+        .environment(\.colorScheme, .dark) // 面板恒深色玻璃，浅色模式不白卡割裂
         .transition(.move(edge: .trailing).combined(with: .opacity))
     }
 
     @ViewBuilder
     private func panelContent(_ kind: String) -> some View {
         switch kind {
+        case "more":
+            moreRow("内核：FSPlayer", icon: "cpu") { panel = "kernel" }
+            moreRow(effectiveLive ? "画面：适应（直播锁定）"
+                    : (aspectFill ? "画面：填充" : "画面：适应"), icon: "aspectratio") {
+                guard !effectiveLive else { return }
+                aspectFill.toggle()
+                UserDefaults.standard.set(aspectFill, forKey: "settings.aspectFill")
+                applyScaling()
+            }
+            if !effectiveLive {
+                moreRow("跳过片头 / 片尾", icon: "forward.end") { panel = "skip" }
+                Toggle(isOn: $autoSkip) { Label("自动跳过片头片尾", systemImage: "wand.and.stars") }
+                    .foregroundStyle(.white).padding(12)
+                    .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: FSTheme.Radius.m))
+                Toggle(isOn: $preloadNext) { Label("下一集预加载", systemImage: "arrow.down.circle") }
+                    .foregroundStyle(.white).padding(12)
+                    .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: FSTheme.Radius.m))
+            }
+            // 靠齐3：底栏钮关掉后功能保留在更多面板
+            if variantLabels.count > 1 {
+                moreRow("清晰度", icon: "4k.tv") { panel = "variants" }
+            }
+            if !effectiveLive && !episodeNames.isEmpty {
+                moreRow("选集", icon: "list.bullet.rectangle") { panel = "episodes" }
+            }
+            if !effectiveLive {
+                moreRow("倍速", icon: "gauge.with.dots.needle.67percent") {
+                    closePanel(); pokeControls(); setSpeed(true)
+                }
+            }
+            if !effectiveLive && onNext != nil {
+                moreRow("下一集", icon: "forward.end.fill") { closePanel(); onNext?() }
+            }
+            moreRow("全屏 / 旋转", icon: "arrow.up.left.and.arrow.down.right") { closePanel(); onFullscreen() }
+            moreRow("字幕 / 音轨", icon: "captions.bubble") { refreshTracks(); panel = "tracks" }
+            moreRow("播放信息", icon: "info.circle") { panel = "info" }
+            if pipSupported {
+                moreRow("画中画", icon: "pip.enter") { closePanel(); startPiP() }
+            }
         case "episodes":
+            if effectiveLive {
+                Text("直播无选集").foregroundStyle(.white.opacity(0.7))
+            } else {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 84), spacing: 10)], spacing: 10) {
                 ForEach(Array(episodeNames.enumerated()), id: \.offset) { idx, name in
                     Button(name) {
@@ -950,6 +1326,7 @@ private struct FSPlayerTrialView: View {
                                 in: RoundedRectangle(cornerRadius: FSTheme.Radius.m))
                     .foregroundStyle(.white)
                 }
+            }
             }
         case "variants":
             ForEach(Array(variantLabels.enumerated()), id: \.offset) { idx, label in
@@ -967,6 +1344,9 @@ private struct FSPlayerTrialView: View {
                 }
             }
         case "skip":
+            if effectiveLive {
+                Text("直播无片头片尾").foregroundStyle(.white.opacity(0.7))
+            } else {
             Button("片头（记当前帧）") { introOverride = pos; dismissedIntro = false; onMarkIntro?(pos); closePanel() }
                 .foregroundStyle(.white)
             Button("片尾（记当前帧）") { outroOverride = max(dur - pos, 0); dismissedOutro = false; onMarkOutro?(max(dur - pos, 0)); closePanel() }
@@ -977,6 +1357,7 @@ private struct FSPlayerTrialView: View {
                 .font(.caption).foregroundStyle(.white.opacity(0.65))
             Button("重置") { introOverride = 0; outroOverride = 0; onResetSkip?(); closePanel() }
                 .foregroundStyle(.white)
+            }
         case "tracks":
             tracksPanel
         case "danmaku":
@@ -1046,7 +1427,7 @@ private struct FSPlayerTrialView: View {
             if variantLabels.count > 1 {
                 infoRow("清晰度", variantLabels.indices.contains(currentVariant) ? variantLabels[currentVariant] : "-")
             }
-            if !episodeNames.isEmpty {
+            if !effectiveLive, !episodeNames.isEmpty {
                 infoRow("选集", "\(currentEpisode + 1) / \(episodeNames.count)")
             }
             if videoSize.width > 0 {
@@ -1061,7 +1442,7 @@ private struct FSPlayerTrialView: View {
                 infoRow("下载速度", String(format: "%.1f MB/s", Double(p.currentDownloadSpeed()) / 1_048_576))
             }
             infoRow("弹幕", danmakuOn ? "开（\(danmakuCount) 条）" : "关")
-            infoRow("形态", isLive ? "直播" : "点播")
+            infoRow("形态", effectiveLive ? "直播" : "点播")
         }
     }
 
@@ -1129,7 +1510,7 @@ private struct FSPlayerTrialView: View {
     // 乐观更新 pos（连点按新 pos 累加），250ms 内新 seek 作废旧任务，
     // 只执行最后一次；执行时再刷看门狗基线。关页/切内核/重试取消在途。
     private func seek(to target: Double) {
-        guard !isLive else { return }
+        guard !effectiveLive else { return }
         let clamped = max(0, target)
         pos = clamped
         lastWatchPos = pos
@@ -1181,11 +1562,14 @@ private struct FSPlayerTrialView: View {
     private func retry() {
         cancelPendingSeek()
         if pos > 5 { retryResumeAt = pos }
+        dur = 0; pos = 0 // 旧时长残留会把重试的直播形态误纠回点播
         holder.shutdown()
         failed = false
         failMsg = ""
         sawPlaying = false
         sawFirstFrame = false
+        stallElapsed = 0
+        lastPosAdvance = Date()
         loadElapsed = 0
         loadWaitSeconds = 0
         seekStartWaitSince = nil
@@ -1224,7 +1608,7 @@ private struct FSPlayerTrialView: View {
             // 有界退出不困死；前台正常错误照旧立刻 autoFail
             if watchdogSuppressed { return }
             autoFail("FSPlayer 播放出错，可重试或切内核")
-        } else if reason == 0 && !isLive {   // 播完
+        } else if reason == 0 && !effectiveLive {   // 播完（形态兜底直播不自动下一集）
             if let onNext, !didEnd {
                 didEnd = true
                 onNext()
@@ -1239,8 +1623,8 @@ private struct FSPlayerTrialView: View {
 
     private func onPrepared() {
         guard let p = holder.player else { return }
-        p.playbackRate = rate
-        onRateChange?(Double(rate))
+        p.playbackRate = effectiveLive ? 1 : rate
+        onRateChange?(Double(effectiveLive ? 1 : rate))
         applyScaling()
         pipSupported = p.isPictureInPictureSupported()
         mountExternalSubtitles()
@@ -1250,7 +1634,7 @@ private struct FSPlayerTrialView: View {
 
     private func seekStartIfNeeded() {
         let resumeAt = retryResumeAt ?? startAt
-        guard !didSeekStart, !isLive, resumeAt > 5, let p = holder.player else { return }
+        guard !didSeekStart, !effectiveLive, resumeAt > 5, let p = holder.player else { return }
         // P0-3 时长未知不 seek：旧版 isPreparedToPlay 即 seek 并置
         // didSeekStart，dur=0 时无从钳制、seek 可能被未就绪播放器吞掉
         // 且永不重试，续播回开头。现等轮询拿到 dur>0 再钳制 seek；
@@ -1298,7 +1682,7 @@ private struct FSPlayerTrialView: View {
     }
 
     private func applyScaling() {
-        holder.player?.scalingMode = aspectFill ? .aspectFill : .aspectFit
+        holder.player?.scalingMode = effectiveAspectFill ? .aspectFill : .aspectFit
     }
 
     private func preparePiP() {
@@ -1320,6 +1704,30 @@ private struct FSPlayerTrialView: View {
     private func refreshTracks() {
         guard let m = holder.player?.monitor,
               let streams = m.mediaMeta?["streams"] as? [[String: Any]], !streams.isEmpty else { return }
+        // 杜比最后一道闸：身份未知/服务端漏报时自动或粘性误入 FS，
+        // 视频轨 codec/describe/title 带杜比标记即回宿主（reason 前缀
+        // dolby-vision-in-fs，宿主补记身份落 AV）。本集显性手动选 FS
+        // 由 allowDolbyVision 放行。codec_name 是否暴露 DV 标记未真机
+        // 证实，检不出时仍靠宿主身份路由（边界明示，不冒充已拦）
+        if !allowDolbyVision {
+            for st in streams
+            where ((st["type"] as? String)?.lowercased() ?? "") == "video" {
+                // 字段补全（审计残留）：DV 标记可能只在 codec_tag/
+                // profile 等字段，旧版只扫 codec_name/describe/title
+                // 检不出；缺失字段 compactMap 自然跳过不编造
+                let tag = [st["codec_name"], st["describe"], st["title"],
+                           st["codec_tag_string"], st["codec_tag"],
+                           st["profile"], st["codec_long_name"]]
+                    .compactMap { $0 as? String }.joined(separator: " ").lowercased()
+                if ["dvh1", "dvhe", "dvc1", "dav1", "dvav", "dva1", "dvh.",
+                    "dvcc", "dvvc", "dolby vision", "dolbyvision",
+                    "dolby-vision", "dovi"].contains(where: { tag.contains($0) }) {
+                    NSLog("[HDR] FS dolby track detected tag=%@", tag)
+                    autoFail("dolby-vision-in-fs: \(tag)")
+                    return
+                }
+            }
+        }
         var parsed: [FSTrack] = []
         for s in streams {
             guard let type = s["type"] as? String, type == "audio" || type == "timedtext" else { continue }
@@ -1345,11 +1753,12 @@ private struct FSPlayerTrialView: View {
     }
 
     private func setSpeed(_ open: Bool) {
-        withAnimation(FSTheme.Motion.base) { showSpeed = open }
+        withAnimation(FSTheme.Motion.base) { showSpeed = open && !effectiveLive }
         if !open { scheduleHide() }
     }
 
     private func openPanel(_ kind: String) {
+        if effectiveLive && (kind == "episodes" || kind == "skip") { return }
         hideTask?.cancel()
         withAnimation(FSTheme.Motion.drawer) { panel = kind }
     }
@@ -1419,16 +1828,30 @@ private struct FSPlayerTrialView: View {
             }
             if nowPlaying && pos > 0 { sawPlaying = true }
             if p.naturalSize.width > 0 && p.naturalSize.height > 0 { sawFirstFrame = true }
+            // 片C 停滞文案接线：冻结秒数取看门狗同基线 lastPosAdvance
+            // （下方看门狗分支在 pos 推进时刷新、抑制/暂停时重置）；
+            // 只在整数变化时写 @State，冻结期 pos 不变也能驱动重绘。
+            let frozenSecs = (sawFirstFrame && wantsPlayback && !pipUserPaused
+                              && !scrubbing && !seekPending && !watchdogSuppressed
+                              && (effectiveLive || dur <= 0 || pos < dur - 2))
+                ? Int(Date().timeIntervalSince(lastPosAdvance)) : 0
+            let stall = frozenSecs >= 4 ? frozenSecs : 0
+            if stall != stallElapsed { stallElapsed = stall }
             onTime(pos)
             let size = p.naturalSize
             if size.width > 0 && size != videoSize {
                 videoSize = size
                 onVideoSize?(size)
             }
-            if tick % 4 == 0 && tracks.isEmpty { refreshTracks() }
+            // 周期重申 HDR 映射（FS 可能在首帧/切轨时重置渲染视图，
+            // updateUIView 不保证被调）+ 刷新轨表做杜比内检
+            if tick % 4 == 0 {
+                holder.applyHDRMapping()
+                refreshTracks()
+            }
             seekStartIfNeeded()
             // 片尾自动下一集（与 Aether 同口径）
-            if autoSkip, !isLive, effectiveSkipOutro > 0, dur > effectiveSkipOutro + 30, pos > 5, pos >= dur - effectiveSkipOutro, !didSkipOutro {
+            if autoSkip, !effectiveLive, effectiveSkipOutro > 0, dur > effectiveSkipOutro + 30, pos > 5, pos >= dur - effectiveSkipOutro, !didSkipOutro {
                 didSkipOutro = true
                 if let onNext { onNext() } else { seek(to: dur) }
             }
@@ -1446,8 +1869,8 @@ private struct FSPlayerTrialView: View {
                     if abs(pos - lastWatchPos) > 0.5 {
                         lastWatchPos = pos
                         lastPosAdvance = Date()
-                    } else if Date().timeIntervalSince(lastPosAdvance) > (isLive ? 8 : 15) {
-                        autoFail(isLive ? "FSPlayer 直播冻结，可重试或切内核"
+                    } else if Date().timeIntervalSince(lastPosAdvance) > (effectiveLive ? 8 : 15) {
+                        autoFail(effectiveLive ? "FSPlayer 直播冻结，可重试或切内核"
                                         : "FSPlayer 进度冻结，可重试或切内核")
                         return
                     }
@@ -1466,9 +1889,67 @@ private struct FSPlayerSurface: UIViewRepresentable {
     let headers: [String: String]
     let isLive: Bool
 
+    // 绿紫边硬化（未证实根因，只做可证边界）：容器与渲染视图
+    // 全黑底+裁剪+不透明，边缘采样/越界像素不透出异色；
+    // contentsScale 钉屏幕倍率防分数倍率重采样。make 与
+    // updateUIView 每次重申（监工 13:19 FAIL：旧版只 make 硬化，
+    // videoView 晚建/重建、FS 内部换渲染子层后新视图/CAMetalLayer
+    // 子层未硬化）；只重申属性不重构管线，值未变不写
+    // （updateUIView 高频，setter 若重构管线即周期卡顿源，
+    // 同 applyHDRMapping 口径）。只硬化容器+videoView 本体与
+    // 递归 CAMetalLayer 子层，不碰其它子视图底色（字幕等覆盖层
+    // 透明底涂黑会遮画面）。
+    private func hardenSurface(container: UIView) {
+        let scale = UIScreen.main.scale
+        func hardenLayer(_ layer: CALayer) {
+            if layer.backgroundColor.map({ UIColor(cgColor: $0) != .black })
+                ?? true {
+                layer.backgroundColor = UIColor.black.cgColor
+            }
+            if !layer.masksToBounds { layer.masksToBounds = true }
+            if !layer.isOpaque { layer.isOpaque = true }
+            if layer.contentsScale != scale { layer.contentsScale = scale }
+        }
+        func hardenView(_ view: UIView) {
+            if view.backgroundColor != .black { view.backgroundColor = .black }
+            if !view.clipsToBounds { view.clipsToBounds = true }
+            if !view.isOpaque { view.isOpaque = true }
+            hardenLayer(view.layer)
+        }
+        func walkLayers(_ layer: CALayer) {
+            if layer is CAMetalLayer { hardenLayer(layer) }
+            layer.sublayers?.forEach(walkLayers)
+        }
+        hardenView(container)
+        if let videoView = holder.player?.view {
+            // 晚建/重建的新 videoView 未挂载时硬化了也看不见：
+            // 只在无 superview 时挂进容器并清掉旧渲染视图
+            // （已挂在别处——如 PiP 窗口/新容器——不抢视图，
+            // 只硬化；该形态下容器内旧视图残留为已知边界）。
+            if videoView.superview == nil {
+                container.subviews.forEach { $0.removeFromSuperview() }
+                videoView.translatesAutoresizingMaskIntoConstraints = false
+                container.addSubview(videoView)
+                NSLayoutConstraint.activate([
+                    videoView.leadingAnchor.constraint(
+                        equalTo: container.leadingAnchor),
+                    videoView.trailingAnchor.constraint(
+                        equalTo: container.trailingAnchor),
+                    videoView.topAnchor.constraint(
+                        equalTo: container.topAnchor),
+                    videoView.bottomAnchor.constraint(
+                        equalTo: container.bottomAnchor)
+                ])
+            }
+            hardenView(videoView)
+            walkLayers(videoView.layer)
+        }
+        walkLayers(container.layer)
+    }
+
     func makeUIView(context: Context) -> UIView {
         let container = UIView()
-        container.backgroundColor = .black
+        hardenSurface(container: container)
         let options = FSOptions.byDefault()
         // 伪装分片（.png 等）放行：研究实锤默认不支持，必须三项全开
         options.setFormatOptionValue("ALL", forKey: "allowed_extensions")
@@ -1505,34 +1986,27 @@ private struct FSPlayerSurface: UIViewRepresentable {
         }
         let player = FSPlayer(content: url.absoluteString, options: options)
         holder.player = player
-        // HDR 转 SDR（设置 settings.hdrToSDR 默认开）：FSPlayer 头文件
-        // FSVideoRenderingProtocol.allowHDRDirectDisplay，置 false 强制
-        // Metal 渲染器 HDR→SDR 色调映射（官方文档口径）；关设置恢复直出。
-        // 杜比视界免费版不支持 P5、走 Aether 路由，不在此处理。
-        let hdrToSDR = UserDefaults.standard.object(forKey: "settings.hdrToSDR") as? Bool ?? true
-        let hdrView = player.view as? FSVideoRenderingProtocol
-        hdrView?.allowHDRDirectDisplay = !hdrToSDR
-        // 退修6 路由日志：设置开关/协议遵从/实际置值三值，SDR 片置 false 无副作用不误触发
-        NSLog("[HDR] hdrToSDR=%@ conforms=%@ allowDirect=%@",
-              hdrToSDR ? "on" : "off", hdrView != nil ? "yes" : "NO",
-              hdrView.map { $0.allowHDRDirectDisplay ? "yes" : "no" } ?? "n/a")
-        if let videoView = player.view {
-            videoView.translatesAutoresizingMaskIntoConstraints = false
-            container.addSubview(videoView)
-            NSLayoutConstraint.activate([
-                videoView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-                videoView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-                videoView.topAnchor.constraint(equalTo: container.topAnchor),
-                videoView.bottomAnchor.constraint(equalTo: container.bottomAnchor)
-            ])
-        }
+        hardenSurface(container: container)
         player.shouldAutoplay = true
         // autoResumeOnForeground 头文件协议有声明但 Swift 导入不存在（CI 实锤），删之；回前台续播走宿主中断恢复链
         player.prepareToPlay()
+        // 渲染视图/CAMetalLayer 可能 prepare 时才建/重置，prepare
+        // 后再硬化一次（同 HDR 置值时机）；updateUIView 每次重申
+        // 兜晚建/重建，幂等不重构管线。
+        hardenSurface(container: container)
+        // HDR 转 SDR 必须 prepare 后再置：旧版 prepare 前置
+        // allowHDRDirectDisplay，渲染视图在 prepare 时才建/重置，
+        // 置值被冲掉等于没接（真机 HDR 一点没转、字幕贼亮）。
+        applyHDRMapping()
         return container
     }
 
-    func updateUIView(_ uiView: UIView, context: Context) {}
+    private func applyHDRMapping() { holder.applyHDRMapping() }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        hardenSurface(container: uiView)
+        applyHDRMapping()
+    }
     static func dismantleUIView(_ uiView: UIView, coordinator: ()) {}
 }
 
