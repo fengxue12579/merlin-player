@@ -427,6 +427,7 @@ struct AetherTrialView: View {
     // 靠齐2 字幕字体与弹幕共用 danmakuFontName（字体库选中即生效）
     @AppStorage("danmakuFontName") private var subtitleFontName = ""
     @State private var longPressActive = false
+    @State private var longPressEndedAt = Date.distantPast
     @State private var waitStage = ""
     @State private var waitStageSince = Date()
     @State private var dismissedIntro = false
@@ -494,6 +495,11 @@ struct AetherTrialView: View {
     @State private var lastPosAdvance = Date()
     @State private var reportedVideoSize = false
     @State private var videoSize: CGSize = .zero
+    // 绿紫边诊断（根因未证实）：surface 尺寸/呈现层状态变化才记
+    // 一条 NSLog（去重+1 秒节流），供真机同片三内核对照定根因
+    @State private var lastSurfaceSize: CGSize = .zero
+    @State private var lastSurfaceDiag = ""
+    @State private var lastSurfaceDiagAt = Date.distantPast
     // P1-10 黑屏诊断（只记不降档）：native 路 playing 且位置推进满 10 秒
     // 仍无 presentationSize 记疑似黑屏进信息面板。软件渲染路无尺寸信号、
     // 音频-only 源尺寸恒零、尺寸已知也可能黑屏，三者都使该信号不足以
@@ -580,6 +586,7 @@ struct AetherTrialView: View {
     private func endLongPressRate() {
         guard longPressActive else { return }
         longPressActive = false
+        longPressEndedAt = Date()
         let restore: Float = effectiveLive ? 1 : rate
         engine?.setRate(restore)
         onRateChange?(Double(restore))
@@ -603,6 +610,13 @@ struct AetherTrialView: View {
                     // 绿紫边硬化（片C，未证实根因）：黑底+clipped，
                     // 渲染边缘半透明/越界像素只露黑；gravity 口径
                     // 不动（applyGravity 照用户适应/填充设置）。
+                    // 像素对齐：旧版 surface 无显式 frame、靠 ZStack
+                    // 撑满，geo 分数尺寸（分屏/嵌入/旋转过渡）时
+                    // 底边落分数像素、末行重采样可露色边。现宽高
+                    // 向下取整到像素网格、左上对齐（居中会把余量
+                    // 分到两侧、原点仍分数），余量 <1px 露黑底。
+                    .frame(width: pixelSnapped(geo.size.width),
+                           height: pixelSnapped(geo.size.height))
                     .background(Color.black)
                     .clipped()
                     .contentShape(Rectangle())
@@ -613,6 +627,9 @@ struct AetherTrialView: View {
                             togglePlay()
                         }
                         .exclusively(before: TapGesture().onEnded {
+                            // 长按松手不触发单击显隐（tap/drag onEnded 顺序不定双守卫）
+                            guard !longPressActive,
+                                  Date().timeIntervalSince(longPressEndedAt) > 0.35 else { return }
                             if showControls { showSpeed = false }
                             withAnimation(AetherTheme.Motion.base) { showControls.toggle() }
                             if showControls { scheduleHide() }
@@ -642,6 +659,8 @@ struct AetherTrialView: View {
                         .onEnded { _ in beginLongPressRate() })
                     .simultaneousGesture(DragGesture(minimumDistance: 0)
                         .onEnded { _ in endLongPressRate() })
+                    .frame(width: geo.size.width, height: geo.size.height,
+                           alignment: .topLeading)
             }
             subtitleOverlay(width: geo.size.width, height: geo.size.height)
             failedOverlay
@@ -671,6 +690,17 @@ struct AetherTrialView: View {
             speedOverlay(geo)
         }
         .animation(AetherTheme.Motion.base, value: showControls)
+        .onAppear {
+            lastSurfaceSize = geo.size
+            applyGravity()
+        }
+        .onChange(of: geo.size) { size in
+            // 旋转/分屏尺寸变：重申硬化+记诊断，防旧 frame/contentsScale 残留
+            if size != lastSurfaceSize {
+                lastSurfaceSize = size
+                applyGravity()
+            }
+        }
         .onChange(of: pos) { t in
             if skipIntroMark > 0, t >= skipIntroMark { sawPastIntro = true }
         }
@@ -860,6 +890,9 @@ struct AetherTrialView: View {
                             reportedVideoSize = true
                             videoSize = size
                             onVideoSize?(size)
+                            // 首帧尺寸到手即重申硬化+诊断（load 时
+                            // native 层/尺寸常未就绪，旧版只等 ensurePiP 补）
+                            applyGravity()
                         }
                         if !didStart && dur > 0 {
                             didStart = true
@@ -2089,18 +2122,79 @@ struct AetherTrialView: View {
             item.canUseNetworkResourcesForLiveStreamingWhilePaused = true
         }
     }
+    private func pixelSnapped(_ v: CGFloat) -> CGFloat {
+        let scale = UIScreen.main.scale
+        guard v > 0, scale > 0 else { return v }
+        return (v * scale).rounded(.down) / scale
+    }
+    private func diagSize(_ s: CGSize) -> String {
+        String(format: "%.2fx%.2f", s.width, s.height)
+    }
     @MainActor private func applyGravity() {
-        guard let layer = engine?.nativePlayerLayer else { return }
-        layer.videoGravity = effectiveAspectFill ? .resizeAspectFill : .resizeAspect
         // 绿紫边硬化（片C，未证实根因）：native 层黑底+裁剪+不透明
         // +contentsGravity 与 videoGravity 同口径+contentsScale 钉
-        // 屏幕倍率，边缘像素只露黑。软件渲染路无此层，靠 surface
-        // 黑底+clipped 兜（边界明示，不编造色域/EDR 根因）。
-        layer.backgroundColor = UIColor.black.cgColor
-        layer.masksToBounds = true
-        layer.isOpaque = true
-        layer.contentsGravity = effectiveAspectFill ? .resizeAspectFill : .resizeAspect
-        layer.contentsScale = UIScreen.main.scale
+        // 屏幕倍率，边缘像素只露黑。软件渲染路无公开呈现层
+        // （engine 只暴露 nativePlayerLayer/softwarePiPSource，
+        // display layer 在引擎内部），靠 surface 像素对齐+黑底
+        // +clipped 兜，边界明示。EDR/contentsRect 只读记日志、
+        // 不置值：Aether 路从未置 wantsExtendedDynamicRange
+        // Content（全文件无此写），强关会伤杜比/HDR 直出，
+        // contentsRect 内缩裁边无证据不做（任务明令）。
+        // 值未变不写：ensurePiP 每 4 秒补调本函数，旧版无条件
+        // 写 videoGravity/contentsScale，setter 若触发层重排
+        // 即周期扰动（同 FS hardenSurface 口径）。
+        let gravity: AVLayerVideoGravity = effectiveAspectFill
+            ? .resizeAspectFill : .resizeAspect
+        let layer = engine?.nativePlayerLayer
+        if let layer {
+            if layer.videoGravity != gravity { layer.videoGravity = gravity }
+            if layer.backgroundColor.map({ UIColor(cgColor: $0) != .black })
+                ?? true {
+                layer.backgroundColor = UIColor.black.cgColor
+            }
+            if !layer.masksToBounds { layer.masksToBounds = true }
+            if !layer.isOpaque { layer.isOpaque = true }
+            let contentsGravity: CALayerContentsGravity = effectiveAspectFill
+                ? .resizeAspectFill : .resizeAspect
+            if layer.contentsGravity != contentsGravity {
+                layer.contentsGravity = contentsGravity
+            }
+            let scale = UIScreen.main.scale
+            if layer.contentsScale != scale { layer.contentsScale = scale }
+        }
+        logSurfaceDiag(layer: layer)
+    }
+    // 绿紫边诊断日志（接现有 NSLog 通道，同 [Buffer]/[HDR]）：
+    // 状态串变化且距上条 >=1 秒才记，旋转动画中间尺寸不刷屏，
+    // 被节流的末态由 ensurePiP 周期补调在 1 秒后补记。
+    @MainActor private func logSurfaceDiag(layer: AVPlayerLayer?) {
+        guard lastSurfaceSize.width > 0 || (layer?.bounds.width ?? 0) > 0
+        else { return }
+        let natural = layer?.player?.currentItem?.presentationSize ?? videoSize
+        let route = engine.map { String(describing: $0.videoRoute) } ?? "none"
+        var state = "route=\(route) native=\(layer != nil ? "yes" : "no")"
+            + " gravity=\(effectiveAspectFill ? "fill" : "fit")"
+            + " surface=\(diagSize(lastSurfaceSize))"
+            + " natural=\(diagSize(natural))"
+            + " screenScale=\(UIScreen.main.scale)"
+        if let layer {
+            let win = layer.convert(layer.bounds, to: nil)
+            let rect = layer.contentsRect
+            state += " layerBounds=\(diagSize(layer.bounds.size))"
+                + " winFrame=\(String(format: "%.2f,%.2f %@", win.origin.x, win.origin.y, diagSize(win.size)))"
+                + " videoGravity=\(layer.videoGravity.rawValue)"
+                + " contentsGravity=\(layer.contentsGravity.rawValue)"
+                + " contentsRect=\(String(format: "%.3f,%.3f,%.3f,%.3f", rect.origin.x, rect.origin.y, rect.size.width, rect.size.height))"
+                + " contentsScale=\(layer.contentsScale)"
+                + " edr=\(layer.wantsExtendedDynamicRangeContent ? "on" : "off")"
+                + " opaque=\(layer.isOpaque ? "yes" : "no")"
+                + " masks=\(layer.masksToBounds ? "yes" : "no")"
+        }
+        guard state != lastSurfaceDiag,
+              Date().timeIntervalSince(lastSurfaceDiagAt) >= 1 else { return }
+        lastSurfaceDiag = state
+        lastSurfaceDiagAt = Date()
+        NSLog("[SurfaceDiag] Aether %@", state)
     }
     private var autoPiPEnabled: Bool {
         UserDefaults.standard.object(forKey: "settings.autoPiP") as? Bool ?? true
