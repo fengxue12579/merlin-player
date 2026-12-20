@@ -125,6 +125,16 @@ targets:
       - framework: Vendor/NodeMobile.xcframework
         embed: true
         codeSign: true
+      # 靠齐1 桌面小组件扩展：embed 进 App 的 PlugIns；主 target import
+      # WidgetKit 只为 WidgetCenter.reloadAllTimelines（History.swift）。
+      - target: MerlinWidget
+        embed: true
+      - framework: WidgetKit.framework
+    entitlements:
+      path: MerlinPlayer.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.merlin.player
     info:
       path: Sources/Info.plist
       properties:
@@ -132,6 +142,10 @@ targets:
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         UILaunchStoryboardName: ""
+        # 扩围启动黑屏：启动屏背景色走 Assets 的 LaunchBackground
+        # colorset（深色 0.07/0.07/0.09 与 Theme.background 深色一致）。
+        UILaunchScreen:
+          UIColorName: LaunchBackground
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationLandscapeLeft
@@ -143,8 +157,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.merlin.player
-        MARKETING_VERSION: "1.1.23"
-        CURRENT_PROJECT_VERSION: "36"
+        MARKETING_VERSION: "1.1.24"
+        CURRENT_PROJECT_VERSION: "37"
         SWIFT_VERSION: "5.0"
         SWIFT_OBJC_BRIDGING_HEADER: Sources/BridgingHeader.h
         ENABLE_BITCODE: NO
@@ -154,6 +168,46 @@ targets:
         CODE_SIGNING_ALLOWED: NO
         CODE_SIGNING_REQUIRED: NO
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+
+  # 靠齐1 桌面小组件扩展：只读 App Group 三键（见 WidgetKit/MerlinWidget.swift）。
+  # MARKETING_VERSION/CURRENT_PROJECT_VERSION 须与主 target 同步升版，
+  # 否则扩展与 App 版本不一致会被系统/校验拒绝（未证，CI+真机验）。
+  MerlinWidget:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: WidgetKit
+        excludes:
+          - Info.plist
+          - MerlinWidget.entitlements
+    dependencies:
+      - framework: WidgetKit.framework
+      - framework: SwiftUI.framework
+    entitlements:
+      path: WidgetKit/MerlinWidget.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.merlin.player
+    info:
+      path: WidgetKit/Info.plist
+      properties:
+        CFBundleDisplayName: MerlinWidget
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.merlin.player.widget
+        MARKETING_VERSION: "1.1.24"
+        CURRENT_PROJECT_VERSION: "37"
+        SWIFT_VERSION: "5.0"
+        IPHONEOS_DEPLOYMENT_TARGET: "17.4"
+        TARGETED_DEVICE_FAMILY: "1"
+        SUPPORTS_MACCATALYST: NO
+        SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        GENERATE_INFOPLIST_FILE: YES
+        SKIP_INSTALL: YES
 
   # P0-8 纯逻辑单测：logic test 形态，不设 TEST_HOST、不依赖 App target。
   # App 依赖的 RemuxKit(真机 arm64 ffmpeg)/FSPlayer(ios-arm64 slice)/NodeMobile
