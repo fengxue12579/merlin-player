@@ -576,11 +576,13 @@ private struct FSPlayerTrialView: View {
             // 不能引主模块常量，通知名与 Extras.PlayerPanelSignal 同字面。
             .onChange(of: panel) { _ in postPanelSignal() }
             .onChange(of: showSpeed) { _ in postPanelSignal() }
+            .onChange(of: showControls) { _ in postControlsSignal() }
             .animation(FSTheme.Motion.fast, value: seekHintText)
             .ignoresSafeArea()
         }
         .onAppear {
             networkMonitor.start()
+            postControlsSignal()
             scheduleHide()
             FSPiPSession.generation += 1
             myGeneration = FSPiPSession.generation
@@ -666,6 +668,12 @@ private struct FSPlayerTrialView: View {
         }
     }
 
+    // 锁定钮跟随控制层显隐：通知名与 Extras.PlayerControlsSignal 同字面
+    private func postControlsSignal() {
+        NotificationCenter.default.post(
+            name: Notification.Name("MerlinPlayerControlsVisible"), object: nil,
+            userInfo: ["visible": showControls])
+    }
     private func postPanelSignal(open: Bool? = nil) {
         NotificationCenter.default.post(
             name: Notification.Name("MerlinPlayerPanelOpen"), object: nil,
