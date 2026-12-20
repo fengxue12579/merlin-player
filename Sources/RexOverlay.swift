@@ -68,6 +68,21 @@ struct RexOverlay: View {
     @AppStorage("chrome.showDanmaku") private var showDanmakuBtn = true
     @AppStorage("chrome.showPiP") private var showPiPBtn = true
     @AppStorage("chrome.showTracks") private var showTracksBtn = true
+    // 靠齐3 底栏按钮可配（Extras DeepSettingsView 同 key，默认开）：
+    // 关=底栏真移除该钮，功能保留在更多面板（宿主 Views2 面板）。
+    @AppStorage("chrome.showQuality") private var showQualityBtn = true
+    @AppStorage("chrome.showEpisodes") private var showEpisodesBtn = true
+    @AppStorage("chrome.showSpeed") private var showSpeedBtn = true
+    @AppStorage("chrome.showNext") private var showNextBtn = true
+    @AppStorage("chrome.showFullscreen") private var showFullscreenBtn = true
+    // 补-08 长按倍速（Extras 深层设置同 key，默认开 2x）
+    @AppStorage("gesture.longPress") private var gestureLongPress = true
+    @AppStorage("gesture.longPressRate") private var gestureLongPressRate = 2.0
+    @State private var longPressRestoreRate: Float? = nil
+    @State private var externalPanelOpen = false
+    // 补-17 等待阶段拆分：当前段 + 本段起点，段切换 NSLog elapsed
+    @State private var waitStage = ""
+    @State private var waitStageSince = Date()
     @AppStorage("showShortcuts") private var showShortcuts = false
     @AppStorage("seekSeconds") private var seekSeconds = 15
     @AppStorage("danmakuOn") private var danmakuOn = true
@@ -101,6 +116,48 @@ struct RexOverlay: View {
         return (intro, outro)
     }
 
+    // 补-17 当前等待段（真实信号分段，不按秒数假分）：无 item=
+    // 解析，item 在但时长/位置皆 0=连接，已有时长或位置推进仍无
+    // 画面=首帧，已出画面进度冻结=缓冲。非等待/暂停返回空。
+    private var currentWaitStage: String {
+        let noFrame = coordinator.naturalSize.width <= 0
+        let frozen = Date().timeIntervalSince(lastAdvanceAt)
+        let atEnd = !effectiveLive && coordinator.totalTime > 0
+            && Double(coordinator.currentTime) >= Double(coordinator.totalTime) - 2
+        if coordinator.isPaused { return "" }
+        if !noFrame && frozen >= 5 && scrubTime == nil && !atEnd { return "缓冲" }
+        guard noFrame else { return "" }
+        if coordinator.player.currentItem == nil { return "解析" }
+        if coordinator.totalTime <= 0 && coordinator.currentTime <= 0 { return "连接" }
+        return "首帧"
+    }
+    private func noteWaitStage(_ stage: String) {
+        guard stage != waitStage else { return }
+        if !waitStage.isEmpty {
+            NSLog("[WaitStage] AV %@ elapsed=%.1fs -> %@", waitStage,
+                  Date().timeIntervalSince(waitStageSince),
+                  stage.isEmpty ? "done" : stage)
+        }
+        waitStage = stage
+        waitStageSince = Date()
+        if !stage.isEmpty { NSLog("[WaitStage] AV %@ start", stage) }
+    }
+    // 补-08 长按临时倍速：存原倍速只改 coordinator.rate（不写 UD），
+    // 松手/直播成立/视图消失恢复；直播不生效。
+    private func beginLongPressRate() {
+        guard gestureLongPress, !effectiveLive, longPressRestoreRate == nil,
+              !showSpeed, !externalPanelOpen else { return }
+        longPressRestoreRate = coordinator.rate
+        coordinator.rate = Float(gestureLongPressRate)
+        onInteract()
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+    }
+    private func endLongPressRate() {
+        guard let restore = longPressRestoreRate else { return }
+        longPressRestoreRate = nil
+        coordinator.rate = effectiveLive ? 1 : restore
+    }
+
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
             VStack(spacing: 0) {
@@ -120,6 +177,23 @@ struct RexOverlay: View {
             )
             loadingLayer
             loadingActions
+            // 补-08 AV 长按探针：本层仅控制层显时挂载、画面手势在宿主
+            // Views2 表面层（不在本文件），故用窗口级 UILongPress 探针
+            // （不吃触摸、与单击/双击/横滑同时识别，见文件尾探针注释）。
+            RexLongPressRateProbe(
+                enabled: gestureLongPress && !effectiveLive && !showSpeed && !externalPanelOpen,
+                onBegin: { beginLongPressRate() },
+                onEnd: { endLongPressRate() })
+                .frame(width: 1, height: 1).allowsHitTesting(false)
+            if longPressRestoreRate != nil {
+                Text("\(String(format: "%.2gx", gestureLongPressRate)) 长按倍速")
+                    .font(.headline.monospacedDigit()).foregroundStyle(.white)
+                    .padding(.horizontal, 18).padding(.vertical, 10)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    .padding(.top, topInset + 64)
+                    .allowsHitTesting(false)
+            }
             if showSpeed && !effectiveLive {
                 // 点外关闭层避开顶栏区：浮层开着时叉仍可点（旧版全屏层先吃掉叉的点按）
                 VStack(spacing: 0) {
@@ -137,8 +211,16 @@ struct RexOverlay: View {
         .animation(Theme.Motion.base, value: showSpeed)
         .onChange(of: showSpeed) { onSpeedChange($0) }
         .onChange(of: effectiveLive) { live in
-            if live { lockForLive() } else { unlockFromLive() }
+            if live { endLongPressRate(); lockForLive() } else { unlockFromLive() }
         }
+        .onChange(of: currentWaitStage) { noteWaitStage($0) }
+        .onReceive(NotificationCenter.default.publisher(for: PlayerPanelSignal.name)) { note in
+            // 宿主面板（更多/选集/弹幕等）开时禁长按，防面板上长按改速
+            guard let open = note.userInfo?["open"] as? Bool else { return }
+            externalPanelOpen = open
+            if open { endLongPressRate() }
+        }
+        .onDisappear { endLongPressRate(); noteWaitStage("") }
         .onAppear {
             // 初始即直播（宿主进页已判直播）onChange 不触发，旧版
             // 保存的 2x/填充全程作用在直播流上、只藏按钮。进页补锁。
@@ -178,8 +260,11 @@ struct RexOverlay: View {
             if coordinator.isPaused == false && (noFrame || stalled) {
                 VStack(spacing: 10) {
                     if noFrame && coordinator.currentTime <= 5 {
-                        ProgressView().tint(.white)
+                        PixelWaitBar()
+                    } else if stalled {
+                        PixelWaitBar()
                     }
+                    WaitStageText(stage: currentWaitStage, since: waitStageSince)
                     Text(noFrame
                          ? (coordinator.currentTime > 5
                             ? "疑似黑屏：进度在走但无画面，可切内核或关闭"
@@ -198,10 +283,22 @@ struct RexOverlay: View {
                             .font(.footnote).foregroundStyle(.white.opacity(0.7))
                     }
                 }
+                // 补-06+13 等待屏：深色毛玻璃卡 + accentSoft 描边，
+                // 不再裸菊花浮在黑屏上
+                .padding(.horizontal, 22).padding(.vertical, 18)
+                .background(.regularMaterial,
+                            in: RoundedRectangle(cornerRadius: Theme.Radius.xl))
+                .overlay(RoundedRectangle(cornerRadius: Theme.Radius.xl)
+                    .stroke(Theme.accentSoft, lineWidth: 1))
+                .environment(\.colorScheme, .dark)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .allowsHitTesting(false)
                 .transition(.opacity)
             }
+            // 纯时间推进的段切换（冻结满 5 秒进缓冲）无 published
+            // 变化驱动根 onChange，借 TimelineView 秒 tick 记段
+            Color.clear.frame(width: 0, height: 0)
+                .onChange(of: ctx.date) { _ in noteWaitStage(currentWaitStage) }
         }
         .allowsHitTesting(false)
     }
@@ -279,8 +376,8 @@ struct RexOverlay: View {
                         .background(.ultraThinMaterial, in: Capsule()).foregroundStyle(.white)
                     if showTracksBtn { glassButton("captions.bubble") { onInteract(); onPanel("tracks") }
                         .accessibilityLabel("字幕音轨") }
-                    glassButton("arrow.up.left.and.arrow.down.right") { onInteract(); onFullscreen() }
-                        .accessibilityLabel("全屏旋转")
+                    if showFullscreenBtn { glassButton("arrow.up.left.and.arrow.down.right") { onInteract(); onFullscreen() }
+                        .accessibilityLabel("全屏旋转") }
                     if showPiPBtn { glassButton("pip.enter") { onInteract(); coordinator.startPictureInPicture() }
                         .opacity(coordinator.pipSupported ? 1 : 0.35)
                         .disabled(coordinator.pipSupported == false)
@@ -501,7 +598,7 @@ struct RexOverlay: View {
             }
             .buttonStyle(PressableButtonStyle())
             .accessibilityLabel(coordinator.isPaused ? "播放" : "暂停")
-            Button { onInteract(); onNext?() } label: {
+            if showNextBtn { Button { onInteract(); onNext?() } label: {
                 Image(systemName: "forward.end.fill").font(.title3).foregroundStyle(.white)
                     .frame(width: 44, height: 44).contentShape(Rectangle())
                     .opacity(effectiveLive ? 0 : (onNext != nil ? 1 : 0.35)) // 直播不显下一集，留槽不移位
@@ -511,20 +608,23 @@ struct RexOverlay: View {
             .disabled(onNext == nil || effectiveLive)
             .accessibilityLabel("下一集")
             .accessibilityHidden(effectiveLive) // 与选集/倍速同口径，VO 不停在隐形钮
+            }
             Spacer(minLength: 8)
-            Button { onInteract(); openPanelKind = openPanelKind == "variants" ? nil : "variants"; onPanel("variants") } label: {
+            if showQualityBtn { Button { onInteract(); openPanelKind = openPanelKind == "variants" ? nil : "variants"; onPanel("variants") } label: {
                 textButton(hasVariants ? variantLabel : "清晰度", width: 72, selected: openPanelKind == "variants", enabled: hasVariants)
             }
             .buttonStyle(PressableButtonStyle())
             .disabled(hasVariants == false)
-            Button { guard !effectiveLive else { return }; onInteract(); openPanelKind = openPanelKind == "episodes" ? nil : "episodes"; onPanel("episodes") } label: {
+            }
+            if showEpisodesBtn { Button { guard !effectiveLive else { return }; onInteract(); openPanelKind = openPanelKind == "episodes" ? nil : "episodes"; onPanel("episodes") } label: {
                 textButton("选集", width: 52, selected: openPanelKind == "episodes", enabled: hasEpisodes && !effectiveLive)
             }
             .buttonStyle(PressableButtonStyle())
             .disabled(hasEpisodes == false || effectiveLive)
             .opacity(effectiveLive ? 0 : 1) // 直播底栏不显选集（新视频实锤），留槽不移位
             .accessibilityHidden(effectiveLive)
-            Button { onInteract(); setSpeed(!showSpeed) } label: {
+            }
+            if showSpeedBtn { Button { onInteract(); setSpeed(!showSpeed) } label: {
                 textButton(coordinator.rate == 1 ? "倍速" : String(format: "%.2gx", coordinator.rate),
                            width: 60, selected: showSpeed || coordinator.rate != 1, enabled: !effectiveLive)
             }
@@ -532,6 +632,17 @@ struct RexOverlay: View {
             .disabled(effectiveLive)
             .opacity(effectiveLive ? 0 : 1) // 直播不显倍速死钮，留槽不移位（监工04:19）
             .accessibilityHidden(effectiveLive)
+            }
+            if showFullscreenBtn {
+                Button { onInteract(); onFullscreen() } label: {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .font(.title3).foregroundStyle(.white)
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                        .shadow(color: .black.opacity(0.5), radius: 2, y: 1)
+                }
+                .buttonStyle(PressableButtonStyle())
+                .accessibilityLabel("全屏")
+            }
         }
         .padding(.horizontal, 12)
         .padding(.bottom, 10)
@@ -654,4 +765,137 @@ private struct KernelAirPlayButton: UIViewRepresentable {
         return v
     }
     func updateUIView(_ uiView: AVRoutePickerView, context: Context) {}
+}
+
+// MARK: - 等待屏小组件（补-06+13/17，主 target 一份；Aether/FS 独立
+// target 各复制一份同规格小视图，不引主 target 符号）
+
+/// 像素条：7 个小方块依次点亮（accent），未亮 accentSoft 底衬，
+/// TimelineView 驱动不占状态；替菊花 ProgressView。
+struct PixelWaitBar: View {
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 0.18)) { ctx in
+            let lit = Int(ctx.date.timeIntervalSinceReferenceDate / 0.18) % 8
+            HStack(spacing: 5) {
+                ForEach(0..<7, id: \.self) { i in
+                    RoundedRectangle(cornerRadius: 2)
+                        .fill(i < lit ? Theme.accent : Theme.accentSoft)
+                        .frame(width: 9, height: 9)
+                }
+            }
+            .padding(.horizontal, 10).padding(.vertical, 7)
+            .background(Theme.accentSoft, in: Capsule())
+        }
+        .accessibilityLabel("加载中")
+    }
+}
+
+/// 当前等待段 + 本段已等待秒（补-17），秒 tick 只重绘本行。
+struct WaitStageText: View {
+    let stage: String
+    let since: Date
+    var body: some View {
+        if !stage.isEmpty {
+            TimelineView(.periodic(from: since, by: 1)) { ctx in
+                Text("\(stage) · 本段 \(max(0, Int(ctx.date.timeIntervalSince(since)))) 秒")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.white.opacity(0.75))
+            }
+        }
+    }
+}
+
+// MARK: - AV 长按倍速探针（补-08）
+// RexOverlay 仅控制层显时挂载、画面单击/双击/横滑在宿主 Views2
+// 表面层：透明层会挡宿主手势，故探针视图 hitTest 恒 nil、把
+// UILongPress 挂到 window，cancelsTouchesInView=false + delegate
+// 允许同时识别，不抢单击显隐/双击暂停/横滑 seek。触点过滤：
+// 顶栏/底栏/左右边缘条区不触发（防长按按钮/进度条/亮度条改速）。
+// 边界：控制层隐藏时本层不存在，长按不生效（宿主表面层不在
+// 本文件，见交付报告未做项）。
+private struct RexLongPressRateProbe: UIViewRepresentable {
+    var enabled: Bool
+    var onBegin: () -> Void
+    var onEnd: () -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeUIView(context: Context) -> ProbeView {
+        let view = ProbeView()
+        view.coordinator = context.coordinator
+        context.coordinator.enabled = enabled
+        context.coordinator.onBegin = onBegin
+        context.coordinator.onEnd = onEnd
+        return view
+    }
+    func updateUIView(_ uiView: ProbeView, context: Context) {
+        context.coordinator.enabled = enabled
+        context.coordinator.onBegin = onBegin
+        context.coordinator.onEnd = onEnd
+        context.coordinator.attach(to: uiView)
+    }
+    static func dismantleUIView(_ uiView: ProbeView, coordinator: Coordinator) {
+        coordinator.detach()
+    }
+
+    final class ProbeView: UIView {
+        weak var coordinator: Coordinator?
+        override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? { nil }
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window != nil { coordinator?.attach(to: self) }
+        }
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var enabled = false
+        var onBegin: () -> Void = {}
+        var onEnd: () -> Void = {}
+        private var recognizer: UILongPressGestureRecognizer?
+        private var began = false
+
+        func attach(to view: UIView) {
+            guard let window = view.window else { return }
+            if recognizer?.view === window { return }
+            detachRecognizer()
+            let r = UILongPressGestureRecognizer(target: self, action: #selector(handle(_:)))
+            r.minimumPressDuration = 0.45
+            r.allowableMovement = 20
+            r.cancelsTouchesInView = false
+            r.delegate = self
+            window.addGestureRecognizer(r)
+            recognizer = r
+        }
+        func detach() {
+            detachRecognizer()
+            if began { began = false; onEnd() }
+        }
+        private func detachRecognizer() {
+            if let recognizer { recognizer.view?.removeGestureRecognizer(recognizer) }
+            recognizer = nil
+        }
+        @objc private func handle(_ r: UILongPressGestureRecognizer) {
+            switch r.state {
+            case .began:
+                guard enabled else { return }
+                began = true
+                onBegin()
+            case .ended, .cancelled, .failed:
+                if began { began = false; onEnd() }
+            default:
+                break
+            }
+        }
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldReceive touch: UITouch) -> Bool {
+            guard enabled, let window = gestureRecognizer.view else { return false }
+            let p = touch.location(in: window)
+            // 避顶栏/底栏+进度/左右亮度音量边缘条
+            return p.y > 110 && p.y < window.bounds.height - 170
+                && p.x > 36 && p.x < window.bounds.width - 36
+        }
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+            true
+        }
+    }
 }

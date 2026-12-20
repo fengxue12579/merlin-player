@@ -47,7 +47,7 @@ final class FontLibraryStore: ObservableObject {
         }
         // kCTFontManagerErrorAlreadyRegistered=105：重复注册属正常
         if CFErrorGetCode(error) == 105 { return nil }
-        return "字体注册失败：\((error as Error).localizedDescription)"
+        return "字体注册失败：\((error as NSError).localizedDescription)"
     }
 
     /// 启动/进播放前注册全部导入字体；真失败回显 lastError 不吞。
