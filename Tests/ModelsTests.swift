@@ -591,6 +591,41 @@ final class ModelsTests: XCTestCase {
         XCTAssertTrue(bad.droppedFields.contains("genres"))
     }
 
+    func testPeopleCleanerLabelAndEmptyArrayCaliber() throws {
+        // #414：标签带分隔符才剥，演员甲是真名不剥成甲
+        let labeled = try decode(DetailResult.self, """
+        {"id":"d1","type":"url","title":"剧",
+         "actors":["演员：张三","导演 李四","演员甲"],
+         "sources":[]}
+        """)
+        XCTAssertEqual(labeled.actors, ["张三", "李四", "演员甲"])
+        // 空集合不误报 dropped（peoples/backdropPaths 同口径）
+        let empty = try decode(Item.self, """
+        {"id":"1","type":"url","title":"片","peoples":[],
+         "backdropPaths":[]}
+        """)
+        XCTAssertFalse(empty.droppedFields.contains("peoples"))
+        XCTAssertFalse(empty.droppedFields.contains("backdropPaths"))
+        // 非空全废仍记 dropped，不静默吞
+        let bad = try decode(Item.self, """
+        {"id":"2","type":"url","title":"片",
+         "peoples":[{"name":"[a=cr:{x}]"}],
+         "backdropPaths":["[a=cr:{x}]"]}
+        """)
+        XCTAssertTrue(bad.droppedFields.contains("peoples"))
+        XCTAssertTrue(bad.droppedFields.contains("backdropPaths"))
+        // Detail peoples 同口径：空集合不误报、非空全废记 dropped
+        let detailEmpty = try decode(DetailResult.self, """
+        {"id":"d2","type":"url","title":"剧","peoples":[],"sources":[]}
+        """)
+        XCTAssertFalse(detailEmpty.droppedFields.contains("peoples"))
+        let detailBad = try decode(DetailResult.self, """
+        {"id":"d3","type":"url","title":"剧",
+         "peoples":[{"name":"[a=cr:{x}]"}],"sources":[]}
+        """)
+        XCTAssertTrue(detailBad.droppedFields.contains("peoples"))
+    }
+
     func testAuditP1ContractDiagnosticsNoFakeModulesAndParseFailure() {
         var module = JSModule(id: "m1", name: "模块", version: "1.0.0",
                               code: "")
