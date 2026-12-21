@@ -337,6 +337,28 @@ struct PersonCreditsResult: Codable {
     }
 }
 
+/// 模块条目下钻单源（1.2.2 四件人物判定）：person 条目
+/// （type/mediaType=person）且模块声明 person 入口时走模块
+/// 人物页，其余走普通详情。旧版列表人物条目一律 loadDetail。
+struct ModuleItemDestination: View {
+    let module: JSModule
+    let item: Item
+    var body: some View {
+        if item.isPersonItem, module.hasPersonEntry {
+            ModulePersonView(module: module, cast: {
+                var m = DetailResult.CastMember(name: item.title,
+                                                avatar: item.poster)
+                m.id = item.id; m.ref = item.ref
+                m.type = item.type; m.mediaType = item.mediaType
+                m.link = item.link; m.customHeaders = item.customHeaders
+                return m
+            }())
+        } else {
+            DetailView(module: module, item: item)
+        }
+    }
+}
+
 struct ModulePersonView: View {
     let module: JSModule
     let cast: DetailResult.CastMember
@@ -354,13 +376,15 @@ struct ModulePersonView: View {
         // 宿主统一同 PersonView：非沉浸 DetailHost 单源父提案定宽/钉宽/硬裁
         DetailHost(backdropURL: person?.avatar ?? cast.avatar, module: module,
                    baseURL: module.imageBaseURL,
+                   headers: cast.customHeaders,
                    title: cast.name, immersive: false) {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 if loading { ProgressView().frame(maxWidth: .infinity) }
                 HStack(alignment: .top, spacing: 16) {
                     PosterImage(urlString: person?.avatar ?? cast.avatar, module: module,
-                                baseURL: module.imageBaseURL)
+                                baseURL: module.imageBaseURL,
+                                headers: cast.customHeaders)
                         .frame(width: 110, height: 150)
                         .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.l))
                     VStack(alignment: .leading, spacing: 8) {
@@ -377,11 +401,12 @@ struct ModulePersonView: View {
                                         GridItem(.flexible(), spacing: 12),
                                         GridItem(.flexible(), spacing: 12)], spacing: 16) {
                         ForEach(Array(credits.enumerated()), id: \.element.id) { idx, item in
-                            NavigationLink { DetailView(module: module, item: item) } label: {
+                            NavigationLink { ModuleItemDestination(module: module, item: item) } label: {
                                 VStack(alignment: .leading, spacing: 6) {
                                     PosterImage(urlString: item.poster, module: module,
                                                 baseURL: PosterURLResolver.moduleBase(
-                                                    module, itemTypes: [item.type]))
+                                                    module, itemTypes: [item.type]),
+                                                headers: item.customHeaders)
                                         .aspectRatio(2 / 3, contentMode: .fit)
                                         .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.m))
                                     Text(item.title).font(.caption.bold())
@@ -420,7 +445,14 @@ struct ModulePersonView: View {
     }
 
     private func params(_ page: Int) -> [String: Any] {
-        var p: [String: Any] = ["personId": cast.id ?? "", "page": page, "extra": [:]]
+        // Rex person 入口参数口径未定死：personId/peopleId/id/
+        // link/name 全给，模块取自己认的（旧版只给 personId，
+        // Rex 入口认 link/id 时查不到人）
+        let pid = cast.id ?? cast.link ?? ""
+        var p: [String: Any] = ["personId": pid, "peopleId": pid,
+                                "id": pid, "link": cast.link ?? pid,
+                                "name": cast.name,
+                                "page": page, "extra": [:]]
         p["ref"] = cast.ref?.foundation ?? [:]
         return p
     }
@@ -436,7 +468,16 @@ struct ModulePersonView: View {
         async let p: PersonResult? = try? await host.call("person", params: params(1))
         async let c: PersonCreditsResult? = try? await host.call("personCredits", params: params(1))
         let personResult = await p
-        let creditsResult = await c
+        var creditsResult = await c
+        // Rex person 入口回作品数组时 personCredits 不存在：
+        // 作品为空再以 person 入口按作品表认一次
+        if creditsResult == nil || creditsResult?.items.isEmpty == true {
+            let viaPerson: PersonCreditsResult? = try? await host
+                .call("person", params: params(1))
+            if let viaPerson, !viaPerson.items.isEmpty {
+                creditsResult = viaPerson
+            }
+        }
         guard gen == loadGen else { return }
         person = personResult
         if let c = creditsResult {

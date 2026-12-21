@@ -677,7 +677,30 @@ extension Array where Element == ResolveResult.Subtitle {
             .dedupedExact()
     }
 }
+extension Item {
+    /// Rex childItems 可播线路判定：type:url 是取流条目
+    /// （loadResource 认 link），带 videoUrl 是直达线路；
+    /// type:detail 等下级条目（分类/季/文件夹）不是线路，
+    /// 不合成播放源、仍走子条目下钻。
+    var isPlayableChildItem: Bool {
+        type?.trimmingCharacters(in: .whitespaces).lowercased() == "url"
+            || !(videoUrl?.trimmingCharacters(
+                in: .whitespacesAndNewlines).isEmpty ?? true)
+    }
+}
 extension Array where Element == Item {
+    /// childItems 去重：可播线路常同 id 不同名/不同 videoUrl
+    /// （多线路共用详情 link 作 id），按 id 去重会只剩首线；
+    /// 可播按 id+名+videoUrl+link 去重，下级条目仍按 id。
+    func dedupedChildItems() -> [Item] {
+        var seen = Set<String>()
+        return filter { item in
+            let key = item.isPlayableChildItem
+                ? "play|\(item.id)|\(item.title)|\(item.videoUrl ?? "")|\(item.link ?? "")"
+                : "nav|\(item.id)"
+            return seen.insert(key).inserted
+        }
+    }
     /// 条目去重：同 id、同名+同封面、同名且状态只差公开/收费类
     /// 标签（半糖同房公开/收费双卡）只留一张，公开/免费优先于收费。
     /// 同名不同封面（同名异片）不误删。
@@ -1014,6 +1037,32 @@ struct JSModule: Codable, Identifiable, Hashable {
 
     /// i18n 展示名（监工 F5 接线）：词典 JSON 形态
     /// {"zh-Hant": {"原文": "译文"}}，无词典/无命中回原名。
+    /// Rex 人物入口判定（1.2.2 四件）：认契约 modules[] 里
+    /// type="person" 的声明，不靠 capabilities 猜（模块声明了
+    /// person 入口但 capabilities 没写 person 时旧版点演员落
+    /// TMDB 人物页、模块人物页永不达）。capabilities 只作旧
+    /// Hamo 兜底。声明 JSON 损坏/无 modules 回 false 不误判。
+    var hasPersonEntry: Bool {
+        capabilities?.contains("person") == true
+            || Self.personEntryDeclared(paramsJSON: paramsJSON,
+                                        actionsJSON: actionsJSON)
+    }
+    static func personEntryDeclared(paramsJSON: String?,
+                                    actionsJSON: String?) -> Bool {
+        for raw in [paramsJSON, actionsJSON] {
+            guard let raw,
+                  let obj = (try? JSONSerialization.jsonObject(
+                      with: Data(raw.utf8))) as? [String: Any],
+                  let mods = obj["modules"] as? [[String: Any]]
+            else { continue }
+            if mods.contains(where: {
+                ($0["type"] as? String)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased() == "person"
+            }) { return true }
+        }
+        return false
+    }
     /// 落盘词典版：模块列表/诊断台直接调，不再传词典参数
     func displayName(language: String) -> String {
         displayName(language: language, i18nJSON: i18nJSON)
@@ -1095,6 +1144,36 @@ struct Category: Codable, Identifiable, Hashable {
                 try c.encode(value, forKey: .value); try c.encode(name, forKey: .name)
             }
         }
+    }
+}
+
+/// 图片请求头合并单源（1.2.2 四件 customHeaders 附图）：
+/// 条目/详情 customHeaders 是 Rex 契约「播放与图片加载附带」，
+/// 旧版 PosterImage 只认 URL 内嵌 @Referer= 后缀，防盗链封面
+/// 整屏 403。合并口径：customHeaders 打底，URL 内嵌头是单图
+/// 特指、同名覆盖；键大小写不敏感去重（后者胜）；空值不附带。
+/// 指纹进缓存键防同 URL 不同头串图。
+enum ImageHeaderPolicy {
+    static func merged(custom: [String: String]?,
+                       embedded: [String: String]) -> [String: String] {
+        var out: [String: String] = [:]
+        var seen: [String: String] = [:]
+        for dict in [custom ?? [:], embedded] {
+            for (k, v) in dict {
+                let key = k.trimmingCharacters(in: .whitespacesAndNewlines)
+                let val = v.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !key.isEmpty, !val.isEmpty else { continue }
+                if let old = seen[key.lowercased()] { out[old] = nil }
+                seen[key.lowercased()] = key
+                out[key] = val
+            }
+        }
+        return out
+    }
+    static func fingerprint(_ headers: [String: String]) -> String {
+        headers.keys.sorted { $0.lowercased() < $1.lowercased() }
+            .map { "\($0)=\(headers[$0] ?? "")" }
+            .joined(separator: "&")
     }
 }
 
@@ -1188,7 +1267,7 @@ struct Item: Codable, Identifiable, Hashable {
                                                forKey: .episodeItems)) ?? nil
         episodeItems = episodeItems?.uniquedEpisodeIds()
         childItems = (try? c.decodeIfPresent([Item].self, forKey: .childItems)) ?? nil
-        childItems = childItems?.dedupedItems()
+        childItems = childItems?.dedupedChildItems()
         relatedItems = (try? c.decodeIfPresent([Item].self, forKey: .relatedItems)) ?? nil
         relatedItems = relatedItems?.dedupedItems()
         ref = try? c.decodeIfPresent(JSONValue.self, forKey: .ref) ?? nil
@@ -1371,6 +1450,14 @@ struct Item: Codable, Identifiable, Hashable {
     var isLiveContent: Bool {
         LiveClassifier.classify(explicit: isLive, type: type, url: nil, duration: nil)
     }
+    /// Rex 人物条目判定（1.2.2 四件）：type/mediaType 任一为
+    /// person 即人物条目，点开走模块人物页不走普通详情。
+    var isPersonItem: Bool {
+        [type, mediaType].contains {
+            $0?.trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased() == "person"
+        }
+    }
     /// 字段存在性诊断：诊断台逐项明示，空壳不再靠真机猜
     var contractDiagnostics: [ContractDiagnostic] {
         var out = droppedFields.map { field in
@@ -1511,10 +1598,22 @@ struct DetailResult: Codable {
     // id/name 走 FlexString：模块回数值 id 不整表解码失败（P0-13 同类）
     struct CastMember: Codable, Hashable {
         var id: String?; var name: String; var avatar: String?; var character: String?; var ref: JSONValue?
+        // Rex peoples 可带 type/mediaType:"person" 与 customHeaders
+        // （头像防盗链头）；旧版解码丢弃，人物判定与附图都无据
+        var type: String? = nil; var mediaType: String? = nil
+        var link: String? = nil
+        var customHeaders: [String: String]? = nil
+        var isPersonMember: Bool {
+            [type, mediaType].contains {
+                $0?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased() == "person"
+            }
+        }
         // Rex peoples:[{id,title,avatar,role}] 别名归一进 name/character
         enum CodingKeys: String, CodingKey {
             case id, name, avatar, character, ref, title, role
             case avatarUrl, profile, image, job
+            case type, mediaType, customHeaders, headers, link
         }
         init(name: String, avatar: String? = nil, character: String? = nil) {
             self.name = PeopleCleaner.cleanName(name) ?? ""
@@ -1526,6 +1625,7 @@ struct DetailResult: Codable {
             if let single = try? decoder.singleValueContainer(),
                let raw = try? single.decode(String.self) {
                 id = nil; avatar = nil; character = nil; ref = nil
+                type = nil; mediaType = nil; customHeaders = nil; link = nil
                 name = PeopleCleaner.names(from: raw).first ?? ""
                 return
             }
@@ -1543,6 +1643,10 @@ struct DetailResult: Codable {
                 character = "导演"
             }
             ref = try? c.decodeIfPresent(JSONValue.self, forKey: .ref) ?? nil
+            type = c.flexString(.type); mediaType = c.flexString(.mediaType)
+            customHeaders = c.flexStringDict(.customHeaders)
+                ?? c.flexStringDict(.headers)
+            link = c.flexString(.link)
         }
         func encode(to encoder: Encoder) throws {
             var c = encoder.container(keyedBy: CodingKeys.self)
@@ -1550,6 +1654,10 @@ struct DetailResult: Codable {
             try c.encodeIfPresent(avatar, forKey: .avatar)
             try c.encodeIfPresent(character, forKey: .character)
             try c.encodeIfPresent(ref, forKey: .ref)
+            try c.encodeIfPresent(type, forKey: .type)
+            try c.encodeIfPresent(mediaType, forKey: .mediaType)
+            try c.encodeIfPresent(customHeaders, forKey: .customHeaders)
+            try c.encodeIfPresent(link, forKey: .link)
         }
     }
     var sources: [Source]
@@ -1666,7 +1774,7 @@ struct DetailResult: Codable {
         relatedItems = (try? c.decodeIfPresent([Item].self, forKey: .relatedItems)) ?? nil
         relatedItems = relatedItems?.dedupedItems()
         childItems = (try? c.decodeIfPresent([Item].self, forKey: .childItems)) ?? nil
-        childItems = childItems?.dedupedItems()
+        childItems = childItems?.dedupedChildItems()
         episodeItems = (try? c.decodeIfPresent([Episode].self, forKey: .episodeItems)) ?? nil
         episodeItems = episodeItems?.uniquedEpisodeIds()
         trailers = (try? c.decodeIfPresent([TrailerItem].self, forKey: .trailers)) ?? nil
@@ -1744,10 +1852,20 @@ struct DetailResult: Codable {
             note("actors", c.stringList(.actors) != nil)
         }
         sources = try c.strictArray([Source].self, .sources).uniquedSourceIds()
-        // Rex 形态：只有 episodeItems 无 sources 时合成一条线路，
-        // 选集/资源壳照常渲染，不因缺 sources 整页无资源
-        if sources.isEmpty, let eps = episodeItems, !eps.isEmpty {
-            sources = [Source(id: "default", name: "播放资源", episodes: eps)]
+        // Rex 形态合成线路（1.2.2 真机一堆暂无播放源）：详情
+        // 无可播集时依次认 episodeItems 分集、childItems 可播
+        // 线路（type:url/videoUrl）、videoUrl 直达、link-only
+        // （type:url 详情本身即取流条目，loadResource 认 link）。
+        // sources 已有可播集不覆盖；全线 episodes 空同无源。
+        if sources.allSatisfy({ $0.episodes.isEmpty }) {
+            let synthesized = Self.synthesizedSources(
+                id: id, episodeItems: episodeItems,
+                childItems: childItems, videoUrl: videoUrl,
+                link: link, type: type, mediaType: mediaType,
+                isLive: isLiveContent, playerType: playerType,
+                customHeaders: customHeaders,
+                season: season, episode: episode)
+            if !synthesized.isEmpty { sources = synthesized }
         }
         // 资源卡标题兜底：多条无名线路旧版全叫「线路」，卡面无法区分
         // 选哪条；按序编号（单条无名保持「线路」不编造站方名）
@@ -2029,6 +2147,144 @@ struct DetailResult: Codable {
                 try c.encode(droppedFields, forKey: .droppedFields)
             }
         }
+    }
+}
+
+extension DetailResult {
+    /// 有无可播集单源：sources 空或全线 episodes 空都算无源，
+    /// 合成兜底与播放键共用此判据，不各算各的。
+    var hasPlayableEpisodes: Bool {
+        sources.contains { !$0.episodes.isEmpty }
+    }
+    /// 无 sources 详情合成线路单源（Models 解码与 App 合并
+    /// 条目兜底共用）：episodeItems > childItems 可播线路 >
+    /// videoUrl 直达 > link-only。下级 childItems（type:detail
+    /// 等）与导航型详情（person/genre/folder 等）不合成，
+    /// 不拿分类/人物 link 硬调 loadResource。
+    static func synthesizedSources(
+        id: String, episodeItems: [Episode]?,
+        childItems: [Item]?, videoUrl: String?, link: String?,
+        type: String?, mediaType: String?, isLive: Bool?,
+        playerType: PlayerTypeHint?,
+        customHeaders: [String: String]?,
+        season: Int?, episode: Int?) -> [Source] {
+        if let eps = episodeItems, !eps.isEmpty {
+            return [Source(id: "default", name: "播放资源",
+                           episodes: eps)]
+        }
+        let playable = (childItems ?? []).filter { $0.isPlayableChildItem }
+        if !playable.isEmpty {
+            var seenSourceIds = Set<String>()
+            var seenEpisodeIds = Set<String>()
+            var out: [Source] = []
+            for (idx, child) in playable.enumerated() {
+                let childLink = LiveClassifier.firstNonEmpty(
+                    [child.link,
+                     child.type?.lowercased() == "url" ? child.id : nil])
+                guard let ep = makeSynthesizedEpisode(
+                    id: uniquedSynthesizedId(child.id, seen: &seenEpisodeIds),
+                    link: childLink, videoUrl: child.videoUrl,
+                    still: child.poster,
+                    overview: child.summary ?? child.description,
+                    season: child.season, episode: child.episode,
+                    playerType: child.playerType, ref: child.ref)
+                else { continue }
+                let name = LiveClassifier.firstNonEmpty([child.title])
+                    ?? "线路\(idx + 1)"
+                var source = Source(
+                    id: uniquedSynthesizedId(child.id, seen: &seenSourceIds),
+                    name: name, episodes: [ep])
+                source.description = child.summary ?? child.description
+                source.playerType = child.playerType
+                source.customHeaders = child.customHeaders
+                source.url = child.videoUrl
+                out.append(source)
+            }
+            if !out.isEmpty { return out.uniquedSourceIds() }
+        }
+        if let videoUrl = LiveClassifier.firstNonEmpty([videoUrl]),
+           let ep = makeSynthesizedEpisode(
+               id: id, link: link, videoUrl: videoUrl, still: nil,
+               overview: nil, season: season, episode: episode,
+               playerType: playerType, ref: nil) {
+            var source = Source(id: "default", name: "播放资源",
+                                episodes: [ep])
+            source.playerType = playerType
+            source.customHeaders = customHeaders
+            source.url = videoUrl
+            return [source]
+        }
+        // link-only：无分集/可播子项/直链、只带 link 的详情
+        // （SOOP/Stripchat 等 type:url 直播间、单片取流条目）。
+        // 有下级 childItems 时是目录页不合成；导航型不合成。
+        let navTypes: Set<String> = ["detail", "person", "genre",
+            "category", "folder", "album", "playlist", "series",
+            "season", "search", "tmdb"]
+        let typeKey = type?.trimmingCharacters(in: .whitespaces)
+            .lowercased() ?? ""
+        let mediaKey = mediaType?.trimmingCharacters(in: .whitespaces)
+            .lowercased() ?? ""
+        guard (childItems ?? []).isEmpty,
+              !navTypes.contains(typeKey),
+              !["person", "album", "playlist", "genre"].contains(mediaKey),
+              let link = LiveClassifier.firstNonEmpty([link]),
+              let ep = makeSynthesizedEpisode(
+                  id: id, link: link, videoUrl: nil, still: nil,
+                  overview: nil, season: season, episode: episode,
+                  playerType: playerType, ref: nil)
+        else { return [] }
+        var source = Source(id: "default",
+                            name: isLive == true ? "直播" : "播放资源",
+                            episodes: [ep])
+        source.playerType = playerType
+        source.customHeaders = customHeaders
+        return [source]
+    }
+    private static func uniquedSynthesizedId(
+        _ raw: String, seen: inout Set<String>) -> String {
+        let base = raw.trimmingCharacters(in: .whitespaces).isEmpty
+            ? "default" : raw
+        if seen.insert(base).inserted { return base }
+        var n = 2
+        while !seen.insert("\(base)#\(n)").inserted { n += 1 }
+        return "\(base)#\(n)"
+    }
+    /// Episode 无 memberwise init，经 JSON 解码构造，字段
+    /// 口径与模块回包一致；ref 序列化失败时去 ref 重试，
+    /// 不因 ref 形态丢整条线路。
+    private static func makeSynthesizedEpisode(
+        id: String, link: String?, videoUrl: String?,
+        still: String?, overview: String?, season: Int?,
+        episode: Int?, playerType: PlayerTypeHint?,
+        ref: JSONValue?) -> Episode? {
+        var obj: [String: Any] = ["id": id, "name": "正片"]
+        if let link = LiveClassifier.firstNonEmpty([link]) {
+            obj["link"] = link
+        }
+        if let videoUrl = LiveClassifier.firstNonEmpty([videoUrl]) {
+            obj["videoUrl"] = videoUrl
+        }
+        if let still = LiveClassifier.firstNonEmpty([still]) {
+            obj["still"] = still
+        }
+        if let overview = LiveClassifier.firstNonEmpty([overview]) {
+            obj["overview"] = overview
+        }
+        if let season { obj["season"] = season }
+        if let episode { obj["episodeNumber"] = episode }
+        if let playerType, playerType != .auto {
+            obj["playerType"] = playerType.rawValue
+        }
+        if let ref { obj["ref"] = ref.foundation }
+        for candidate in [obj, obj.filter { $0.key != "ref" }] {
+            if let data = try? JSONSerialization.data(
+                   withJSONObject: candidate),
+               let ep = try? JSONDecoder().decode(Episode.self,
+                                                  from: data) {
+                return ep
+            }
+        }
+        return nil
     }
 }
 

@@ -410,6 +410,7 @@ struct DetailSkeletonView: View {
     // 相对海报基址（退修片①）：调用方按条目 type/模块声明给，
     // 骨架与真头图同口径，相对图骨架期就不空白
     var baseURL: String? = nil
+    var headers: [String: String]? = nil
     var title: String = ""
     var onRetry: (() -> Void)? = nil
     var resetKey: Int = 0
@@ -425,7 +426,7 @@ struct DetailSkeletonView: View {
                     // 同口径）；无图透出 DetailBackdrop 取色背景
                     if let cleanPoster = LiveClassifier.firstNonEmpty([posterURL]) {
                         PosterImage(urlString: cleanPoster, module: module,
-                                    baseURL: baseURL)
+                                    baseURL: baseURL, headers: headers)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                             .clipped()
                     }
@@ -1076,7 +1077,7 @@ struct ModuleHomeView: View {
                                   spacing: 16) {
                             ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
                                 NavigationLink {
-                                    DetailView(module: module, item: item)
+                                    ModuleItemDestination(module: module, item: item)
                                 } label: { ItemCard(item: item, module: module,
                                                 baseURL: module.imageBaseURL) }
                                 .buttonStyle(PressableButtonStyle())
@@ -1391,6 +1392,7 @@ struct ItemCard: View {
                                     baseURL: PosterURLResolver.moduleBase(
                                         module, itemTypes: [item.type])
                                         ?? baseURL,
+                                    headers: item.customHeaders,
                                     fillAlignment: isLandscapeCard ? .bottomLeading : .center)
                     }
                     .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.m))
@@ -1577,10 +1579,12 @@ struct PosterImage: View {
     }
     /// 缓存键归一：同图不同防盗链头顺序/相对绝对形态只存一份；
     /// 头指纹进键防同 URL 不同头串图
-    static func cacheKey(_ s: String, baseURL: String? = nil) -> String {
+    static func cacheKey(_ s: String, baseURL: String? = nil,
+                         headers: [String: String]? = nil) -> String {
         guard let parsed = parse(s, baseURL: baseURL) else { return s }
-        let fp = parsed.headers.keys.sorted()
-            .map { "\($0)=\(parsed.headers[$0] ?? "")" }.joined(separator: "&")
+        let fp = ImageHeaderPolicy.fingerprint(
+            ImageHeaderPolicy.merged(custom: headers,
+                                     embedded: parsed.headers))
         return fp.isEmpty ? parsed.url.absoluteString
                           : parsed.url.absoluteString + "@" + fp
     }
@@ -1658,7 +1662,8 @@ struct PosterImage: View {
     // 缓存键带模块/base 身份：不同模块同名 image://、不同站同相对路径
     // 旧版共用一键串色。
     static func cachedTint(urlString: String?, module: JSModule?,
-                           baseURL: String? = nil) -> UIColor? {
+                           baseURL: String? = nil,
+                           headers: [String: String]? = nil) -> UIColor? {
         let t = urlString?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard !t.isEmpty else { return nil }
         let key = (module?.id ?? baseURL ?? "") + "|" + t
@@ -1666,7 +1671,7 @@ struct PosterImage: View {
         // 内存/磁盘键与写入侧同口径 cacheKey（归一 URL+头指纹）：
         // 旧版拿原始串 t 查，相对/协议相对/带防盗链后缀的图写入键
         // 是归一串，cachedTint 恒 miss、背景取色只靠 onLoaded 事件
-        let ck = cacheKey(t, baseURL: baseURL)
+        let ck = cacheKey(t, baseURL: baseURL, headers: headers)
         var ui: UIImage? = imageCache.object(forKey: ck as NSString)
         if ui == nil, t.hasPrefix("image://"), let module,
            let data = lazyCache.object(forKey: (module.id + "|" + t) as NSString) {
@@ -1771,6 +1776,9 @@ struct PosterImage: View {
     var module: JSModule? = nil
     // 猫源相对封面（/proxy?…、pic/…）的解析基准（猫源 base）；Hamo/TMDB 不传
     var baseURL: String? = nil
+    // Rex customHeaders 附图（1.2.2 四件）：条目/详情防盗链头，
+    // 与 URL 内嵌头合并（内嵌同名胜），指纹进身份/缓存键
+    var headers: [String: String]? = nil
     // 兜底链（BUG-25）：主图为空/解析不出/加载失败时依次试 fallbackURLStrings，
     // 全失败且给了 fallbackEpisode 时显集号占位，不留空白/破图
     var fallbackURLStrings: [String] = []
@@ -1788,6 +1796,7 @@ struct PosterImage: View {
     // 只认 url 串会串显旧图、retryGen 不重置、backdrop 不重取色
     private var identity: String {
         (module?.id ?? "") + "|" + (baseURL ?? "") + "|" + (normalized ?? "")
+            + "|" + ImageHeaderPolicy.fingerprint(headers ?? [:])
     }
     private var currentReason: String {
         if normalized == nil { return "无剧照地址" }
@@ -1856,6 +1865,7 @@ struct PosterImage: View {
                 return !t.isEmpty && t != normalized
             }) {
                 PosterImage(urlString: fallbackURLStrings[idx], module: module, baseURL: baseURL,
+                            headers: headers,
                             fallbackURLStrings: Array(fallbackURLStrings.dropFirst(idx + 1)),
                             fallbackEpisode: fallbackEpisode,
                             primaryReason: primaryReason ?? currentReason,
@@ -1982,7 +1992,7 @@ struct PosterImage: View {
             }
             .task(id: identity + "|r\(retryGen)") {
                 if decodedImage?.url != identity { decodedImage = nil }
-                let ck = Self.cacheKey(s, baseURL: baseURL)
+                let ck = Self.cacheKey(s, baseURL: baseURL, headers: headers)
                 if let cached = Self.imageCache.object(forKey: ck as NSString) {
                     CoverCacheStats.hit("mem")
                     decodedImage = (identity, cached)
@@ -2007,7 +2017,9 @@ struct PosterImage: View {
                 // 自管磁盘缓存已落盘，关 URLCache 防双缓存占双份
                 req.cachePolicy = .reloadIgnoringLocalCacheData
                 req.timeoutInterval = 15
-                parsed.headers.forEach { req.setValue($0.value, forHTTPHeaderField: $0.key) }
+                ImageHeaderPolicy.merged(custom: headers,
+                                         embedded: parsed.headers)
+                    .forEach { req.setValue($0.value, forHTTPHeaderField: $0.key) }
                 // P0-2：Emby 图片不再拼 api_key 进 URL，请求时按服务器匹配 token 走头
                 if parsed.url.path.contains("/Items/"), parsed.url.path.contains("/Images/"),
                    let data = UserDefaults.standard.data(forKey: "emby.servers.v1"),
@@ -2197,7 +2209,8 @@ struct DetailView: View {
              item.poster]),
                    module: module,
                    baseURL: PosterURLResolver.moduleBase(
-                       module, itemTypes: [detail?.type, item.type])) {
+                       module, itemTypes: [detail?.type, item.type]),
+                   headers: detail?.customHeaders ?? item.customHeaders) {
             if loading {
                 // 骨架与转场同帧：海报/标题用列表已有数据，内容到齐原位替换
                 DetailSkeletonView(posterURL: PeopleCleaner.firstCleanAvatar(
@@ -2205,6 +2218,7 @@ struct DetailView: View {
                      item.coverUrl, item.poster]), module: module,
                                    baseURL: PosterURLResolver.moduleBase(
                                        module, itemTypes: [item.type]),
+                                   headers: item.customHeaders,
                                    title: item.title,
                                    onRetry: { Task { await load() } }, resetKey: detailGen)
             } else if let detail {
@@ -2281,10 +2295,12 @@ struct DetailView: View {
             posterModule: module,
             posterBaseURL: PosterURLResolver.moduleBase(
                 module, itemTypes: [d.type, item.type]),
+            posterHeaders: d.customHeaders ?? item.customHeaders,
             hasImage: heroURL != nil) {
             PosterImage(urlString: heroURL, module: module,
                         baseURL: PosterURLResolver.moduleBase(
-                            module, itemTypes: [d.type, item.type]))
+                            module, itemTypes: [d.type, item.type]),
+                        headers: d.customHeaders ?? item.customHeaders)
         }
     }
 
@@ -2483,7 +2499,8 @@ struct DetailView: View {
                             ForEach(urls, id: \.self) { url in
                                 PosterImage(urlString: url, module: module,
                                             baseURL: PosterURLResolver.moduleBase(
-                                                module, itemTypes: [d.type, item.type]))
+                                                module, itemTypes: [d.type, item.type]),
+                                            headers: d.customHeaders ?? item.customHeaders)
                                     .frame(width: 240, height: 135)
                                     .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.l))
                             }
@@ -2521,7 +2538,8 @@ struct DetailView: View {
                                         ZStack {
                                             PosterImage(
                                                 urlString: trailer.coverUrl ?? "",
-                                                module: module)
+                                                module: module,
+                                                headers: d.customHeaders ?? item.customHeaders)
                                                 .frame(width: 240, height: 135)
                                             Image(systemName: "play.circle.fill")
                                                 .font(.largeTitle)
@@ -2597,6 +2615,7 @@ struct DetailView: View {
                                 EpisodeStillCard(
                                     imageURL: still,
                                     module: module,
+                                    headers: d.customHeaders ?? item.customHeaders,
                                     fallbackEpisode: epNumber,
                                     primaryReason: still == nil ? "无单集剧照" : nil,
                                     badge: "\(epNumber)",
@@ -2844,8 +2863,9 @@ struct DetailView: View {
                         LazyHStack(spacing: 18) {
                             ForEach(Array(names.enumerated()), id: \.offset) { idx, name in
                                 NavigationLink {
-                                    if module.capabilities?.contains("person") == true,
-                                       idx < members.count {
+                                    if idx < members.count,
+                                       module.hasPersonEntry
+                                           || members[idx].isPersonMember {
                                         ModulePersonView(module: module, cast: members[idx])
                                     } else {
                                         PersonView(name: name)
@@ -2858,7 +2878,10 @@ struct DetailView: View {
                                         if idx < members.count,
                                            let avatar = LiveClassifier.firstNonEmpty([members[idx].avatar]) {
                                             PosterImage(urlString: avatar, module: module,
-                                                        baseURL: module.imageBaseURL)
+                                                        baseURL: module.imageBaseURL,
+                                                        headers: members[idx].customHeaders
+                                                            ?? d.customHeaders
+                                                            ?? item.customHeaders)
                                                 .frame(width: 76, height: 76)
                                                 .clipShape(Circle())
                                         } else {
@@ -2893,9 +2916,12 @@ struct DetailView: View {
     // 遮蔽永不显。分行渲染、各自去重排自身；同 id 两行都有时
     // 子条目优先、推荐行去重不重复出卡。
     private func childItemsSection(_ d: DetailResult) -> some View {
+        // 可播 childItems（type:url/videoUrl）已合成播放线路，
+        // 不再出子条目卡下钻详情成环；只留下级条目
         itemRowSection(title: "子条目",
-                       pool: [d.childItems, item.childItems]
-                           .compactMap { $0 }.first { !$0.isEmpty } ?? [],
+                       pool: ([d.childItems, item.childItems]
+                           .compactMap { $0 }.first { !$0.isEmpty } ?? [])
+                           .filter { !$0.isPlayableChildItem },
                        detail: d, excludeIds: [])
     }
     private func relatedSection(_ d: DetailResult) -> some View {
@@ -2923,7 +2949,7 @@ struct DetailView: View {
                         LazyHStack(alignment: .top, spacing: 12) {
                             ForEach(rows) { rel in
                                 NavigationLink {
-                                    DetailView(module: module, item: rel)
+                                    ModuleItemDestination(module: module, item: rel)
                                 } label: {
                                     ItemCard(item: rel, module: module,
                                              baseURL: module.imageBaseURL)
@@ -2997,6 +3023,7 @@ struct DetailView: View {
         d.episodeItems = nonEmpty(d.episodeItems) ?? nonEmpty(item.episodeItems)
         d.trailers = nonEmpty(d.trailers) ?? nonEmpty(item.trailers)
         d.previewUrl = LiveClassifier.firstNonEmpty([d.previewUrl, item.previewUrl])
+        if d.customHeaders?.isEmpty != false { d.customHeaders = item.customHeaders }
         // 条目/详情 videoUrl 直达（监工 F3）：单片只给 videoUrl
         // 不给 sources/episodeItems 时下方合成单集线路，不显暂无播放源
         d.videoUrl = LiveClassifier.firstNonEmpty([d.videoUrl, item.videoUrl])
@@ -3019,41 +3046,19 @@ struct DetailView: View {
             d.cast = peoples
         }
         if d.droppedFields.isEmpty { d.droppedFields = item.droppedFields }
-        // episodeItems 归一兜底：详情无 sources、条目带分集时合成一条线路
-        if d.sources.isEmpty, let eps = nonEmpty(d.episodeItems) {
-            d.sources = [DetailResult.Source(id: "default", name: "播放资源",
-                                             episodes: eps)]
-        }
-        // videoUrl 直达兜底（监工 F3）：无任何集（sources 空或全线
-        // episodes 空）但详情/条目带 videoUrl 时合成单集「正片」，
-        // 集自带 videoUrl 走 fetchResolve 直达兜底，单片不显暂无
-        // 播放源。Episode 无 memberwise init（Models 只给解码），
-        // 经 JSON 解码构造，字段口径与模块回包一致。
-        if d.sources.allSatisfy({ $0.episodes.isEmpty }),
-           let videoUrl = LiveClassifier.firstNonEmpty([d.videoUrl]) {
-            var epObj: [String: Any] = ["id": d.id, "name": "正片",
-                                        "videoUrl": videoUrl]
-            if let link = LiveClassifier.firstNonEmpty([d.link]) {
-                epObj["link"] = link
-            }
-            if let hint = d.playerType, hint != .auto {
-                epObj["playerType"] = hint.rawValue
-            }
-            if let season = d.season { epObj["season"] = season }
-            if let episode = d.episode { epObj["episodeNumber"] = episode }
-            if let data = try? JSONSerialization.data(withJSONObject: epObj),
-               let ep = try? JSONDecoder().decode(
-                   DetailResult.Episode.self, from: data) {
-                if d.sources.isEmpty {
-                    var source = DetailResult.Source(
-                        id: "default", name: "播放资源", episodes: [ep])
-                    source.playerType = d.playerType
-                    source.customHeaders = d.customHeaders
-                    d.sources = [source]
-                } else {
-                    d.sources[0].episodes = [ep]
-                }
-            }
+        // 合成线路兜底单源（1.2.2）：详情解码已合成则不重算；
+        // 详情无源但列表条目带 episodeItems/childItems 可播
+        // 线路/videoUrl/link 时，用合并后字段同口径合成，
+        // 不显暂无播放源。判据与 Models synthesizedSources 一致。
+        if !d.hasPlayableEpisodes {
+            let synthesized = DetailResult.synthesizedSources(
+                id: d.id, episodeItems: d.episodeItems,
+                childItems: d.childItems, videoUrl: d.videoUrl,
+                link: d.link, type: d.type, mediaType: d.mediaType,
+                isLive: d.isLive, playerType: d.playerType,
+                customHeaders: d.customHeaders,
+                season: d.season, episode: d.episode)
+            if !synthesized.isEmpty { d.sources = synthesized }
         }
         let genres = (d.genres ?? []).compactMap {
             LiveClassifier.firstNonEmpty([$0]) }
@@ -3085,6 +3090,8 @@ struct DetailView: View {
                                              d.videoUrl]) != nil
             || LiveClassifier.firstNonEmpty([item.videoUrl]) != nil
             || (item.episodeItems?.isEmpty == false)
+            || (item.childItems?.isEmpty == false)
+            || LiveClassifier.firstNonEmpty([d.link, item.link]) != nil
         guard hasContent else {
             throw NSError(domain: "MerlinDetail", code: -1, userInfo: [
                 NSLocalizedDescriptionKey:
@@ -3909,7 +3916,9 @@ struct PlayerPage: View {
                             .overlay { PosterImage(urlString: detail.poster ?? sourceItem?.poster,
                                                    module: module,
                                                    baseURL: PosterURLResolver.moduleBase(
-                                                       module, itemTypes: [detail.type, sourceItem?.type])).opacity(0.55) }
+                                                       module, itemTypes: [detail.type, sourceItem?.type]),
+                                                   headers: detail.customHeaders
+                                                       ?? sourceItem?.customHeaders).opacity(0.55) }
                             .clipped()
 
                         Button {

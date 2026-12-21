@@ -1664,6 +1664,14 @@ final class JSModuleHost {
                 with: data, options: [.fragmentsAllowed])
         else { return json }
         if obj is NSNull {
+            // 搜索无结果回 null 归一空结果（1.2.2 四件）：Rex
+            // 显空结果、旧版 Merlin 显错误页。其余入口 null
+            // 仍人话抛错（详情/取流回 null 是真故障不吞）。
+            if resolved.isSearch || resolved.raw == "search" {
+                let page = Int(RexContract.stringify(params["page"]) ?? "") ?? 1
+                return resultIsArray ? "[]"
+                    : "{\"items\":[],\"page\":\(max(1, page))}"
+            }
             throw JSError.message("\(resolved.functionName) 返回 null（无结果应返回 [] 或空对象，不返 null）")
         }
         // 归一键认 resolved 种类（decl type/id/functionName/isSearch），
@@ -1817,10 +1825,11 @@ final class JSModuleHost {
                 if out["url"] == nil { out["url"] = "" }
                 return try encode(out)
             case "person":
-                guard let first = arr.first, first is [String: Any] else {
-                    throw JSError.message("person 入口返回空数组")
-                }
-                return try encode(first)
+                // Rex person 入口回作品条目数组（入口函数通用
+                // 回数组形态）；旧版只取首项当人物对象，作品
+                // 列表整表丢。归一 {items,page} 供人物页认
+                // 作品，人物对象形态走 dict 分支不变。
+                return try encode(["items": arr, "page": page])
             default:
                 return json
             }
@@ -1942,7 +1951,8 @@ final class JSModuleHost {
                     changed = true
                 }
             }
-            if ["home", "category", "search", "personCredits"].contains(kind),
+            if ["home", "category", "search", "personCredits",
+                "person"].contains(kind),
                dict["items"] != nil, dict["page"] == nil {
                 dict["page"] = page
                 changed = true
@@ -6076,7 +6086,13 @@ final class JSModuleHost {
           timeoutSec = Math.min(Math.max(tnum, 3), 40);
         }
         payload.timeout = timeoutSec * 1000;
-        payload.responseType = (isRequest && o.decodable === false) ? 'text' : 'auto';
+        // base64Data(Rex二进制无损通道,海角/SOOP/密钥取数依赖):
+        // 快捷方法同样认(get/post带此选项的模块实存),原生回
+        // dataBase64,下方映射回data=base64串;与decodable:false
+        // 同给时base64优先(文本解码会毁二进制)
+        var wantBase64 = o.base64Data === true || o.base64Data === 1;
+        payload.responseType = wantBase64 ? 'base64'
+          : ((isRequest && o.decodable === false) ? 'text' : 'auto');
         if (o.allow_redirects === false || o.allowRedirects === false) {
           payload.allowRedirects = false;
         }
@@ -6118,7 +6134,11 @@ final class JSModuleHost {
             throw new Error('HTTP ' + status +
               (HTTP_TEXT[status] ? ': ' + HTTP_TEXT[status] : ''));
           }
-          return {data: r.data, statusCode: status, headers: r.headers || {}};
+          return {data: wantBase64
+                    ? (r.dataBase64 !== undefined && r.dataBase64 !== null
+                       ? r.dataBase64 : r.data)
+                    : r.data,
+                  statusCode: status, headers: r.headers || {}};
         });
       }
       function widgetShortcut(method){
@@ -6148,6 +6168,16 @@ final class JSModuleHost {
           post: widgetShortcut('POST'),
           put: widgetShortcut('PUT'),
           delete: widgetShortcut('DELETE')
+        },
+        // Rex 旧式写法别名（1.2.2 四件）：只写
+        // Widget.callAsync("request", opts) 的模块旧版直接
+        // TypeError 整挂；别名到 widgetHttp request 语义
+        // （含 base64Data 二进制通道）。未知 name 可读抛错。
+        callAsync: function(name, opts){
+          if (name !== 'request') {
+            throw new Error('Widget.callAsync 不支持: ' + String(name));
+          }
+          return widgetHttp(opts, true);
         },
         tmdb: {
           // 直返响应体（body.results），key 只在宿主；

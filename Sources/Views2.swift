@@ -2042,6 +2042,7 @@ struct DetailBackdrop: View {
     var urlString: String?
     var module: JSModule? = nil
     var baseURL: String? = nil
+    var headers: [String: String]? = nil
     @State private var tint: Color? = nil
     @State private var tintURL: String? = nil // 取色与图绑定，旧图晚到不串色（监工04:19 backdrop）
     @State private var latestURL: String? = nil // 当前图代次：慢A取色晚到不覆盖快B
@@ -2066,6 +2067,7 @@ struct DetailBackdrop: View {
             // 非沉浸页底色被洗灰；无图只留 Theme.bg+渐变
             if let effectiveURL {
             PosterImage(urlString: effectiveURL, module: module, baseURL: baseURL,
+                        headers: headers,
                         onLoaded: { [effectiveURL] ui in
                             // 事件驱动取色：海报落位即算主色（后台采样），
                             // 不再轮询等缓存（慢网晚到同样命中）
@@ -2102,13 +2104,14 @@ struct DetailBackdrop: View {
         .ignoresSafeArea()
         .allowsHitTesting(false)
         .accessibilityHidden(true)
-        .task(id: (module?.id ?? baseURL ?? "") + "|" + (effectiveURL ?? "")) {
+        .task(id: (module?.id ?? baseURL ?? "") + "|" + (effectiveURL ?? "")
+              + "|" + ImageHeaderPolicy.fingerprint(headers ?? [:])) {
             tint = nil; tintURL = nil; latestURL = effectiveURL
             // 首查缓存命中即上色；未命中等 PosterImage onLoaded 事件，
             // 不轮询、不为背景色单独发请求。换图 task 重启旧结果不串。
             let hit = await Task.detached(priority: .utility) {
                 PosterImage.cachedTint(urlString: effectiveURL, module: module,
-                                       baseURL: baseURL)
+                                       baseURL: baseURL, headers: headers)
             }.value
             if let hit, !Task.isCancelled {
                 withAnimation(Theme.Motion.base) { tint = Color(uiColor: hit); tintURL = effectiveURL }
@@ -2140,6 +2143,7 @@ struct DetailHost<Content: View>: View {
     var backdropURL: String?
     var module: JSModule? = nil
     var baseURL: String? = nil
+    var headers: [String: String]? = nil
     var title: String = ""
     var immersive: Bool = true
     @ViewBuilder var content: () -> Content
@@ -2158,7 +2162,8 @@ struct DetailHost<Content: View>: View {
         // 不推宽整页。Rex 横滚到屏边 bleed 暂让位于不裁切，待真机
         // 确认整页正常后再单独评估恢复。
         ZStack {
-            DetailBackdrop(urlString: backdropURL, module: module, baseURL: baseURL)
+            DetailBackdrop(urlString: backdropURL, module: module, baseURL: baseURL,
+                           headers: headers)
             content()
                 .frame(maxWidth: .infinity, maxHeight: .infinity,
                        alignment: .topLeading)
@@ -2191,6 +2196,7 @@ struct DetailHeroHeader<ImageContent: View>: View {
     var posterURL: String? = nil
     var posterModule: JSModule? = nil
     var posterBaseURL: String? = nil
+    var posterHeaders: [String: String]? = nil
     // 无头图（四详情 backdrop/poster 皆空）：不渲染 PosterImage
     // 灰占位大框，头图收高只留海报/标题/元信息压取色背景，
     // 旧版 0.46 屏高整块「暂无封面」空白
@@ -2243,7 +2249,8 @@ struct DetailHeroHeader<ImageContent: View>: View {
                 HStack(alignment: .bottom, spacing: 14) {
                     if let cleanPoster {
                         PosterImage(urlString: cleanPoster, module: posterModule,
-                                    baseURL: posterBaseURL)
+                                    baseURL: posterBaseURL,
+                                    headers: posterHeaders)
                             .frame(width: 78, height: 112)
                             .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.m))
                             .overlay(RoundedRectangle(cornerRadius: Theme.Radius.m)
@@ -2626,6 +2633,7 @@ struct EpisodeStillCard: View {
     let imageURL: String?
     var module: JSModule? = nil
     var baseURL: String? = nil
+    var headers: [String: String]? = nil
     var fallbackURLStrings: [String] = []
     var fallbackEpisode: Int? = nil
     var primaryReason: String? = nil
@@ -2648,6 +2656,7 @@ struct EpisodeStillCard: View {
                 Image(systemName: "play.rectangle")
                     .font(.title3).foregroundStyle(.secondary.opacity(0.6))
                 PosterImage(urlString: imageURL, module: module, baseURL: baseURL,
+                            headers: headers,
                             fallbackURLStrings: fallbackURLStrings)
                     .transition(.opacity)
             }
@@ -3777,11 +3786,12 @@ struct WatchlistView: View {
                                 .tag("module|" + entry.id)
                                 .listRowBackground(Color.clear)
                             } else if let module = store.modules.first(where: { $0.id == entry.moduleId }) {
-                                NavigationLink { DetailView(module: module, item: entry.item) } label: {
+                                NavigationLink { ModuleItemDestination(module: module, item: entry.item) } label: {
                                     HStack(spacing: 12) {
                                         PosterImage(urlString: entry.item.poster, module: module,
                                                     baseURL: PosterURLResolver.moduleBase(
-                                                        module, itemTypes: [entry.item.type]))
+                                                        module, itemTypes: [entry.item.type]),
+                                                    headers: entry.item.customHeaders)
                                             .frame(width: 44, height: 62)
                                             .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.s))
                                         VStack(alignment: .leading, spacing: 4) {
@@ -7975,7 +7985,7 @@ struct GlobalSearchView: View {
                                 }
                                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 12)], spacing: 14) {
                                     ForEach(pair.1) { item in
-                                        NavigationLink { DetailView(module: pair.0, item: item) } label: {
+                                        NavigationLink { ModuleItemDestination(module: pair.0, item: item) } label: {
                                             ItemCard(item: item, module: pair.0,
                                                      baseURL: pair.0.imageBaseURL)
                                         }.buttonStyle(.plain)
@@ -9377,7 +9387,7 @@ struct ModuleHomeSectionView: View {
                 if style == .ranking {
                     VStack(alignment: .leading, spacing: 8) {
                         ForEach(Array(items.prefix(10).enumerated()), id: \.element.id) { idx, item in
-                            NavigationLink { DetailView(module: module, item: item) } label: {
+                            NavigationLink { ModuleItemDestination(module: module, item: item) } label: {
                                 HStack(spacing: 12) {
                                     Text("\(idx + 1)").font(.title3.bold())
                                         .foregroundStyle(idx < 3 ? Theme.accent : .secondary)
@@ -9385,7 +9395,8 @@ struct ModuleHomeSectionView: View {
                                     Color.clear.frame(width: 44, height: 62)
                                         .overlay { PosterImage(urlString: item.poster, module: module,
                                                                baseURL: PosterURLResolver.moduleBase(
-                                                                   module, itemTypes: [item.type])) }
+                                                                   module, itemTypes: [item.type]),
+                                                               headers: item.customHeaders) }
                                         .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.s))
                                     Text(item.title).font(.subheadline.weight(.medium)).lineLimit(2)
                                     Spacer()
@@ -9400,7 +9411,7 @@ struct ModuleHomeSectionView: View {
                     ScrollView(.horizontal, showsIndicators: false) {
                         LazyHStack(alignment: .top, spacing: 12) {
                             ForEach(items.prefix(20)) { item in
-                                NavigationLink { DetailView(module: module, item: item) } label: {
+                                NavigationLink { ModuleItemDestination(module: module, item: item) } label: {
                                     if style == .poster {
                                         ItemCard(item: item, module: module,
                                                  baseURL: module.imageBaseURL).frame(width: 118)
@@ -9412,7 +9423,8 @@ struct ModuleHomeSectionView: View {
                                                 .overlay { PosterImage(urlString: LiveClassifier.firstNonEmpty([item.backdrop, item.poster]),
                                                                        module: module,
                                                                        baseURL: PosterURLResolver.moduleBase(
-                                                                           module, itemTypes: [item.type])) }
+                                                                           module, itemTypes: [item.type]),
+                                                                       headers: item.customHeaders) }
                                                 .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.m))
                                             Text(item.title).font(.footnote.weight(.medium)).lineLimit(2)
                                                 .frame(width: style == .large ? 320 : 200, alignment: .leading)
