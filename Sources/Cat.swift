@@ -684,7 +684,8 @@ final class CatClient {
         if result.url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
            result.variants.isEmpty {
             let msg = (obj["msg"] as? String) ?? (obj["message"] as? String)
-            throw JSError.message("猫源 play 未返回播放地址\(msg.map { "：\(JSModuleHost.sanitizeError($0))" } ?? "")")
+            if let msg { NSLog("[CatPlay] no url msg=%@", JSModuleHost.sanitizeError(msg)) }
+            throw JSError.message("没找到能播的地址，换一条线路试试")
         }
         return result
     }
@@ -816,7 +817,7 @@ struct CatHomeView: View {
             } else if sites.isEmpty {
                 // 连接成功但配置无站源：旧版空 List 整页空白
                 EmptyListView(title: "暂无猫源站",
-                              subtitle: "猫源配置未返回站源，可重新加载",
+                              subtitle: "暂时没有可用的猫源站，可重新加载",
                               actionLabel: "重新加载") {
                     Task { await load() }
                 }
@@ -866,7 +867,8 @@ struct CatHomeView: View {
             sites = s
         } catch {
             guard gen == loadGen else { return }
-            self.error = "猫源连接失败：\(error.localizedDescription)"
+            NSLog("[CatHome] load failed err=%@", String(describing: error))
+            self.error = "猫源连不上，稍后再试"
         }
         if gen == loadGen { loading = false }
     }
@@ -1026,7 +1028,7 @@ struct CatSiteView: View {
                     }
                 } else {
                     EmptyListView(title: homeMode ? "暂无内容" : "该分类暂无内容",
-                                  subtitle: "源站未返回条目，可重试或换个分类") {
+                                  subtitle: "这里暂时没有内容，可重试或换个分类") {
                         Task { await retryCurrent() }
                     }
                 }
@@ -1463,7 +1465,7 @@ struct CatDetailView: View {
                 if groups.isEmpty {
                     if let detailError {
                         VStack(alignment: .leading, spacing: 8) {
-                            Text("播放源加载失败：\(detailError)").font(.subheadline).foregroundStyle(.secondary)
+                            Text(detailError).font(.subheadline).foregroundStyle(.secondary)
                             Button("重试") { Task { await loadDetail() } }
                         }
                     } else if detailLoading {
@@ -1475,7 +1477,7 @@ struct CatDetailView: View {
                             EpisodeStillCardSkeleton()
                         }
                     } else {
-                        Text("暂无播放源（站方未返回）")
+                        Text("暂无播放源")
                             .font(.subheadline).foregroundStyle(.secondary)
                     }
                 } else {
@@ -1519,9 +1521,9 @@ struct CatDetailView: View {
                 // 点击同帧转场到解析页：阶段文案+超时诊断+重试/取消，地址回来原位换播放器；
                 // 解析失败停在 error 态（stage 显错误），重试重走 beginPlay
                 PlayerLoadingView(title: playError == nil ? p.title : playTitle,
-                                  stage: playError ?? "解析地址…",
+                                  stage: playError ?? "正在找播放地址…",
                                   poster: effectivePic, posterBaseURL: base,
-                                  timeout: 10,
+                                  timeout: 6,
                                   onCancel: { resolvingTitle = nil; playError = nil; resolveGen += 1 },
                                   onRetry: { if let ep = resolvingEp { beginPlay(ep, force: true) } })
                 // 解析期即按点播请求横屏（直播自报才锁竖）：旧版解析页
@@ -1852,6 +1854,20 @@ struct CatDetailView: View {
         var ep: (String, String, String)
         var bucket: String
     }
+    // 资源组头（猫源）：只显组名+计数，不带「全量」策略标签
+    // （真机内部话外漏；ResourceGroupHeader 在 Views2 恒显徽标，
+    // 本片不改该文件，猫源侧自绘同排版组头）
+    private func catGroupHeader(title: String, total: Int,
+                                font: Font = .headline) -> some View {
+        HStack(spacing: 8) {
+            Text(title).font(font).lineLimit(1).truncationMode(.tail)
+                .layoutPriority(-1)
+            Text("\(total)").font(.caption)
+                .foregroundStyle(.secondary).fixedSize()
+            Spacer(minLength: 0)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
     @ViewBuilder private var fullResourceSection: some View {
         if let choice = selectedChoice {
             let allEntries = catEntries(choice: choice)
@@ -1884,9 +1900,8 @@ struct CatDetailView: View {
                 return Set(driveGroups.first.map { [$0.major] } ?? [])
             }()
             VStack(alignment: .leading, spacing: 16) {
-                ResourceGroupHeader(title: "资源", strategy: "全量",
-                                    shown: allEntries.count, total: allEntries.count,
-                                    font: .title3.bold())
+                catGroupHeader(title: "资源", total: allEntries.count,
+                               font: .title3.bold())
                 if driveGroups.isEmpty {
                     Text("该集暂无资源").font(.subheadline).foregroundStyle(.secondary)
                 }
@@ -1901,8 +1916,7 @@ struct CatDetailView: View {
                             expandedCatDriveGroups = next
                         } label: {
                             HStack(spacing: 8) {
-                                ResourceGroupHeader(title: drive.major, strategy: "全量",
-                                                    shown: driveTotal, total: driveTotal)
+                                catGroupHeader(title: drive.major, total: driveTotal)
                                 Image(systemName: driveExpanded ? "chevron.down" : "chevron.right")
                                     .font(.caption.bold()).foregroundStyle(.secondary)
                             }
@@ -1915,10 +1929,9 @@ struct CatDetailView: View {
                                     // 组头去重：单子组且子组名=大组名（如百度/百度）
                                     // 只留大组一行；多子组保留子组头区分档位池
                                     if !DriveGroup.isRedundantSub(major: drive.major, sub: subGroup.sub, subCount: drive.subs.count) {
-                                        ResourceGroupHeader(title: subGroup.sub, strategy: "全量",
-                                                            shown: subGroup.entries.count,
-                                                            total: subGroup.entries.count,
-                                                            font: .subheadline.bold())
+                                        catGroupHeader(title: subGroup.sub,
+                                                       total: subGroup.entries.count,
+                                                       font: .subheadline.bold())
                                     }
                                     // 组内画质分组：4K→1080P→720P→其他，空档不显
                                     ForEach(QualityBucket.order, id: \.self) { bucket in
@@ -2106,17 +2119,25 @@ struct CatDetailView: View {
         } catch {
             guard gen == detailGen else { return }
             detail = nil
-            if CatClient.lastSiteError.isEmpty { detailError = error.localizedDescription }
+            if CatClient.lastSiteError.isEmpty {
+                NSLog("[CatDetail] load failed id=%@ err=%@", effItemId,
+                      String(describing: error))
+                detailError = "播放源没加载出来，可重试或换个站"
+            }
         }
         if detail == nil, !CatClient.lastSiteError.isEmpty {
             // 站源已不在现行配置：按标题在现行站源里搜回同名条目再取详情
             if await recoverByTitle(client: client, gen: gen) { return }
             guard gen == detailGen else { return }
-            detailError = "\(CatClient.lastSiteError)，按标题也未搜回，重新从猫源列表进入播放一次即可更新记录"
+            NSLog("[CatDetail] site gone id=%@ raw=%@", effItemId,
+                  CatClient.lastSiteError)
+            detailError = "这个站暂时用不了，重新从猫源列表进入一次即可"
             return
         }
         if detail == nil, detailError == nil {
-            detailError = "站方未返回详情 id=\(effItemId) 回包:\(CatClient.lastDetailRaw)"
+            NSLog("[CatDetail] empty detail id=%@ raw=%@", effItemId,
+                  CatClient.lastDetailRaw)
+            detailError = "播放源没加载出来，可重试或换个站"
         }
     }
     private func recoverByTitle(client: CatClient, gen: Int) async -> Bool {
@@ -2124,7 +2145,7 @@ struct CatDetailView: View {
         guard !title.isEmpty, let live = try? await client.sites() else { return false }
         for s in live {
             guard gen == detailGen else { return false }
-            guard let r = try? await client.search(site: s, keyword: title, page: 1, timeout: 10),
+            guard let r = try? await client.search(site: s, keyword: title, page: 1, timeout: 4),
                   let hit = (r.list ?? []).first(where: { $0.vod_name == title && !$0.vod_id.isEmpty })
             else { continue }
             if let d = try? await client.detail(site: s, id: hit.vod_id) {
@@ -2201,7 +2222,9 @@ struct CatDetailView: View {
         } catch {
             guard gen == resolveGen, resolvingTitle != nil else { return }
             resolvingTitle = nil
-            playError = "解析失败：\(JSModuleHost.sanitizeError(error.localizedDescription))"
+            NSLog("[CatPlay] resolve failed err=%@",
+                  JSModuleHost.sanitizeError(error.localizedDescription))
+            playError = "没找到能播的地址，换一条线路试试"
         }
     }
 }

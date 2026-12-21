@@ -87,6 +87,15 @@ struct RexOverlay: View {
     var hasEpisodes = false
     var hasVariants = false
     var variantLabel = "线路"
+    // 真机：底栏钮显「代理」看不懂，显示层统一改「线路」
+    // （底层 variantLabel 原样，宿主按 label 匹配/排序不受影响）
+    private var displayVariantLabel: String {
+        var s = variantLabel.replacingOccurrences(of: "代理", with: "线路")
+        while s.contains("线路线路") {
+            s = s.replacingOccurrences(of: "线路线路", with: "线路")
+        }
+        return s.isEmpty ? "线路" : s
+    }
     var onNext: (() -> Void)? = nil
     // isLive 宿主判定传入（LiveClassifier 显式/type + StreamProbe
     // 清单实探）。本层再按流形态兜底无自报直播（监工 FAIL：只认
@@ -156,6 +165,16 @@ struct RexOverlay: View {
     // 常驻挂载：控制层隐藏时只撤顶/底/中央钮，等待层同一份不换套
     // （旧版控制层显=本层等待卡、隐藏=宿主另一套等待文案，来回切）
     var chromeVisible = true
+    // 选集集数宿主可选透传（真机：选集面板标题截断看不出集数，
+    // 底栏钮先显 当前/总集数）；0/-1=未知只显「选集」，旧调用点不传不破
+    var episodeCount = 0
+    var currentEpisode = -1
+    private var episodesButtonLabel: String {
+        guard episodeCount > 0 else { return "选集" }
+        return currentEpisode >= 0
+            ? "选集 \(currentEpisode + 1)/\(episodeCount)"
+            : "选集 · 共\(episodeCount)集"
+    }
     private var danmakuOn: Bool { danmakuOnOverride ?? danmakuOnStored }
     @AppStorage("settings.autoSkip") private var autoSkip = true
     @AppStorage("settings.nextEpisodePreload") private var preloadNext = true
@@ -245,10 +264,14 @@ struct RexOverlay: View {
                     let frozen = ctx.date.timeIntervalSince(lastAdvanceAt)
                     let waitCard = coordinator.isPaused == false
                         && (noFrame || frozen >= 5)
+                    // 真机：中央暂停钮常驻遮画面。只暂停时显播放钮；
+                    // 播放中整排撤下（留槽不跳位），缓冲时等待卡占中央
+                    let showCenter = coordinator.isPaused && !waitCard
                     centerControls
-                        .opacity(waitCard ? 0 : 1)
-                        .disabled(waitCard)
-                        .accessibilityHidden(waitCard)
+                        .opacity(showCenter ? 1 : 0)
+                        .disabled(!showCenter)
+                        .accessibilityHidden(!showCenter)
+                        .animation(.easeOut(duration: 0.18), value: showCenter)
                 }
                 Spacer().allowsHitTesting(false)
                 skipFloatingButton
@@ -262,7 +285,6 @@ struct RexOverlay: View {
             )
             }
             loadingLayer
-            loadingActions
             // 补-08 AV 长按探针：本层仅控制层显时挂载、画面手势在宿主
             // Views2 表面层（不在本文件），故用窗口级 UILongPress 探针
             // （不吃触摸、与单击/双击/横滑同时识别，见文件尾探针注释）。
@@ -295,6 +317,18 @@ struct RexOverlay: View {
             }
         }
         .animation(RexChromeTheme.Motion.base, value: showSpeed)
+        // 真机：控制层消失慢。显隐只走 0.18s 淡入淡出，不等弹簧滑出；
+        // 自动隐藏的秒数由宿主 scheduleHide 定（不在本文件）
+        .animation(.easeOut(duration: 0.18), value: chromeVisible)
+        // 锁钮跟 chromeVisible：本层统一发控制层显隐信号，宿主
+        // PlayerLockOverlay 据此撤/显锁钮（已锁定时解锁钮例外在宿主）。
+        // 字面通知名不引宿主符号，三 target 同一份可编；宿主同值
+        // 重发无害。消失不发 false，防切内核旧层盖掉新层状态。
+        .onChange(of: chromeVisible) { visible in
+            NotificationCenter.default.post(
+                name: Notification.Name("MerlinPlayerControlsVisible"),
+                object: nil, userInfo: ["visible": visible])
+        }
         .onChange(of: showSpeed) { onSpeedChange($0) }
         .onChange(of: effectiveLive) { live in
             if live { endLongPressRate(); lockForLive() } else { unlockFromLive() }
@@ -308,6 +342,9 @@ struct RexOverlay: View {
         }
         .onDisappear { endLongPressRate(); noteWaitStage("") }
         .onAppear {
+            NotificationCenter.default.post(
+                name: Notification.Name("MerlinPlayerControlsVisible"),
+                object: nil, userInfo: ["visible": chromeVisible])
             // 初始即直播（宿主进页已判直播）onChange 不触发，旧版
             // 保存的 2x/填充全程作用在直播流上、只藏按钮。进页补锁。
             if effectiveLive { lockForLive() }
@@ -328,13 +365,13 @@ struct RexOverlay: View {
         }
     }
 
-    // 加载/黑屏诊断层（片C，只文案不拦点按、控制层叉始终可点）：
-    // 未出画面（naturalSize=0）且非暂停=连接/缓冲阶段文案，直播
-    // 同口径带已等待秒数、>15 秒出诊断；进度已走>5 秒仍无尺寸=
-    // 疑似黑屏（有声无画/纯音频源都会如此，只诊断不自动切）；
-    // 已出画面后进度冻结≥5 秒=缓冲中（片尾/拖动/暂停不判）。
+    // 等待小卡（真机：等待卡与连接/出口卡两张叠、已等待计时上屏）：
+    // 合并成一张小卡——像素条+阶段文案（无秒数计时），疑似黑屏/
+    // 缓冲冻结/久等时重试·切内核·返回三钮进同一张卡，不再另起
+    // 一张胶囊卡叠在下面。阶段秒数只进 NSLog（noteWaitStage），
+    // 不上屏。信号口径不变：未出画面=解析/连接/首帧，已出画面
+    // 进度冻结≥5 秒=缓冲，进度走>5 秒仍无尺寸=疑似黑屏只诊断。
     // 边界：进度照走但画面冻黑，本层无渲染帧信号、抓不到。
-    // TimelineView 1 秒粒度只重绘本层，正常播放时内容为空。
     private var loadingLayer: some View {
         TimelineView(.periodic(from: loadStartAt, by: 1)) { ctx in
             let noFrame = !coordinator.sawFirstFrame && coordinator.naturalSize.width <= 0
@@ -343,86 +380,49 @@ struct RexOverlay: View {
             let atEnd = effectiveLive == false && coordinator.totalTime > 0
                 && Double(coordinator.currentTime) >= Double(coordinator.totalTime) - 2
             let stalled = noFrame == false && frozen >= 5 && scrubTime == nil && atEnd == false
+            let suspect = noFrame && coordinator.currentTime > 5
             if coordinator.isPaused == false && (noFrame || stalled) {
-                VStack(spacing: 10) {
-                    if noFrame && coordinator.currentTime <= 5 {
-                        PixelWaitBar()
-                    } else if stalled {
-                        PixelWaitBar()
-                    }
-                    WaitStageText(stage: currentWaitStage, since: waitStageSince)
-                    Text(noFrame
-                         ? (coordinator.currentTime > 5
-                            ? "疑似黑屏：进度在走但无画面，可切内核或关闭"
-                            : (effectiveLive ? "直播加载中" : "连接源站 · 缓冲中…"))
-                         : "缓冲中…画面已停 \(frozen) 秒")
-                        .font(.footnote)
-                        .foregroundStyle(noFrame && coordinator.currentTime > 5
-                                         ? .orange : .white.opacity(0.9))
-                        .multilineTextAlignment(.center).padding(.horizontal, 32)
-                    if noFrame && coordinator.currentTime <= 5 && elapsed > 15 {
-                        Text("已等待 \(elapsed) 秒仍无首帧：源站慢或流形态异常，可切内核或关闭")
+                VStack(spacing: 8) {
+                    PixelWaitBar()
+                    if suspect {
+                        Text("疑似黑屏：进度在走但无画面，可切内核或关闭")
                             .font(.footnote).foregroundStyle(.orange)
-                            .multilineTextAlignment(.center).padding(.horizontal, 32)
-                    } else if noFrame && coordinator.currentTime <= 5 && elapsed > 3 {
-                        Text("已等待 \(elapsed) 秒")
-                            .font(.footnote).foregroundStyle(.white.opacity(0.7))
+                            .multilineTextAlignment(.center)
+                    } else {
+                        WaitStageText(stage: currentWaitStage, since: waitStageSince)
+                    }
+                    // 出口钮进同一张卡：久等/疑似黑屏/缓冲冻结才出，
+                    // 正常连接不摆一排钮吓人
+                    if suspect || stalled || elapsed > 8 {
+                        HStack(spacing: 16) {
+                            Button("重试") {
+                                onInteract()
+                                loadStartAt = Date(); lastAdvanceAt = Date()
+                                coordinator.retryPlayback()
+                            }
+                            if kernel != "fsplayer" {
+                                Button("切 FSPlayer") { onInteract(); kernel = "fsplayer" }
+                            }
+                            Button("返回") { onClose() }
+                        }
+                        .font(.subheadline.bold()).foregroundStyle(.white)
+                        .padding(.top, 2)
                     }
                 }
-                // 补-06+13 等待屏：深色毛玻璃卡 + accentSoft 描边，
-                // 不再裸菊花浮在黑屏上
-                .padding(.horizontal, 22).padding(.vertical, 18)
+                .padding(.horizontal, 18).padding(.vertical, 14)
+                .frame(maxWidth: 300)
                 .background(.regularMaterial,
-                            in: RoundedRectangle(cornerRadius: RexChromeTheme.Radius.xl))
-                .overlay(RoundedRectangle(cornerRadius: RexChromeTheme.Radius.xl)
-                    .stroke(RexChromeTheme.accentSoft, lineWidth: 1))
+                            in: RoundedRectangle(cornerRadius: RexChromeTheme.Radius.l))
+                .overlay(RoundedRectangle(cornerRadius: RexChromeTheme.Radius.l)
+                    .stroke(.white.opacity(0.12), lineWidth: 0.5))
                 .environment(\.colorScheme, .dark)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .allowsHitTesting(false)
                 .transition(.opacity)
             }
             // 纯时间推进的段切换（冻结满 5 秒进缓冲）无 published
             // 变化驱动根 onChange，借 TimelineView 秒 tick 记段
             Color.clear.frame(width: 0, height: 0)
                 .onChange(of: ctx.date) { _ in noteWaitStage(currentWaitStage) }
-        }
-        .allowsHitTesting(false)
-    }
-
-    // 黑屏/起播出口真接线（扩围退修）：文案层不拦点按，但「可切
-    // 内核或关闭」此前无按钮、控制层自动隐藏后无出口。等待>8 秒/
-    // 疑似黑屏/缓冲冻结时出重试（coordinator 真重建）/切 FSPlayer
-    // （kernel binding 宿主换分支）/返回（onClose）三钮，毛玻璃胶囊
-    // 恒深色；空帧区不吃点按，画面手势/顶栏叉不受挡。
-    private var loadingActions: some View {
-        TimelineView(.periodic(from: loadStartAt, by: 1)) { ctx in
-            let noFrame = !coordinator.sawFirstFrame && coordinator.naturalSize.width <= 0
-            let elapsed = Int(ctx.date.timeIntervalSince(loadStartAt))
-            let frozen = Int(ctx.date.timeIntervalSince(lastAdvanceAt))
-            let atEnd = effectiveLive == false && coordinator.totalTime > 0
-                && Double(coordinator.currentTime) >= Double(coordinator.totalTime) - 2
-            let stalled = noFrame == false && frozen >= 5 && scrubTime == nil && atEnd == false
-            let suspect = noFrame && coordinator.currentTime > 5
-            if coordinator.isPaused == false && (suspect || stalled || (noFrame && elapsed > 8)) {
-                HStack(spacing: 12) {
-                    Button("重试") {
-                        onInteract()
-                        loadStartAt = Date(); lastAdvanceAt = Date()
-                        coordinator.retryPlayback()
-                    }
-                    if kernel != "fsplayer" {
-                        Button("切 FSPlayer") { onInteract(); kernel = "fsplayer" }
-                    }
-                    Button("返回") { onClose() }
-                }
-                .font(.subheadline.bold()).foregroundStyle(.white)
-                .padding(.horizontal, 18).padding(.vertical, 10)
-                .background(.regularMaterial, in: Capsule())
-                .environment(\.colorScheme, .dark)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
-                .offset(y: 84)
-                .transition(.opacity)
-            }
         }
     }
 
@@ -471,12 +471,15 @@ struct RexOverlay: View {
                 }
                 if showCastBtn { KernelAirPlayButton().frame(width: 44, height: 44).accessibilityLabel("AirPlay 投屏") }
                 Button { onInteract(); onPanel("danmaku") } label: {
-                    Text("弹").font(.headline.bold()).foregroundStyle(.white)
-                        .frame(width: 44, height: 44)
+                    // 真机：紫色大圆突兀。去填色，与顶栏同套 38 小毛玻璃圆，
+                    // 开只 accent 字+描边（44 热区不变）
+                    Text("弹").font(.subheadline.bold())
+                        .foregroundStyle(danmakuOn ? RexChromeTheme.accent : .white)
+                        .frame(width: 38, height: 38)
                         .background(.ultraThinMaterial, in: Circle())
-                        .overlay(Circle().fill(RexChromeTheme.accent.opacity(danmakuOn ? 0.85 : 0)))
                         .overlay(Circle().stroke(danmakuOn ? RexChromeTheme.accent : .white.opacity(0.25),
-                                                 lineWidth: danmakuOn ? 1.5 : 0.5))
+                                                 lineWidth: danmakuOn ? 1 : 0.5))
+                        .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(RexPressableButtonStyle())
@@ -487,10 +490,11 @@ struct RexOverlay: View {
                 // 无法 regularMaterial，与播放面板割裂；改走宿主
                 // panelView("more") 深色 regularMaterial，三内核同口径
                 Button { onInteract(); onPanel("more") } label: {
-                    Image(systemName: "ellipsis").font(.headline.bold()).foregroundStyle(.white)
-                        .frame(width: 44, height: 44)
+                    Image(systemName: "ellipsis").font(.subheadline.bold()).foregroundStyle(.white)
+                        .frame(width: 38, height: 38)
                         .background(.ultraThinMaterial, in: Circle())
                         .overlay(Circle().stroke(.white.opacity(0.25), lineWidth: 0.5))
+                        .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(RexPressableButtonStyle())
@@ -502,8 +506,7 @@ struct RexOverlay: View {
         .padding(.leading, max(12, windowSafeArea.left + 4))
         .padding(.trailing, max(12, windowSafeArea.right + 4))
         .padding(.top, topInset)
-        .transition(.asymmetric(insertion: .move(edge: .top).combined(with: .opacity),
-                                removal: .move(edge: .top).combined(with: .opacity)))
+        .transition(.opacity)
     }
 
     private var centerControls: some View {
@@ -583,14 +586,13 @@ struct RexOverlay: View {
         .padding(.horizontal, 16).padding(.bottom, 4)
         .transition(.move(edge: .bottom).combined(with: .opacity))
     }
-    // Rex 底右文字钮：粗体白字无胶囊底，选中 accent 字色，禁用变暗不移位
+    // Rex 底右文字钮：粗体白字无胶囊底（真机：灰胶囊钮非 Rex 式），
+    // 选中 accent 字色，禁用变暗不移位；毛玻璃在整条底栏薄栏上
     private func textButton(_ label: String, width: CGFloat, selected: Bool = false,
                             enabled: Bool = true) -> some View {
         Text(label).font(.headline.bold())
             .foregroundStyle(selected ? RexChromeTheme.accent : .white)
             .lineLimit(1).minimumScaleFactor(0.75)
-            .frame(width: width, height: 36)
-            .background(.ultraThinMaterial, in: Capsule()) // 底栏文字钮毛玻璃胶囊三内核统一（退修）
             .frame(width: width, height: 44)
             .opacity(enabled ? 1 : 0.35)
             .contentShape(Rectangle())
@@ -665,8 +667,7 @@ struct RexOverlay: View {
         }
         .padding(.leading, max(16, windowSafeArea.left + 4))
         .padding(.trailing, max(16, windowSafeArea.right + 4))
-        .transition(.asymmetric(insertion: .move(edge: .bottom).combined(with: .opacity),
-                                removal: .move(edge: .bottom).combined(with: .opacity)))
+        .transition(.opacity)
     }
 
     // 底栏照 Rex（用户拍板）：左播放/暂停+下一集图标，右 4K/选集/倍速文字钮；
@@ -700,12 +701,12 @@ struct RexOverlay: View {
             // 无真档位整钮不显（用户真机:灰钮点不动像假的）；
             // hasVariants 只认标签>1 且有切换回调（各内核传参守卫）
             if showQualityBtn && hasVariants { Button { onInteract(); openPanelKind = openPanelKind == "variants" ? nil : "variants"; onPanel("variants") } label: {
-                textButton(variantLabel, width: 72, selected: openPanelKind == "variants", enabled: true)
+                textButton(displayVariantLabel, width: 76, selected: openPanelKind == "variants", enabled: true)
             }
             .buttonStyle(RexPressableButtonStyle())
             }
             if showEpisodesBtn { Button { guard !effectiveLive else { return }; onInteract(); openPanelKind = openPanelKind == "episodes" ? nil : "episodes"; onPanel("episodes") } label: {
-                textButton("选集", width: 52, selected: openPanelKind == "episodes", enabled: hasEpisodes && !effectiveLive)
+                textButton(episodesButtonLabel, width: episodeCount > 0 ? 108 : 52, selected: openPanelKind == "episodes", enabled: hasEpisodes && !effectiveLive)
             }
             .buttonStyle(RexPressableButtonStyle())
             .disabled(hasEpisodes == false || effectiveLive)
@@ -732,11 +733,18 @@ struct RexOverlay: View {
                 .accessibilityLabel("全屏")
             }
         }
+        .padding(.horizontal, 6)
+        // 薄栏毛玻璃：整条底栏一层 ultraThinMaterial 圆角薄栏，
+        // 钮本身纯图标/纯文字（Rex 式），恒深色不随系统浅色变白
+        .background(.ultraThinMaterial,
+                    in: RoundedRectangle(cornerRadius: RexChromeTheme.Radius.l))
+        .overlay(RoundedRectangle(cornerRadius: RexChromeTheme.Radius.l)
+            .stroke(.white.opacity(0.12), lineWidth: 0.5))
+        .environment(\.colorScheme, .dark)
         .padding(.leading, max(12, windowSafeArea.left + 4))
         .padding(.trailing, max(12, windowSafeArea.right + 4))
         .padding(.bottom, max(10, windowSafeArea.bottom + 4))
-        .transition(.asymmetric(insertion: .move(edge: .bottom).combined(with: .opacity),
-                                removal: .move(edge: .bottom).combined(with: .opacity)))
+        .transition(.opacity)
     }
 
     // 倍速面板照 Rex：右侧竖列贴边毛玻璃（弃居中网格），选中 accent+勾
@@ -770,9 +778,11 @@ struct RexOverlay: View {
             }
             .padding(8)
         }
-        .frame(width: 132)
-        .frame(maxHeight: 330)
+        .frame(width: 124)
+        .frame(maxHeight: 300)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: RexChromeTheme.Radius.l))
+        .overlay(RoundedRectangle(cornerRadius: RexChromeTheme.Radius.l)
+            .stroke(.white.opacity(0.12), lineWidth: 0.5))
         .environment(\.colorScheme, .dark)
         .shadow(color: .black.opacity(0.25), radius: 16, y: 6)
     }
@@ -834,10 +844,11 @@ struct RexOverlay: View {
     }
     private func glassButton(_ icon: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Image(systemName: icon).font(.headline).foregroundStyle(.white)
-                .frame(width: 44, height: 44)
+            Image(systemName: icon).font(.subheadline).foregroundStyle(.white)
+                .frame(width: 38, height: 38)
                 .background(.ultraThinMaterial, in: Circle())
                 .overlay(Circle().stroke(.white.opacity(0.25), lineWidth: 0.5))
+                .frame(width: 44, height: 44)
                 .contentShape(Rectangle())
         }
         .buttonStyle(RexPressableButtonStyle())
@@ -878,17 +889,16 @@ struct PixelWaitBar: View {
     }
 }
 
-/// 当前等待段 + 本段已等待秒（补-17），秒 tick 只重绘本行。
+/// 当前等待段文案（真机：已等待计时不上屏，秒数只进 NSLog）。
+/// since 保留入参兼容调用点，不再显示本段秒数。
 struct WaitStageText: View {
     let stage: String
     let since: Date
     var body: some View {
         if !stage.isEmpty {
-            TimelineView(.periodic(from: since, by: 1)) { ctx in
-                Text("\(stage) · 本段 \(max(0, Int(ctx.date.timeIntervalSince(since)))) 秒")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.white.opacity(0.75))
-            }
+            Text(stage == "首帧" ? "等待首帧" : stage + "中")
+                .font(.footnote)
+                .foregroundStyle(.white.opacity(0.9))
         }
     }
 }

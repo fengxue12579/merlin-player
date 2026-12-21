@@ -743,9 +743,30 @@ struct TMDBHomeView: View {
     @State private var failedSections: [String] = []
     @State private var showSearch = false
 
+    // 继续观看只留点播：直播条目（ref 标 live/模块 contentType
+    // 直播/标题段级直播）不混入；同模块同条目去重保最新
+    private var continueEntries: [HistoryEntry] {
+        var seen = Set<String>()
+        return historyStore.entries.filter { e in
+            if case .object(let obj)? = e.itemRef {
+                if let v = obj["isLive"]?.stringValue,
+                   LiveClassifier.boolValue(v) == true { return false }
+                if let t = obj["type"]?.stringValue,
+                   LiveClassifier.typeIndicatesLive(t) == true { return false }
+                if let st = obj["status"]?.stringValue,
+                   LiveClassifier.nameIndicatesLive(st) { return false }
+            }
+            if let mid = e.moduleId,
+               let m = store.modules.first(where: { $0.id == mid }),
+               let ct = m.contentType,
+               LiveClassifier.typeIndicatesLive(ct) == true { return false }
+            let key = (e.moduleId ?? "") + "|" + (e.itemId ?? e.title)
+            return seen.insert(key).inserted
+        }
+    }
     // 继续观看分区（有/无 TMDB Key 共用，无 Key 首页不再是死页 P1-1）
     @ViewBuilder private var continueWatchingSection: some View {
-        if !historyStore.entries.isEmpty {
+        if !continueEntries.isEmpty {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
                     Text("继续观看").font(.title3.bold())
@@ -756,7 +777,7 @@ struct TMDBHomeView: View {
                 }.padding(.horizontal, 16)
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(alignment: .top, spacing: 10) {
-                        ForEach(historyStore.entries.prefix(16)) { e in
+                        ForEach(continueEntries.prefix(16)) { e in
                             NavigationLink {
                                 if let mid = e.moduleId, mid.hasPrefix("cat|"), let iid = e.itemId {
                                     if let rec = CatSite.fromHistory(moduleId: mid, currentBase: catBase) {
@@ -785,7 +806,7 @@ struct TMDBHomeView: View {
                             // (16:10 裁切) + 标题/看到/进度条右；点击
                             // 目的地逻辑不变，只换 label 形态
                             HStack(alignment: .top, spacing: 12) {
-                                Color.clear.frame(width: 128, height: 80)
+                                Theme.surfaceMuted.frame(width: 128, height: 80)
                                     .overlay { PosterImage(urlString: e.poster,
                                            module: e.moduleId.flatMap { mid in store.modules.first { $0.id == mid } },
                                            baseURL: (e.moduleId?.hasPrefix("cat|") == true) ? catBase : nil) }
@@ -864,7 +885,9 @@ struct TMDBHomeView: View {
                                     }
                                 }.padding(16)
                             }
+                            .frame(maxWidth: .infinity)
                             .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.xl))
+                            .clipped()
                         }
                         .buttonStyle(.plain)
                         .tag(idx)
@@ -872,6 +895,7 @@ struct TMDBHomeView: View {
                 }
                 .tabViewStyle(.page(indexDisplayMode: .never))
                 .frame(height: 220)
+                .clipped()
                 if items.count > 1 {
                     HStack(spacing: 6) {
                         ForEach(items.indices, id: \.self) { i in
@@ -894,7 +918,7 @@ struct TMDBHomeView: View {
                 while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds: 5_000_000_000)
                     if Task.isCancelled { break }
-                    withAnimation(Theme.Motion.base) { heroIndex = (heroIndex + 1) % items.count }
+                    withAnimation(Theme.Motion.hero) { heroIndex = (heroIndex + 1) % items.count }
                 }
             }
         }
@@ -1047,7 +1071,7 @@ struct TMDBHomeView: View {
                     Button { showSearch = true } label: { Image(systemName: "magnifyingglass") }
                 }
             }
-            .sheet(isPresented: $showSearch) { GlobalSearchView() }
+            .fullScreenCover(isPresented: $showSearch) { GlobalSearchView() }
             .sheet(isPresented: $showLayout, onDismiss: reloadLayout) {
                 NavigationStack { HomeLayoutView(modules: store.modules) }
             }
@@ -1521,6 +1545,18 @@ enum QualityBucket {
         default: return 0
         }
     }
+    // 大小单源展示：原样回文件名里的大小词（957MB/5.23GB），
+    // 不再二进制解析后用十进制 ByteCountFormatter 重格式化
+    // （真机 957MB→1GB、5.23GB→5.62GB、1.9GB→2.04GB 对不上）
+    static func sizeText(_ text: String) -> String? {
+        let pattern = #"(?<![0-9A-Za-z])([0-9]+(?:\.[0-9]+)?)\s*(TB|GB|MB|KB|tb|gb|mb|kb)(?![A-Za-z]|/s(?![A-Za-z]))"#
+        guard let re = RegexCache.regex(pattern),
+              let m = re.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              let numRange = Range(m.range(at: 1), in: text),
+              let unitRange = Range(m.range(at: 2), in: text)
+        else { return nil }
+        return String(text[numRange]) + text[unitRange].uppercased()
+    }
     // 同集只留最优三个（用户定版）：画质优先，同画质先比格式（杜比>HDR>SDR）再比码率/大小，
     // 无速度数据按原顺序不编造；三个名额尽量不同档（一档一个最优），
     // 不足三档才同档补第二优。返回按综合排序（第一即播放默认）
@@ -1761,14 +1797,48 @@ enum EpisodeMatcher {
 
 // 同壳不同策共享组头：模块精选 / 猫源全量共用同一组头与徽标，
 // 策略差异只在条目截取与折叠，不另起一套排版。组题必标精选/全量
+/// 首字多色图标：模块/来源/演员无图时按名哈希取色，
+/// 不再全员同款紫（真机模块图标同款紫、头像灰人头）
+struct InitialIcon: View {
+    var name: String
+    var size: CGFloat = 28
+    var circle: Bool = false
+    static func color(for name: String) -> Color {
+        let palette: [Color] = [
+            Color(red: 0.85, green: 0.35, blue: 0.30),
+            Color(red: 0.95, green: 0.55, blue: 0.20),
+            Color(red: 0.20, green: 0.65, blue: 0.45),
+            Color(red: 0.15, green: 0.55, blue: 0.85),
+            Color(red: 0.55, green: 0.35, blue: 0.90),
+            Color(red: 0.90, green: 0.35, blue: 0.60),
+            Color(red: 0.10, green: 0.65, blue: 0.70),
+            Color(red: 0.60, green: 0.50, blue: 0.15),
+        ]
+        var hash = 5381
+        for scalar in name.unicodeScalars { hash = hash &* 33 &+ Int(scalar.value) }
+        return palette[(hash & Int.max) % palette.count]
+    }
+    var body: some View {
+        let initial = name.trimmingCharacters(in: .whitespaces).first
+            .map { String($0).uppercased() } ?? "?"
+        ZStack {
+            if circle { Circle().fill(Self.color(for: name)) }
+            else {
+                RoundedRectangle(cornerRadius: size * 0.28)
+                    .fill(Self.color(for: name))
+            }
+            Text(initial).font(.system(size: size * 0.45, weight: .bold))
+                .foregroundStyle(.white)
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+    }
+}
 struct ResourceStrategyBadge: View {
     var label: String
-    var body: some View {
-        Text(label).font(.caption2.bold())
-            .padding(.horizontal, 7).padding(.vertical, 2)
-            .background(Theme.accent.opacity(0.14), in: Capsule())
-            .foregroundStyle(Theme.accent)
-    }
+    // 内部策略话（全量/精选）不上屏：共享组件层直接不渲染，
+    // App/Cat 旧调用点同口径消失，不留标签
+    var body: some View { EmptyView() }
 }
 struct ResourceGroupHeader: View {
     var title: String
@@ -1782,7 +1852,7 @@ struct ResourceGroupHeader: View {
             // Emby 资源头标题理想宽可把徽标+计数推出页宽整行裁
             Text(title).font(font).lineLimit(1).truncationMode(.tail)
                 .layoutPriority(-1)
-            ResourceStrategyBadge(label: strategy).fixedSize()
+            // 内部策略话（全量/精选）不上屏，只留计数
             Text(shown == total ? "\(total)" : "\(shown)/\(total)")
                 .font(.caption).foregroundStyle(.secondary).fixedSize()
             Spacer(minLength: 0)
@@ -1796,7 +1866,7 @@ struct QualityTabBar: View {
     @Binding var selected: String
     var counts: [String: Int]
     var body: some View {
-        let tabs = ["全部"] + QualityBucket.order.filter { (counts[$0] ?? 0) > 0 }
+        let tabs = ["全部"] + QualityBucket.order.filter { $0 != "其他" && (counts[$0] ?? 0) > 0 }
         if tabs.count > 2 {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
@@ -1880,7 +1950,7 @@ struct ShowAllResourcesButton: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: 4) {
-                Text(expanded ? "收起精选" : "查看全部 \(total)")
+                Text(expanded ? "收起" : "查看全部 \(total)")
                 Image(systemName: expanded ? "chevron.up" : "chevron.down")
             }
             .font(.caption.bold()).foregroundStyle(Theme.accent)
@@ -2288,6 +2358,15 @@ struct ResourceLineOption: Identifiable {
     var badgeText: String  // 编码徽标认字文本
     // 路径展示：URL/路径只留尾部两段加省略号、剥 query/fragment；
     // 非路径形态（纯 id/集名）回退 fallback，不把令牌类 id 整串露出
+    /// desc 上屏清洗：内部桶名/策略话（其他·/全量/精选）剥掉，
+    /// 大小词原样保留与卡面单源
+    static func displayDesc(_ raw: String) -> String {
+        var t = raw.trimmingCharacters(in: .whitespaces)
+        for prefix in ["其他 · ", "其他·", "全量 · ", "精选 · "] {
+            if t.hasPrefix(prefix) { t = String(t.dropFirst(prefix.count)) }
+        }
+        return t
+    }
     static func displayPath(_ raw: String, fallback: String) -> String {
         var t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard t.contains("/") else { return fallback }
@@ -2323,16 +2402,16 @@ struct ResourceLineCard: View {
             // 「HDR · 4K · 第1集」顺序乱且集名挤掉大小）
             let cardBucket = QualityBucket.bucket(option.badgeText + " " + option.desc)
             let cardBadges = QualityBucket.codecBadges(option.badgeText)
-            let cardSize = QualityBucket.parseSize(option.badgeText + " " + option.desc)
+            let cardSizeText = QualityBucket.sizeText(option.badgeText + " " + option.desc)
             let cardParts: [String] = (cardBucket != "其他" ? [cardBucket] : [])
                 + cardBadges
-                + (cardSize > 0 ? [ByteCountFormatter.string(
-                    fromByteCount: Int64(cardSize), countStyle: .file)] : [])
+                + (cardSizeText.map { [$0] } ?? [])
             let cardMeta = cardParts.joined(separator: " · ")
             // meta 全空不留空白行：desc/path/title 依次兜底，
             // 纯空白等同空（旧版 Text("") 在定高卡里占一行空）
             let cardMetaText = LiveClassifier.firstNonEmpty(
-                [cardMeta, option.desc, option.path, option.title]) ?? ""
+                [cardMeta, ResourceLineOption.displayDesc(option.desc),
+                 ResourceLineOption.displayDesc(option.path), option.title]) ?? ""
             if !cardMetaText.isEmpty {
                 Text(cardMetaText)
                     .font(.caption2).foregroundStyle(.secondary)
@@ -2340,8 +2419,7 @@ struct ResourceLineCard: View {
             }
             HStack(spacing: 6) {
                 if let sourceText = LiveClassifier.firstNonEmpty([option.source]) {
-                    Image(systemName: icon)
-                        .font(.caption2).foregroundStyle(Theme.accent)
+                    InitialIcon(name: sourceText, size: 14)
                     Text(sourceText).font(.caption2).foregroundStyle(.secondary)
                         .lineLimit(1).truncationMode(.tail)
                 }
@@ -2396,7 +2474,7 @@ struct ResourceLineListSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 12) {
-                    ForEach(data.options) { option in
+                    ForEach(dedupedOptions) { option in
                         Button {
                             selectedId = option.id
                             data.onSelect(option)
@@ -2416,7 +2494,7 @@ struct ResourceLineListSheet: View {
                 .padding(16)
             }
             .background(Theme.bg.ignoresSafeArea())
-            .navigationTitle("\(data.title) (\(data.options.count))")
+            .navigationTitle("\(data.title) (\(dedupedOptions.count))")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -2431,6 +2509,13 @@ struct ResourceLineListSheet: View {
         // 补-12 detents 按条目数自适应：少条目矮 sheet 不留大片
         // 空白，多条目近全屏；始终保留 .large 可手动拉满
         .presentationDetents(detents)
+    }
+    // 面板去重：同标题+同说明+同来源只留一行（点资源弹重复面板）
+    private var dedupedOptions: [ResourceLineOption] {
+        var seen = Set<String>()
+        return data.options.filter {
+            seen.insert($0.title + "|" + $0.desc + "|" + $0.source).inserted
+        }
     }
     private var detents: Set<PresentationDetent> {
         let f: CGFloat
@@ -2450,8 +2535,9 @@ struct ResourceLineListSheet: View {
                 Text(option.title).font(.headline)
                     .multilineTextAlignment(.leading)
                     .fixedSize(horizontal: false, vertical: true)
-                if !option.desc.isEmpty {
-                    Text(option.desc).font(.subheadline).foregroundStyle(.secondary)
+                if !ResourceLineOption.displayDesc(option.desc).isEmpty {
+                    Text(ResourceLineOption.displayDesc(option.desc))
+                        .font(.subheadline).foregroundStyle(.secondary)
                         .multilineTextAlignment(.leading)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -2554,13 +2640,22 @@ struct EpisodeStillCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            PosterImage(urlString: imageURL, module: module, baseURL: baseURL,
-                        fallbackURLStrings: fallbackURLStrings,
-                        fallbackEpisode: fallbackEpisode,
-                        primaryReason: primaryReason)
+            // 无剧照中性占位（旧版紫大块+中央第N集与角标重复）：
+            // 不传 fallbackEpisode/primaryReason，失败走灰占位，
+            // 集号只认左上角标一处；图到交叉淡入不硬切
+            ZStack {
+                Theme.surfaceMuted
+                Image(systemName: "play.rectangle")
+                    .font(.title3).foregroundStyle(.secondary.opacity(0.6))
+                PosterImage(urlString: imageURL, module: module, baseURL: baseURL,
+                            fallbackURLStrings: fallbackURLStrings)
+                    .transition(.opacity)
+            }
                 .frame(width: 168, height: 94)
+                .clipped()
                 .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.l))
-                .overlay(alignment: .bottomLeading) {
+                .animation(Theme.Motion.fade, value: imageURL)
+                .overlay(alignment: .topLeading) {
                     Text(badge)
                         .font(.caption2.bold()).foregroundStyle(.white)
                         .padding(.horizontal, 6).padding(.vertical, 2)
@@ -2590,8 +2685,10 @@ struct EpisodeStillCard: View {
             let displayTitle = LiveClassifier.firstNonEmpty([title]) ?? badge
             Text(displayTitle)
                 .font(.subheadline.weight(.medium)).lineLimit(titleLineLimit)
+                .truncationMode(.tail)
                 .multilineTextAlignment(.leading)
                 .foregroundStyle(selected ? Theme.accent : .primary)
+                .frame(width: 168, alignment: .topLeading)
                 .frame(minHeight: 20, alignment: .topLeading)
             // meta/overview 有哪行显哪行：旧版单缺一行仍以 " "
             // 预留 16/30 空行（TMDB 有简介无日期、Emby 有时长
@@ -2623,7 +2720,7 @@ struct EpisodeStillCard: View {
 /// 模块/猫源真卡收起空行，骨架同收起，骨架→内容不跳版。
 /// 旧版恒预留三行，模块/猫源到齐整段上跳 62pt。
 struct EpisodeStillCardSkeleton: View {
-    var count: Int = 8
+    var count: Int = 4
     var detailed: Bool = false
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
@@ -2661,7 +2758,7 @@ struct EpisodeStillCardSkeleton: View {
 /// 资源匹配/切季加载期用，旧版误用选集骨架与到齐的
 /// 资源小卡异形、整段跳版（片②骨架同形残留）。
 struct ResourceLineCardSkeleton: View {
-    var count: Int = 4
+    var count: Int = 3
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             LazyHStack(alignment: .top, spacing: 10) {
@@ -3023,7 +3120,11 @@ struct TMDBDetailView: View {
                     // 带 match 条目 id+详情 id+集名：同模块多条目/同集多变体 id 不撞；
                     // 去重只去完全相同条目（同线路同 id 同名），不同清晰度保留
                     let entryId = "\(match.0.id)|\(match.2.id)|\(match.1.id)|\(source.id)|\(ep.id)|\(ep.name)"
-                    guard seen.insert(entryId).inserted else { continue }
+                    // 资源重复：同模块同线路名同集名只留一张
+                    // （同模块多匹配条目回同资源不再重复出卡）
+                    let visualKey = match.0.id + "|" + source.name + "|" + ep.name
+                    guard seen.insert(entryId).inserted,
+                          seen.insert(visualKey).inserted else { continue }
                     out.append(ResourceEntry(
                         id: entryId,
                         module: match.0, detail: match.1, item: match.2,
@@ -3239,8 +3340,7 @@ struct TMDBDetailView: View {
                                                     .frame(width: 76, height: 76)
                                                     .clipShape(Circle())
                                             } else {
-                                                Image(systemName: "person.fill")
-                                                    .font(.title2).foregroundStyle(.gray.opacity(0.5))
+                                                InitialIcon(name: member.name, size: 76, circle: true)
                                             }
                                         }
                                         Text(member.name).font(.caption).foregroundStyle(.primary)
@@ -4324,8 +4424,33 @@ struct EmbyHomeView: View {
         ZStack {
             Theme.bg.ignoresSafeArea()
             if loading && sections.isEmpty {
-                ProgressView().controlSize(.large)
-                    .overlay(alignment: .bottom) { SlowLoadingOverlay(onRetry: { Task { await load() } }) }
+                // 骨架占位不白屏转圈：分区标题+海报卡同形，
+                // 数据渐进到齐交叉淡入替换
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 22) {
+                        ForEach(0..<2, id: \.self) { _ in
+                            VStack(alignment: .leading, spacing: 10) {
+                                SkeletonBlock(height: 22, radius: Theme.Radius.s)
+                                    .frame(width: 140).padding(.horizontal, 16)
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    LazyHStack(spacing: 12) {
+                                        ForEach(0..<4, id: \.self) { _ in
+                                            VStack(alignment: .leading, spacing: 6) {
+                                                SkeletonBlock(height: 144, radius: Theme.Radius.m)
+                                                    .frame(width: 104)
+                                                SkeletonBlock(height: 14, radius: Theme.Radius.s)
+                                                    .frame(width: 88)
+                                            }
+                                        }
+                                    }.padding(.horizontal, 16)
+                                }
+                                .scrollDisabled(true)
+                            }
+                        }
+                    }.padding(.vertical, 16)
+                }
+                .overlay(alignment: .bottom) { SlowLoadingOverlay(onRetry: { Task { await load() } }) }
+                .transition(.opacity)
             } else if let error, sections.isEmpty {
                 VStack(spacing: 12) {
                     Text(error).font(.footnote).foregroundStyle(.secondary)
@@ -4356,9 +4481,13 @@ struct EmbyHomeView: View {
                                             // 多分区重复出现时 value identity 撞车，push 后立刻弹回上一页
                                             NavigationLink { EmbyDetailView(server: server, item: item) } label: {
                                                 VStack(alignment: .leading, spacing: 6) {
-                                                    Color.clear.aspectRatio(0.72, contentMode: .fit)
+                                                    ZStack {
+                                                        Theme.surfaceMuted
+                                                        InitialIcon(name: item.Name, size: 36)
+                                                        PosterImage(urlString: client.imageURL(item: item))
+                                                    }
+                                                        .aspectRatio(0.72, contentMode: .fit)
                                                         .frame(width: 104)
-                                                        .overlay { PosterImage(urlString: client.imageURL(item: item)) }
                                                         .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.m))
                                                     Text(item.Name).font(.footnote.weight(.medium))
                                                         .lineLimit(2).frame(width: 104, alignment: .leading)
@@ -4447,16 +4576,27 @@ struct EmbyHomeView: View {
         loading = true; error = nil
         do {
             var result: [(EmbyItem, [EmbyItem])] = []
+            // 渐进上屏：每区到齐即发布，不等全部库拉完才显
+            // （旧版串行全拉完才赋值，首页白屏转圈到最后）
+            func publish() {
+                sections = result.map { section in
+                    var seen = Set<String>()
+                    return (section.0, section.1.filter { seen.insert($0.Id).inserted })
+                }
+            }
             if let resume = try? await client.resume(), !resume.isEmpty {
                 result.append((EmbyItem(Id: "__resume", Name: "继续观看", type: "Section"), resume))
+                publish()
             }
             guard gen == loadGen else { return }
             if let latest = try? await client.latest(), !latest.isEmpty {
                 result.append((EmbyItem(Id: "__latest", Name: "最新添加", type: "Section"), latest))
+                publish()
             }
             guard gen == loadGen else { return }
             if let favs = try? await client.favorites(), !favs.isEmpty {
                 result.append((EmbyItem(Id: "__fav", Name: "收藏", type: "Section"), favs))
+                publish()
             }
             guard gen == loadGen else { return }
             let views = try await client.views()
@@ -4464,7 +4604,7 @@ struct EmbyHomeView: View {
             for view in views {
                 let items = (try? await client.items(parentId: view.Id, limit: 30)) ?? []
                 guard gen == loadGen else { return }
-                if !items.isEmpty { result.append((view, items)) }
+                if !items.isEmpty { result.append((view, items)); publish() }
             }
             guard gen == loadGen else { return }
             sections = result.map { section in
@@ -4862,7 +5002,7 @@ struct EmbyDetailView: View {
                             }
                             if let variantsError {
                                 HStack(spacing: 10) {
-                                    Text("版本列表拉取失败：\(variantsError)")
+                                    Text("版本列表加载失败")
                                         .font(.caption).foregroundStyle(.orange)
                                         .lineLimit(2)
                                     Button("重试") {
@@ -4894,10 +5034,7 @@ struct EmbyDetailView: View {
                     embyCastSection
                     embyStillsSection
                     embySimilarSection
-                    if let embyExtrasDiag {
-                        Text(embyExtrasDiag)
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
+                    // 演员/相似拉取诊断是内部话，不上屏（无数据整段隐藏）
                 }
                 .padding(.horizontal, 20)
                 .padding(.bottom, 32)
@@ -4957,9 +5094,7 @@ struct EmbyDetailView: View {
                                                     .frame(width: 76, height: 76)
                                                     .clipShape(Circle())
                                             } else {
-                                                Image(systemName: "person.fill")
-                                                    .font(.title2)
-                                                    .foregroundStyle(.gray.opacity(0.5))
+                                                InitialIcon(name: person.Name, size: 76, circle: true)
                                             }
                                         }
                                         Text(person.Name).font(.caption)
@@ -5175,7 +5310,7 @@ struct EmbyDetailView: View {
                                  return DirectResolvedURL(url: r.url, playSessionId: r.playSessionId,
                                                           mediaSourceId: r.mediaSourceId,
                                                           diag: "\(r.candidateLabel) HTTP\(r.probeStatus)", playMethod: r.playMethod,
-                                                          isDolbyVision: r.isDolbyVision, isHDR10: r.isHDR10)
+                                                          headers: r.headers, isDolbyVision: r.isDolbyVision, isHDR10: r.isHDR10)
                              },
                              embyServer: server,
                              embyItemId: { idx in episodes.indices.contains(idx) ? episodes[idx].Id : nil },
@@ -5192,7 +5327,7 @@ struct EmbyDetailView: View {
                                  return DirectResolvedURL(url: r.url, playSessionId: r.playSessionId,
                                                           mediaSourceId: r.mediaSourceId,
                                                           diag: "\(r.candidateLabel) HTTP\(r.probeStatus)", playMethod: r.playMethod,
-                                                          isDolbyVision: r.isDolbyVision, isHDR10: r.isHDR10)
+                                                          headers: r.headers, isDolbyVision: r.isDolbyVision, isHDR10: r.isHDR10)
                              })
         } else {
             DirectPlayerPage(title: item.Name, urlString: client.streamURL(itemId: item.Id), headers: client.playbackHeaders, startKernel: "fsplayer", progressKey: "emby|\(server.id)|\(item.Id)",
@@ -5211,7 +5346,7 @@ struct EmbyDetailView: View {
                                  return DirectResolvedURL(url: r.url, playSessionId: r.playSessionId,
                                                           mediaSourceId: r.mediaSourceId,
                                                           diag: "\(r.candidateLabel) HTTP\(r.probeStatus)", playMethod: r.playMethod,
-                                                          isDolbyVision: r.isDolbyVision, isHDR10: r.isHDR10)
+                                                          headers: r.headers, isDolbyVision: r.isDolbyVision, isHDR10: r.isHDR10)
                              })
         }
     }
@@ -5420,14 +5555,17 @@ struct DirectPlayerPage: View {
     @StateObject private var danmaku = DanmakuController()
     @State private var showDanmakuPanel = false
     @State private var exitingPlayer = false
-    // 退出动画（Rex）：画面缩回+淡出后再退页，方向同步转回不闪黑
+    // 退出时序与 App 路对齐：①先淡（+微缩）0.18s，方向仍锁横屏
+    // 不动，旋转不落在播放画面上斜转；②淡完锁竖屏+同事务无动画
+    // 退页。旧版转竖与缩放同帧、0.55s 后才 dismiss（观察项退修）
     private func closeDirect() {
         guard !exitingPlayer else { return }
-        withAnimation(Theme.Motion.base) { exitingPlayer = true }
-        // 先转竖（播放页黑底盖住旋转）再退页：旧版 exit+dismiss
-        // 同帧，旋转动画落在详情页整页斜转（真机 54-56s）
-        OrientationResolver.exitPlayer()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) {
+        showDanmakuPanel = false
+        withAnimation(.easeOut(duration: 0.18),
+                      completionCriteria: .logicallyComplete) {
+            exitingPlayer = true
+        } completion: {
+            OrientationResolver.exitPlayer()
             var tx = Transaction(); tx.disablesAnimations = true
             withTransaction(tx) { dismiss() }
         }
@@ -5766,9 +5904,12 @@ struct DirectPlayerPage: View {
             if showDanmakuPanel {
                 DanmakuPanel(controller: danmaku) { showDanmakuPanel = false }
             }
-            // 探测/取流期撤锁钮+边缘条（同 App 路；录屏左侧锁钮悬空）
-            if validURL != nil, resolveError == nil, !probePending, !resolvingEpisode,
-               initialResolved || resolveInitialURL == nil { PlayerLockOverlay() }
+            // overlay 整页常挂：探测/取流/报错/退出期只撤锁钮+边缘条
+            // （interactive=false），系统音量桥不撤，实体音量键不触发
+            // 灵动岛 HUD（监工 FAIL F2；旧版整 overlay 门控桥未挂）
+            PlayerLockOverlay(interactive: validURL != nil && resolveError == nil
+                              && !probePending && !resolvingEpisode && !exitingPlayer
+                              && (initialResolved || resolveInitialURL == nil))
         }
         // 白边根治：宿主根层全屏+黑底，内核/弹幕不再被安全区收窄
         .background(Color.black.ignoresSafeArea())
@@ -6915,7 +7056,8 @@ struct MerlinPlayerView: View {
                            onNext: isLive ? nil : onNext,
                            isLive: isLive,
                            onSpeedChange: { speedOpen = $0; if !$0 { scheduleHide() } },
-                           chromeVisible: showControls)
+                           chromeVisible: showControls,
+                           episodeCount: episodeNames.count, currentEpisode: currentEpisode)
             }
             if let panel {
                 panelView(panel)
@@ -9216,7 +9358,8 @@ struct ModuleHomeSectionView: View {
         if !items.isEmpty {
             VStack(alignment: .leading, spacing: 10) {
                 NavigationLink { ModuleHomeView(module: module) } label: {
-                    HStack {
+                    HStack(spacing: 8) {
+                        InitialIcon(name: module.name, size: 26)
                         Text(module.name).font(.title3.bold())
                         Image(systemName: "chevron.right").font(.subheadline.bold())
                             .foregroundStyle(.secondary)
@@ -9240,7 +9383,7 @@ struct ModuleHomeSectionView: View {
                                                                baseURL: PosterURLResolver.moduleBase(
                                                                    module, itemTypes: [item.type])) }
                                         .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.s))
-                                    Text(item.title).font(.subheadline.weight(.medium)).lineLimit(1)
+                                    Text(item.title).font(.subheadline.weight(.medium)).lineLimit(2)
                                     Spacer()
                                 }.padding(.horizontal, 16)
                             }.buttonStyle(.plain)
@@ -9293,7 +9436,29 @@ struct ModuleHomeSectionView: View {
                 Spacer()
             }.padding(.horizontal, 16)
         } else if !loaded {
-            Color.clear.frame(height: 1)
+            // 骨架占位（旧版 1pt 空白，模块分区到齐整页跳版）：
+            // 标题行+海报卡同形，内容到齐交叉淡入
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    InitialIcon(name: module.name, size: 26)
+                    Text(module.name).font(.title3.bold())
+                    Spacer()
+                }.padding(.horizontal, 16)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(spacing: 12) {
+                        ForEach(0..<4, id: \.self) { _ in
+                            VStack(alignment: .leading, spacing: 6) {
+                                SkeletonBlock(height: 164, radius: Theme.Radius.m)
+                                    .frame(width: 118)
+                                SkeletonBlock(height: 14, radius: Theme.Radius.s)
+                                    .frame(width: 96)
+                            }
+                        }
+                    }.padding(.horizontal, 16)
+                }
+                .scrollDisabled(true)
+            }
+            .transition(.opacity)
         }
         }
         .task { await load() }
@@ -9410,8 +9575,7 @@ struct ModuleHomeSectionView: View {
             loadFailed = false
             // 空结果也替换：刷新后分区变空须真变空（整段不占位），
             // 旧版空结果保留旧条目是假刷新；重复 id 去重保首条
-            var seen = Set<String>()
-            items = r.items.filter { seen.insert($0.id).inserted }
+            items = r.items.dedupedItems()
         } catch {
             // 旧代次失败不记账：配置已变，报 stale 以新
             // 配置重拉，不拿旧失败标 loadFailed/进诊断

@@ -75,6 +75,123 @@ struct StringListElement: Decodable {
     }
 }
 
+/// 演职员清洗单源（真机：演员/导演显 [a=cr:{...}] 原始代码、
+/// 头像显 [ " ]a）：模块把 cast/director 给成字符串形态
+/// （JSON 串/BBCode 串/顿号串）或字段里塞代码时，解码层提取
+/// 真名、提取不到整条丢弃，原始代码绝不上屏。头像只认
+/// URL/路径形态，代码串一律 nil 走首字占位。
+enum PeopleCleaner {
+    static func cleanName(_ raw: String?) -> String? {
+        guard var t = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !t.isEmpty else { return nil }
+        // JSON 对象串：先抽 name/title 真值
+        for key in ["name", "title", "actor", "director"] {
+            if let v = jsonField(key, in: t) { t = v; break }
+        }
+        t = t.replacingOccurrences(of: "<[^>]+>", with: " ",
+                                   options: .regularExpression)
+        for (e, ch) in [("&quot;", "\""), ("&#39;", "'"), ("&amp;", "&"),
+                        ("&nbsp;", " ")] {
+            t = t.replacingOccurrences(of: e, with: ch)
+        }
+        // BBCode/代码块整段剥：[a=cr:{...}]、{...}
+        t = t.replacingOccurrences(of: "\\[[^\\]]*\\]", with: " ",
+                                   options: .regularExpression)
+        t = t.replacingOccurrences(of: "\\{[^}]*\\}", with: " ",
+                                   options: .regularExpression)
+        for label in ["演员", "导演", "主演", "饰演"] {
+            if t.hasPrefix(label) {
+                t = String(t.dropFirst(label.count))
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "：: 　"))
+            }
+        }
+        t = t.trimmingCharacters(in: CharacterSet(charactersIn: " \t\n\"'“”‘’·•|/\\"))
+        // 残留代码特征（括号/等号/协议/纯符号）整条丢，不上屏
+        guard !t.isEmpty, t.count <= 60,
+              !t.contains(where: { "{}[]<>=\\".contains($0) }),
+              !t.contains("://"),
+              t.contains(where: { $0.isLetter }) else { return nil }
+        return t
+    }
+    static func cleanRole(_ raw: String?) -> String? {
+        guard let t = cleanName(raw) else { return nil }
+        return t
+    }
+    static func cleanAvatar(_ raw: String?) -> String? {
+        guard let t = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !t.isEmpty else { return nil }
+        // 代码串里埋真 URL 时只抽 URL，其余整串丢
+        if let r = RegexCache.firstRange("https?://[^\\s\"'\\]<>]+", in: t) {
+            return String(t[r])
+        }
+        let bad = CharacterSet(charactersIn: " \t\n\"'[]{}<>")
+        guard t.rangeOfCharacter(from: bad) == nil,
+              t.hasPrefix("/") || t.hasPrefix("image://")
+                || t.hasPrefix("data:image") || t.contains(".")
+                || t.contains("/") || t.contains(":")
+        else { return nil }
+        return t
+    }
+    /// 封面候选链逐个清洗取首个有效（监工 F3）：首个非空是
+    /// 代码串/废值时不得遮蔽后面有效兜底，旧版
+    /// cleanAvatar(firstString([...])) 正是此遮蔽（清洗回 nil
+    /// 后整链放弃，有效 coverUrl/detailPoster 永不进链）。
+    static func firstCleanAvatar(_ raws: [String?]) -> String? {
+        for raw in raws {
+            if let v = cleanAvatar(raw) { return v }
+        }
+        return nil
+    }
+    /// backdropPaths 原始表同口径逐条清洗：废条丢弃、去重保序，
+    /// 全废回 nil（空集合不遮蔽兜底，同 genres 口径）
+    static func cleanAvatarList(_ raws: [String]?) -> [String]? {
+        guard let raws else { return nil }
+        var seen = Set<String>()
+        let cleaned = raws.compactMap { cleanAvatar($0) }
+            .filter { seen.insert($0).inserted }
+        return cleaned.isEmpty ? nil : cleaned
+    }
+    /// 字符串形态人名表：JSON 数组/对象串、顿号/逗号/斜杠分隔串
+    static func names(from raw: String) -> [String] {
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return [] }
+        if t.hasPrefix("[") || t.hasPrefix("{"),
+           let data = t.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) {
+            var out: [String] = []
+            collectNames(obj, into: &out)
+            if !out.isEmpty { return deduped(out) }
+        }
+        let parts = t.components(separatedBy: CharacterSet(charactersIn: "、，,;/|\n"))
+        return deduped(parts.compactMap { cleanName($0) })
+    }
+    private static func collectNames(_ obj: Any, into out: inout [String]) {
+        if let s = obj as? String {
+            if let n = cleanName(s) { out.append(n) }
+        } else if let arr = obj as? [Any] {
+            for v in arr { collectNames(v, into: &out) }
+        } else if let dict = obj as? [String: Any] {
+            for key in ["name", "title", "actor", "director"] {
+                if let v = dict[key] as? String, let n = cleanName(v) {
+                    out.append(n); return
+                }
+            }
+        }
+    }
+    private static func deduped(_ list: [String]) -> [String] {
+        var seen = Set<String>()
+        return list.filter { seen.insert($0).inserted }
+    }
+    private static func jsonField(_ key: String, in text: String) -> String? {
+        let pattern = "[\"']" + key + "[\"']\\s*[:=]\\s*[\"']([^\"']+)[\"']"
+        guard let re = RegexCache.regex(pattern),
+              let m = re.firstMatch(in: text,
+                                    range: NSRange(text.startIndex..., in: text)),
+              let r = Range(m.range(at: 1), in: text) else { return nil }
+        return String(text[r])
+    }
+}
+
 extension KeyedDecodingContainer {
     // P1-宿1：字段缺失/null 回空数组（协议容忍），字段存在但形态错误抛带字段名
     // 的错误，不再吞成空列表让界面误报「无内容」
@@ -156,6 +273,26 @@ extension KeyedDecodingContainer {
     }
     func firstString(_ keys: [Key]) -> String? {
         LiveClassifier.firstNonEmpty(keys.map { flexString($0) })
+    }
+    /// cast/peoples/director 容错：[{name,avatar}] / ["张三"] /
+    /// {name:...} / "张三、李四" / JSON 串五形态归一，
+    /// 无真名条目（原始代码）整条丢弃不占位
+    func castList(_ key: Key) -> [DetailResult.CastMember]? {
+        guard presentNonNull(key) else { return nil }
+        if let list = (try? decodeIfPresent(
+            [DetailResult.CastMember].self, forKey: key)) ?? nil {
+            return list.filter { !$0.name.isEmpty }
+        }
+        if let one = (try? decodeIfPresent(
+            DetailResult.CastMember.self, forKey: key)) ?? nil,
+           !one.name.isEmpty {
+            return [one]
+        }
+        if let s = flexString(key) {
+            return PeopleCleaner.names(from: s)
+                .map { DetailResult.CastMember(name: $0) }
+        }
+        return nil
     }
 }
 
@@ -463,12 +600,57 @@ extension Array where Element == ResolveResult.Subtitle {
             .dedupedExact()
     }
 }
+extension Array where Element == Item {
+    /// 条目去重：同 id、同名+同封面、同名且状态只差公开/收费类
+    /// 标签（半糖同房公开/收费双卡）只留一张，公开/免费优先于收费。
+    /// 同名不同封面（同名异片）不误删。
+    func dedupedItems() -> [Item] {
+        var out: [Item] = []
+        var byKey: [String: Int] = [:]
+        func norm(_ t: String) -> String {
+            t.lowercased().components(
+                separatedBy: CharacterSet.alphanumerics.inverted).joined()
+        }
+        let feeWords = ["公开", "收费", "免费", "付费", "vip", "会员"]
+        for item in self {
+            let name = norm(item.title)
+            var keys = ["id|" + item.id]
+            if !name.isEmpty, let poster = item.poster, !poster.isEmpty {
+                keys.append("np|" + name + "|" + poster)
+            }
+            let status = (item.status ?? "").lowercased()
+            if !name.isEmpty, feeWords.contains(where: { status.contains($0) }) {
+                keys.append("fee|" + name)
+            }
+            if let hit = keys.compactMap({ byKey[$0] }).first {
+                // 已留收费卡、后到公开/免费卡时换公开那张
+                let oldStatus = (out[hit].status ?? "").lowercased()
+                if (oldStatus.contains("收费") || oldStatus.contains("付费")),
+                   status.contains("公开") || status.contains("免费") {
+                    out[hit] = item
+                }
+                continue
+            }
+            for k in keys { byKey[k] = out.count }
+            out.append(item)
+        }
+        return out
+    }
+}
 extension Array where Element == DetailResult.Source {
     /// 线路消歧：同 id 不同线路逐条保留、重复 id 后缀消歧
     /// （首条 id 原样保回传键，同 Variant 口径）
     func uniquedSourceIds() -> [Element] {
+        // 资源重复：同线路名+同集表（id/集名）只留首条，
+        // 描述/url 微差不再出两张一模一样的资源卡
+        var seenCard = Set<String>()
+        let deduped = filter { src in
+            let key = src.name.lowercased().trimmingCharacters(in: .whitespaces)
+                + "|" + src.episodes.map { $0.id + ":" + $0.name }.joined(separator: ",")
+            return seenCard.insert(key).inserted
+        }
         var seen = Set<String>()
-        return dedupedExact().map { src in
+        return deduped.map { src in
             var src = src
             if !seen.insert(src.id).inserted {
                 var n = 2
@@ -481,8 +663,15 @@ extension Array where Element == DetailResult.Source {
 }
 extension Array where Element == DetailResult.Episode {
     func uniquedEpisodeIds() -> [Element] {
+        // 同 id+同集名重复集只留首条（still/简介微差不重复出卡）；
+        // 同 id 不同集名（多清晰度变体）保留
+        var seenCard = Set<String>()
+        let deduped = filter {
+            seenCard.insert($0.id + "|" + $0.name.lowercased()
+                .trimmingCharacters(in: .whitespaces)).inserted
+        }
         var seen = Set<String>()
-        return dedupedExact().map { ep in
+        return deduped.map { ep in
             var ep = ep
             if !seen.insert(ep.id).inserted {
                 var n = 2
@@ -845,7 +1034,7 @@ struct Item: Codable, Identifiable, Hashable {
         case videoUrl, duration, durationText, previewUrl, trailers, playerType
         case customHeaders, headers, externalSubtitles, episodeItems, childItems
         case relatedItems, tmdbId, imdbId, airDate, runtime
-        case actions, droppedFields
+        case actions, droppedFields, cast, director, directors
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -853,13 +1042,26 @@ struct Item: Codable, Identifiable, Hashable {
         id = nonEmptyId(rawId, fallback: UUID().uuidString)
         title = c.flexString(.title) ?? ""
         // Rex 图片链归一进旧字段：posterPath/coverUrl/detailPoster 任一
-        // 喂 poster，backdropPath/backdropPaths 首图喂 backdrop，
-        // 壳只认一份不各拼各的（空串不遮蔽）
-        backdropPaths = c.stringList(.backdropPaths)
-        poster = c.firstString([.poster, .posterPath, .coverUrl, .detailPoster])
-        backdrop = c.firstString([.backdrop, .backdropPath]) ?? backdropPaths?.first
-        detailPoster = c.flexString(.detailPoster)
-        coverUrl = c.flexString(.coverUrl)
+        // 喂 poster，backdropPath/backdropPaths 喂 backdrop，
+        // 壳只认一份不各拼各的（空串/代码串不遮蔽，监工 F3）
+        // 原始字段同口径清洗（监工 F3）：头图链直读 detailPoster/
+        // coverUrl/backdropPaths，代码串不得进链遮蔽有效兜底
+        backdropPaths = PeopleCleaner.cleanAvatarList(c.stringList(.backdropPaths))
+        // 逐候选清洗取首个有效（监工 F3）：旧版 cleanAvatar(
+        // firstString([...])) 首个非空是代码串时整链回 nil，
+        // 有效 coverUrl/detailPoster 被遮蔽；backdrop 逐个试
+        // backdropPaths 全表，不只首条
+        poster = PeopleCleaner.firstCleanAvatar(
+            [c.flexString(.poster), c.flexString(.posterPath),
+             c.flexString(.coverUrl), c.flexString(.detailPoster)])
+        backdrop = PeopleCleaner.firstCleanAvatar(
+            [c.flexString(.backdrop), c.flexString(.backdropPath)]
+                + (backdropPaths ?? []).map { $0 as String? })
+        // 封面空白兜底：poster/backdrop 互喂，卡面只认 poster 不空白
+        if poster == nil { poster = backdrop }
+        if backdrop == nil { backdrop = poster }
+        detailPoster = PeopleCleaner.cleanAvatar(c.flexString(.detailPoster))
+        coverUrl = PeopleCleaner.cleanAvatar(c.flexString(.coverUrl))
         summary = c.firstString([.summary, .description])
         description = c.flexString(.description)
         subtitle = c.flexString(.subtitle)
@@ -871,10 +1073,24 @@ struct Item: Codable, Identifiable, Hashable {
         genreItems = (try? c.decodeIfPresent([GenreItem].self, forKey: .genreItems)) ?? nil
         genreItems = genreItems?.dedupedById()
         // genres:[] 是空集合不是真值，不遮蔽 genreItems 兜底
-        genres = c.stringList(.genres).flatMap { list -> [String]? in list.isEmpty ? nil : list }
-            ?? genreItems?.map { $0.title }.filter { !$0.isEmpty }
+        genres = c.stringList(.genres).flatMap { list -> [String]? in
+            let cleaned = list.compactMap { PeopleCleaner.cleanName($0) }
+            return cleaned.isEmpty ? nil : cleaned
+        } ?? genreItems?.compactMap { PeopleCleaner.cleanName($0.title) }
         if genres?.isEmpty == true { genres = nil }
-        peoples = (try? c.decodeIfPresent([DetailResult.CastMember].self, forKey: .peoples)) ?? nil
+        // peoples/cast/director 字符串形态同详情口径清洗合并
+        var mergedPeoples: [DetailResult.CastMember] = []
+        var seenPeople = Set<String>()
+        for var member in (c.castList(.director) ?? [])
+            + (c.castList(.directors) ?? []) {
+            if member.character == nil { member.character = "导演" }
+            if seenPeople.insert(member.name).inserted { mergedPeoples.append(member) }
+        }
+        for member in (c.castList(.peoples) ?? []) + (c.castList(.cast) ?? [])
+        where seenPeople.insert(member.name).inserted {
+            mergedPeoples.append(member)
+        }
+        peoples = mergedPeoples.isEmpty ? nil : mergedPeoples
         language = c.flexString(.language)
         link = c.flexString(.link)
         season = c.flexInt([.season]); episode = c.flexInt([.episode])
@@ -895,9 +1111,9 @@ struct Item: Codable, Identifiable, Hashable {
                                                forKey: .episodeItems)) ?? nil
         episodeItems = episodeItems?.uniquedEpisodeIds()
         childItems = (try? c.decodeIfPresent([Item].self, forKey: .childItems)) ?? nil
-        childItems = childItems?.dedupedById()
+        childItems = childItems?.dedupedItems()
         relatedItems = (try? c.decodeIfPresent([Item].self, forKey: .relatedItems)) ?? nil
-        relatedItems = relatedItems?.dedupedById()
+        relatedItems = relatedItems?.dedupedItems()
         ref = try? c.decodeIfPresent(JSONValue.self, forKey: .ref) ?? nil
         aspectRatio = c.flexDouble([.aspectRatio, .coverRatio])
         // type 不吃 mediaType（监工 F4）：mediaType 是 tv/movie 媒体形态，
@@ -907,6 +1123,27 @@ struct Item: Codable, Identifiable, Hashable {
         actions = actions?.dedupedById()
         isLive = LiveClassifier.boolValue(firstOf: [c.flexString(.isLive),
                                           c.flexString(.is_live), c.flexString(.live)])
+        // 公开/收费重复标签清洗：status 内重复段去重，subtitle/
+        // genreTitle 与 status 同词整段丢，标题尾巴同词标签剥掉
+        if let rawStatus = status {
+            var seenTok = Set<String>()
+            let toks = rawStatus.components(
+                separatedBy: CharacterSet(charactersIn: "·•|/、,， "))
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty && seenTok.insert($0).inserted }
+            status = toks.isEmpty ? nil : toks.joined(separator: "·")
+            if let sub = subtitle?.trimmingCharacters(in: .whitespaces),
+               toks.contains(sub) { subtitle = nil }
+            if let gt = genreTitle?.trimmingCharacters(in: .whitespaces),
+               toks.contains(gt) { genreTitle = nil }
+            for tok in toks {
+                for suffix in ["[\(tok)]", "（\(tok)）", "(\(tok))",
+                               "·\(tok)", " \(tok)"] where title.hasSuffix(suffix) {
+                    title = String(title.dropLast(suffix.count))
+                        .trimmingCharacters(in: .whitespaces)
+                }
+            }
+        }
         // 字段存在但形态错被丢弃的记诊断（Rex：丢弃必标明）。
         // null/空数组是「未报/无内容」不误报（监工 F5）；标量形态错
         // （rating/playerType/customHeaders 等）同样记，不静默 nil。
@@ -1096,13 +1333,13 @@ struct HomeResult: Codable {
         if RexArrayForm.isArray(decoder) {
             categories = []
             items = try decoder.singleValueContainer()
-                .decode([Item].self).dedupedById()
+                .decode([Item].self).dedupedItems()
             filters = nil
             return
         }
         let c = try decoder.container(keyedBy: CodingKeys.self)
         categories = try c.strictArray([Category].self, .categories).dedupedById()
-        items = try c.strictArray([Item].self, .items).dedupedById()
+        items = try c.strictArray([Item].self, .items).dedupedItems()
         filters = (try? c.decodeIfPresent([Category.Filter].self, forKey: .filters) ?? nil)?
             .dedupedById()
         if filters?.isEmpty == true { filters = nil }
@@ -1125,12 +1362,12 @@ struct ListResult: Codable {
         // Rex search/category 回 [条目] 数组形态同归一（监工 F1）
         if RexArrayForm.isArray(decoder) {
             items = try decoder.singleValueContainer()
-                .decode([Item].self).dedupedById()
+                .decode([Item].self).dedupedItems()
             page = 1; categories = nil; filters = nil
             return
         }
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        items = try c.strictArray([Item].self, .items).dedupedById()
+        items = try c.strictArray([Item].self, .items).dedupedItems()
         // 页码钳制：模块回 0/负数/超大数不进分页状态机（Int 解析失败已回 1）
         page = max(1, Int(c.flexString(.page) ?? "") ?? 1)
         categories = (try? c.decodeIfPresent([Category].self, forKey: .categories) ?? nil)?
@@ -1198,14 +1435,36 @@ struct DetailResult: Codable {
     struct CastMember: Codable, Hashable {
         var id: String?; var name: String; var avatar: String?; var character: String?; var ref: JSONValue?
         // Rex peoples:[{id,title,avatar,role}] 别名归一进 name/character
-        enum CodingKeys: String, CodingKey { case id, name, avatar, character, ref, title, role }
+        enum CodingKeys: String, CodingKey {
+            case id, name, avatar, character, ref, title, role
+            case avatarUrl, profile, image, job
+        }
+        init(name: String, avatar: String? = nil, character: String? = nil) {
+            self.name = PeopleCleaner.cleanName(name) ?? ""
+            self.avatar = PeopleCleaner.cleanAvatar(avatar)
+            self.character = PeopleCleaner.cleanRole(character)
+        }
         init(from decoder: Decoder) throws {
+            // 字符串元素形态："张三" / "[a=cr:{...}]" 只抽真名
+            if let single = try? decoder.singleValueContainer(),
+               let raw = try? single.decode(String.self) {
+                id = nil; avatar = nil; character = nil; ref = nil
+                name = PeopleCleaner.names(from: raw).first ?? ""
+                return
+            }
             let c = try decoder.container(keyedBy: CodingKeys.self)
             id = c.flexString(.id)
             if id?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true { id = nil }
-            name = c.firstString([.name, .title]) ?? ""
-            avatar = c.flexString(.avatar)
-            character = c.firstString([.character, .role])
+            name = PeopleCleaner.cleanName(c.firstString([.name, .title])) ?? ""
+            avatar = PeopleCleaner.cleanAvatar(
+                c.firstString([.avatar, .avatarUrl, .profile, .image]))
+            character = PeopleCleaner.cleanRole(
+                c.firstString([.character, .role]))
+            if character == nil,
+               let job = c.flexString(.job)?.lowercased(),
+               job.contains("director") || job.contains("导演") {
+                character = "导演"
+            }
             ref = try? c.decodeIfPresent(JSONValue.self, forKey: .ref) ?? nil
         }
         func encode(to encoder: Encoder) throws {
@@ -1246,7 +1505,7 @@ struct DetailResult: Codable {
         case posterPath, coverUrl, relatedItems, childItems, episodeItems, trailers
         case previewUrl, playerType, continuousPlay, customHeaders, headers
         case externalSubtitles, link, tmdbId, imdbId, season, episode, airDate
-        case videoUrl, droppedFields
+        case videoUrl, droppedFields, director, directors
     }
     init(from decoder: Decoder) throws {
         // Rex loadDetail 回 [详情条目] 数组形态（监工 F1）：取首条；
@@ -1265,12 +1524,24 @@ struct DetailResult: Codable {
         let rawId = c.flexString(.id)
         id = nonEmptyId(rawId,
                         fallback: nonEmptyId(title, fallback: UUID().uuidString))
-        backdropPaths = c.stringList(.backdropPaths)
-        poster = c.firstString([.poster, .posterPath, .coverUrl, .detailPoster])
-        backdrop = c.firstString([.backdrop, .backdropPath]) ?? backdropPaths?.first
+        // 原始字段同口径清洗（监工 F3）：头图链直读 detailPoster/
+        // coverUrl/backdropPaths，代码串不得进链遮蔽有效兜底
+        backdropPaths = PeopleCleaner.cleanAvatarList(c.stringList(.backdropPaths))
+        // 逐候选清洗取首个有效（监工 F3）：旧版 cleanAvatar(
+        // firstString([...])) 首个非空是代码串时整链回 nil，
+        // 有效 coverUrl/detailPoster 被遮蔽；backdrop 逐个试
+        // backdropPaths 全表，不只首条
+        poster = PeopleCleaner.firstCleanAvatar(
+            [c.flexString(.poster), c.flexString(.posterPath),
+             c.flexString(.coverUrl), c.flexString(.detailPoster)])
+        backdrop = PeopleCleaner.firstCleanAvatar(
+            [c.flexString(.backdrop), c.flexString(.backdropPath)]
+                + (backdropPaths ?? []).map { $0 as String? })
+        if poster == nil { poster = backdrop }
+        if backdrop == nil { backdrop = poster }
         previewPoster = c.flexString(.previewPoster)
-        detailPoster = c.flexString(.detailPoster)
-        coverUrl = c.flexString(.coverUrl)
+        detailPoster = PeopleCleaner.cleanAvatar(c.flexString(.detailPoster))
+        coverUrl = PeopleCleaner.cleanAvatar(c.flexString(.coverUrl))
         summary = c.firstString([.summary, .description])
         description = c.flexString(.description)
         subtitle = c.flexString(.subtitle)
@@ -1285,26 +1556,40 @@ struct DetailResult: Codable {
         year = c.firstString([.year]) ?? releaseDate.map { String($0.prefix(4)) }
         status = c.flexString(.status)
         // genres:[] 是空集合不是真值，不遮蔽 genreItems 兜底
-        genres = c.stringList(.genres).flatMap { list -> [String]? in list.isEmpty ? nil : list }
-            ?? genreItems?.map { $0.title }.filter { !$0.isEmpty }
+        genres = c.stringList(.genres).flatMap { list -> [String]? in
+            let cleaned = list.compactMap { PeopleCleaner.cleanName($0) }
+            return cleaned.isEmpty ? nil : cleaned
+        } ?? genreItems?.compactMap { PeopleCleaner.cleanName($0.title) }
         if genres?.isEmpty == true { genres = nil }
         rating = c.flexPositiveDouble([.rating, .score, .vote_average])
         doubanRating = c.flexPositiveDouble([.doubanRating, .douban_score])
-        actors = c.stringList(.actors)
-        // peoples 与 cast 同口径合并：cast 优先，peoples 补缺（按名去重）
-        let castList = (try? c.decodeIfPresent([CastMember].self, forKey: .cast)) ?? nil
-        let peoplesList = (try? c.decodeIfPresent([CastMember].self, forKey: .peoples)) ?? nil
-        if let castList, !castList.isEmpty {
-            var seen = Set(castList.map { $0.name })
-            cast = castList + (peoplesList ?? []).filter { seen.insert($0.name).inserted }
-        } else {
-            cast = peoplesList
+        // actors 字符串形态清洗：JSON/BBCode/分隔串只留真名
+        actors = c.stringList(.actors).flatMap { list -> [String]? in
+            var seen = Set<String>()
+            let cleaned = list.flatMap { PeopleCleaner.names(from: $0) }
+                .filter { seen.insert($0).inserted }
+            return cleaned.isEmpty ? nil : cleaned
         }
-        if cast?.isEmpty == true { cast = nil }
+        // peoples 与 cast 同口径合并：cast 优先，peoples 补缺（按名去重）；
+        // director/directors 字符串/对象形态归一进 cast 首位标导演
+        let castList = c.castList(.cast)
+        let peoplesList = c.castList(.peoples)
+        var mergedCast: [CastMember] = []
+        var seenNames = Set<String>()
+        for var member in (c.castList(.director) ?? [])
+            + (c.castList(.directors) ?? []) {
+            if member.character == nil { member.character = "导演" }
+            if seenNames.insert(member.name).inserted { mergedCast.append(member) }
+        }
+        for member in (castList ?? []) + (peoplesList ?? [])
+        where seenNames.insert(member.name).inserted {
+            mergedCast.append(member)
+        }
+        cast = mergedCast.isEmpty ? nil : mergedCast
         relatedItems = (try? c.decodeIfPresent([Item].self, forKey: .relatedItems)) ?? nil
-        relatedItems = relatedItems?.dedupedById()
+        relatedItems = relatedItems?.dedupedItems()
         childItems = (try? c.decodeIfPresent([Item].self, forKey: .childItems)) ?? nil
-        childItems = childItems?.dedupedById()
+        childItems = childItems?.dedupedItems()
         episodeItems = (try? c.decodeIfPresent([Episode].self, forKey: .episodeItems)) ?? nil
         episodeItems = episodeItems?.uniquedEpisodeIds()
         trailers = (try? c.decodeIfPresent([TrailerItem].self, forKey: .trailers)) ?? nil

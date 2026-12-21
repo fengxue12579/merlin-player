@@ -27,11 +27,12 @@ enum DanmakuLoader {
     static let maxBytes = 32 * 1024 * 1024
     static let maxItems = 100_000
 
-    static func load(urlString: String) async -> [DanmakuItem] {
+    static func load(urlString: String,
+                     timeout: TimeInterval = 15) async -> [DanmakuItem] {
         let trimmed = urlString.trimmingCharacters(in:.whitespacesAndNewlines)
         guard let url = URL(string: trimmed),
         let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return []}
-        var req = URLRequest(url: url, timeoutInterval: 15)
+        var req = URLRequest(url: url, timeoutInterval: timeout)
         req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
         forHTTPHeaderField: "User-Agent")
         guard let (data, resp) = try? await URLSession.shared.data(for: req),
@@ -256,9 +257,18 @@ enum DanmakuSearch {
     struct BasesCache {
         var bases: [String] = []
         var expiresAt: Date = .distantPast
+        // 失败负缓存（真机「匹配中 0 条」长等之一）：基址探测
+        // 失败旧版不缓存，loadChain 每个标题变体都重跑
+        // ensureReady+setting/config+重试，模块源有回包时
+        // 变体循环不早退、探测被放大数倍。失败短缓存 15 秒
+        // 只折叠同一轮匹配的重复探测；「重新匹配」/手动搜索
+        // 先 resetBasesCache，用户显式重试仍立即重探自愈。
+        var negativeUntil: Date = .distantPast
         func valid(now: Date) -> Bool { !bases.isEmpty && now < expiresAt }
+        func negativeValid(now: Date) -> Bool { now < negativeUntil }
     }
     static let basesCacheTTL: TimeInterval = 120
+    static let basesNegativeTTL: TimeInterval = 15
     private static var basesCache = BasesCache()
     private static let basesLock = NSLock()
     static func resetBasesCache() {
@@ -341,6 +351,7 @@ enum DanmakuSearch {
         let cached = basesCache
         basesLock.unlock()
         if cached.valid(now: Date()) { return cached.bases }
+        if cached.negativeValid(now: Date()) { return [] }
         // 冷启动竞态：猫 Node 未就绪先等（实际端口可能已自愈改听），
         // 没装猫源时 ensureReady 立即返回不拖慢弹幕搜索
         _ = await CatNode.shared.ensureReady(timeout: 20)
@@ -382,6 +393,10 @@ enum DanmakuSearch {
             // setting/config 都拿不到多半 Node 没起好，重试；拿到了但无 urls 也重试一次无妨
             lastSourceDescription = "猫源弹幕设置无可用 API（/website/danmu/setting urls 为空）"
         }
+        basesLock.lock()
+        basesCache = BasesCache(
+            negativeUntil: Date().addingTimeInterval(basesNegativeTTL))
+        basesLock.unlock()
         return []
     }
 
@@ -398,7 +413,9 @@ enum DanmakuSearch {
             // urlQueryAllowed 不编码 &/=，剧名含 & 会截断 keyword，必须走 queryItems
             comps?.queryItems = [URLQueryItem(name: "keyword", value: keyword)]
             guard let url = comps?.url,
-            let obj = await getJSON(url.absoluteString, timeout: 15),
+            // 局域网/本机 danmu_api 搜索 8 秒足够；旧 15 秒在
+            // 首个基址已死时逐变体放大「匹配中」长等
+            let obj = await getJSON(url.absoluteString, timeout: 8),
             let arr = obj["animes"] as? [[String: Any]] else { continue }
             anyValidResponse = true
             let hits = arr.compactMap { o -> DanmakuAnime? in
@@ -441,7 +458,7 @@ enum DanmakuSearch {
     }
 
     private static func episodeCommentURL(base: String, animeId: Int, episode: Int) async -> (url: String, episodeId: Int)? {
-        guard let obj = await getJSON("\(base)/api/v2/bangumi/\(animeId)", timeout: 15),
+        guard let obj = await getJSON("\(base)/api/v2/bangumi/\(animeId)", timeout: 8),
         let bangumi = obj["bangumi"] as? [String: Any],
         let eps = bangumi["episodes"] as? [[String: Any]], !eps.isEmpty else { return nil }
         var pick: [String: Any]? = nil
@@ -887,10 +904,12 @@ final class DanmakuController: ObservableObject {
     /// 滚动/行数/行距），不看存值是否改过——旧五行高不透明
     /// 观感已被真机否掉，保留改过的值等于没迁。版本键先行
     /// 落盘防重复迁移：迁完用户再改回旧值也不会被二次覆盖。
+    /// v6 只补 v5 漏项 fixedOn（见下），不重刷 v5 整组，
+    /// v5 后用户已调的值保留。
     private static func migrateDefaultsOnce(_ d: UserDefaults) {
         let version = d.object(forKey: "danmakuDefaultsVersion") as? Int ?? 0
-        guard version < 5 else { return }
-        d.set(5, forKey: "danmakuDefaultsVersion")
+        guard version < 6 else { return }
+        d.set(6, forKey: "danmakuDefaultsVersion")
         func migrateDouble(_ key: String, old: Double, new: Double) {
             guard let v = d.object(forKey: key) as? Double else {
                 d.set(new, forKey: key); return
@@ -934,6 +953,15 @@ final class DanmakuController: ObservableObject {
             d.set(1, forKey: "danmakuLaneMode")
             d.set(defaultLaneCount, forKey: "danmakuLaneCount")
             d.set(defaultLaneSpacing, forKey: "danmakuLaneSpacing")
+        }
+        // v6：v5 整组漏了 fixedOn。fixedOn=false 时 mode4/5
+        // 固定条在 epoch/增量两路整类丢弃（isFixedMode 守卫），
+        // fixedToScroll=true 也救不回——固定占比高的源只剩
+        // 滚动条稀疏入场。resetDisplaySettings 本就 fixedOn=
+        // true+转滚动成对，迁移补齐成对口径；此后用户再关
+        // 不被覆盖（版本键已落 6）。
+        if version < 6 {
+            d.set(true, forKey: "danmakuFixed")
         }
     }
 
@@ -1034,6 +1062,7 @@ final class DanmakuController: ObservableObject {
 
     /// 面板「重新匹配」：清记忆与手动选番，跳过自带源重走搜索。
     func rematch() {
+        DanmakuSearch.resetBasesCache() // 显式重试不吃负缓存，立即重探基址
         UserDefaults.standard.removeObject(forKey: memoryKey)
         UserDefaults.standard.removeObject(forKey: memoryKey + ".base")
         UserDefaults.standard.removeObject(forKey: moduleMemoryKey)
@@ -1086,6 +1115,7 @@ final class DanmakuController: ObservableObject {
     func search(keyword: String) {
         let kw = keyword.trimmingCharacters(in:.whitespaces)
         guard !kw.isEmpty else { return}
+        DanmakuSearch.resetBasesCache() // 手动搜索同 rematch 口径，不吃负缓存
         searchGeneration += 1
         let gen = searchGeneration
         searching = true
@@ -1103,10 +1133,15 @@ final class DanmakuController: ObservableObject {
             // prefix(8) 会截掉末位全名变体（监工 FAIL 实锤），手动路全量
             for v in variants {
                 // danmu_api 与模块弹幕源并列（片②-2）：一源
-                // 不可用不堵另一源，两源皆不可用才报源不可用
-                let apiHits = await DanmakuSearch.search(keyword: v)
-                let moduleHits = await ModuleDanmuSource.search(
-                    keyword: v, seriesName: kw)?
+                // 不可用不堵另一源，两源皆不可用才报源不可用。
+                // 两源并行（真机匹配长等）：旧版串行逐变体，
+                // 每变体耗时=api+模块之和；并行后=两者较大者，
+                // 合并顺序仍 api 在前、去重口径不变。
+                async let apiTask = DanmakuSearch.search(keyword: v)
+                async let moduleTask = ModuleDanmuSource.search(
+                    keyword: v, seriesName: kw)
+                let apiHits = await apiTask
+                let moduleHits = await moduleTask?
                     .map { DanmakuAnime.fromModule($0) }
                 if apiHits == nil, moduleHits == nil { break }
                 if results == nil { results = [] }
@@ -1224,7 +1259,9 @@ final class DanmakuController: ObservableObject {
         defer { if gen == generation { isLoading = false}}
         // 1) 源自带最高优先；自带为空不死等，落自动匹配（旧版恒 0 条主因之一）
         if !skipProvided, let u = providedURL, !u.isEmpty {
-            let loaded = await DanmakuLoader.load(urlString: u)
+            // 自带源只给 8 秒：挂死的自带 URL 旧版堵满 15 秒
+            // 才落自动匹配，面板整段「匹配中 0 条」
+            let loaded = await DanmakuLoader.load(urlString: u, timeout: 8)
             guard gen == generation else { return}
             if !loaded.isEmpty {
                 items = loaded
@@ -1275,10 +1312,14 @@ final class DanmakuController: ObservableObject {
         var searchedAny = false
         for variant in variants.prefix(8) {
             // danmu_api 与模块弹幕源并列合并候选（片②-2）：
-            // 一源不可用不堵另一源，两源皆无才报无搜索源
-            let apiHits = await DanmakuSearch.search(keyword: variant)
-            let moduleHits = await ModuleDanmuSource.search(
-                keyword: variant, seriesName: queryTitle)?
+            // 一源不可用不堵另一源，两源皆无才报无搜索源。
+            // 两源并行同手动搜索口径（串行逐变体是匹配长等
+            // 放大器）；基址探测失败另有负缓存折叠重复探测。
+            async let apiTask = DanmakuSearch.search(keyword: variant)
+            async let moduleTask = ModuleDanmuSource.search(
+                keyword: variant, seriesName: queryTitle)
+            let apiHits = await apiTask
+            let moduleHits = await moduleTask?
                 .map { DanmakuAnime.fromModule($0) }
             guard apiHits != nil || moduleHits != nil else {
                 if searchedAny == false {
@@ -2016,10 +2057,17 @@ struct DanmakuOverlay: View {
             : controller.filter.split(separator: ",")
                 .map { $0.trimmingCharacters(in: .whitespaces)[...] }
                 .filter { $0.isEmpty == false }
-        // 两行慢流密度：每轨约4条、默认两轨在屏上限8条。
-        // 慢速下条在屏久，若沿用五行16条会首尾相接糊成墙；
-        // 8条配合队列平滑簇发，右缘持续入场但不挡画面。
-        let laneDensityCap = min(controller.densityCap, max(laneCount, 1) * 4)
+        // 两行慢流密度（真机「只右侧出几条」主断点）：旧上限
+        // 每轨4条/两轨8条物理上铺不满屏宽——横屏852pt、尾距
+        // 24pt，文宽100pt时4条/轨只占496pt（58%宽）、文宽
+        // 50pt只占296pt（35%宽），簇发在右段入满8条即被上限
+        // 堵住，整簇左移时右段空、左段始终没铺到，看着只有
+        // 右侧几条一段一段。铺满所需条数由尾距物理决定
+        // （文宽100约6.9条/轨、50约11.5条/轨、165约4.5条/
+        // 轨），上限只防短条糊墙：每轨12条（50pt短条12条
+        // 恰铺满852），中档密度上限24与之对齐；长条尾距
+        // 先绑、上限不绑。低不透明0.35下满铺不挡画面。
+        let laneDensityCap = min(controller.densityCap, max(laneCount, 1) * 12)
         let densityCap = thermalState == .critical
             ? max(laneDensityCap / 2, 1) : laneDensityCap
         // 每秒起播上限随密度档（两行慢流低2/中3/高4/不限6），
@@ -2314,6 +2362,24 @@ struct DanmakuOverlay: View {
                 }
             }
             if candidates.count > densityCap * 2 {
+                // 先剔已过期再抽样（真机载入后屏面稀疏之一）：
+                // 历史窗 scrollDur*2.5+fixedDur 约34秒，在屏
+                // 时长仅约13秒，旧版先等距抽样再在循环里丢
+                // 过期条，抽样名额约六成被窗前段过期条占掉，
+                // 载入/seek 后只剩约四成名额的条铺屏。文宽走
+                // 缓存、过滤后循环内重取不重复量宽。
+                candidates = candidates.filter { it in
+                    if isFixedMode(it), controller.fixedOn == false {
+                        return false
+                    }
+                    let start = preservedStarts[it.id] ?? it.time
+                    return expiryOf(
+                        start: start,
+                        textW: textWidth(of: it, fs: fontSize(of: it)),
+                        fixed: isFixedItem(it)) > currentTime
+                }
+            }
+            if candidates.count > densityCap * 2 {
                 candidates = stridePick(candidates, densityCap * 2)
             }
             for it in candidates {
@@ -2439,7 +2505,7 @@ struct DanmakuOverlay: View {
                 if laneBox.active.count > densityCap / 2 {
                     laneBox.nextReleaseAt = max(laneBox.nextReleaseAt,
                                                 currentTime)
-                        + scrollDur * 0.75 / Double(max(densityCap, 1)) // 两行慢流释放节拍约1.1秒/条,不断档
+                        + scrollDur * 0.75 / Double(max(densityCap, 1)) // 节拍随上限:中档24时约0.38秒/条,尾距/起播上限先绑时不额外拖慢入场
                 }
             }
         }

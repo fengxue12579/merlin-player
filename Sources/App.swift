@@ -75,7 +75,7 @@ enum HostErrorText {
         let lower = r.lowercased()
         let head: String
         if r.isEmpty || lower == "null" || lower.contains("返回为空") {
-            head = "\(action)失败：模块没有返回内容"
+            head = "\(action)失败：内容没加载出来"
         } else if lower.contains("timeout") || r.contains("超时") {
             head = "\(action)超时：源站响应太慢"
         } else if lower.contains("404") || r.contains("未找到") || r.contains("找不到") {
@@ -86,13 +86,14 @@ enum HostErrorText {
                     || r.contains("网络") || lower.contains("connection") {
             head = "\(action)失败：网络连接异常"
         } else if r.contains("格式不对") || r.contains("形态错误") {
-            head = "\(action)失败：模块返回的数据格式不对"
+            head = "\(action)失败：返回的内容有问题"
         } else {
             head = "\(action)失败"
         }
-        // 原始诊断保留次行（已由 JSModuleHost 脱敏），与人话头不重复时才拼
-        if r.isEmpty || head.contains(r) { return head + "，可重试" }
-        return head + "，可重试\n" + r
+        // 内部诊断只进日志不上屏（真机：服务端未返回/字段格式类
+        // 原文外漏）；屏上只留人话+可重试
+        if !r.isEmpty { NSLog("[HostError] action=%@ raw=%@", action, r) }
+        return head + "，可重试"
     }
 }
 
@@ -339,13 +340,11 @@ struct SkeletonWaitIndicator: View {
     var onRetry: (() -> Void)? = nil
     var body: some View {
         VStack(spacing: 6) {
-            Text(elapsed >= 8 ? "已等待 \(elapsed) 秒，源站可能较慢"
-                              : "已等待 \(elapsed) 秒")
+            Text(elapsed >= 5 ? "加载有点慢，可以再等等，或重试" : "正在加载…")
                 .font(.footnote).foregroundStyle(.secondary)
-                .monospacedDigit()
             ProgressView().progressViewStyle(.linear).tint(Theme.accent)
                 .frame(width: 160)
-            if elapsed >= 8, let onRetry {
+            if elapsed >= 5, let onRetry {
                 Button("重试") { onRetry() }
                     .font(.footnote.bold())
             }
@@ -353,7 +352,7 @@ struct SkeletonWaitIndicator: View {
         .padding(12)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
         .padding(.bottom, 24)
-        .accessibilityLabel("已等待 \(elapsed) 秒")
+        .accessibilityLabel("正在加载")
     }
 }
 
@@ -367,7 +366,7 @@ struct SlowLoadingOverlay: View {
     var body: some View {
         TimelineView(.periodic(from: started, by: 1)) { ctx in
             let elapsed = Int(ctx.date.timeIntervalSince(started))
-            if elapsed >= 8 {
+            if elapsed >= 5 {
                 SkeletonWaitIndicator(
                     elapsed: elapsed,
                     onRetry: onRetry.map { retry -> () -> Void in
@@ -554,6 +553,17 @@ struct PlayerLoadingView: View {
     var onExtraAction: (() -> Void)? = nil
     @State private var started = Date()
     @State private var elapsed: Double = 0
+    // 阶段文案人话化：内部词（解析地址/探测流形态）不上屏
+    private var humanStage: String {
+        switch stage {
+        case "解析地址…": return "正在找播放地址…"
+        case "探测流形态…": return "正在准备播放…"
+        default: return stage
+        }
+    }
+    // 慢出口提前：不等满 timeout（解析 8 秒干等实锤），4 秒起
+    // 给重试/取消，timeout 只作上限口径保留接口
+    private var slowAfter: Double { min(timeout, 4) }
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
@@ -598,14 +608,10 @@ struct PlayerLoadingView: View {
                     // 加载图标与三内核缓冲卡同款像素条（旧版系统菊花
                     // 灰小如星号，与播放期等待屏割裂，录屏实锤）
                     PixelWaitBar()
-                    Text(stage).font(.subheadline).foregroundStyle(.white.opacity(0.9))
-                    if elapsed >= 1 && elapsed <= timeout {
-                        Text("已等待 \(Int(elapsed)) 秒")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.white.opacity(0.65))
-                    }
-                    if elapsed > timeout {
-                        Text("已等待 \(Int(elapsed)) 秒，仍在「\(stage)」：可能是源站慢或网络不通，可重试或换线路")
+                    Text(humanStage).font(.subheadline).foregroundStyle(.white.opacity(0.9))
+                        .multilineTextAlignment(.center).padding(.horizontal, 32)
+                    if elapsed >= slowAfter {
+                        Text("有点慢，可能是网络或源站的问题，可以重试或换一条线路")
                             .font(.footnote).foregroundStyle(.orange)
                             .multilineTextAlignment(.center).padding(.horizontal, 32)
                         HStack(spacing: 14) {
@@ -1049,7 +1055,7 @@ struct ModuleHomeView: View {
                         }
                     } else {
                         EmptyListView(title: homeMode ? "暂无内容" : "该分类暂无内容",
-                                      subtitle: "源站未返回条目，可重试或换个分类") {
+                                      subtitle: "这里暂时没有内容，可重试或换个分类") {
                             Task { await retryCurrent() }
                         }
                     }
@@ -2180,8 +2186,11 @@ struct DetailView: View {
     var body: some View {
         // 背景取色认详情图优先、空串/纯空白不遮蔽兜底图：旧版
         // item.backdrop="" 时 ?? 不回落，背景/骨架头图整块空白，
-        // detail 到齐 backdrop 也不进背景取色与头图不一致
-        DetailHost(backdropURL: LiveClassifier.firstNonEmpty(
+        // detail 到齐 backdrop 也不进背景取色与头图不一致。
+        // 逐候选清洗取首个有效（监工 F3）：解码层已清洗 detail/
+        // item 原始字段，链上再清洗兜住成员构造 item（历史/猫源
+        // poster 未过解码清洗），代码串不遮蔽后面有效图
+        DetailHost(backdropURL: PeopleCleaner.firstCleanAvatar(
             [detail?.backdrop, detail?.backdropPaths?.first, detail?.detailPoster,
              detail?.coverUrl, detail?.poster, item.backdrop,
              item.backdropPaths?.first, item.detailPoster, item.coverUrl,
@@ -2191,7 +2200,7 @@ struct DetailView: View {
                        module, itemTypes: [detail?.type, item.type])) {
             if loading {
                 // 骨架与转场同帧：海报/标题用列表已有数据，内容到齐原位替换
-                DetailSkeletonView(posterURL: LiveClassifier.firstNonEmpty(
+                DetailSkeletonView(posterURL: PeopleCleaner.firstCleanAvatar(
                     [item.backdrop, item.backdropPaths?.first, item.detailPoster,
                      item.coverUrl, item.poster]), module: module,
                                    baseURL: PosterURLResolver.moduleBase(
@@ -2258,14 +2267,15 @@ struct DetailView: View {
 
     private func header(_ d: DetailResult) -> some View {
         // 头图认详情 backdrop 优先（旧版列表 backdrop 压详情图、
-        // 空串还遮蔽全部兜底）；海报小图同走非空链
-        let heroURL = LiveClassifier.firstNonEmpty(
+        // 空串还遮蔽全部兜底）；海报小图同走清洗链（监工 F3：
+        // 逐候选清洗，代码串不遮蔽有效兜底）
+        let heroURL = PeopleCleaner.firstCleanAvatar(
             [d.backdrop, d.backdropPaths?.first, item.backdrop,
              item.backdropPaths?.first, d.detailPoster, d.coverUrl, d.poster,
              item.detailPoster, item.coverUrl, item.poster])
         return DetailHeroHeader(
             title: d.title, meta: metaLine(d),
-            posterURL: LiveClassifier.firstNonEmpty(
+            posterURL: PeopleCleaner.firstCleanAvatar(
                 [d.detailPoster, d.poster, d.coverUrl, d.previewPoster,
                  item.detailPoster, item.poster, item.coverUrl]),
             posterModule: module,
@@ -2814,7 +2824,7 @@ struct DetailView: View {
                 }
             }
             if d.sources.isEmpty || epCount == 0 {
-                Text("无播放资源（站方未返回集数）").foregroundStyle(.secondary)
+                Text("暂无播放资源").foregroundStyle(.secondary)
             }
         }
         .resourceLineSheet($lineSheet)
@@ -2935,15 +2945,16 @@ struct DetailView: View {
         }
     }
 
-    // 字段诊断行：只显形态错误被丢弃的字段（缺失项只进日志诊断台口径，
-    // 不在详情页刷屏）；丢弃必明示不静默（Rex 诊断标签口径）
+    // 字段诊断只进日志不上屏（真机内部话外漏）：丢弃字段记
+    // [DetailDiag] 供对账，详情页不显
     private func diagnosticsSection(_ d: DetailResult) -> some View {
-        Group {
-            if !d.droppedFields.isEmpty {
-                Text("部分字段格式不对已被忽略：\(d.droppedFields.joined(separator: "、"))")
-                    .font(.caption2).foregroundStyle(.tertiary)
+        EmptyView()
+            .task(id: d.droppedFields.joined(separator: ",")) {
+                if !d.droppedFields.isEmpty {
+                    NSLog("[DetailDiag] module=%@ droppedFields=%@",
+                          module.id, d.droppedFields.joined(separator: ","))
+                }
             }
-        }
     }
 
     // 详情字段兜底单一真源：模块 detail 不回 title 时头图只剩 meta
@@ -2957,13 +2968,15 @@ struct DetailView: View {
             (a?.isEmpty == false) ? a : nil
         }
         d.title = LiveClassifier.firstNonEmpty([d.title, item.title]) ?? ""
-        d.poster = LiveClassifier.firstNonEmpty(
+        // 图片字段合并走清洗链（监工 F3）：previewPoster 未过解码
+        // 清洗、item 可能成员构造，代码串不遮蔽有效兜底
+        d.poster = PeopleCleaner.firstCleanAvatar(
             [d.poster, d.detailPoster, d.coverUrl, d.previewPoster,
              item.poster, item.detailPoster, item.coverUrl])
-        d.detailPoster = LiveClassifier.firstNonEmpty([d.detailPoster, item.detailPoster])
-        d.coverUrl = LiveClassifier.firstNonEmpty([d.coverUrl, item.coverUrl])
+        d.detailPoster = PeopleCleaner.firstCleanAvatar([d.detailPoster, item.detailPoster])
+        d.coverUrl = PeopleCleaner.firstCleanAvatar([d.coverUrl, item.coverUrl])
         d.backdropPaths = nonEmpty(d.backdropPaths) ?? nonEmpty(item.backdropPaths)
-        d.backdrop = LiveClassifier.firstNonEmpty(
+        d.backdrop = PeopleCleaner.firstCleanAvatar(
             [d.backdrop, d.backdropPaths?.first, item.backdrop,
              item.backdropPaths?.first])
         d.description = LiveClassifier.firstNonEmpty([d.description, item.description])
@@ -3242,6 +3255,16 @@ struct PlayerPage: View {
     // Aether 的防环凭据。旧版拿 kernel != "avplayer" 当防环，
     // 粘性/模块钉/默认选的 AV 也被当失败终点，身份压不过粘性
     @State private var aetherFailedURL: String? = nil
+    // 已起播证据（本 URL 位置真推进过）：起播后不自动换内核、
+    // 预探身份不中途重路由。旧守卫认 aetherTime<=2+成功粘性
+    // 记录，直播/抑制粘性永不记成功、长播后失败仍自动切走，
+    // 且 resetSuccessTracking 会清掉证据
+    @State private var startedPlayingURL: String? = nil
+    // 自动回退一轮账：本 URL 每个内核只自动试一次，试过的
+    // 不再回头（Emby 兜底探测/重封装/切 Aether 循环同口径
+    // 防互踢）；手动选内核/切档/切集/重解析清账重开一轮
+    @State private var autoTriedKernels: Set<String> = []
+    @State private var autoTriedURL: String? = nil
     @State private var resolveGen = 0
     // 同剧同线路内核粘性：用户是否在菜单手动选过具体内核（区别于自动降档/
     // 卡顿记忆也置 kernelManuallySet）；手动选「自动」则抑制成功记录，不把自动
@@ -3281,6 +3304,9 @@ struct PlayerPage: View {
     @State private var lastNoteWall: Date? = nil
     @State private var showFullscreen = false
     @State private var exitingPlayer = false
+    // 退出先淡：控制层/画面先淡到黑底，再锁方向+无动画退页，
+    // 旋转不落在播放画面上斜转拉伸、详情不透残影
+    @State private var exitFade = false
     // 退出动画（监工FAIL假接线退修）：旧版声明 playerShrinkNS
     // 却从未 matchedGeometry 双绑，注释冒充真缩回；且
     // withAnimation 关全屏同帧就 dismiss+复位，transition
@@ -3290,19 +3316,24 @@ struct PlayerPage: View {
     private func closeFullscreen() {
         guard !exitingPlayer else { return }
         exitingPlayer = true
-        // 先转竖再收全屏/退页，旋转不落在详情页斜转
-        OrientationResolver.exitPlayer()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-            withAnimation(Theme.Motion.base,
-                          completionCriteria: .logicallyComplete) {
+        showDanmakuPanel = false
+        PlayerPanelSignal.post(source: "danmaku-app", open: false)
+        // ①先淡控制层/画面到黑底（方向仍锁横屏不动，淡出期
+        // 不旋转不拉伸）；②淡完锁竖屏+同事务无动画收全屏并
+        // 退页，选集底页不露面（直播退出选集层叠详情实锤），
+        // 旋转只发生在已退回的详情页
+        withAnimation(.easeOut(duration: 0.18),
+                      completionCriteria: .logicallyComplete) {
+            exitFade = true
+        } completion: {
+            OrientationResolver.exitPlayer()
+            var tx = Transaction(); tx.disablesAnimations = true
+            withTransaction(tx) {
                 showFullscreen = false
-            } completion: {
-                exitingPlayer = false
-                if didAutoFullscreen {
-                    var tx = Transaction(); tx.disablesAnimations = true
-                    withTransaction(tx) { dismissPage() }
-                }
+                if didAutoFullscreen { dismissPage() }
             }
+            exitingPlayer = false
+            if !didAutoFullscreen { exitFade = false }
         }
     }
     @State private var didAutoFullscreen = false
@@ -3394,6 +3425,7 @@ struct PlayerPage: View {
         fsFailedURL = nil; remuxFailedURL = nil; nativeFallbackURL = nil
         aetherFailedURL = nil; currentDuration = nil; durationProbeURL = nil
         resetSuccessTracking()
+        resetAutoFallbackRound()
     }
     // 弹幕层单源构造，注入四内核分支内部（画面上、控制下）；
     // 旧宿主 ZStack 后兄弟挂法把弹幕压在控制/等待/面板之上。
@@ -3777,6 +3809,10 @@ struct PlayerPage: View {
     var body: some View { AnyView(playerPageContent) }
     private var playerPageContent: AnyView { AnyView(
         playerBaseContent
+        // 退出期底页（选集层）不露面：淡出只见黑底，退页同事务
+        // 完成，不与详情层叠残影；手动继续播入口（非自动全屏）
+        // 退出后恢复底页
+        .opacity(exitingPlayer && didAutoFullscreen ? 0 : 1)
         .navigationTitle(episode.name)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
@@ -3806,6 +3842,7 @@ struct PlayerPage: View {
             }
         }
         .onChange(of: showFullscreen) { shown in
+            if shown { exitFade = false }
             // 退出全屏直接回详情，不落回海报选集页；退页取消预加载/时长探测
             if !shown && didAutoFullscreen {
                 // 退页由 closeFullscreen 动画完成回调统一
@@ -3820,12 +3857,19 @@ struct PlayerPage: View {
         .overlay {
             if showFullscreen {
                 ZStack {
+                    Color.black.ignoresSafeArea()
                     fullscreenPlayerContent
-                    // 探测/解析期撤锁钮+边缘条（录屏实锤：黑屏探测页
-                    // 左侧锁钮悬空、无播放可锁）；内核挂载后才显
-                    if currentURL != nil && !probePending {
-                        PlayerLockOverlay()
-                    }
+                        .opacity(exitFade ? 0 : 1)
+                        .allowsHitTesting(!exitingPlayer)
+                    // overlay 整层常挂（监工 F2）：探测/解析/退出期
+                    // 只撤锁钮+边缘条（interactive=false，录屏实锤：
+                    // 黑屏探测页左侧锁钮悬空、无播放可锁），其内
+                    // 系统音量桥不撤，实体音量键不触发灵动岛 HUD；
+                    // 旧版整 overlay 门控，桥随锁钮一并被撤
+                    PlayerLockOverlay(
+                        interactive: currentURL != nil && !probePending
+                            && !exitingPlayer)
+                        .opacity(exitFade ? 0 : 1)
                 }
                 // 弹幕面板开合信号给宿主 PlayerLockOverlay：面板开时
                 // 边缘条/锁定钮撤下不压面板（旧版 App 路未发信号，
@@ -3844,7 +3888,9 @@ struct PlayerPage: View {
                 .onDisappear {
                     PlayerPanelSignal.post(source: "danmaku-app", open: false)
                 }
-                .transition(.opacity.combined(with: .scale(scale: 0.98)))
+                // 退出无缩放转场（斜转拉伸实锤）：淡出由 exitFade
+                // 在层内完成，移除本身无动画
+                .transition(.identity)
             }
         }
     ) }
@@ -3883,7 +3929,7 @@ struct PlayerPage: View {
                         if loading {
                             VStack(spacing: 12) {
                                 ProgressView().tint(.white).controlSize(.large)
-                                Text("解析地址…").font(.subheadline)
+                                Text("正在找播放地址…").font(.subheadline)
                                     .foregroundStyle(.white.opacity(0.85))
                             }
                         }
@@ -3963,7 +4009,7 @@ struct PlayerPage: View {
                                           posterModule: module,
                                           posterBaseURL: PosterURLResolver.moduleBase(
                                               module, itemTypes: [detail.type, sourceItem?.type]),
-                                          timeout: 8,
+                                          timeout: 5,
                                           onCancel: { closeFullscreen() },
                                           onRetry: { probeDoneURL = nil; probeGeneration += 1 },
                                           extraActionLabel: "跳过探测直接播",
@@ -3991,7 +4037,7 @@ struct PlayerPage: View {
                                             kernel = k
                                         },
                                         onFallback: {
-                                        guard autoSwitchAllowed(url: url) else { NSLog("[Kernel] auto-switch blocked pos=%.1f url=%@", aetherTime, url.absoluteString); return }
+                                        guard autoSwitchAllowed(url: url, from: "remux") else { NSLog("[Kernel] auto-switch blocked pos=%.1f url=%@", aetherTime, url.absoluteString); return }
                                             // 记失败状态位压过分离音轨强制重封装；分离音轨降 AV 无声
                                             // （显性 notice），其余降 Aether。不记位会停 spinner 假出口
                                             remuxFailedURL = url.absoluteString
@@ -4087,7 +4133,7 @@ struct PlayerPage: View {
                             },
                             skipOutro: (isLiveStream || continuousPlayDeclaredFalse) ? 0 : Double(UserDefaults.standard.integer(forKey: "skipOutro." + detail.title)),
                             onFailure: fsFailedURL == url.absoluteString ? nil : { reason in
-                            guard autoSwitchAllowed(url: url) else { NSLog("[Kernel] auto-switch blocked pos=%.1f url=%@", aetherTime, url.absoluteString); return }
+                            guard autoSwitchAllowed(url: url, from: "fsplayer") else { NSLog("[Kernel] auto-switch blocked pos=%.1f url=%@", aetherTime, url.absoluteString); return }
                                 // 先捕获 HDR 身份再写失败位：hdrRoutedFS 含
                                 // fsFailedURL 守卫，写完再判恒 false 回不了 Aether
                                 if reason.hasPrefix("dolby-vision-in-fs") {
@@ -4158,7 +4204,7 @@ struct PlayerPage: View {
                                                 kernel = k
                                             },
                                             onAutoFailure: {
-                                        guard autoSwitchAllowed(url: url) else { NSLog("[Kernel] auto-switch blocked pos=%.1f url=%@", aetherTime, url.absoluteString); return }
+                                        guard autoSwitchAllowed(url: url, from: "aether") else { NSLog("[Kernel] auto-switch blocked pos=%.1f url=%@", aetherTime, url.absoluteString); return }
                                                 // 同 Views2 回退认身份：杜比落 AV 不进 FS；HDR 原样落 AV
                                                 // 不进 FS 转 SDR；转 SDR 才进 FS，FS 已失败落 AV；
                                                 // 其余 FS 失败降重封装、重封装也失败落 AV 防互踢
@@ -4229,7 +4275,7 @@ struct PlayerPage: View {
                                       }),
                                       progressKey: progressKey,
                                       onPlaybackFailure: {
-                                        guard autoSwitchAllowed(url: url) else { NSLog("[Kernel] auto-switch blocked pos=%.1f url=%@", aetherTime, url.absoluteString); return }
+                                        guard autoSwitchAllowed(url: url, from: "avplayer") else { NSLog("[Kernel] auto-switch blocked pos=%.1f url=%@", aetherTime, url.absoluteString); return }
                                           // AV 直连失败自动降档一次：分离音轨降重封装合流，其余降 Aether
                                           guard nativeFallbackURL != url.absoluteString else { return }
                                           nativeFallbackURL = url.absoluteString
@@ -4312,7 +4358,7 @@ struct PlayerPage: View {
                                       posterModule: module,
                                       posterBaseURL: PosterURLResolver.moduleBase(
                                           module, itemTypes: [detail.type, sourceItem?.type]),
-                                      timeout: 10,
+                                      timeout: 6,
                                       onCancel: { closeFullscreen() },
                                       onRetry: { Task { await resolve() } })
                 }
@@ -4390,6 +4436,8 @@ struct PlayerPage: View {
                 let gen = probeGeneration
                 let hdrs = currentHeaders
                 let live = isLiveStream
+                // StreamProbe 内部已有 3 秒封顶竞速（RemuxRoute），
+                // 宿主不再套 withTaskGroup（等全部子任务、慢源反卡）
                 let r = await StreamProbe.probe(url: url, headers: hdrs, isLive: live)
                 guard currentURL == url,
                       gen == probeGeneration, currentHeaders == hdrs else { return }
@@ -4401,6 +4449,17 @@ struct PlayerPage: View {
                     hlsVariantURLs = r.variantURLs
                     hlsVariantMaster = url.absoluteString
                     currentVariant = r.currentVariantIndex
+                }
+                // 已起播冻结路由：预探身份/直播判定迟到不中途
+                // 换内核/翻直播藏选集（已起播不自动换守卫），
+                // 身份只记日志，下集/重解析再路由
+                if startedPlayingURL == url.absoluteString {
+                    NSLog("[Probe] late identity frozen hdr=%@ dolby=%@ live=%@",
+                          r.isHDR10 ? "yes" : "no",
+                          r.isDolbyVision ? "yes" : "no",
+                          r.isLiveHLS.map { $0 ? "yes" : "no" } ?? "unknown")
+                    probeDoneURL = url.absoluteString
+                    return
                 }
                 // 怪流或流内实锤 HDR10（VIDEO-RANGE=PQ/HLG 非杜比）直达 FS；
                 // 名称判 HDR 只临时起始，流内实锤 SDR 纠回 Aether（负样本不误转）
@@ -4486,6 +4545,7 @@ struct PlayerPage: View {
         detectedLiveURL = nil; detectedVODURL = nil
         fsFailedURL = nil; remuxFailedURL = nil; nativeFallbackURL = nil
         aetherFailedURL = nil; manualKernelChosenURL = nil
+        resetAutoFallbackRound()
         currentDuration = nil; durationProbeURL = nil
         durationProbeFailedAt = nil
         lastNoteTime = -1; lastNoteWall = nil
@@ -4535,6 +4595,8 @@ struct PlayerPage: View {
     // 跨集/重进保持；选「自动」清粘性并抑制成功记录（自动路由结果不钉死）。
     // 直播不记粘性：直播守卫优先，手动重封装等选择不带进下一间/下一集。
     private func manualKernelChosen(_ k: String) {
+        // 手动选内核重开一轮：新内核未起播前失败可自动回退一次
+        resetAutoFallbackRound()
         kernelManuallySet = true
         playerTypeKernelApplied = false
         autoFSURL = nil
@@ -4563,9 +4625,30 @@ struct PlayerPage: View {
     // 绝对位置 aetherTime<=2，中途切档/续播位失败时位置>2 恒
     // 挡自动回退困死黑屏；本 URL 未记成功起播即允许回退，
     // 已成功播过（recordedSuccessKey 含本 URL）才挡
-    private func autoSwitchAllowed(url: URL) -> Bool {
-        if aetherTime <= 2 { return true }
-        return recordedSuccessKey?.hasPrefix(url.absoluteString + "|") != true
+    // 自动回退守卫（只试一轮+已起播不换）：from 内核本 URL
+    // 已自动失败过、或本 URL 已起播，一律挡下停错误页手动选；
+    // 放行即记账，同内核不二试，链走完不回头循环
+    private func autoSwitchAllowed(url: URL, from: String) -> Bool {
+        if startedPlayingURL == url.absoluteString {
+            NSLog("[Kernel] auto-switch blocked startedPlaying from=%@ pos=%.1f",
+                  from, aetherTime)
+            return false
+        }
+        if autoTriedURL != url.absoluteString {
+            autoTriedURL = url.absoluteString
+            autoTriedKernels = []
+        }
+        if autoTriedKernels.contains(from) {
+            NSLog("[Kernel] auto-switch blocked alreadyTried from=%@", from)
+            return false
+        }
+        autoTriedKernels.insert(from)
+        return true
+    }
+    private func resetAutoFallbackRound() {
+        startedPlayingURL = nil
+        autoTriedKernels = []
+        autoTriedURL = nil
     }
     private func resetSuccessTracking() {
         successKey = nil
@@ -4585,6 +4668,12 @@ struct PlayerPage: View {
         // 回拖基线回落（退修片4二轮）：旧版 lastNoteTime 只增不减，
         // 回拖后 healthy 恒假，预载/成功判定停滞到播回原位；
         // seek 大跳不算健康推进（拖动 scrub 不触发预载铸链）
+        // 已起播证据：位置真推进（非首样本/非回拖）即记，
+        // 直播/抑制粘性同记，不依赖成功粘性记录
+        if danmakuPlaying, lastNoteTime > 0, t > lastNoteTime,
+           t - lastNoteTime <= 5 {
+            startedPlayingURL = urlString
+        }
         let seekedBack = lastNoteTime > 0 && t < lastNoteTime - 2
         let healthy = danmakuPlaying && !seekedBack && lastNoteTime > 0
             && t > lastNoteTime && t - lastNoteTime <= 5
@@ -4998,7 +5087,7 @@ struct PlayerPage: View {
                                                   resolveHeaders: r.headers)
             } else {
                 NSLog("[Resolve] web sniff empty module=%@ ep=%@", module.id, episode.id)
-                error = "网页嗅探未找到播放地址（模块返回的网页里没有可播流）"
+                error = "没找到能播的地址，换一条线路试试"
             }
         } else if let variants = r.variants,
                   let chosen = Self.variantOrder(r).first,
@@ -5026,7 +5115,7 @@ struct PlayerPage: View {
         } else {
             NSLog("[Resolve] invalid url module=%@ ep=%@ type=%@", module.id,
                   episode.id, r.type ?? "nil")
-            error = "播放地址无效（模块返回的地址不是 http/https 直链）"
+            error = "这个地址播不了，换一条线路试试"
         }
     }
     private func resolve() async {
@@ -5043,7 +5132,7 @@ struct PlayerPage: View {
         hlsVariantLabels = []; hlsVariantURLs = []; hlsVariantMaster = nil; currentVariant = 0
         // 切集/切线路/重试清旧 URL 绑定的预探残留（P1-6）：防同 URL 复用
         // 时误命中旧 autoFS/probeDone，手动切内核另在 manualKernelChosen 清
-        autoFSURL = nil; probeDoneURL = nil; probeGeneration += 1; probeDolbyURL = nil; probeHDRURL = nil; hdrNameRefutedURL = nil; detectedLiveURL = nil; detectedVODURL = nil; fsFailedURL = nil; remuxFailedURL = nil; nativeFallbackURL = nil; aetherFailedURL = nil; currentDuration = nil; durationProbeURL = nil; resetSuccessTracking()
+        autoFSURL = nil; probeDoneURL = nil; probeGeneration += 1; probeDolbyURL = nil; probeHDRURL = nil; hdrNameRefutedURL = nil; detectedLiveURL = nil; detectedVODURL = nil; fsFailedURL = nil; remuxFailedURL = nil; nativeFallbackURL = nil; aetherFailedURL = nil; currentDuration = nil; durationProbeURL = nil; resetSuccessTracking(); resetAutoFallbackRound()
         // 回退/模块钉残留不带入下一集：旧版 kernel+kernelManuallySet
         // 跨集残留，无粘性时上集回退落的 AV/重封装、模块钉的 FS
         // 直接成下一集起始且挡新模块钉。手动粘性由 applyResolved

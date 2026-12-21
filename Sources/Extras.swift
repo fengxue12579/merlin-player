@@ -232,6 +232,12 @@ enum PlayerPanelSignal {
 }
 
 struct PlayerLockOverlay: View {
+    /// false=只挂系统音量桥（取流/探测/报错/退出期）：锁钮、边缘条、
+    /// 锁定吞触摸全撤，但桥整页常驻，实体音量键不触发灵动岛 HUD
+    /// （监工 FAIL F2：旧版宿主整 overlay 门控，取流/探测期桥未挂）。
+    /// 宿主须常挂本视图只翻此位，勿条件挂载——条件挂载会换桥实例。
+    var interactive: Bool = true
+    init(interactive: Bool = true) { self.interactive = interactive }
     @AppStorage("gesture.lockButton") private var lockEnabled = true
     @AppStorage("gesture.brightnessVolume") private var brightnessVolume = true
     @State private var locked = false
@@ -263,7 +269,7 @@ struct PlayerLockOverlay: View {
             // 单击显隐不受影响）。AV 路边缘条与内层左/右半屏竖滑
             // 同效（亮度同值；音量边缘条改系统音量、内层改播放器
             // 音量，两者叠加关系未真机验，见交付报告残留）。
-            if brightnessVolume && !effectivelyLocked && !panelOpen {
+            if interactive && brightnessVolume && !effectivelyLocked && !panelOpen {
                 HStack(spacing: 0) {
                     brightnessStrip
                     Spacer()
@@ -271,20 +277,23 @@ struct PlayerLockOverlay: View {
                 }
                 .padding(.top, 110)
                 .padding(.bottom, 190)
-                // 系统音量桥：MPVolumeView 须在视图层级内才可写
-                SystemVolumeBridge()
-                    .frame(width: 1, height: 1)
-                    .opacity(0.01)
-                    .allowsHitTesting(false)
             }
-            if effectivelyLocked {
-                // 锁定时整屏吞触摸：控制层/手势/底栏全不可点，只留解锁钮
+            // 系统音量桥常驻挂载（真机：旧版只在边缘条显时挂，面板开/
+            // 锁定/开关关时桥被撤，实体音量键触发灵动岛系统音量条）。
+            // MPVolumeView 在层级内即抑制系统 HUD，整页播放期间不撤。
+            SystemVolumeBridge()
+                .frame(width: 1, height: 1)
+                .opacity(0.01)
+                .allowsHitTesting(false)
+            if interactive && effectivelyLocked {
+                // 锁定时整屏吞触摸：控制层/手势/底栏全不可点，只留解锁钮；
+                // 非交互期（取流/报错）不吞，等待页取消/重试须可点
                 Color.clear
                     .contentShape(Rectangle())
                     .onTapGesture { }
                     .gesture(DragGesture(minimumDistance: 0).onChanged { _ in })
             }
-            if let stripHint {
+            if interactive, let stripHint {
                 Text(stripHint)
                     .font(.headline.monospacedDigit())
                     .foregroundStyle(.white)
@@ -296,7 +305,7 @@ struct PlayerLockOverlay: View {
             }
             // 面板开时锁定钮撤下不压面板；已锁定时面板本就打不开，
             // 若开面板后被锁，解锁钮必须留（effectivelyLocked 例外）
-            if lockEnabled && (!panelOpen || effectivelyLocked)
+            if interactive && lockEnabled && (!panelOpen || effectivelyLocked)
                 && (controlsVisible || effectivelyLocked) {
                 VStack {
                     Spacer()
@@ -332,6 +341,7 @@ struct PlayerLockOverlay: View {
         }
         // 开关关/锁定/面板开时边缘条整条撤下：拖动中被撤 onEnded 可能
         // 不回调，起点残留会让下次拖动从旧值跳变，清起点与提示
+        .onChange(of: interactive) { on in if !on { resetStrips() } }
         .onChange(of: brightnessVolume) { on in if !on { resetStrips() } }
         .onChange(of: effectivelyLocked) { lockedNow in if lockedNow { resetStrips() } }
         .onDisappear {

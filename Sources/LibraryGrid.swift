@@ -846,7 +846,7 @@ struct LibraryView: View {
             .sheet(isPresented: $showImport) { ImportView() }
             .sheet(isPresented: $showAddEmby) { AddEmbyView() }
             .sheet(isPresented: $showAddCat) { AddCatView() }
-            .sheet(isPresented: $showGlobalSearch) { GlobalSearchView() }
+            .fullScreenCover(isPresented: $showGlobalSearch) { GlobalSearchView() }
             .sheet(item: $configModule) { m in ModuleConfigView(module: m) }
             .sheet(isPresented: $showCreateFolder) { createFolderSheet }
     ) }

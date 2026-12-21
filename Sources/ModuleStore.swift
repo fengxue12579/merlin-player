@@ -240,6 +240,16 @@ final class ModuleStore: ObservableObject {
             }
             let cmp = Self.compareVersions(existing.version, incoming)
             if cmp > 0 {
+                // 现行更高被 skipped 也回填来源/订阅归属（监工F1残留：
+                // 先文件导入后被.rex收编，sourceURL不回填则更新检查
+                // 按url匹配不到、恒报新增角标不清）
+                if let src = m.sourceURL { modules[i].sourceURL = src }
+                if let subId = m.subscriptionId {
+                    modules[i].subscriptionId = subId
+                    modules[i].subscriptionName = m.subscriptionName
+                    if let url = m.subscriptionURL { modules[i].subscriptionURL = url }
+                }
+                save()
                 return .skipped(existingVersion: existing.version)
             }
             if cmp == 0 && Self.codeHash(existing.code) == Self.codeHash(m.code) {
@@ -261,6 +271,11 @@ final class ModuleStore: ObservableObject {
                     modules[i].i18nJSON = m.i18nJSON
                     modules[i].baseUrl = m.baseUrl
                     modules[i].capabilities = m.capabilities
+                    changed = true
+                }
+                // 同版同码回填 sourceURL（监工F1残留，口径同上）
+                if let src = m.sourceURL, modules[i].sourceURL != src {
+                    modules[i].sourceURL = src
                     changed = true
                 }
                 if let subId = m.subscriptionId {
@@ -486,7 +501,10 @@ final class ModuleStore: ObservableObject {
         guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             return false
         }
-        return obj["schemaVersion"] != nil && obj["modules"] != nil
+        if obj["schemaVersion"] != nil && obj["modules"] != nil { return true }
+        // Rex .rex 合集：{title,description,icon,widgets:[{id,title,version,url}]}
+        // 旧版不认此形态，落到单模块 JS 解析报 SyntaxError（真机实锤）
+        return obj["widgets"] is [Any]
     }
 
     private struct SubscriptionManifest: Decodable {
@@ -506,6 +524,38 @@ final class ModuleStore: ObservableObject {
         }
     }
 
+    /// Rex .rex 合集清单（widgets 形态），归一成 SubscriptionManifest 走同一导入链。
+    private struct RexManifest: Decodable {
+        var title: String
+        var widgets: [Entry]
+        struct Entry: Decodable {
+            var id: String
+            var title: String
+            var version: String
+            var url: String
+        }
+    }
+
+    private static func rexManifest(from data: Data, sourceURL: String?) -> SubscriptionManifest? {
+        guard let rex = try? JSONDecoder().decode(RexManifest.self, from: data),
+              !rex.widgets.isEmpty else { return nil }
+        let name = rex.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        // .rex 无订阅 id：直链用 host+path 稳定标识，粘贴/文件用标题
+        let subId: String
+        if let sourceURL, let u = URL(string: sourceURL), let host = u.host {
+            subId = "rex:" + host + u.path
+        } else {
+            subId = "rex:" + (name.isEmpty ? "collection" : name)
+        }
+        return SubscriptionManifest(
+            schemaVersion: 1, id: subId, name: name.isEmpty ? "Rex 合集" : name,
+            modules: rex.widgets.map {
+                SubscriptionManifest.Entry(id: $0.id, name: $0.title, type: "source",
+                                           version: $0.version, url: $0.url,
+                                           apiVersion: nil, category: nil, icon: nil)
+            })
+    }
+
     /// .hawk 订阅：逐项下载+校验脚本 meta.id 与清单一致后才落盘；
     /// 同订阅重导同步新增/更新/删除，失败项保留旧版不误删。
     func importSubscription(data: Data, sourceURL: String?) async throws -> ModuleImportResult {
@@ -513,10 +563,18 @@ final class ModuleStore: ObservableObject {
             throw JSError.message("订阅文件过大（上限 1,500,000 字节）")
         }
         let manifest: SubscriptionManifest
-        do {
-            manifest = try JSONDecoder().decode(SubscriptionManifest.self, from: data)
-        } catch {
-            throw JSError.message("订阅清单格式不对：\(error.localizedDescription)")
+        var relaxIdMatch = false
+        if let rex = Self.rexManifest(from: data, sourceURL: sourceURL) {
+            manifest = rex
+            // .rex 条目 id 可能是面板生成的 UUID，与脚本 meta.id 不一致，
+            // 以脚本 meta.id 为准，不整项判失败
+            relaxIdMatch = true
+        } else {
+            do {
+                manifest = try JSONDecoder().decode(SubscriptionManifest.self, from: data)
+            } catch {
+                throw JSError.message("订阅清单格式不对：\(error.localizedDescription)")
+            }
         }
         let subId = manifest.id.trimmingCharacters(in: .whitespacesAndNewlines)
         let subName = manifest.name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -589,7 +647,7 @@ final class ModuleStore: ObservableObject {
                 var m = try await probeModule(code: code, sourceURL: entryURL,
                                               subscriptionId: subId, subscriptionName: subName,
                                               subscriptionURL: sourceURL)
-                guard m.id == eid else {
+                guard relaxIdMatch || m.id == eid else {
                     throw JSError.message("脚本 meta.id \(m.id) 与清单 \(eid) 不一致")
                 }
                 if m.icon == nil { m.icon = entry.icon }
@@ -605,7 +663,9 @@ final class ModuleStore: ObservableObject {
         // P0-10 同步删除阈值：清单外待删超半数且 ≥3 个，疑似残缺清单，
         // 在任何落盘前整单取消并报删除名单（取消无损）；确要删先手动删后重导。
         // 粘贴/文件导入无来源可核，一律不执行同步删除（只装/更新）。
-        let manifestIds = Set(manifest.modules.map { $0.id.trimmingCharacters(in: .whitespacesAndNewlines) })
+        let manifestIds = relaxIdMatch
+            ? Set(fetched.map { $0.module.id })
+            : Set(manifest.modules.map { $0.id.trimmingCharacters(in: .whitespacesAndNewlines) })
         let deletions = modules.filter { $0.subscriptionId == subId && !manifestIds.contains($0.id) }
         let canSyncDelete = sourceURL != nil
         if canSyncDelete && deletions.count >= 3 && deletions.count * 2 > existingSubCount {
@@ -687,19 +747,61 @@ final class ModuleStore: ObservableObject {
         defer { checkingUpdates = false }
         let sources = updateSources()
         result.noSource = sources.noSource
-        let installedById = Dictionary(modules.map { ($0.id, $0) },
+        let installed = modules
+        let installedById = Dictionary(installed.map { ($0.id, $0) },
                                        uniquingKeysWith: { first, _ in first })
         for subURL in sources.subscriptions {
             result.checkedSources += 1
             do {
                 let data = try await download(subURL, maxBytes: 1_500_000, fresh: true)
-                let manifest = try JSONDecoder().decode(SubscriptionManifest.self, from: data)
+                let rex = Self.rexManifest(from: data, sourceURL: subURL)
+                let manifest = rex
+                    ?? (try JSONDecoder().decode(SubscriptionManifest.self, from: data))
+                // F1：.rex 导入 relaxIdMatch 以脚本 meta.id 落盘，清单
+                // entry.id 可能是面板 UUID，拿它查 installedById 恒查不到、
+                // 恒报新增角标不清。已装模块的 sourceURL 是导入时解析后
+                // 的 entryURL、subscriptionURL 是清单直链，故 .rex 按
+                // 本订阅池内 sourceURL==entry.url 匹配（相对地址同导入
+                // 口径按 subURL 解析），次全局 sourceURL、再 id 兜底；
+                // 全查不到才报新增。.hawk 清单 id 与 meta.id 强制一致，
+                // 口径不变，只查 installedById。
+                let rexPool = rex == nil ? [] : installed.filter { m in
+                    m.subscriptionId == manifest.id
+                        || m.subscriptionURL.map { Self.normalizeSource($0) }
+                            == Self.normalizeSource(subURL)
+                }
+                var matchedIds = Set<String>()
                 for entry in manifest.modules where entry.type == "source" {
                     let eid = entry.id.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if let cur = installedById[eid] {
+                    let cur: JSModule?
+                    if rex != nil {
+                        let rawURL = entry.url.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let entryURL: String
+                        if let u = URL(string: rawURL), u.scheme != nil {
+                            entryURL = rawURL
+                        } else if let base = URL(string: subURL),
+                                  let resolved = URL(string: rawURL, relativeTo: base)?.absoluteURL {
+                            entryURL = resolved.absoluteString
+                        } else {
+                            entryURL = rawURL
+                        }
+                        let normEntryURL = Self.normalizeSource(entryURL)
+                        cur = rexPool.first {
+                                $0.sourceURL.map { Self.normalizeSource($0) } == normEntryURL
+                            }
+                            ?? installed.first {
+                                $0.sourceURL.map { Self.normalizeSource($0) } == normEntryURL
+                            }
+                            ?? installedById[eid]
+                        // 同一已装模块被多条目命中只认首条，不重复报角标
+                        if let cur, !matchedIds.insert(cur.id).inserted { continue }
+                    } else {
+                        cur = installedById[eid]
+                    }
+                    if let cur {
                         if Self.compareVersions(cur.version, entry.version) < 0 {
                             result.updates.append(ModuleUpdateInfo(
-                                moduleId: eid, name: cur.name,
+                                moduleId: cur.id, name: cur.name,
                                 currentVersion: cur.version,
                                 remoteVersion: entry.version,
                                 sourceLabel: manifest.name, sourceURL: subURL))
