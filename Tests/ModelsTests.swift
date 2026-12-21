@@ -747,6 +747,26 @@ final class ModelsTests: XCTestCase {
         XCTAssertTrue(detailBad.droppedFields.contains("peoples"))
     }
 
+    func testPeopleCleanerCatBBCodeActorDirector() {
+        // 猫源真机形态：BBCode 段内 JSON 含逗号，旧拆分切碎上屏
+        let actor = #"[a=cr:{"id":"s-1-pifu","name":"皮弗"}]皮弗[/a],[a=cr:{"id":"s-2-zhangsan","name":"张三"}]张三[/a]"#
+        XCTAssertEqual(PeopleCleaner.names(from: actor), ["皮弗", "张三"])
+        // 导演单段：显示名含空格整名保留，不显原始代码
+        let director = #"[a=cr:{"id":"s-5-Giacomo+Ciarrapico","name":"Giacomo Ciarrapico"}]Giacomo Ciarrapico[/a]"#
+        XCTAssertEqual(PeopleCleaner.names(from: director),
+                       ["Giacomo Ciarrapico"])
+        // json 后缺 ] 的变体 + 显示名缺失时 json name 兜底
+        XCTAssertEqual(
+            PeopleCleaner.names(
+                from: #"[a=cr:{"id":"s-3-lisi","name":"李四"}[/a]"#),
+            ["李四"])
+        // 有 BBCode 段但无真名：回空，绝不拆碎片上屏
+        XCTAssertEqual(PeopleCleaner.names(from: "[a=cr:{x}][/a]"), [])
+        // 普通分隔串不回归
+        XCTAssertEqual(PeopleCleaner.names(from: "张三、李四/王五"),
+                       ["张三", "李四", "王五"])
+    }
+
     func testAuditP1ContractDiagnosticsNoFakeModulesAndParseFailure() {
         var module = JSModule(id: "m1", name: "模块", version: "1.0.0",
                               code: "")
