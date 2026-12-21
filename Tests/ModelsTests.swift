@@ -236,6 +236,127 @@ final class ModelsTests: XCTestCase {
         XCTAssertEqual(ctx.params(includeTitle: true)["title"], "剧")
     }
 
+
+    // MARK: 1.2.2 childItems/link-only 合成线路（真机一堆暂无播放源）
+
+    func testDetailChildItemsPlayableLinesSynthesizeSources() throws {
+        // Rex 线路形态：childItems 同 id 多线（共用详情 link 作 id）、
+        // type:url + videoUrl + headers/playerType 逐线保留，不按 id 去重丢线
+        let detail = try decode(DetailResult.self, """
+        {"id": "m1", "type": "url", "title": "片", "link": "mod:m1",
+         "childItems": [
+           {"id": "mod:m1", "link": "mod:m1", "type": "url",
+            "title": "原画", "videoUrl": "https://x/orig.m3u8",
+            "playerType": "app",
+            "customHeaders": {"Referer": "https://x/"}},
+           {"id": "mod:m1", "link": "mod:m1", "type": "url",
+            "title": "1080P", "videoUrl": "https://x/1080.m3u8"}
+         ]}
+        """)
+        XCTAssertEqual(detail.sources.count, 2)
+        XCTAssertEqual(detail.sources.first?.name, "原画")
+        XCTAssertEqual(detail.sources.last?.name, "1080P")
+        XCTAssertEqual(detail.sources.first?.episodes.first?.videoUrl,
+                       "https://x/orig.m3u8")
+        XCTAssertEqual(detail.sources.first?.episodes.first?.link, "mod:m1")
+        XCTAssertEqual(detail.sources.first?.customHeaders?["Referer"],
+                       "https://x/")
+        XCTAssertEqual(detail.sources.first?.playerType, .app)
+        XCTAssertTrue(detail.hasPlayableEpisodes)
+    }
+
+    func testDetailChildItemsLinkOnlyAndNavigationNotSynthesized() throws {
+        // child 线只有 link 无 videoUrl（取流认 link）也合成
+        let linked = try decode(DetailResult.self, """
+        {"id": "m2", "type": "url", "title": "片", "link": "mod:m2",
+         "childItems": [{"id": "mod:m2", "link": "mod:m2",
+                         "type": "url", "title": "正片"}]}
+        """)
+        XCTAssertEqual(linked.sources.count, 1)
+        XCTAssertEqual(linked.sources.first?.episodes.first?.link, "mod:m2")
+        XCTAssertNil(linked.sources.first?.episodes.first?.videoUrl)
+        // 下级 childItems（type:detail 分类/季）不合成播放源
+        let nav = try decode(DetailResult.self, """
+        {"id": "cat", "title": "分类", "link": "mod:cat",
+         "childItems": [{"id": "v1", "type": "detail", "title": "某片",
+                         "link": "mod:v1"}]}
+        """)
+        XCTAssertTrue(nav.sources.isEmpty)
+        XCTAssertFalse(nav.hasPlayableEpisodes)
+    }
+
+    func testDetailLinkOnlySynthesizesSource() throws {
+        // SOOP/Stripchat 形态：type:url 详情只带 link，
+        // loadResource 认 link，合成单线不显暂无播放源
+        let live = try decode(DetailResult.self, """
+        {"id": "soop:uid:123", "type": "url", "mediaType": "movie",
+         "title": "直播间", "link": "soop:uid:123",
+         "playerType": "app", "isLive": true}
+        """)
+        XCTAssertEqual(live.sources.count, 1)
+        XCTAssertEqual(live.sources.first?.name, "直播")
+        XCTAssertEqual(live.sources.first?.episodes.first?.link,
+                       "soop:uid:123")
+        let ctx = live.playbackContext(
+            episode: live.sources.first?.episodes.first)
+        XCTAssertEqual(ctx.link, "soop:uid:123")
+        // 无 type 只带 link 的单片同样合成（取流失败人话报错，
+        // 好过死按钮暂无播放源）
+        let plain = try decode(DetailResult.self, """
+        {"id": "p1", "title": "单片", "link": "mod:p1"}
+        """)
+        XCTAssertEqual(plain.sources.count, 1)
+        XCTAssertEqual(plain.sources.first?.name, "播放资源")
+        // 导航型详情（person/detail）只带 link 不合成
+        let person = try decode(DetailResult.self, """
+        {"id": "a1", "type": "person", "mediaType": "person",
+         "title": "演员", "link": "mod:a1"}
+        """)
+        XCTAssertTrue(person.sources.isEmpty)
+        let drill = try decode(DetailResult.self, """
+        {"id": "d9", "type": "detail", "title": "剧", "link": "mod:d9"}
+        """)
+        XCTAssertTrue(drill.sources.isEmpty)
+    }
+
+    func testDetailSynthesizePriorityAndExistingSourcesKept() throws {
+        // episodeItems 优先于 childItems 线路
+        let both = try decode(DetailResult.self, """
+        {"id": "b1", "type": "url", "title": "剧", "link": "mod:b1",
+         "episodeItems": [{"id": "e1", "title": "第1集"}],
+         "childItems": [{"id": "mod:b1", "link": "mod:b1",
+                         "type": "url", "title": "原画",
+                         "videoUrl": "https://x/o.m3u8"}]}
+        """)
+        XCTAssertEqual(both.sources.count, 1)
+        XCTAssertEqual(both.sources.first?.episodes.first?.name, "第1集")
+        // 已有可播 sources 不被 child/link 覆盖
+        let real = try decode(DetailResult.self, """
+        {"id": "r1", "type": "url", "title": "片", "link": "mod:r1",
+         "sources": [{"id": "s1", "name": "百度",
+                      "episodes": [{"id": "e1", "name": "正片"}]}],
+         "childItems": [{"id": "mod:r1", "link": "mod:r1",
+                         "type": "url", "title": "原画",
+                         "videoUrl": "https://x/o.m3u8"}]}
+        """)
+        XCTAssertEqual(real.sources.count, 1)
+        XCTAssertEqual(real.sources.first?.name, "百度")
+        // sources 全线空集 + link-only：合成替换空线
+        let emptyLine = try decode(DetailResult.self, """
+        {"id": "e9", "type": "url", "title": "片", "link": "mod:e9",
+         "sources": [{"id": "s1", "name": "空线", "episodes": []}]}
+        """)
+        XCTAssertEqual(emptyLine.sources.count, 1)
+        XCTAssertEqual(emptyLine.sources.first?.episodes.first?.link,
+                       "mod:e9")
+        // videoUrl 直达（无 child/link 线路）合成单线
+        let direct = try decode(DetailResult.self, """
+        {"id": "v9", "title": "直达", "videoUrl": "https://x/v.mp4"}
+        """)
+        XCTAssertEqual(direct.sources.first?.episodes.first?.videoUrl,
+                       "https://x/v.mp4")
+    }
+
     func testRexDroppedFieldDiagnosticAndResolveAliases() throws {
         let detail = try decode(DetailResult.self, """
         {"id": "d1", "title": "剧", "relatedItems": "不是数组", "sources": []}
@@ -733,5 +854,44 @@ final class ModelsTests: XCTestCase {
         XCTAssertEqual(detail.sources.map { $0.id }, ["line", "line#2"])
         XCTAssertEqual(detail.sources.first?.episodes.map { $0.id },
                        ["e1", "e1#2"])
+    }
+
+    // 1.2.2 Rex 四件纯判定：customHeaders 附图合并/指纹、
+    // person 入口声明判定、人物条目/peoples 判定
+    func testRexFourImageHeadersAndPersonJudgement() throws {
+        let merged = ImageHeaderPolicy.merged(
+            custom: ["Referer": "https://a/", "Cookie": "x=1",
+                     "X-Empty": "  "],
+            embedded: ["referer": "https://b/"])
+        XCTAssertEqual(merged["referer"], "https://b/")
+        XCTAssertNil(merged["Referer"])
+        XCTAssertEqual(merged["Cookie"], "x=1")
+        XCTAssertNil(merged["X-Empty"])
+        XCTAssertEqual(ImageHeaderPolicy.fingerprint(merged),
+                       "Cookie=x=1&referer=https://b/")
+        XCTAssertTrue(JSModule.personEntryDeclared(
+            paramsJSON: "{\"modules\":[{\"id\":\"p\",\"type\":\"person\"}]}",
+            actionsJSON: nil))
+        XCTAssertFalse(JSModule.personEntryDeclared(
+            paramsJSON: "{\"modules\":[{\"id\":\"v\",\"type\":\"video\"}]}",
+            actionsJSON: "{\"modules\":[{\"id\":\"e\"}]}"))
+        XCTAssertFalse(JSModule.personEntryDeclared(
+            paramsJSON: "坏JSON", actionsJSON: nil))
+        let person = try decode(Item.self, """
+        {"id":"p1","type":"url","mediaType":"person","title":"演员甲",
+         "link":"person:1","customHeaders":{"Referer":"https://x/"}}
+        """)
+        XCTAssertTrue(person.isPersonItem)
+        XCTAssertEqual(person.customHeaders?["Referer"], "https://x/")
+        let detail = try decode(DetailResult.self, """
+        {"id":"d1","type":"url","title":"剧","sources":[],
+         "peoples":[{"id":"p2","title":"演员乙","mediaType":"person",
+                      "link":"person:2",
+                      "customHeaders":{"Referer":"https://y/"}}]}
+        """)
+        XCTAssertTrue(detail.cast?.first?.isPersonMember == true)
+        XCTAssertEqual(detail.cast?.first?.link, "person:2")
+        XCTAssertEqual(detail.cast?.first?.customHeaders?["Referer"],
+                       "https://y/")
     }
 }
