@@ -3218,8 +3218,14 @@ struct RemuxPlayerView: View {
         if autoRouted {
             failureHandler = { onFallback() }
         }
+        // demuxer 探不到总时长（HLS/TS duration=0）时以已产出时长
+        // 兜底：旧版恒回 0，内层 totalTime=0、进度条空转 --:--、
+        // 拖动被 knownTotal>0 守卫挡死，真机报「重封装没进度条」。
+        // 未 finished 时 autonext/跳片尾有 remuxUnfinished 守卫，
+        // 产出时长冒充总长不会误触发播完。
         let stateProvider: () -> (duration: Double, finished: Bool) = {
-            (duration: remuxSession?.duration ?? 0,
+            (duration: max(remuxSession?.duration ?? 0,
+                           remuxSession?.producedDuration ?? 0),
              finished: remuxSession?.isFinished ?? false)
         }
         var noticeText: String? = nil

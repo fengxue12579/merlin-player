@@ -657,7 +657,11 @@ struct TMDBItem: Codable, Identifiable, Hashable {
     func backdropURL(_ size: String = "w780") -> String? {
         Self.imageURL(backdrop_path, size: size)
     }
-    private static func imageURL(_ path: String?, size: String) -> String? {
+    // TMDB 图片路径归一单源：海报/背景/选集剧照/演员头像/剧照行
+    // 共用（空/空白回 nil、完整 URL 原样、缺前导斜杠补斜杠）；
+    // 旧版头像/剧照行各自裸拼 w185+path，path 为完整 URL 或缺
+    // 斜杠时拼出坏地址恒占位（选集剧照/演员头像不出同族）
+    static func imageURL(_ path: String?, size: String) -> String? {
         let t = path?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard !t.isEmpty else { return nil }
         if t.hasPrefix("http://") || t.hasPrefix("https://") { return t }
@@ -1385,10 +1389,7 @@ struct TMDBEpisodeInfo: Codable, Identifiable, Hashable {
     // TMDB still_path 是相对路径（/xxx.jpg），拼 image CDN w300（still 合法尺寸
     // w92/w185/w300/original，无需鉴权）；容忍已是完整 URL / 缺前导斜杠 / 带空白
     var stillURL: String? {
-        let t = still_path?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if t.isEmpty { return nil }
-        if t.hasPrefix("http://") || t.hasPrefix("https://") { return t }
-        return "https://image.tmdb.org/t/p/w300" + (t.hasPrefix("/") ? t : "/" + t)
+        TMDBItem.imageURL(still_path, size: "w300")
     }
 }
 struct TMDBSeasonDetail: Codable { var episodes: [TMDBEpisodeInfo]? }
@@ -2663,9 +2664,15 @@ struct EpisodeStillCard: View {
                 Theme.surfaceMuted
                 Image(systemName: "play.rectangle")
                     .font(.title3).foregroundStyle(.secondary.opacity(0.6))
-                PosterImage(urlString: imageURL, module: module, baseURL: baseURL,
+                // 基址兜底：模块详情调用方只传 module 不传 baseURL
+                // （App episodesSection），相对 still（/pic/…、pic/…）
+                // 无基址解析必失败恒占位；卡内回落模块声明基址，
+                // 调用方显式 baseURL（猫源）优先不覆盖
+                PosterImage(urlString: imageURL, module: module,
+                            baseURL: baseURL ?? module?.imageBaseURL,
                             headers: headers,
                             fallbackURLStrings: fallbackURLStrings)
+                    .frame(width: 168, height: 94)
                     .transition(.opacity)
             }
                 .frame(width: 168, height: 94)
@@ -3365,12 +3372,15 @@ struct TMDBDetailView: View {
                                     VStack(spacing: 8) {
                                         ZStack {
                                             Circle().fill(Color.gray.opacity(0.15)).frame(width: 76, height: 76)
-                                            if let path = member.profile_path {
-                                                PosterImage(urlString: "https://image.tmdb.org/t/p/w185" + path)
+                                            // 头像归一走 TMDBItem.imageURL 单源；
+                                            // 首字垫底+透明占位，拉图失败显首字
+                                            // 不显灰色破图图标冒充无头像
+                                            InitialIcon(name: member.name, size: 76, circle: true)
+                                            if let avatar = TMDBItem.imageURL(member.profile_path, size: "w185") {
+                                                PosterImage(urlString: avatar,
+                                                            transparentPlaceholder: true)
                                                     .frame(width: 76, height: 76)
                                                     .clipShape(Circle())
-                                            } else {
-                                                InitialIcon(name: member.name, size: 76, circle: true)
                                             }
                                         }
                                         Text(member.name).font(.caption).foregroundStyle(.primary)
@@ -3470,8 +3480,8 @@ struct TMDBDetailView: View {
         let c = await credits
         cast = (c?.cast ?? []).sorted { ($0.order ?? 999) < ($1.order ?? 999) }
         let im = await images
-        stills = (im?.backdrops ?? []).compactMap { $0.file_path }
-            .map { "https://image.tmdb.org/t/p/w780" + $0 }
+        stills = (im?.backdrops ?? [])
+            .compactMap { TMDBItem.imageURL($0.file_path, size: "w780") }
         // 相似作品：TMDB similar 接口与 credits/images 同 key 同路；
         // 无 Key/接口空整段隐藏不占位；剔除自身、补 media_type 保身份
         let selfId = item.id
@@ -4968,7 +4978,12 @@ struct EmbyDetailView: View {
                                             } label: {
                                                 EpisodeStillCard(
                                                     imageURL: client.imageURL(item: ep),
-                                                    fallbackURLStrings: [client.imageURL(item: item, type: "Backdrop"),
+                                                    // 集 ImageTags 缺失（Fields 未带/
+                                                    // 服务端未下发）时 imageURL 为 nil，
+                                                    // 先试无 tag 的集 Primary 图，
+                                                    // 再退剧集背景/海报，不直接灰占位
+                                                    fallbackURLStrings: [client.primaryImageURL(itemId: ep.Id),
+                                                                         client.imageURL(item: item, type: "Backdrop"),
                                                                          client.imageURL(item: item)].compactMap { $0 },
                                                     fallbackEpisode: ep.IndexNumber,
                                                     badge: episodeLabel(ep),
@@ -5121,13 +5136,14 @@ struct EmbyDetailView: View {
                                         ZStack {
                                             Circle().fill(Color.gray.opacity(0.15))
                                                 .frame(width: 76, height: 76)
-                                            if let avatar = client.personImageURL(person) {
-                                                PosterImage(urlString: avatar)
-                                                    .frame(width: 76, height: 76)
-                                                    .clipShape(Circle())
-                                            } else {
-                                                InitialIcon(name: person.Name, size: 76, circle: true)
-                                            }
+                                            // 首字垫底+透明占位：无 tag 也试
+                                            // 无 tag 头像地址（personImageURL），
+                                            // 真无图 404 落首字不显破图图标
+                                            InitialIcon(name: person.Name, size: 76, circle: true)
+                                            PosterImage(urlString: client.personImageURL(person),
+                                                        transparentPlaceholder: true)
+                                                .frame(width: 76, height: 76)
+                                                .clipShape(Circle())
                                         }
                                         Text(person.Name).font(.caption)
                                             .foregroundStyle(.primary)
@@ -5727,9 +5743,9 @@ struct DirectPlayerPage: View {
         // HDR 原样由预探 autoFS 搭车 FS 直出（allowDirect=原样），
         // Aether 失败回退落 AV 原样路，均不经此起始分支
         if isHDR10Content { return "aether" }
-        // 自动粘性 AV 不压默认 Aether（同 App 路）；手动粘性尊重
+        // 自动粘性 AV/重封装不压默认 Aether（同 App 路）；手动尊重
         if let sticky = KernelStickiness.preferred(line: stickinessLine),
-           sticky.manual || sticky.kernel != "avplayer" {
+           sticky.manual || (sticky.kernel != "avplayer" && sticky.kernel != "remux") {
             return sticky.kernel
         }
         // Emby 直达 FS（用户拍板不再猜取流形态）：卡顿记忆不压过 FS 起始，手动切走仍可
@@ -5761,6 +5777,11 @@ struct DirectPlayerPage: View {
             explicitManual: explicitManualSelection)
     }
     private var useRemux: Bool {
+        // 预探识别怪流直达 FS 压自动重封装（同 App 路）
+        if !isLive && autoRouteEligible && autoFSURL == activeURL
+            && fsFailedURL != activeURL && !explicitManualSelection {
+            return false
+        }
         if liveRemuxBlocked { return false }
         // 本 URL 重封装已失败过不再自动进（P0-1）；手动菜单再选 remux 时
         // 各 setter 清 remuxFailedURL，手动重试仍可进。杜比身份禁重封装
@@ -6060,7 +6081,16 @@ struct DirectPlayerPage: View {
             let target = activeURL
             let gen = probeGeneration
             let hdrs = activeHeaders
-            let r = await StreamProbe.probe(url: url, headers: hdrs, isLive: isLive)
+            var r = await StreamProbe.probe(url: url, headers: hdrs, isLive: isLive)
+            // 预探超时 inconclusive 隔 2 秒重探命中后台缓存补
+            // 路由（同 App 路）；已播过 2 秒不中途换内核
+            var probeRetries = 0
+            while r.inconclusive, probeRetries < 2, !(aetherTime > 2) {
+                probeRetries += 1
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                guard activeURL == target, gen == probeGeneration else { return }
+                r = await StreamProbe.probe(url: url, headers: hdrs, isLive: isLive)
+            }
             // 跳过探测（probeDoneURL 已置）后预探回来仍记身份，只是不再
             // 挡起播；代次/URL/headers 变了才丢弃
             guard activeURL == target,

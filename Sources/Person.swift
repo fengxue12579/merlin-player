@@ -25,7 +25,7 @@ struct PersonView: View {
         // 宿主统一：人物页（Emby 演员入口同路）旧版自写背景/标题/
         // edgeSwipeBack、内层无钉宽，长简介/出生地可推宽整页裁；
         // 迁 DetailHost 非沉浸变体与四详情同一父提案定宽/钉宽/硬裁
-        DetailHost(backdropURL: person?.profile_path.map { "https://image.tmdb.org/t/p/w500" + $0 },
+        DetailHost(backdropURL: TMDBItem.imageURL(person?.profile_path, size: "w500"),
                    title: name, immersive: false) {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
@@ -40,7 +40,7 @@ struct PersonView: View {
                             Task { await loadPerson(c, gen: gen) }
                         } label: {
                             HStack(spacing: 12) {
-                                PosterImage(urlString: c.profile_path.map { "https://image.tmdb.org/t/p/w185" + $0 })
+                                PosterImage(urlString: TMDBItem.imageURL(c.profile_path, size: "w185"))
                                     .frame(width: 46, height: 64)
                                     .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.s))
                                 VStack(alignment: .leading, spacing: 4) {
@@ -67,7 +67,7 @@ struct PersonView: View {
                 }
                 if let person {
                     HStack(alignment: .top, spacing: 16) {
-                        PosterImage(urlString: person.profile_path.map { "https://image.tmdb.org/t/p/w185" + $0 })
+                        PosterImage(urlString: TMDBItem.imageURL(person.profile_path, size: "w185"))
                             .frame(width: 110, height: 150)
                             .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.l))
                         VStack(alignment: .leading, spacing: 8) {

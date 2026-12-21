@@ -37,6 +37,10 @@ final class RexChromeState: ObservableObject {
     @Published var naturalSize = CGSize.zero
     @Published var videoBitrate: Double = 0
     @Published var seekableEnd: Double = 0
+    // 重封装 EVENT 未产完（原生路 duration indefinite 且非直播）：
+    // 总长未知时 totalTime 只是已产出兜底，进度条允许拖出右缘
+    // 外推越已产出；Aether/FS 不传恒 false，规矩 VOD 仍钳总长。
+    @Published var canSeekBeyondProduced = false
     @Published var hasItem = false
     @Published var pipSupported = false
     @Published var sawFirstFrame = false
@@ -59,13 +63,17 @@ final class RexChromeState: ObservableObject {
               naturalSize: CGSize, rate: Float, aspectFill: Bool,
               videoBitrate: Double = 0, seekableEnd: Double = 0,
               hasItem: Bool = true, pipSupported: Bool = false,
-              sawFirstFrame: Bool = false) {
+              sawFirstFrame: Bool = false,
+              canSeekBeyondProduced: Bool = false) {
         if self.currentTime != currentTime { self.currentTime = currentTime }
         if self.totalTime != totalTime { self.totalTime = totalTime }
         if self.isPaused != isPaused { self.isPaused = isPaused }
         if self.naturalSize != naturalSize { self.naturalSize = naturalSize }
         if self.videoBitrate != videoBitrate { self.videoBitrate = videoBitrate }
         if self.seekableEnd != seekableEnd { self.seekableEnd = seekableEnd }
+        if self.canSeekBeyondProduced != canSeekBeyondProduced {
+            self.canSeekBeyondProduced = canSeekBeyondProduced
+        }
         if self.hasItem != hasItem { self.hasItem = hasItem }
         if self.pipSupported != pipSupported { self.pipSupported = pipSupported }
         let ff = sawFirstFrame || naturalSize.width > 0
@@ -609,8 +617,24 @@ struct RexOverlay: View {
                 // 总时长未知（demuxer 也没探到）不许拉满冒充播完：比例 0、
                 // 右侧显 --:-- 明说拿不到；已知时按真实总时长算比例
                 let knownTotal = Double(coordinator.totalTime)
-                let total = max(1, knownTotal)
-                let frac = knownTotal > 0
+                // 总时长未知（重封装 EVENT 清单/demuxer duration=0）
+                // 时以已产出可 seek 末端作分母：旧版 frac 恒 0、
+                // 右侧 --:--、拖动守卫挡死，看着像没进度条。注意此
+                // 时 knownTotal 本身就是已产出兜底（宿主同步
+                // max(duration, produced)），与 seekableEnd 同量级，
+                // 不是真总长——分母仍用已产出不冒充总长，拖越靠
+                // scrubCap 外推表达（见下），不靠改分母。
+                let displayTotal = max(knownTotal, coordinator.seekableEnd)
+                let total = max(1, displayTotal)
+                // 拖动上限：真总长明显领先已产出时上限=真总长，条内
+                // 即可拖越已产出；总长未知且未产完时上限=已产出+600，
+                // 拖出右缘按同比例外推，松手 seek 挂 pending 等产出
+                // 追上。旧版上限=total≈已产出，拖越永远钳死在边缘、
+                // pending 不可达。规矩 VOD/已产完上限=total 不外推。
+                let scrubCap = knownTotal > coordinator.seekableEnd + 2
+                    ? knownTotal
+                    : (coordinator.canSeekBeyondProduced ? total + 600 : total)
+                let frac = displayTotal > 0
                     ? min(1, max(0, (scrubTime ?? Double(coordinator.currentTime)) / total))
                     : 0
                 let knobX = min(max(geo.size.width * frac, 6), max(6, geo.size.width - 6))
@@ -635,12 +659,11 @@ struct RexOverlay: View {
                 .gesture(DragGesture(minimumDistance: 0)
                     .onChanged { v in
                         onInteract()
-                        guard knownTotal > 0 else { return }
-                        // 预览与松手落点同钳已产出范围：旧版预览可拖到
-                        // totalTime、松手被 seek 钳回已产出边缘，预览骗人
-                        let end = coordinator.seekableEnd
-                        let cap = end > 0 ? min(total, max(0, end - 1)) : total
-                        scrubTime = min(cap, max(0, Double(v.location.x / max(geo.size.width, 1)) * total))
+                        guard displayTotal > 0 else { return }
+                        // 预览落点=松手 seek 目标（含拖越已产出段）：
+                        // 气泡显真实目标，松手挂 pending 等产出追上，
+                        // 不预览已产出边缘冒充落点。
+                        scrubTime = min(scrubCap, max(0, Double(v.location.x / max(geo.size.width, 1)) * total))
                     }
                     .onEnded { _ in
                         if let target = scrubTime {
@@ -650,7 +673,7 @@ struct RexOverlay: View {
                     })
                 .overlay(alignment: .topLeading) {
                     if let s = scrubTime {
-                        Text("\(fmt(Int(s))) / \(coordinator.totalTime > 0 ? fmt(coordinator.totalTime) : "--:--")")
+                        Text("\(fmt(Int(s))) / \(displayTotal > 0 ? fmt(Int(displayTotal)) : "--:--")")
                             .font(.caption.bold().monospacedDigit())
                             .foregroundStyle(.white).lineLimit(1).minimumScaleFactor(0.8)
                             .padding(.horizontal, 10).padding(.vertical, 6)
@@ -661,7 +684,8 @@ struct RexOverlay: View {
                 }
             }
             .frame(height: 44)
-            Text(coordinator.totalTime > 0 ? fmt(coordinator.totalTime) : "--:--")
+            Text(max(Double(coordinator.totalTime), coordinator.seekableEnd) > 0
+                 ? fmt(Int(max(Double(coordinator.totalTime), coordinator.seekableEnd))) : "--:--")
                 .font(.caption.monospacedDigit()).foregroundStyle(.white)
                 .lineLimit(1).frame(width: 56, alignment: .leading)
         }

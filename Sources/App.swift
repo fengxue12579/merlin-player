@@ -1379,17 +1379,32 @@ struct ItemCard: View {
         return 0.72
     }
     private var isLandscapeCard: Bool { cardAspect >= 1 }
+    // 列表卡备图链（全量自查5）：旧版只传 item.poster 单图，
+    // 主图过期/404 时列表卡同详情旧病等待重试不切备图。候选
+    // 同详情 posterChain 口径全表清洗去重，主图失败逐个切
+    // detailPoster/coverUrl/backdrop/backdropPaths。构造时算
+    // 一次存下，body 多次求值不重复清洗
+    private let coverChain: [String]
+    init(item: Item, module: JSModule? = nil, baseURL: String? = nil) {
+        self.item = item
+        self.module = module
+        self.baseURL = baseURL
+        self.coverChain = PeopleCleaner.cleanAvatarChain(
+            [item.poster, item.detailPoster, item.coverUrl, item.backdrop]
+            + (item.backdropPaths ?? []).map { $0 as String? })
+    }
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             ZStack(alignment: .bottomLeading) {
                 Color.clear
                     .aspectRatio(cardAspect, contentMode: .fit)
                     .overlay {
-                        PosterImage(urlString: item.poster, module: module,
+                        PosterImage(urlString: coverChain.first, module: module,
                                     baseURL: PosterURLResolver.moduleBase(
                                         module, itemTypes: [item.type])
                                         ?? baseURL,
                                     headers: item.customHeaders,
+                                    fallbackURLStrings: Array(coverChain.dropFirst()),
                                     fillAlignment: isLandscapeCard ? .bottomLeading : .center)
                     }
                     .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.m))
@@ -1935,18 +1950,28 @@ struct PosterImage: View {
             .task(id: identity + "|r\(retryGen)") {
                 if decodedImage?.url != identity { decodedImage = nil }
                 // 缓存键带模块 id：不同模块同名 image:// 地址不串图
-                if let cached = Self.lazyCache.object(forKey: (module.id + "|" + s) as NSString) {
+                let lazyKey = module.id + "|" + s
+                if let cached = Self.lazyCache.object(forKey: lazyKey as NSString) {
                     CoverCacheStats.hit("lazy")
                     let data = cached as Data
                     if let ui = await Task.detached(priority: .utility, operation: {
                         Self.decodeDownsampled(data)
                     }).value {
                         if Task.isCancelled == false, normalized == s { decodedImage = (identity, ui) }
-                    } else if Task.isCancelled == false, normalized == s { failedURL = identity }
-                    return
+                        return
+                    }
+                    // 坏图毒化缓存（全量自查1）：解码失败的缓存数据
+                    // 必须 evict 内存+磁盘并穿透重取，旧版直接落
+                    // failedURL 钉死失败、每次进屏重复解码同一坏图。
+                    // 身份守卫：同图另一 cell 已重取好图入缓存时，
+                    // 慢解码的旧 cell 不误删新好图两层缓存
+                    if Self.lazyCache.object(forKey: lazyKey as NSString) === cached {
+                        Self.lazyCache.removeObject(forKey: lazyKey as NSString)
+                        Self.removeDisk(lazyKey)
+                    }
+                    NSLog("[Cover] lazy cache decode failed evicted module=%@", module.id)
                 }
                 // 落盘复用：重启先读磁盘（旧版只内存 lazyCache，重启全量重调）
-                let lazyKey = module.id + "|" + s
                 if let disk = await Task.detached(priority: .utility, operation: {
                         Self.diskData(lazyKey)
                     }).value {
@@ -1958,6 +1983,7 @@ struct PosterImage: View {
                         return
                     }
                     Self.removeDisk(lazyKey) // 坏文件删掉走 lazy 重取
+                    Self.lazyCache.removeObject(forKey: lazyKey as NSString)
                 }
                 // 在途去重+负缓存同网络路：同图多 cell 只调一次 lazyImage
                 let fetched = await Self.sharedFetch(key: lazyKey, lazy: true) {
@@ -1973,13 +1999,22 @@ struct PosterImage: View {
                     }
                     guard let r = lazyResult,
                           let data = Data(base64Encoded: r.base64) else { return nil }
+                    // 先解码后入缓存（全量自查1）：旧版未验解码先
+                    // setObject+落盘，模块返坏 base64/非图数据即
+                    // 毒化内存+磁盘两层，后续恒命中坏图钉死失败
+                    let ui = await Task.detached(priority: .utility) {
+                        Self.decodeDownsampled(data)
+                    }.value
+                    guard let ui else {
+                        NSLog("[Cover] lazyImage decode failed not cached module=%@",
+                              module.id)
+                        return nil
+                    }
                     Self.lazyCache.setObject(data as NSData,
                                             forKey: lazyKey as NSString,
                                             cost: data.count)
                     Self.storeDisk(lazyKey, data)
-                    return await Task.detached(priority: .utility) {
-                        Self.decodeDownsampled(data)
-                    }.value
+                    return ui
                 }
                 if let fetched, !Task.isCancelled, normalized == s { decodedImage = (identity, fetched) }
                 else if fetched == nil, !Task.isCancelled, normalized == s {
@@ -3590,8 +3625,13 @@ struct PlayerPage: View {
                !explicitManualSelection {
                 let d = UserDefaults.standard.string(
                     forKey: "settings.defaultKernel") ?? "auto"
+                // 自动粘性 AV/重封装切档不回潮（全量自查2）：同
+                // applyResolved/Views2 口径，降档成功记的自动
+                // 粘性不绕默认 Aether，落 else 默认起始；手动
+                // 粘性与设置默认照旧尊重，失败会话内再降档
                 if !isLiveStream,
-                   let pref = KernelStickiness.preferred(line: stickyLine) {
+                   let pref = KernelStickiness.preferred(line: stickyLine),
+                   pref.manual || (pref.kernel != "avplayer" && pref.kernel != "remux") {
                     kernel = pref.kernel
                     kernelManuallySet = pref.manual
                 } else {
@@ -3801,6 +3841,10 @@ struct PlayerPage: View {
             explicitManual: explicitManualSelection)
     }
     private var useRemux: Bool {
+        // 预探识别怪流直达 FS 压自动重封装（分支序 useRemux 在
+        // useFS 前，旧版粘性/卡顿选的重封装把识别结果吞掉）；
+        // 显性手动/分离音轨不压
+        if probeRoutedFS && !hasSeparateAudio { return false }
         if liveRemuxBlocked { return false }
         if remuxFailedURL != nil && remuxFailedURL == currentURL?.absoluteString { return false }
         // 分离音轨只能重封装合流（身份例外：有声优先）；直播分离音轨不进。
@@ -4504,7 +4548,19 @@ struct PlayerPage: View {
                 let live = isLiveStream
                 // StreamProbe 内部已有 3 秒封顶竞速（RemuxRoute），
                 // 宿主不再套 withTaskGroup（等全部子任务、慢源反卡）
-                let r = await StreamProbe.probe(url: url, headers: hdrs, isLive: live)
+                var r = await StreamProbe.probe(url: url, headers: hdrs, isLive: live)
+                // 预探 3 秒超时 inconclusive 不定案：AE 先起播，
+                // 后台识别完成写缓存，宿主隔 2 秒重探命中缓存
+                // 补路由（旧版超时即 probeDone，识别结果永不
+                // 落本集，AE/FS 失败后直落重封装）。已起播不重试
+                var probeRetries = 0
+                while r.inconclusive, probeRetries < 2,
+                      startedPlayingURL != url.absoluteString {
+                    probeRetries += 1
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    guard currentURL == url, gen == probeGeneration else { return }
+                    r = await StreamProbe.probe(url: url, headers: hdrs, isLive: live)
+                }
                 guard currentURL == url,
                       gen == probeGeneration, currentHeaders == hdrs else { return }
                 if let size = r.videoSize {
@@ -5099,10 +5155,10 @@ struct PlayerPage: View {
         // 直达 FS（kernelManuallySet 置位后 autoRouteEligible 为 false，
         // 除非粘性本身不存在）。直播不应用粘性，守卫优先。粘性为
         // avplayer 且分离音轨时仍走既有强制/notice 口径（useRemux 例外）。
-        // 自动粘性 AV（降档成功记的）不压默认 Aether 起始：每集
-        // 先 AE、失败会话内降档；手动粘性 AV 照旧尊重
+        // 自动粘性 AV/重封装（降档成功记的）不压默认 Aether 起始：
+        // 每集先 AE/预探识别 FS、失败会话内降档；手动粘性照旧尊重
         if !isLiveStream, let pref = KernelStickiness.preferred(line: stickyLine),
-           pref.manual || pref.kernel != "avplayer" {
+           pref.manual || (pref.kernel != "avplayer" && pref.kernel != "remux") {
             kernel = pref.kernel
             kernelManuallySet = pref.manual
             userManuallyChoseKernel = pref.manual
@@ -5124,7 +5180,13 @@ struct PlayerPage: View {
                 // 声明口径），失败回退/手动仍可进 AV
                 NSLog("[Kernel] module pin avplayer overriddenBy=defaultAether")
                 kernel = "aether"
-            } else if k == "aether" || k == "remux" || k == "auto" || k == "fsplayer" { kernel = k }
+            } else if k == "remux" {
+                // 默认 AE/FS 识别：模块钉 remux 不起始重封装（同
+                // avplayer 钉口径），预探怪流直达 FS、AE 失败降
+                // FS、再失败会话内落重封装；分离音轨仍强制合流
+                NSLog("[Kernel] module pin remux overriddenBy=autoIdentify")
+                kernel = "auto"
+            } else if k == "aether" || k == "auto" || k == "fsplayer" { kernel = k }
             else if k == "ffmpeg" {
                 // 看剧AI海外线（wikjdd.cn）模块钉 ffmpeg：Aether 黑屏有声、重封装卡，
                 // FSPlayer 真机已验可播（2026-12-19），直达 FS 不再预探/降档绕圈。

@@ -397,17 +397,22 @@ final class CatClient {
         return normalize(try JSONDecoder().decode(CatList.self, from: data))
     }
     static var lastDetailRaw = ""
+    // detail 回包业务错误原样（error/message）：详情错误区上屏，
+    // 不再只报通用文案盲查（Da小影 2026-12-22）
+    static var lastDetailBusinessError = ""
     // 迷你详情缓存：folder 下钻贵（多组多叶），5 分钟内重进直接回，不再 30-40 秒串行等
     private static var detailCache: [String: (Date, CatItem)] = [:]
     private static let detailCacheLock = NSLock()
-    func detail(site: CatSite, id: String) async throws -> CatItem? {
+    func detail(site: CatSite, id: String,
+                recordDiagnostic: Bool = true) async throws -> CatItem? {
         let cacheKey = base + "|" + site.key + "|" + id
         Self.detailCacheLock.lock()
         let hit = Self.detailCache[cacheKey]
         Self.detailCacheLock.unlock()
         if let hit, Date().timeIntervalSince(hit.0) < 300 { return hit.1 }
         _ = try? await post(site, "init", [:], timeout: 15)
-        if let item = try await detailDirect(site: site, id: id) {
+        if let item = try await detailDirect(site: site, id: id,
+                                             recordDiagnostic: recordDiagnostic) {
             let out = normalize(item)
             if let out { Self.storeDetail(cacheKey, out) }
             return out
@@ -463,7 +468,8 @@ final class CatClient {
         await withTaskGroup(of: (String, String?).self) { group in
             for lid in leafIds {
                 group.addTask {
-                    let leaf = try? await self.detailDirect(site: site, id: lid, timeout: 12)
+                    let leaf = try? await self.detailDirect(site: site, id: lid, timeout: 12,
+                                                            recordDiagnostic: false)
                     return (lid, leaf?.vod_play_url)
                 }
             }
@@ -487,7 +493,8 @@ final class CatClient {
                        vod_play_from: flags.joined(separator: "$$$"),
                        vod_play_url: urls.joined(separator: "$$$"))
     }
-    private func detailDirect(site: CatSite, id: String, timeout: TimeInterval = 20) async throws -> CatItem? {
+    private func detailDirect(site: CatSite, id: String, timeout: TimeInterval = 20,
+                              recordDiagnostic: Bool = true) async throws -> CatItem? {
         // 迷你影视类站 detail 入参/回包形态不一：id 字符串、id 数组各试，
         // 回包认 list/data 数组或顶层单对象
         var ids = [id]
@@ -501,9 +508,20 @@ final class CatClient {
             }
         }
         var seenIds = Set<String>(); ids = ids.filter { seenIds.insert($0).inserted }
-        for body in ids.flatMap({ [["id": $0] as [String: Any], ["id": [$0]] as [String: Any]] }) {
+        // 入参形态：id 字符串 / id 数组 / 纯数字 id 数字形一发
+        // （Da小影候选：spider 只认 JSON 数字 id 时字符串恒空）
+        var bodies = ids.flatMap({ [["id": $0] as [String: Any],
+                                    ["id": [$0]] as [String: Any]] })
+        bodies += CatDetailPlay.numericIds(from: ids).map { ["id": $0] as [String: Any] }
+        if recordDiagnostic {
+            CatClient.lastDetailRaw = ""
+            CatClient.lastDetailBusinessError = ""
+        }
+        for body in bodies {
             guard let data = try? await post(site, "detail", body, timeout: timeout) else { continue }
-            CatClient.lastDetailRaw = String(decoding: data.prefix(400), as: UTF8.self)
+            if recordDiagnostic {
+                CatClient.lastDetailRaw = String(decoding: data.prefix(400), as: UTF8.self)
+            }
             if let item = (try? JSONDecoder().decode(CatList.self, from: data))?.list?.first,
                !(item.vod_play_url ?? "").isEmpty { return item }
             if let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
@@ -514,26 +532,24 @@ final class CatClient {
                        !(item.vod_play_url ?? "").isEmpty { return item }
                 }
                 if obj["vod_play_url"] != nil,
-                   let item = try? JSONDecoder().decode(CatItem.self, from: data) { return item }
-                // 原始字段直取：解码因某字段类型不符全灭时，仍拿播放串
-                func findPlay(_ o: Any) -> [String: Any]? {
-                    if let d = o as? [String: Any] {
-                        if let u = d["vod_play_url"] as? String, !u.isEmpty { return d }
-                        for v in d.values { if let r = findPlay(v) { return r } }
-                    } else if let a = o as? [Any] {
-                        for v in a { if let r = findPlay(v) { return r } }
-                    }
-                    return nil
-                }
-                if let d = findPlay(obj) {
+                   let item = try? JSONDecoder().decode(CatItem.self, from: data),
+                   !(item.vod_play_url ?? "").isEmpty { return item }
+                // 原始字段直取：解码因某字段类型不符全灭、或播放串
+                // 是数组/异名键时，仍拿归一播放串（CatDetailPlay 单源）
+                if let (d, play) = CatDetailPlay.findPlay(in: obj) {
                     var item = CatItem(vod_id: id, vod_name: (d["vod_name"] as? String) ?? "",
                                        vod_pic: d["vod_pic"] as? String,
                                        vod_remarks: d["vod_remarks"] as? String,
                                        vod_year: nil, vod_content: d["vod_content"] as? String,
-                                       vod_play_from: d["vod_play_from"] as? String,
-                                       vod_play_url: d["vod_play_url"] as? String)
+                                       vod_play_from: CatDetailPlay.playFrom(in: d),
+                                       vod_play_url: play)
                     item.vod_id = id
                     return item
+                }
+                // 无播放串：业务错误原样留档上屏，不吞成通用文案
+                if recordDiagnostic,
+                   let e = CatDetailPlay.businessError(in: obj) {
+                    CatClient.lastDetailBusinessError = e
                 }
             }
         }
@@ -1389,6 +1405,9 @@ struct CatDetailView: View {
     @State private var selectedResourceId: String?
     @ObservedObject private var watchlist = WatchlistStore.shared
     @State private var detailError: String?
+    // detail 失败诊断（原始回包脱敏截断）：错误区上屏可选中复制，
+    // 真机定点回包形态，不再只进 NSLog 盲查
+    @State private var detailDiagnostic: String?
     @State private var detailLoading = true
     @State private var detailStarted = Date()
     @State private var detailGen = 0
@@ -1466,6 +1485,12 @@ struct CatDetailView: View {
                     if let detailError {
                         VStack(alignment: .leading, spacing: 8) {
                             Text(detailError).font(.subheadline).foregroundStyle(.secondary)
+                            if let detailDiagnostic {
+                                Text("站源回包：\(detailDiagnostic)")
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(.tertiary)
+                                    .textSelection(.enabled)
+                            }
                             Button("重试") { Task { await loadDetail() } }
                         }
                     } else if detailLoading {
@@ -1783,15 +1808,17 @@ struct CatDetailView: View {
                                     let epNo = Self.displayEpisodeNumber(
                                         name: choice.name, index: choice.index)
                                     // 共用选集剧照卡 168x94；
-                                    // 猫源无单集剧照/日期/时长/简介数据，传空图
-                                    // 走集号占位（BUG-44：旧版退详情海报，
-                                    // 全集同图分不清集），其余传空不编造，
-                                    // 选中态/点击接线保持原样（旧卡无进度条）
+                                    // 猫源无单集剧照数据，退详情封面
+                                    // effectivePic 作选集封面（同 TMDB/
+                                    // Emby 无单集剧照退背景/海报口径），
+                                    // 集号角标+集名区分集；旧版传 nil
+                                    // 恒灰占位（选集剧照封面不出真机报），
+                                    // 无封面才落占位，其余传空不编造
                                     EpisodeStillCard(
-                                        imageURL: nil,
+                                        imageURL: effectivePic,
                                         baseURL: base,
                                         fallbackEpisode: epNo,
-                                        primaryReason: "无单集剧照",
+                                        primaryReason: effectivePic == nil ? "无单集剧照" : nil,
                                         badge: "\(epNo)",
                                         title: choice.name,
                                         selected: selectedChoice?.key == choice.key)
@@ -2062,6 +2089,10 @@ struct CatDetailView: View {
                     ScrollView(.horizontal, showsIndicators: false) {
                         LazyHStack(alignment: .top, spacing: 18) {
                             ForEach(names, id: \.self) { name in
+                                // 猫源只有名字串无头像数据：首字圆
+                                // 不编造头像，点入人物页查 TMDB
+                                // 头像/作品（同 TMDB/Emby 演员入口）
+                                NavigationLink { PersonView(name: name) } label: {
                                 VStack(spacing: 8) {
                                     ZStack {
                                         Circle().fill(Theme.accentSoft)
@@ -2075,6 +2106,8 @@ struct CatDetailView: View {
                                         .lineLimit(2).frame(width: 84)
                                         .multilineTextAlignment(.center)
                                 }
+                                }
+                                .buttonStyle(PressableButtonStyle())
                             }
                         }
                         .padding(.trailing, 4)
@@ -2124,6 +2157,7 @@ struct CatDetailView: View {
             }
         }
         detailError = nil
+        detailDiagnostic = nil
         CatClient.lastSiteError = ""
         let client = CatClient(base: base)
         do {
@@ -2136,7 +2170,11 @@ struct CatDetailView: View {
             if CatClient.lastSiteError.isEmpty {
                 NSLog("[CatDetail] load failed id=%@ err=%@", effItemId,
                       String(describing: error))
-                detailError = "播放源没加载出来，可重试或换个站"
+                detailError = CatClient.lastDetailBusinessError.isEmpty
+                    ? "播放源没加载出来，可重试或换个站"
+                    : CatClient.lastDetailBusinessError
+                let diag = CatDetailPlay.diagnostic(raw: CatClient.lastDetailRaw)
+                detailDiagnostic = diag.isEmpty ? nil : diag
             }
         }
         if detail == nil, !CatClient.lastSiteError.isEmpty {
@@ -2151,7 +2189,12 @@ struct CatDetailView: View {
         if detail == nil, detailError == nil {
             NSLog("[CatDetail] empty detail id=%@ raw=%@", effItemId,
                   CatClient.lastDetailRaw)
-            detailError = "播放源没加载出来，可重试或换个站"
+            // 业务错误原样上屏 + 脱敏回包诊断（Da小影定点口径）
+            detailError = CatClient.lastDetailBusinessError.isEmpty
+                ? "播放源没加载出来，可重试或换个站"
+                : CatClient.lastDetailBusinessError
+            let diag = CatDetailPlay.diagnostic(raw: CatClient.lastDetailRaw)
+            detailDiagnostic = diag.isEmpty ? nil : diag
         }
     }
     private func recoverByTitle(client: CatClient, gen: Int) async -> Bool {
@@ -2162,7 +2205,8 @@ struct CatDetailView: View {
             guard let r = try? await client.search(site: s, keyword: title, page: 1, timeout: 4),
                   let hit = (r.list ?? []).first(where: { $0.vod_name == title && !$0.vod_id.isEmpty })
             else { continue }
-            if let d = try? await client.detail(site: s, id: hit.vod_id) {
+            if let d = try? await client.detail(site: s, id: hit.vod_id,
+                                                recordDiagnostic: false) {
                 guard gen == detailGen else { return false }
                 activeSite = s
                 activeItemId = hit.vod_id

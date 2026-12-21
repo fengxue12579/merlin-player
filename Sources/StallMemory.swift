@@ -54,10 +54,11 @@ enum StallMemory {
         let sel = selected.lowercased() == "auto" ? "aether" : selected.lowercased()
         guard bad.contains(sel) else { return nil }
         let primary = (sel == "aether" || sel == "remux") ? "fsplayer" : "aether"
-        // AV 只作本会话降档终点/显性手动/系统声明，不作卡顿记忆
-        // 起始替代（默认 Aether 被旧坏账顶成 AV 起始实锤）；其余
-        // 全坏回 nil 按选定起始，会话内降档链仍可落 AV
-        for k in [primary, "fsplayer", "aether", "remux"]
+        // AV/重封装只作本会话降档终点/显性手动，不作卡顿记忆
+        // 起始替代（2026-12-22 真机：AE/FS 坏账把起始顶成重封装，
+        // 自动识别被绕过、每集直落重封装无进度）；AE/FS 全坏回 nil
+        // 按选定 AE 起始，会话内降档链 AE→FS→重封装仍可落重封装
+        for k in [primary, "fsplayer", "aether"]
         where k != sel && !bad.contains(k) && !avoiding.contains(k) {
             return k
         }

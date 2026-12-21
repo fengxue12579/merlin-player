@@ -400,11 +400,23 @@ final class EmbyClient {
         return try JSONDecoder().decode(EmbyItemsResponse.self, from: data).Items
             .filter { $0.Id != itemId }
     }
-    /// 演职员头像地址（有 tag 才有图）
+    /// Primary 图地址单源：tag 有则带 tag（缓存失效靠 tag），
+    /// 无 tag 也拼无 tag 地址——People/episodes 回包常不带
+    /// PrimaryImageTag/ImageTags（Fields 未声明图片字段），
+    /// 旧版无 tag 直接 nil，服务端明明有图也恒占位
+    /// （选集剧照/演员头像不出）；真无图服务端 404，
+    /// 调用方透明占位/备图链兜底，不编造图片存在
+    func primaryImageURL(itemId: String, maxWidth: Int = 400,
+                         tag: String? = nil) -> String {
+        var url = "\(normalizedBase)/Items/\(enc(itemId))/Images/Primary"
+            + "?maxWidth=\(maxWidth)"
+        if let tag, !tag.isEmpty { url += "&tag=\(enc(tag))" }
+        return url
+    }
+    /// 演职员头像地址：tag 缺失走无 tag 地址试拉（见上）
     func personImageURL(_ person: EmbyPerson) -> String? {
-        guard let tag = person.PrimaryImageTag, !tag.isEmpty else { return nil }
-        return "\(normalizedBase)/Items/\(enc(person.Id))/Images/Primary"
-            + "?maxWidth=200&tag=\(enc(tag))"
+        primaryImageURL(itemId: person.Id, maxWidth: 200,
+                        tag: person.PrimaryImageTag)
     }
     static let userAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
     /// 播放请求头：api_key 已在 URL，头再带 X-Emby-Token 双保险（重定向/反代丢 query 时仍鉴权）。

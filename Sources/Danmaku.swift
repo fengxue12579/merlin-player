@@ -605,16 +605,25 @@ enum DanmakuTitle {
         return m as String
     }
 
-    /// 搜索多候选（有序去重，封顶 8）：轻清洗 → 强清洗 → 全名强清洗 →
-    /// 去季 → 繁简转换 → 去季繁转简 → 全名。副标题/季标记可能是本体，
+    /// 搜索多候选（有序去重，封顶 10）：轻清洗 → 年份变体 → 强清洗 →
+    /// 全名强清洗 → 去季 → 繁简转换 → 去季繁转简 → 全名。副标题/季标记可能是本体，
     /// 全名变体排前段保位，不再被调用方上限截掉。
     static func searchKeywords(_ raw: String) -> [String] {
         let base = searchKeyword(raw)
         let strong = strongClean(base)
         let full = clean(raw, truncateColon: false)
         let noSeason = stripSeason(strong)
+        // 年份变体紧跟首选词：翻拍同名剧（悠长假期2026 港版 vs
+        // 1996 日版）年份是唯一消歧信号，clean 剥掉后首搜只回
+        // 旧版/双版同名时靠带年份变体把新版搜出来。空格/贴字
+        // 两形都给（源标题年份写法不一，keyword 子串匹配各认一形）。
+        var yearVariants: [String] = []
+        if let year = yearHint(in: raw),
+           base.contains(String(year)) == false {
+            yearVariants = ["\(base) \(year)", "\(base)\(year)"]
+        }
         var out: [String] = []
-        for cand in [base, strong, strongClean(full), noSeason,
+        for cand in [base] + yearVariants + [strong, strongClean(full), noSeason,
                      converted(strong, traditionalToSimplified: true),
                      converted(strong, traditionalToSimplified: false),
                      converted(noSeason, traditionalToSimplified: true),
@@ -622,7 +631,7 @@ enum DanmakuTitle {
             let c = cand.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
             if c.isEmpty == false, out.contains(c) == false { out.append(c) }
         }
-        return Array(out.prefix(8))
+        return Array(out.prefix(10))
     }
 
     /// 比对目标双轨：截断名 + 全名（冒号副标题/·后季标记可能是本体，
@@ -710,6 +719,27 @@ enum DanmakuTitle {
             }
         }
         return best
+    }
+
+    /// 年份提示：标题里的首个 19xx/20xx（悠长假期2026、悠长假期
+    /// (1996) 两形都认）。clean/normalized 把年份剥掉只为搜得
+    /// 到，消歧必须另留这一信号，否则翻拍同名剧精确判定双版
+    /// 同名、自动选定只能列候选或误选旧版（真机识别不到）。
+    static func yearHint(in s: String) -> Int? {
+        guard let m = firstMatch(#"((?:19|20)\d{2})"#, in: s) else {
+            return nil
+        }
+        return Int(m)
+    }
+
+    /// 候选年份与目标年份是否相容：任一侧无年份不否决（源标题
+    /// 常不带年份），两侧都有且不等才判异版。
+    static func yearCompatible(candidateTitle: String,
+                               hint: Int?) -> Bool {
+        guard let hint, let year = yearHint(in: candidateTitle) else {
+            return true
+        }
+        return year == hint
     }
 
     static func seasonNumber(in s: String) -> Int? {
@@ -1100,9 +1130,11 @@ final class DanmakuController: ObservableObject {
         // 否则 B 剧 loadChain 优先拿 A 剧 manualAnimeId 串弹幕。
         // 不用 identity 判换剧：两宿主 identity 都含集号（App progressKey 含
         // episode、Views2 拼 curEp），切集必变，拿它清会误杀切集沿用。
-        // 同名异剧规范化后相同、仍会沿用，与 memoryKey 同口径（已知边界）。
+        // 同名异版靠年份分（悠长假期2026/1996），与 memoryKey 同口径。
         if manualAnimeId != nil || manualModuleAnime != nil,
-           DanmakuTitle.normalized(title) != DanmakuTitle.normalized(queryTitle) {
+           DanmakuTitle.normalized(title) != DanmakuTitle.normalized(queryTitle)
+            || DanmakuTitle.yearHint(in: title)
+                != DanmakuTitle.yearHint(in: queryTitle) {
             manualAnimeId = nil
             manualBase = nil
             manualModuleAnime = nil
@@ -1270,11 +1302,17 @@ final class DanmakuController: ObservableObject {
         }
     }
 
+    // 记忆键带年份：normalized 剥年份，双版同名剧（悠长假期
+    // 2026/1996）不带年份会共用记忆、旧版选番串到新版直取
     private var memoryKey: String {
         "danmakuMatch." + DanmakuTitle.normalized(queryTitle)
+            + (DanmakuTitle.yearHint(in: queryTitle)
+               .map { "|\($0)" } ?? "")
     }
     private var moduleMemoryKey: String {
         "danmakuMatchModule." + DanmakuTitle.normalized(queryTitle)
+            + (DanmakuTitle.yearHint(in: queryTitle)
+               .map { "|\($0)" } ?? "")
     }
     private func rememberedModuleAnime() -> DanmakuAnime? {
         guard let raw = UserDefaults.standard
@@ -1385,10 +1423,13 @@ final class DanmakuController: ObservableObject {
             return
         }
         let targets = DanmakuTitle.normalizedTargets(queryTitle)
+        // 年份消歧（悠长假期2026）：normalized 剥年份后双版同名，
+        // 早停/自动选定都须认年份，只搜到异版不早停、继续年份变体
+        let yearHint = DanmakuTitle.yearHint(in: queryTitle)
         var results: [DanmakuAnime] = []
         var seenKeys = Set<String>()
         var searchedAny = false
-        for variant in variants.prefix(8) {
+        for variant in variants.prefix(10) {
             // danmu_api 与模块弹幕源并列合并候选（片②-2）：
             // 一源不可用不堵另一源，两源皆无才报无搜索源。
             // 两源并行同手动搜索口径（串行逐变体是匹配长等
@@ -1419,6 +1460,8 @@ final class DanmakuController: ObservableObject {
             guard gen == generation else { return }
             if results.contains(where: {
                 DanmakuTitle.isExactMatch(candidateTitle: $0.title, targets: targets)
+                    && DanmakuTitle.yearCompatible(
+                        candidateTitle: $0.title, hint: yearHint)
             }) { break }
             // 30 条只在已有包含命中时早停，防噪音结果挡住后续干净变体
             if results.count >= 30, results.contains(where: {
@@ -1440,8 +1483,25 @@ final class DanmakuController: ObservableObject {
             self.statusText = "自动匹配集弹幕取不到，点选候选"
             self.sourceText = "待选番"
         }
-        let exact = results.filter {
+        let allExact = results.filter {
             DanmakuTitle.isExactMatch(candidateTitle: $0.title, targets: targets)
+        }
+        // 年份命中优先于无年份候选；只剩异版同名不自动选旧版
+        // 弹幕上屏，列候选点选（源里确无新版时用户可手动选）
+        let yearExact = allExact.filter {
+            DanmakuTitle.yearHint(in: $0.title) == yearHint
+        }
+        let exact = yearHint != nil && yearExact.isEmpty == false
+            ? yearExact
+            : allExact.filter {
+                DanmakuTitle.yearCompatible(
+                    candidateTitle: $0.title, hint: yearHint)
+            }
+        if exact.isEmpty, allExact.isEmpty == false {
+            candidates = allExact
+            statusText = "同名候选年份不符，点选匹配"
+            sourceText = "待选番"
+            return
         }
         if exact.count == 1 {
             if await loadFromAnime(exact[0], gen: gen, manual: false) {
@@ -1461,6 +1521,8 @@ final class DanmakuController: ObservableObject {
         }
         let contains = results.filter {
             DanmakuTitle.isContainsMatch(candidateTitle: $0.title, targets: targets)
+                && DanmakuTitle.yearCompatible(
+                    candidateTitle: $0.title, hint: yearHint)
         }
         if contains.count == 1,
         (contains[0].episodeCount ?? Int.max) >= episodeNumber {
@@ -1483,6 +1545,8 @@ final class DanmakuController: ObservableObject {
             }
             .sorted { $0.score > $1.score }
         if let best = scored.first, best.score >= 0.80,
+           DanmakuTitle.yearCompatible(
+               candidateTitle: best.anime.title, hint: yearHint),
            scored.count == 1 || scored[1].score < best.score - 0.08,
            (best.anime.episodeCount ?? Int.max) >= episodeNumber {
             // 相似度模糊同样不落盘（同包含路口径）

@@ -1705,7 +1705,8 @@ final class JSModuleHost {
                                 params: [String: Any],
                                 contract: RexModuleContract?,
                                 json: String,
-                                resultIsArray: Bool = false) throws -> String {
+                                resultIsArray: Bool = false,
+                                capabilities: [String]? = nil) throws -> String {
         // null 前移（监工二轮片②-1）：未知 kind 也先判 null 可读
         // 抛错，不落解码格式错；解析失败的非 JSON 原样交解码器
         guard let data = json.data(using: .utf8),
@@ -1850,6 +1851,34 @@ final class JSModuleHost {
                     return cat
                 }
         }
+        // loadResource 声明判定（link-only 合成查声明）：
+        // stream 入口或 capabilities 含 loadResource/resolve
+        // 为已声明；capabilities 已知（声明或导入合成，合成
+        // 认函数在场）且两者皆无为未声明；capabilities 未知
+        // 且无 stream 入口回 nil 兼容（纯 Rex 函数可未声明
+        // 进 modules[]，半糖实锤，不凭缺声明误杀）。
+        let loadResourceDeclared: Bool? = {
+            if contract?.entries.contains(
+                where: { $0.type == "stream" }) == true {
+                return true
+            }
+            guard let capabilities else { return nil }
+            return capabilities.contains("loadResource")
+                || capabilities.contains("resolve")
+        }()
+        // 判定标记注入详情回包供 Models 合成认（宿主真源：
+        // 已知覆盖模块自报同名键，未知清除防冒充已声明）
+        func markLoadResource(
+            _ dict: [String: Any]) -> [String: Any] {
+            var out = dict
+            if let loadResourceDeclared {
+                out["merlinLoadResourceDeclared"] =
+                    loadResourceDeclared
+            } else {
+                out["merlinLoadResourceDeclared"] = nil
+            }
+            return out
+        }
         let page = Int(RexContract.stringify(params["page"]) ?? "") ?? 1
         // 防御三件(1.2.1 审计):字符串数组档位/字幕归一 {url}
         func urlDicts(_ v: Any?) -> [Any]? {
@@ -1917,9 +1946,10 @@ final class JSModuleHost {
                 guard let firstDict = first as? [String: Any] else {
                     throw JSError.message("loadDetail 返回数组首项不是详情对象")
                 }
-                return try encode(unwrapped(firstDict, coreKeys: [
-                    "id", "title", "sources", "episodeItems", "videoUrl"])
-                    ?? firstDict)
+                return try encode(markLoadResource(
+                    unwrapped(firstDict, coreKeys: [
+                        "id", "title", "sources", "episodeItems",
+                        "videoUrl"]) ?? firstDict))
             case "resolve":
                 let normArr = urlDicts(arr) ?? arr
                 guard let first = normArr.first as? [String: Any] else {
@@ -1952,6 +1982,18 @@ final class JSModuleHost {
                    "id", "title", "sources", "episodeItems", "videoUrl"]) {
                 dict = inner
                 defensiveChanged = true
+            }
+            if kind == "detail" {
+                // 声明标记与宿主判定不一致才回写（一致保原
+                // json 不重编码）；未知判定清模块自报标记
+                let curMark = RexContract.stringify(
+                    dict["merlinLoadResourceDeclared"])
+                let wantMark = loadResourceDeclared.map {
+                    $0 ? "true" : "false" }
+                if curMark != wantMark {
+                    dict = markLoadResource(dict)
+                    defensiveChanged = true
+                }
             }
             if kind == "resolve" {
                 if let inner = unwrapped(dict,
@@ -2049,7 +2091,11 @@ final class JSModuleHost {
                 return defensiveChanged ? try encode(dict) : json
             }
             // 对象形态缺宿主必填键时补齐（Rex {items} 无 categories/page；
-            // categories 空数组同样补声明分区，不让空表遮蔽真分区）
+            // categories 空数组同样补声明分区，不让空表遮蔽真分区；
+            // 非空同样合并声明二级：同 id 分区缺 children/filters
+            // 时嫁接枚举二级/子分类筛选，模块自带二级优先不覆盖；
+            // 声明入口不在回包且带二级时追加该分区，不让非空
+            // categories 遮蔽二级，纯入口分区不追加防重复 chip）
             var changed = false
             if ["home", "category"].contains(kind),
                dict["items"] != nil {
@@ -2058,6 +2104,48 @@ final class JSModuleHost {
                 if !cats.isEmpty, cur == nil || cur?.isEmpty == true {
                     dict["categories"] = cats
                     changed = true
+                } else if !cats.isEmpty, var merged = cur {
+                    func hasNonEmpty(_ d: [String: Any],
+                                     _ keys: [String]) -> Bool {
+                        keys.contains {
+                            ((d[$0] as? [Any])?.isEmpty == false)
+                        }
+                    }
+                    var touched = false
+                    for declared in cats {
+                        guard let declaredId =
+                            declared["id"] as? String
+                        else { continue }
+                        if let idx = merged.firstIndex(where: {
+                            RexContract.stringify(
+                                ($0 as? [String: Any])?["id"])
+                                == declaredId
+                        }), var existing =
+                            merged[idx] as? [String: Any] {
+                            if !hasNonEmpty(
+                                existing,
+                                ["children", "subcategories"]),
+                               let children = declared["children"] {
+                                existing["children"] = children
+                                touched = true
+                            }
+                            if !hasNonEmpty(
+                                existing, ["filters", "filter"]),
+                               let filters = declared["filters"] {
+                                existing["filters"] = filters
+                                touched = true
+                            }
+                            merged[idx] = existing
+                        } else if declared["children"] != nil
+                            || declared["filters"] != nil {
+                            merged.append(declared)
+                            touched = true
+                        }
+                    }
+                    if touched {
+                        dict["categories"] = merged
+                        changed = true
+                    }
                 }
             }
             if ["home", "category", "search", "personCredits",
@@ -2232,7 +2320,8 @@ final class JSModuleHost {
             json = try Self.normalizeResult(
                 resolved: resolved, params: effectiveParams,
                 contract: contract, json: rawJSON,
-                resultIsArray: T.self is RexArrayResult.Type)
+                resultIsArray: T.self is RexArrayResult.Type,
+                capabilities: module.capabilities)
         } catch {
             let msg = Self.sanitizeError(error.localizedDescription)
             Self.recordDiagError(moduleId: module.id, message: "\(entry): \(msg)")

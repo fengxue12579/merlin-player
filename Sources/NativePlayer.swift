@@ -39,7 +39,10 @@ final class NativePlayerCoordinator: NSObject, ObservableObject, AVPictureInPict
     // AVPlayerItem.duration 为 indefinite，UI 只读它总时长恒 0、进度条拉满
     // （真机 0:13/0:00 实锤）。knownDuration > 0 时 totalTime 取两者最大。
     var knownDuration: Double = 0 {
-        didSet { refreshTotalTime() }
+        // 同步 chromeState：旧版只刷 totalTime，RexOverlay 读的
+        // chromeState.totalTime 要等下一次 updateTimes 才更新，
+        // 重封装时长晚到时进度条先空转一截。
+        didSet { refreshTotalTime(); syncChrome() }
     }
     @Published var isPaused = true
     // AVPlayer 等数据（贴直播边缘/断流）与用户暂停区分：看门狗靠它判卡死，
@@ -76,7 +79,8 @@ final class NativePlayerCoordinator: NSObject, ObservableObject, AVPictureInPict
                          rate: rate, aspectFill: aspectFill,
                          videoBitrate: videoBitrate, seekableEnd: seekableEnd,
                          hasItem: player.currentItem != nil,
-                         pipSupported: pipSupported)
+                         pipSupported: pipSupported,
+                         canSeekBeyondProduced: canSeekBeyondProduced)
     }
     private(set) var playerLayer: AVPlayerLayer?
     private var timeObserver: Any?
@@ -284,22 +288,34 @@ final class NativePlayerCoordinator: NSObject, ObservableObject, AVPictureInPict
         play()
     }
 
-    // 已产出可 seek 末端（EVENT 清单随产出增长）；规矩 VOD 回总时长，
-    // 探不到回 0。预览钳制/续播重试/跳片头判定共用同一口径。
+    // 已产出末端只认 seekableTimeRanges（EVENT 清单随产出增长）：
+    // duration 有限时 seekableEnd 回总长会掩盖未产完段，pending
+    // 判定/跳片头必须用本值，不许用 seekableEnd 代替。
+    private var producedEnd: Double {
+        guard let last = player.currentItem?.seekableTimeRanges.last?.timeRangeValue else { return 0 }
+        let end = (last.start + last.duration).seconds
+        return end.isFinite && end > 0 ? end : 0
+    }
+
+    // 重封装 EVENT 未产完：duration indefinite 且非直播。进度条
+    // 据此允许拖越已产出；产完（ENDLIST 后 duration 有限）自动关。
+    private var canSeekBeyondProduced: Bool {
+        guard !isLivePlayback, let item = player.currentItem else { return false }
+        return !item.duration.seconds.isFinite
+    }
+
+    // UI 分母用可 seek 末端：规矩 VOD/已产完回总时长，EVENT 未
+    // 产完回已产出末端，探不到回 0。
     var seekableEnd: Double {
         guard let item = player.currentItem else { return 0 }
         let total = item.duration.seconds
         if total.isFinite && total > 0 { return total }
-        if let lastRange = item.seekableTimeRanges.last?.timeRangeValue {
-            let end = (lastRange.start + lastRange.duration).seconds
-            if end.isFinite && end > 0 { return end }
-        }
-        return 0
+        return producedEnd
     }
 
-    // 目标是否已在可 seek 范围内（未知范围时不拦，交给 seek 钳制）
+    // 目标是否已在已产出范围内（范围未知时不拦，seek 会挂 pending）
     func canSeek(to target: Double) -> Bool {
-        let end = seekableEnd
+        let end = producedEnd
         return end <= 0 || target <= max(0, end - 1)
     }
 
@@ -308,32 +324,38 @@ final class NativePlayerCoordinator: NSObject, ObservableObject, AVPictureInPict
     // 已产出边缘后永不重试，续播落在边缘。现产出未追上目标就保留 pending，
     // updateTimes 每 0.5 秒重试，追上才 seek 并清。
     private func applyPendingStartAt() {
-        guard pendingStartAt > 5, player.currentItem != nil else { return }
-        // P1-播10 近尾续播：续播点在片尾 10 秒内（或已超总长）旧版只 return
-        // 不清除，永不 seek、从头播。现钳到 dur-10 重播最后一段，播完走
-        // 正常片尾/下一集；判定后清零。EVENT 清单产出未追上目标仍保留
-        // pending 等产出（重封装续播口径不变）。
+        // 守卫只认 >0：旧版 >5 是续播落盘口径，拖越已产出的小目标
+        // （片头段产出未追上）与小续播点会被直接丢弃、pending 不可达。
+        guard pendingStartAt > 0, player.currentItem != nil else { return }
         var target = pendingStartAt
-        let itemTotal = player.currentItem?.duration.seconds ?? 0
-        let total = max(itemTotal.isFinite ? itemTotal : 0, knownDuration)
-        if total > 15 {
-            target = min(target, total - 10)
-        } else if total > 0 {
-            target = min(target, max(0, total - 1))
+        let itemDur = player.currentItem?.duration.seconds ?? 0
+        let produced = producedEnd
+        // knownDuration 可能是已产出兜底（宿主同步 max(duration,
+        // produced)），与 produced 同量级时不是真总长。只有真总长
+        // （明显领先已产出）或 duration 有限（产完/VOD）才做
+        // P1-播10 近尾钳（钳到 dur-10 重播最后一段）；旧版拿兜底
+        // 值当总长，target 被改写回 produced-10，拖越/续播目标
+        // 在产出追上前就被吞掉。
+        let trueTotal = max(itemDur.isFinite ? itemDur : 0,
+                            knownDuration > produced + 2 ? knownDuration : 0)
+        if trueTotal > 15 {
+            target = min(target, trueTotal - 10)
+        } else if trueTotal > 0 {
+            target = min(target, max(0, trueTotal - 1))
         }
-        let end = seekableEnd
-        if end > 0 && target > max(0, end - 1) {
-            // 总长已知且目标已钳到近尾、但产出还没追上：保留钳后目标等产出，
-            // 不许拿原始近尾点反复判（产出到 dur-10 即可 seek，不必等全片）
-            if total > 0 { pendingStartAt = target }
+        if produced > 0 && target > max(0, produced - 1)
+            && !(itemDur.isFinite && produced >= itemDur - 1) {
+            // 产出未追上：保留（近尾钳后的）目标等产出，updateTimes
+            // 每 0.5 秒重试；已产完（produced 追平有限 duration）
+            // 不在此等，落到下面直接 seek，防等永远不来的产出。
+            if target != pendingStartAt { pendingStartAt = target }
             return
         }
-        // P0-3 总长与可 seek 范围都未知（dur=0 且无 seekableRanges）：
-        // 旧版立即清 pending 硬 seek，AVPlayer 钳到已产出边缘/吞掉后
-        // 永不重试，续播回开头。现保留 pending，updateTimes 每 0.5 秒
-        // 重试，时长/范围任一出现再钳制 seek；15 秒仍全未知（无时长
-        // 源）才兜底按原点 seek 一次，不无限等。
-        if total <= 0 && end <= 0 {
+        // seekableRanges 未到且 duration indefinite（EVENT 刚起播/
+        // 总长已知但范围未出）：保留 pending 等范围出现，旧版真
+        // 总长已知时直接清 pending 硬 seek，被钳边缘后永不重试。
+        // 15 秒仍无范围才兜底按原点 seek 一次，不无限等。
+        if produced <= 0 && !itemDur.isFinite {
             if pendingStartSince == nil { pendingStartSince = Date() }
             if let since = pendingStartSince,
                Date().timeIntervalSince(since) <= 15 {
@@ -342,7 +364,7 @@ final class NativePlayerCoordinator: NSObject, ObservableObject, AVPictureInPict
         }
         pendingStartAt = 0
         pendingStartSince = nil
-        seek(time: target)
+        seek(time: target, fromPending: true)
     }
 
     private func refreshTotalTime() {
@@ -612,7 +634,13 @@ final class NativePlayerCoordinator: NSObject, ObservableObject, AVPictureInPict
             let cur = player.currentTime().seconds
             // 位置被系统重置/倒退才 seek 回快照；正常推进中不打断
             if !cur.isFinite || cur < snapshot.position - 2 {
+                // 内部恢复 seek 不算用户改主意：seek 会清 pending，
+                // 用户拖越已产出的目标仍领先快照时恢复后还原。
+                let savedPending = pendingStartAt
                 seek(time: snapshot.position)
+                if savedPending > snapshot.position + 1 {
+                    pendingStartAt = savedPending
+                }
             }
         }
         errorText = nil
@@ -640,17 +668,38 @@ final class NativePlayerCoordinator: NSObject, ObservableObject, AVPictureInPict
              knownDuration: knownDuration)
     }
 
-    func seek(time: TimeInterval) {
+    func seek(time: TimeInterval, fromPending: Bool = false) {
         var clamped = max(0, time)
-        if knownDuration > 0 { clamped = min(clamped, knownDuration) }
-        // 重封装 EVENT 清单：只能 seek 到已产出分片范围内，拖到未产出处
-        // AVPlayer 会贴边缘等数据像冻住；按 seekableTimeRanges 末端钳制，
-        // 产出追上后范围自然变大。规矩 VOD 全范围不受影响。
-        // 不以 knownDuration>0 为门：总时长未知（demuxer 没探到）时横滑/
-        // 快进/跳片头同样不许 seek 到未产出处。
-        if let item = player.currentItem, !item.duration.seconds.isFinite {
-            let end = seekableEnd
-            if end > 0 { clamped = min(clamped, max(0, end - 1)) }
+        let produced = producedEnd
+        let itemDur = player.currentItem?.duration.seconds ?? 0
+        if itemDur.isFinite && itemDur > 0 { clamped = min(clamped, itemDur) }
+        // knownDuration 与已产出同量级时只是已产出兜底（宿主同步
+        // max(duration, produced)），不许当真总长上限——旧版先钳到
+        // 它，拖越目标在 pending 判定前已被钳回已产出边缘，pending
+        // 只剩 1 秒缝隙可达。只有明显领先已产出（真总长）才钳。
+        if knownDuration > produced + 2 { clamped = min(clamped, knownDuration) }
+        if !fromPending {
+            // 拖越已产出：挂 pending 等产出追上自动跳
+            // （applyPendingStartAt），先落已产出边缘不冻住。不再以
+            // duration indefinite 为门：duration 有限但 ranges 未
+            // 追平（未产完段）同样挂；已产完（produced 追平有限
+            // duration）与直播不挂，防等永远不来的产出/直播边缘。
+            // ranges 未到（produced=0 且 indefinite）也挂，范围
+            // 出现后由 applyPendingStartAt 落点。
+            let beyondProduced = produced > 0 && clamped > max(0, produced - 1)
+                && !(itemDur.isFinite && produced >= itemDur - 1)
+            let rangesUnknown = produced <= 0 && !itemDur.isFinite && clamped > 0
+            if !isLivePlayback && (beyondProduced || rangesUnknown) {
+                pendingStartAt = clamped
+                pendingStartSince = nil
+                if beyondProduced { clamped = max(0, produced - 1) }
+            } else {
+                // 新 seek 即改主意：清旧 pending，防产出追上后被
+                // 旧拖越目标拽回（applyPending 自身 seek 走
+                // fromPending 不进此分支，不会自清自挂循环）。
+                pendingStartAt = 0
+                pendingStartSince = nil
+            }
         }
         let target = CMTime(seconds: clamped, preferredTimescale: 600)
         // 容差 0.5 秒:零容差在 HLS 上要等关键帧精确落点,拖动/快进明显卡顿;0.5 秒内误差无感

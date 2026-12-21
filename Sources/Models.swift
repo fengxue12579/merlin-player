@@ -1733,6 +1733,12 @@ struct DetailResult: Codable {
     var episode: Int? = nil
     var airDate: String? = nil
     var videoUrl: String? = nil
+    // 宿主注入的 loadResource 声明判定（JSModuleHost 按
+    // stream 入口/capabilities 查得后写 merlinLoadResourceDeclared，
+    // 模块自报同名键会被宿主覆盖/清除）：true 已声明、
+    // false 已知未声明、nil 未知（旧缓存/旧模块兼容合成）。
+    // link-only 合成认此判定，未声明不造假播放键。
+    var loadResourceDeclared: Bool? = nil
     var droppedFields: [String] = []
     // id/name 走 FlexString：模块回数值 id 不整表解码失败（P0-13 同类）
     struct CastMember: Codable, Hashable {
@@ -1830,6 +1836,7 @@ struct DetailResult: Codable {
         case previewUrl, playerType, continuousPlay, customHeaders, headers
         case externalSubtitles, link, tmdbId, imdbId, season, episode, airDate
         case videoUrl, droppedFields, director, directors
+        case merlinLoadResourceDeclared
     }
     init(from decoder: Decoder) throws {
         // Rex loadDetail 回 [详情条目] 数组形态（监工 F1）：取首条；
@@ -1934,6 +1941,7 @@ struct DetailResult: Codable {
         type = LiveClassifier.firstNonEmpty([c.flexString(.type), c.flexString(.streamType)])
         isLive = LiveClassifier.boolValue(firstOf: [c.flexString(.isLive),
                                           c.flexString(.is_live), c.flexString(.live)])
+        loadResourceDeclared = c.flexBool([.merlinLoadResourceDeclared])
         // 本地累积再落属性：sources 未初始化前闭包捕获 self 有
         // definite-initialization 编译风险
         var dropped = (try? c.decodeIfPresent([String].self,
@@ -1996,6 +2004,10 @@ struct DetailResult: Codable {
         // 线路（type:url/videoUrl）、videoUrl 直达、link-only
         // （type:url 详情本身即取流条目，loadResource 认 link）。
         // sources 已有可播集不覆盖；全线 episodes 空同无源。
+        // 声明判定登记供 App 合并兜底同口径（App 调用不带
+        // 判定参数，靠登记穿透，不在合并层重造假播放键）。
+        LoadResourceDeclarationCache.note(
+            detailId: id, declared: loadResourceDeclared)
         if sources.allSatisfy({ $0.episodes.isEmpty }) {
             let synthesized = Self.synthesizedSources(
                 id: id, episodeItems: episodeItems,
@@ -2003,7 +2015,8 @@ struct DetailResult: Codable {
                 link: link, type: type, mediaType: mediaType,
                 isLive: isLiveContent, playerType: playerType,
                 customHeaders: customHeaders,
-                season: season, episode: episode)
+                season: season, episode: episode,
+                loadResourceDeclared: loadResourceDeclared)
             if !synthesized.isEmpty { sources = synthesized }
         }
         // 资源卡标题兜底：多条无名线路旧版全叫「线路」，卡面无法区分
@@ -2071,6 +2084,8 @@ struct DetailResult: Codable {
         try c.encodeIfPresent(episode, forKey: .episode)
         try c.encodeIfPresent(airDate, forKey: .airDate)
         try c.encodeIfPresent(videoUrl, forKey: .videoUrl)
+        try c.encodeIfPresent(loadResourceDeclared,
+                              forKey: .merlinLoadResourceDeclared)
         if !droppedFields.isEmpty {
             try c.encode(droppedFields, forKey: .droppedFields)
         }
@@ -2338,6 +2353,33 @@ enum ResourceLabelPolicy {
     }
 }
 
+/// loadResource 声明判定登记（详情 id → 已声明/未声明）：
+/// 解码时宿主标记落登记，App 合并兜底调用 synthesizedSources
+/// 不带判定参数时按 id 查登记同口径抑制假播放键；显式参数
+/// 优先于登记。未知（nil）不登记且清旧值，旧缓存/旧模块
+/// 兼容合成。容量封顶防长跑膨胀，超限整表清（判定可由
+/// 下次详情解码重建，不作持久真源）。
+enum LoadResourceDeclarationCache {
+    private static var byDetailId: [String: Bool] = [:]
+    private static let lock = NSLock()
+    static func note(detailId: String, declared: Bool?) {
+        lock.lock()
+        if let declared {
+            if byDetailId.count > 256 { byDetailId = [:] }
+            byDetailId[detailId] = declared
+        } else {
+            byDetailId[detailId] = nil
+        }
+        lock.unlock()
+    }
+    static func declared(detailId: String) -> Bool? {
+        lock.lock()
+        let value = byDetailId[detailId]
+        lock.unlock()
+        return value
+    }
+}
+
 extension DetailResult {
     /// 有无可播集单源：sources 空或全线 episodes 空都算无源，
     /// 合成兜底与播放键共用此判据，不各算各的。
@@ -2346,23 +2388,41 @@ extension DetailResult {
     }
     /// 无 sources 详情合成线路单源（Models 解码与 App 合并
     /// 条目兜底共用）：episodeItems > childItems 可播线路 >
-    /// videoUrl 直达 > link-only。有下级 childItems 的目录页
-    /// 与导航型详情（person/genre/folder 等）不合成，不拿
-    /// 分类/人物 link 硬调 loadResource；type:detail 本身
-    /// 不是导航型（KBJ Panda 直播间即 detail+link-only），
-    /// childItems 空时照常合成，有下级时由 childItems 守卫拦。
+    /// videoUrl 直达 > link-only。导航型详情（person/genre/
+    /// folder 等）不合成，不拿分类/人物 link 硬调
+    /// loadResource；type:detail 本身不是导航型（KBJ Panda
+    /// 直播间即 detail+link-only），detail/url 带导航
+    /// childItems 时自身 link 照常出线、子条目行并存下钻，
+    /// 无 type 的目录页带下级仍不合成。link-only 与 child
+    /// link 线认 loadResource 声明判定：已知未声明不合成
+    /// （假播放键），未知兼容合成，videoUrl 直达不受限。
     static func synthesizedSources(
         id: String, episodeItems: [Episode]?,
         childItems: [Item]?, videoUrl: String?, link: String?,
         type: String?, mediaType: String?, isLive: Bool?,
         playerType: PlayerTypeHint?,
         customHeaders: [String: String]?,
-        season: Int?, episode: Int?) -> [Source] {
-        if let eps = episodeItems, !eps.isEmpty {
+        season: Int?, episode: Int?,
+        loadResourceDeclared: Bool? = nil) -> [Source] {
+        let declared = loadResourceDeclared
+            ?? LoadResourceDeclarationCache.declared(detailId: id)
+        // episodeItems 同认声明：未声明时只留 videoUrl 直达集，
+        // 纯 link 集取流无门不造假播放键；全滤空落下方分支
+        let eps = (episodeItems ?? []).filter {
+            declared != false
+                || !($0.videoUrl?.trimmingCharacters(
+                    in: .whitespacesAndNewlines).isEmpty ?? true)
+        }
+        if !eps.isEmpty {
             return [Source(id: "default", name: "播放资源",
                            episodes: eps)]
         }
-        let playable = (childItems ?? []).filter { $0.isPlayableChildItem }
+        let playable = (childItems ?? []).filter {
+            $0.isPlayableChildItem
+                && (declared != false
+                    || !($0.videoUrl?.trimmingCharacters(
+                        in: .whitespacesAndNewlines).isEmpty ?? true))
+        }
         if !playable.isEmpty {
             var seenSourceIds = Set<String>()
             var seenEpisodeIds = Set<String>()
@@ -2407,8 +2467,10 @@ extension DetailResult {
         // link-only：无分集/可播子项/直链、只带 link 的详情
         // （SOOP/Stripchat 等 type:url 直播间、单片取流条目；
         // KBJ Panda type:detail 直播间同形态，detail 不入
-        // navTypes——真机 0 线路实锤）。有下级 childItems 时
-        // 是目录页不合成（下方守卫）；导航型不合成。
+        // navTypes——真机 0 线路实锤）。detail/url/直播详情
+        // 带导航 childItems 时自身 link 仍出线（子条目行
+        // 并存）；无 type 目录页带下级不合成，导航型不合成，
+        // 已知未声明 loadResource 不合成假播放键。
         let navTypes: Set<String> = ["person", "genre",
             "category", "folder", "album", "playlist", "series",
             "season", "search", "tmdb"]
@@ -2416,7 +2478,10 @@ extension DetailResult {
             .lowercased() ?? ""
         let mediaKey = mediaType?.trimmingCharacters(in: .whitespaces)
             .lowercased() ?? ""
-        guard (childItems ?? []).isEmpty,
+        guard declared != false,
+              (childItems ?? []).isEmpty
+                || ["detail", "url"].contains(typeKey)
+                || isLive == true,
               !navTypes.contains(typeKey),
               !["person", "album", "playlist", "genre"].contains(mediaKey),
               let link = LiveClassifier.firstNonEmpty([link]),
@@ -3061,5 +3126,143 @@ enum ModuleI18n {
             }), let hit = dictionaries[dictKey]?[text] { return hit }
         }
         return text
+    }
+}
+
+/// 猫源 detail 回包播放串解析单源（2026-12-22 Da小影详情暂无
+/// 播放源）：旧 findPlay 只认 vod_play_url 字符串，数组/异名键
+/// （play_url/episodes/vod_play_list）全漏，detail 恒回 nil 只报
+/// 通用文案、原始回包只进 NSLog 真机盲查。本枚举纯解析可单测：
+/// 播放串归一（串/数组/集对象数组）、异名键递归查找、业务错误
+/// 原样提取、诊断串脱敏截断、数字 id 变体。
+enum CatDetailPlay {
+    /// 播放串键优先级：标准键先，异名键后（同层多键不串台）。
+    static let playKeys = ["vod_play_url", "play_url",
+                           "vod_play_list", "episodes"]
+    /// 线路名键优先级（与播放串同层取）。
+    static let fromKeys = ["vod_play_from", "play_from"]
+
+    /// 任意形态播放值归一成 `名$地址#名$地址$$$线路` 串：
+    /// 字符串原样；字符串数组逐项一线路 join $$$；集对象数组
+    /// （{name/title, url/link/id}）拼一线路；对象值逐值一线路
+    /// （键排序保序稳定）。空/无有效项回 nil，不造假播放键。
+    static func playString(from value: Any?) -> String? {
+        guard let value else { return nil }
+        if let s = value as? String {
+            let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            return t.isEmpty ? nil : t
+        }
+        if let a = value as? [Any] {
+            // 集对象数组：每项 {name,title,url,link,id} 拼一线路
+            let eps: [String] = a.compactMap { item in
+                guard let d = item as? [String: Any] else { return nil }
+                let url = ["url", "link", "id"].lazy
+                    .compactMap { playString(from: d[$0]) }.first
+                guard let url, !url.contains("$") else { return nil }
+                let name = ["name", "title"].lazy
+                    .compactMap { d[$0] as? String }
+                    .first { !$0.isEmpty } ?? "播放"
+                let clean = name
+                    .replacingOccurrences(of: "$", with: " ")
+                    .replacingOccurrences(of: "#", with: " ")
+                return "\(clean)$\(url)"
+            }
+            if !eps.isEmpty { return eps.joined(separator: "#") }
+            let lines = a.compactMap { playString(from: $0) }
+            return lines.isEmpty ? nil : lines.joined(separator: "$$$")
+        }
+        if let d = value as? [String: Any] {
+            let lines = d.keys.sorted().compactMap { playString(from: d[$0]) }
+            return lines.isEmpty ? nil : lines.joined(separator: "$$$")
+        }
+        return nil
+    }
+
+    /// 递归找带播放串的层：先本层按键优先级，再子层（字典值
+    /// 按键排序、数组保序，查找结果确定不随哈希序漂移）。
+    /// 回 (该层字典, 归一播放串)；无播放串回 nil。
+    static func findPlay(in object: Any) -> ([String: Any], String)? {
+        if let d = object as? [String: Any] {
+            for key in playKeys {
+                // episodes 字符串数组是同一线路的集，join #；
+                // 其余键字符串数组逐项一线路（playString 内 join $$$）
+                if key == "episodes", let a = d[key] as? [Any],
+                   a.allSatisfy({ $0 is String }) {
+                    let eps = a.compactMap { playString(from: $0) }
+                    if !eps.isEmpty {
+                        return (d, eps.joined(separator: "#"))
+                    }
+                    continue
+                }
+                if let s = playString(from: d[key]) { return (d, s) }
+            }
+            for key in d.keys.sorted() {
+                if let r = findPlay(in: d[key] as Any) { return r }
+            }
+        } else if let a = object as? [Any] {
+            for v in a {
+                if let r = findPlay(in: v) { return r }
+            }
+        }
+        return nil
+    }
+
+    /// 同层线路名（字符串原样、数组 join $$$），无回 nil。
+    static func playFrom(in dict: [String: Any]) -> String? {
+        for key in fromKeys {
+            if let s = playString(from: dict[key]) { return s }
+        }
+        return nil
+    }
+
+    /// detail 回包业务错误原样提取：error 串优先；message/msg
+    /// 只在无播放串且非成功词时认（ok/success 不误报）。
+    /// 递归一层 list/data 容器外壳。无回 nil。
+    static func businessError(in object: Any) -> String? {
+        guard let d = object as? [String: Any] else { return nil }
+        if findPlay(in: d) != nil { return nil }
+        for key in ["error", "message", "msg"] {
+            guard let s = (d[key] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+                  !s.isEmpty else { continue }
+            let low = s.lowercased()
+            if ["ok", "success", "成功"].contains(low) { continue }
+            return s
+        }
+        for key in ["data", "list"] {
+            if let sub = d[key], let e = businessError(in: sub) { return e }
+        }
+        return nil
+    }
+
+    /// 数字 id 变体：纯数字 id 才有（去重保序），非数字回空。
+    static func numericIds(from ids: [String]) -> [Int] {
+        var seen = Set<Int>()
+        return ids.compactMap { id in
+            guard !id.isEmpty, id.allSatisfy({ $0.isNumber }),
+                  let n = Int(id), seen.insert(n).inserted else { return nil }
+            return n
+        }
+    }
+
+    /// 诊断串脱敏截断：原始回包上屏前抹 token/key/password/
+    /// cookie 类键值与 URL 查询串，截 400 字。只供详情错误区
+    /// 定点形态，不回完整签名直链。
+    static func diagnostic(raw: String) -> String {
+        var s = raw
+        let patterns = [
+            "(?i)\"(token|key|password|passwd|cookie|authorization|sign|signature)\"\\s*:\\s*\"[^\"]*\"",
+            "(?i)(https?://[^\\s\"']+)\\?[^\\s\"']*",
+        ]
+        for (i, p) in patterns.enumerated() {
+            guard let re = try? NSRegularExpression(pattern: p) else { continue }
+            let range = NSRange(s.startIndex..., in: s)
+            s = re.stringByReplacingMatches(
+                in: s, range: range,
+                withTemplate: i == 0 ? "\"$1\":\"***\"" : "$1?***")
+        }
+        let flat = s.replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespaces)
+        return String(flat.prefix(400))
     }
 }
