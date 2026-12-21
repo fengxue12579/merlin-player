@@ -57,14 +57,15 @@ final class StallMemoryTests: XCTestCase {
     }
 
     func testPreferredKernelMultiBad() {
-        // 多槽并存不乒乓：选定 FS 坏、Aether 也坏挑重封装，
-        // 再坏挑 AV，全坏回 nil 走原选定
+        // 多槽并存不乒乓：选定 FS 坏、Aether 也坏回 nil
+        // （AV/重封装只作会话降档/手动，不作起始替代，
+        // 2026-12-22 自动识别被绕过实锤），再记坏仍 nil
         let line = uniqueLine("multi")
         StallMemory.record(line: line, badKernel: "fsplayer")
         StallMemory.record(line: line, badKernel: "aether")
-        XCTAssertEqual(StallMemory.preferredKernel(line: line, selected: "fsplayer"), "remux")
+        XCTAssertNil(StallMemory.preferredKernel(line: line, selected: "fsplayer"))
         StallMemory.record(line: line, badKernel: "remux")
-        XCTAssertEqual(StallMemory.preferredKernel(line: line, selected: "fsplayer"), "avplayer")
+        XCTAssertNil(StallMemory.preferredKernel(line: line, selected: "fsplayer"))
         StallMemory.record(line: line, badKernel: "avplayer")
         XCTAssertNil(StallMemory.preferredKernel(line: line, selected: "fsplayer"))
         // 选定不在坏集合时多槽也不换：只坏 FS+Aether、选定 AV 不动

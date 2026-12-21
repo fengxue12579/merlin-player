@@ -346,13 +346,23 @@ final class ModelsTests: XCTestCase {
         XCTAssertEqual(panda.sources.count, 1)
         XCTAssertEqual(panda.sources.first?.episodes.first?.link,
                        "kbj:1")
-        // type:detail 带下级 childItems 是目录页，仍不合成
+        // type:detail 带导航 childItems：自身 link 仍出线，
+        // 子条目行并存下钻（全量自查 6，0 线路根因二）
         let drill = try decode(DetailResult.self, """
         {"id": "d9", "type": "detail", "title": "剧", "link": "mod:d9",
          "childItems": [{"id": "v1", "type": "detail",
                          "title": "某集", "link": "mod:v1"}]}
         """)
-        XCTAssertTrue(drill.sources.isEmpty)
+        XCTAssertEqual(drill.sources.count, 1)
+        XCTAssertEqual(drill.sources.first?.episodes.first?.link,
+                       "mod:d9")
+        // 无 type 目录页带下级仍不合成
+        let dir = try decode(DetailResult.self, """
+        {"id": "d10", "title": "目录", "link": "mod:d10",
+         "childItems": [{"id": "v2", "type": "detail",
+                         "title": "某集", "link": "mod:v2"}]}
+        """)
+        XCTAssertTrue(dir.sources.isEmpty)
     }
 
     func testDetailSynthesizePriorityAndExistingSourcesKept() throws {
