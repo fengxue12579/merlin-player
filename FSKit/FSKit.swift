@@ -53,6 +53,7 @@ public struct FSExternalSubtitle {
     variantLabels: [String] = [], currentVariant: Int = 0,
     onSelectVariant: ((Int) -> Void)? = nil,
     onNext: (() -> Void)? = nil,
+    autoNextEnabled: Bool = true,
     isLive: Bool = false, currentKernel: String = "fsplayer",
     danmakuOn: Bool = true, danmakuCount: Int = 0,
     onToggleDanmaku: ((Bool) -> Void)? = nil,
@@ -85,7 +86,7 @@ public struct FSExternalSubtitle {
     v.onSelectEpisode = onSelectEpisode
     v.variantLabels = variantLabels; v.currentVariant = currentVariant
     v.onSelectVariant = onSelectVariant
-    v.onNext = onNext; v.currentKernel = currentKernel
+    v.onNext = onNext; v.autoNextEnabled = autoNextEnabled; v.currentKernel = currentKernel
     v.danmakuOn = danmakuOn; v.danmakuCount = danmakuCount
     v.onToggleDanmaku = onToggleDanmaku; v.onOpenDanmakuPanel = onOpenDanmakuPanel
     v.danmakuLayer = danmakuLayer
@@ -291,6 +292,7 @@ private struct FSPlayerTrialView: View {
     var currentVariant: Int = 0
     var onSelectVariant: ((Int) -> Void)? = nil
     var onNext: (() -> Void)? = nil
+    var autoNextEnabled = true
     var currentKernel: String = "fsplayer"
     var danmakuOn: Bool = true
     var danmakuCount: Int = 0
@@ -544,7 +546,7 @@ private struct FSPlayerTrialView: View {
                                isLive: isLive, streamURL: url.absoluteString,
                                onSpeedChange: { showSpeed = $0; if !$0 { scheduleHide() } },
                                danmakuOnOverride: danmakuOn,
-                               chromeVisible: showControls)
+                               chromeVisible: showControls && panel == nil)
                 }
                 if let panel { panelView(panel, width: geo.size.width) }
             }
@@ -1183,7 +1185,7 @@ private struct FSPlayerTrialView: View {
             if watchdogSuppressed { return }
             autoFail("FSPlayer 播放出错，可重试或切内核")
         } else if reason == 0 && !effectiveLive {   // 播完（形态兜底直播不自动下一集）
-            if let onNext, !didEnd {
+            if autoNextEnabled, let onNext, !didEnd {
                 didEnd = true
                 onNext()
             } else {
@@ -1432,7 +1434,7 @@ private struct FSPlayerTrialView: View {
             }
             seekStartIfNeeded()
             // 片尾自动下一集（与 Aether 同口径）
-            if autoSkip, !effectiveLive, effectiveSkipOutro > 0, dur > effectiveSkipOutro + 30, pos > 5, pos >= dur - effectiveSkipOutro, !didSkipOutro {
+            if autoNextEnabled, autoSkip, !effectiveLive, effectiveSkipOutro > 0, dur > effectiveSkipOutro + 30, pos > 5, pos >= dur - effectiveSkipOutro, !didSkipOutro {
                 didSkipOutro = true
                 if let onNext { onNext() } else { seek(to: dur) }
             }
