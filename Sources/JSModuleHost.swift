@@ -72,7 +72,7 @@ struct RexActionDeclRuntime: Codable {
 struct RexEntryDeclRuntime: Codable {
     var id: String
     var functionName: String
-    var type: String            // video/person/stream/subtitle/danmu
+    var type: String            // video/person/detail/stream/subtitle/danmu
     var title: String?
     var subtitle: String?
     var iconurl: String?
@@ -160,8 +160,12 @@ enum RexContract {
         "count", "offset", "folder", "constant", "timezone",
         "userId", "configId",
     ]
+    // detail：聚合短剧等 Rex 模块把 loadDetail 显式声明进
+    // modules[] 且 type="detail"（真机导入被拒实锤），须认；
+    // detail 入口不进 video 分区（entryCategories 只认 video），
+    // 调用走 loadDetail 固定名别名，与未声明时同路。
     static let entryTypes: Set<String> = [
-        "video", "person", "stream", "subtitle", "danmu",
+        "video", "person", "detail", "stream", "subtitle", "danmu",
     ]
 
     static func stringify(_ v: Any?) -> String? {
@@ -525,7 +529,7 @@ enum RexContract {
                     typeDeclared = false
                 }
                 guard entryTypes.contains(type) else {
-                    throw JSError.message("入口 \(fn) type 不支持: \(type)（video/person/stream/subtitle/danmu）")
+                    throw JSError.message("入口 \(fn) type 不支持: \(type)（video/person/detail/stream/subtitle/danmu）")
                 }
                 // id 缺省：Rex 用标题计算（算法未公开不猜），
                 // Merlin 用 functionName 兜底，改标题不丢入口身份；
@@ -543,8 +547,9 @@ enum RexContract {
                     throw JSError.message("modules 入口 id 重复: \(eid)")
                 }
                 // type 未声明时按固定 id 推断（danmu 三段/
-                // loadResource/loadSubtitle），不让弹幕/资源入口
-                // 冒充 video 分区进首页 categories（片②二轮）
+                // loadResource/loadSubtitle/loadDetail），不让
+                // 弹幕/资源/详情入口冒充 video 分区进首页
+                // categories（片②二轮；detail 兼容补 loadDetail）
                 if !typeDeclared {
                     if ["searchDanmu", "getDetail", "getComments",
                         "getCommentsWithSegmentTime"].contains(eid) {
@@ -553,7 +558,17 @@ enum RexContract {
                         type = "stream"
                     } else if eid == "loadSubtitle" {
                         type = "subtitle"
+                    } else if ["loadDetail", "detail"].contains(eid)
+                        || ["loadDetail", "detail"].contains(fn) {
+                        type = "detail"
                     }
+                }
+                // detail 入口 functionName 必须是固定名（调用走
+                // loadDetail 别名候选，换自定义名不会被调用，
+                // 与 stream/subtitle 同口径可读报错不静默失效）
+                if type == "detail",
+                   !["loadDetail", "detail"].contains(fn) {
+                    throw JSError.message("详情入口 functionName 必须是 loadDetail 或 detail（当前 id=\(eid) functionName=\(fn)），换名不会被调用")
                 }
                 if type == "stream", eid != "loadResource" || fn != "loadResource" {
                     throw JSError.message("资源入口 id 与 functionName 必须都是 loadResource（当前 id=\(eid) functionName=\(fn)），换名不会被调用")
