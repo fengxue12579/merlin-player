@@ -875,6 +875,42 @@ enum RexContract {
                 result[d.name] = s
             }
         }
+        // ②b 二级 chip 子 id 解码：categoryId 编码入口/枚举参数/
+        // 值时注入该参数（chip 选中值优先于保存值），categoryId
+        // 还原入口 id 不把编码串喂模块（参数名恰为 categoryId
+        // 时保留枚举值本身）。
+        if let entryDecl,
+           let child = RexEnumChild.parse(
+               stringify(result["categoryId"]) ?? ""),
+           child.entryId == entryDecl.id,
+           entryDecl.params.contains(where: {
+               $0.name == child.param && $0.type == "enumeration"
+           }) {
+            result[child.param] = child.value
+            if child.param != "categoryId" {
+                result["categoryId"] = entryDecl.id
+            }
+        }
+        // ②b2 filters 筛选行注入(2026-12-22 聚合短剧二级分类):
+        // UI 点 sub 筛选以 filters:{sub:值} 传 category,声明为
+        // enumeration 的同名参数取筛选值(优先保存值),随后②c
+        // 值域校验越界回落首选项。未声明键不注入不污染。
+        if let fdict = result["filters"] as? [String: Any] {
+            for d in declared where d.type == "enumeration" {
+                if let v = stringify(fdict[d.name]) {
+                    result[d.name] = v
+                }
+            }
+        }
+        // ②c 枚举值域校验（溏心次元分类空）：调用方/保存值越界
+        // （如 categoryId 枚举收到入口 id）回落首选项，快照与
+        // belongTo 按回落后的有效值判。
+        for d in declared where d.type == "enumeration" {
+            if let v = stringify(result[d.name]) {
+                result[d.name] = RexEnumChild.sanitized(
+                    v, options: d.enumOptions.compactMap { $0["value"] })
+            }
+        }
         // belongTo 快照：②覆盖后的有效值，缺失用声明默认
         // （控制参数未传时其默认值决定显隐）
         var snapshot: [String: String] = [:]
@@ -919,7 +955,21 @@ enum RexContract {
             }
             guard result[d.name] == nil, visible(d),
                   let def = d.defaultValue else { continue }
+            // 全局参数空串默认不注入（Stripchat/红果 workerUrl）：
+            // 显式空串会被模块当「清空配置」覆写其 storage 里
+            // 已保存地址，最高画质档整档消失；用户在设置里
+            // 主动清空走②保存空串覆写，不受此限。
+            if globalNames.contains(d.name), def.isEmpty,
+               saved[d.name] == nil { continue }
             result[d.name] = def
+        }
+        // ③b 补默认后枚举再校验：声明 value/default 写错越界
+        // 同样回落首选项（②c 只管调用方/保存值）。
+        for d in declared where d.type == "enumeration" {
+            if let v = stringify(result[d.name]) {
+                result[d.name] = RexEnumChild.sanitized(
+                    v, options: d.enumOptions.compactMap { $0["value"] })
+            }
         }
         // ⑤ 注入型声明才注入（覆盖调用方/保存值）
         for d in declared where d.isInjected {
@@ -1426,8 +1476,9 @@ final class JSModuleHost {
     }
 
     // MARK: - 入口解析（契约 entries 驱动，监工 F1/F2）
-    /// 宿主固定名 → 实际 JS 函数候选。纯 Rex：loadDetail 不在
-    /// modules[] 声明也无条件别名；video/search 入口 functionName
+    /// 宿主固定名 → 实际 JS 函数候选。纯 Rex：loadDetail/
+    /// loadResource/loadSubtitle 不在 modules[] 声明也无条件
+    /// 别名；video/search 入口 functionName
     /// 任意，靠入口 id→functionName 映射（home→loadHome 等）；
     /// category 靠 categoryId=入口 id 映射；条目 actions 不在
     /// 声明表，走专用放行通道（actionChannel）。
@@ -1487,25 +1538,22 @@ final class JSModuleHost {
                                  candidates: ["loadDetail", "detail"],
                                  decl: nil)
         case "resolve", "loadResource":
+            // 无条件别名（同 detail）：modules[] 没声明 stream
+            // 入口的纯 Rex 模块（半糖 v1.0.7 实锤）也落
+            // loadResource，缺失时 JS 侧回退 resolve(params)；
+            // 有 stream 声明时 decl 照带（缓存/参数口径不变）
             let decl = contract.entries.first { $0.type == "stream" }
-            if decl != nil || raw == "loadResource" {
-                return ResolvedEntry(raw: raw,
-                                     functionName: alias["resolve"]!,
-                                     candidates: ["loadResource", "resolve"],
-                                     decl: decl)
-            }
-            return ResolvedEntry(raw: raw, functionName: "resolve",
-                                 candidates: ["resolve"], decl: nil)
+            return ResolvedEntry(raw: raw,
+                                 functionName: alias["resolve"]!,
+                                 candidates: ["loadResource", "resolve"],
+                                 decl: decl)
         case "subtitle", "loadSubtitle":
+            // 无条件别名（同 detail/resolve）
             let decl = contract.entries.first { $0.type == "subtitle" }
-            if decl != nil || raw == "loadSubtitle" {
-                return ResolvedEntry(raw: raw,
-                                     functionName: alias["subtitle"]!,
-                                     candidates: ["loadSubtitle", "subtitle"],
-                                     decl: decl)
-            }
-            return ResolvedEntry(raw: raw, functionName: "subtitle",
-                                 candidates: ["subtitle"], decl: nil)
+            return ResolvedEntry(raw: raw,
+                                 functionName: alias["subtitle"]!,
+                                 candidates: ["loadSubtitle", "subtitle"],
+                                 decl: decl)
         case "home":
             let decl = contract.entries.first { $0.id == "home" }
                 ?? contract.entries.first { $0.functionName == "home" }
@@ -1515,8 +1563,10 @@ final class JSModuleHost {
                                  candidates: unique([fn, "home"]), decl: decl)
         case "category":
             let catId = RexContract.stringify(params["categoryId"]) ?? ""
-            let decl = contract.entries.first { $0.id == catId }
-                ?? contract.entries.first { $0.functionName == catId }
+            // 二级 chip 子 id 编码入口 id，先解码按入口对位
+            let entryId = RexEnumChild.parse(catId)?.entryId ?? catId
+            let decl = contract.entries.first { $0.id == entryId }
+                ?? contract.entries.first { $0.functionName == entryId }
             if let decl {
                 return ResolvedEntry(raw: raw, functionName: decl.functionName,
                                      candidates: unique([decl.functionName, "category"]),
@@ -1738,7 +1788,67 @@ final class JSModuleHost {
         func entryCategories() -> [[String: Any]] {
             (contract?.entries ?? [])
                 .filter { $0.type == "video" }
-                .map { ["id": $0.id, "name": $0.title ?? $0.id] }
+                .map { entry in
+                    var cat: [String: Any] = [
+                        "id": entry.id,
+                        "name": entry.title ?? entry.id]
+                    // 入口分类型枚举选项作二级 chip（溏心次元）：
+                    // 优先 cat/category/genre 等分类型参数，单枚
+                    // 枚举兜底；多枚非分类枚举（排序等）不混入。
+                    let enums = entry.params.filter {
+                        $0.type == "enumeration"
+                            && !$0.enumOptions.isEmpty
+                    }
+                    let catNames: Set<String> = [
+                        "cat", "category", "categoryId", "genre",
+                        "type", "class", "channel", "cate"]
+                    let param = enums.first {
+                        catNames.contains($0.name)
+                            || $0.title.contains("分类")
+                            || $0.title.contains("类别")
+                            || $0.title.contains("栏目")
+                    } ?? (enums.count == 1 ? enums.first : nil)
+                    // sub 子分类枚举作 filters 筛选行(2026-12-22
+                    // 聚合短剧:黄果sub80项/聚合平台子分类):cat
+                    // 作 children 二级 chip,sub 不再被丢弃;sort
+                    // 等非分类枚举不混入。点选经 compose filters
+                    // 注入 sub 参数。
+                    let subParam = enums.first {
+                        $0.name != param?.name
+                            && (["sub", "subcat", "subcategory",
+                                 "subCategory", "child"].contains($0.name)
+                                || $0.title.contains("子分类")
+                                || $0.title.contains("二级"))
+                    }
+                    if let subParam {
+                        cat["filters"] = [[
+                            "key": subParam.name,
+                            "name": subParam.title.isEmpty
+                                ? "子分类" : subParam.title,
+                            "options": subParam.enumOptions.compactMap {
+                                opt -> [String: Any]? in
+                                guard let v = opt["value"] else {
+                                    return nil
+                                }
+                                return ["value": v,
+                                        "name": opt["title"] ?? v]
+                            }]]
+                    }
+                    if let param {
+                        cat["children"] = param.enumOptions.compactMap {
+                            opt -> [String: Any]? in
+                            guard let v = opt["value"] else {
+                                return nil
+                            }
+                            return [
+                                "id": RexEnumChild.childId(
+                                    entryId: entry.id,
+                                    param: param.name, value: v),
+                                "name": opt["title"] ?? v]
+                        }
+                    }
+                    return cat
+                }
         }
         let page = Int(RexContract.stringify(params["page"]) ?? "") ?? 1
         // 防御三件(1.2.1 审计):字符串数组档位/字幕归一 {url}
@@ -3177,11 +3287,17 @@ final class JSModuleHost {
         version: strictFirstString(hmeta.version,
                                    isRex ? wm.version : null,
                                    isHawk ? h.version : null),
+        // icon 别名全认(2026-12-22媒体库图标全默认):Rex官方
+        // 字段iconurl,但存量模块普遍写ForwardWidget式icon,
+        // 只认iconurl则meta.icon恒nil、媒体库全默认符号
         icon: firstString(hmeta.icon, hmeta.iconurl, hmeta.iconUrl,
                           hmeta.iconURL,
+                          isRex ? wm.icon : null,
                           isRex ? wm.iconurl : null,
                           isRex ? wm.iconUrl : null,
-                          isRex ? wm.iconURL : null),
+                          isRex ? wm.iconURL : null,
+                          isHawk ? h.icon : null,
+                          isHawk ? h.iconurl : null),
         configSchema: field(isHawk ? h.configSchema : null),
         capabilities: field(isHawk ? h.capabilities : null),
         env: field(isHawk ? h.env : null),

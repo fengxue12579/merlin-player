@@ -443,13 +443,8 @@ struct LibraryCell<Icon: View>: View {
     let subtitle: String
     var badge: String? = nil
     let iconSize: CGFloat
-    var editing: Bool = false
-    var jiggleAngle: Double = 0
-    var jiggleDelay: Double = 0
     var highlighted: Bool = false
     @ViewBuilder var icon: Icon
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var jiggleOn = false
 
     var body: some View {
         VStack(spacing: 6) {
@@ -486,21 +481,8 @@ struct LibraryCell<Icon: View>: View {
         }
         .scaleEffect(highlighted ? 1.04 : 1)
         .animation(Theme.Motion.base, value: highlighted)
-        // 抖动自驱动 repeatForever：旧版 TimelineView 30fps
-        // 整网格重渲染、每格 entriesById 重建字典 O(n²)；
-        // 现每格只转自己，减动效/非编辑不转
-        .rotationEffect(.degrees(
-            editing && !reduceMotion
-                ? (jiggleOn ? jiggleAngle : -jiggleAngle) : 0))
-        .animation(
-            editing && !reduceMotion && jiggleAngle != 0
-                ? Animation.easeInOut(duration: 0.14)
-                    .repeatForever(autoreverses: true)
-                    .delay(jiggleDelay)
-                : Theme.Motion.fast,
-            value: jiggleOn)
-        .onAppear { if editing { jiggleOn = true } }
-        .onChange(of: editing) { on in jiggleOn = on }
+        // 媒体库不抖动(2026-12-22用户令直接去掉):编辑态
+        // 只显删除钮/拖放区,格子静止
         .contentShape(Rectangle())
     }
 }
@@ -998,15 +980,6 @@ struct LibraryView: View {
         return cellWidth * 0.78
     }
 
-    private func jiggleAngle(index: Int) -> Double {
-        if !editing || reduceMotion { return 0 }
-        // 相邻格反相、幅度微差，靠 cell 自驱动动画摆动
-        return (index % 2 == 0 ? 1.1 : -1.1)
-    }
-    private func jiggleDelay(index: Int) -> Double {
-        Double(index % 5) * 0.03
-    }
-
     @ViewBuilder
     private func mainGrid(width: CGFloat) -> some View {
         gridContent(width: width)
@@ -1138,9 +1111,6 @@ struct LibraryView: View {
         let cell = LibraryCell(title: entry.title, subtitle: entry.subtitle,
                                badge: searchBadge(entry, context: context),
                                iconSize: iconSize(width: width, columns: cellColumns),
-                               editing: editing,
-                               jiggleAngle: jiggleAngle(index: index),
-                               jiggleDelay: jiggleDelay(index: index),
                                highlighted: highlighted) {
             LibraryEntryIcon(entry: entry, size: iconSize(width: width, columns: cellColumns))
         }
@@ -1191,15 +1161,9 @@ struct LibraryView: View {
         let highlighted = editing && hoverToken == token &&
             hoverZone == .center && draggingToken != token &&
             !(draggingToken.map { LibraryLayoutStore.isFolderToken($0) } ?? false)
-        // 打开中冻结本格抖动：源格在浮层下继续转会让缩回落点错位
-        let cellJiggle = openFolderId == folder.id
-            ? 0 : jiggleAngle(index: index)
         let cell = LibraryCell(title: folder.name,
                                subtitle: "\(folder.memberIds.count) 个条目",
                                iconSize: iconSize(width: width),
-                               editing: editing,
-                               jiggleAngle: cellJiggle,
-                               jiggleDelay: jiggleDelay(index: index),
                                highlighted: highlighted) {
             LibraryFolderIcon(folder: folder, entriesById: byId,
                               size: iconSize(width: width))
@@ -1212,8 +1176,6 @@ struct LibraryView: View {
         let previewCell = LibraryCell(title: folder.name,
                                       subtitle: "\(folder.memberIds.count) 个条目",
                                       iconSize: iconSize(width: width),
-                                      editing: editing,
-                                      jiggleAngle: 0,
                                       highlighted: highlighted) {
             LibraryFolderIcon(folder: folder, entriesById: byId,
                               size: iconSize(width: width))

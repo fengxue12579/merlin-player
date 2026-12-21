@@ -555,13 +555,7 @@ struct PlayerLoadingView: View {
     @State private var started = Date()
     @State private var elapsed: Double = 0
     // 阶段文案人话化：内部词（解析地址/探测流形态）不上屏
-    private var humanStage: String {
-        switch stage {
-        case "解析地址…": return "正在找播放地址…"
-        case "探测流形态…": return "正在准备播放…"
-        default: return stage
-        }
-    }
+    private var humanStage: String { PlayerStageText.human(stage) }
     // 慢出口提前：不等满 timeout（解析 8 秒干等实锤），4 秒起
     // 给重试/取消，timeout 只作上限口径保留接口
     private var slowAfter: Double { min(timeout, 4) }
@@ -656,6 +650,9 @@ struct PlayerLoadingView: View {
                 elapsed = Date().timeIntervalSince(started)
             }
         }
+        // 根层黑底真全屏：一圈白边根治，呈现/导航容器底色不露
+        .background(Color.black.ignoresSafeArea())
+        .ignoresSafeArea()
         // 探测/解析期同播放期藏状态栏（直连/猫源入口旧版漏藏，
         // 顶部浅灰状态条压黑屏，录屏实锤；模块路宿主已藏不冲突）
         .statusBarHidden(true)
@@ -1478,25 +1475,41 @@ struct PosterImage: View {
     private static var inflight: [String: Flight] = [:]
     private static var fetchRunning = 0
     private static var fetchWaiters: [(UUID, CheckedContinuation<Bool, Never>)] = []
+    // lazyImage 专用池(2026-12-22 黄果整屏等待重试):每张走
+    // JSContext+整模块 evaluate+纯JS解密,与普通图共用12路时
+    // 冷启动整屏互挤批量失败进负缓存。专用封顶4路排队。
+    private static var lazyRunning = 0
+    private static var lazyWaiters: [(UUID, CheckedContinuation<Bool, Never>)] = []
     // 取消三窗口全覆盖,不留标记集(旧版fetchCancelled标记在任务
     // 已开跑后取消会泄漏、超256全清又可能误删未登记等待者的
     // 取消标记):登记前取消由登记时Task.isCancelled自查拒绝;
     // 排队中取消由onCancel摘除续体;已被唤醒后取消由调用方
     // sharedFetch在acquire后Task.isCancelled自查并fetchRelease。
-    private static func fetchAcquire() async -> Bool {
+    private static func fetchAcquire(lazy: Bool = false) async -> Bool {
         let waiterID = UUID()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
                 flightLock.lock()
                 if Task.isCancelled {
                     flightLock.unlock(); cont.resume(returning: false)
+                } else if lazy {
+                    if lazyWaiters.isEmpty && lazyRunning < 4 {
+                        lazyRunning += 1; flightLock.unlock()
+                        cont.resume(returning: true)
+                    } else {
+                        lazyWaiters.append((waiterID, cont))
+                        flightLock.unlock()
+                    }
                 } else if fetchWaiters.isEmpty && fetchRunning < 12 {
                     fetchRunning += 1; flightLock.unlock(); cont.resume(returning: true)
                 } else { fetchWaiters.append((waiterID, cont)); flightLock.unlock() }
             }
         } onCancel: {
             flightLock.lock()
-            if let idx = fetchWaiters.firstIndex(where: { $0.0 == waiterID }) {
+            if lazy, let idx = lazyWaiters.firstIndex(where: { $0.0 == waiterID }) {
+                let cont = lazyWaiters.remove(at: idx).1
+                flightLock.unlock(); cont.resume(returning: false)
+            } else if let idx = fetchWaiters.firstIndex(where: { $0.0 == waiterID }) {
                 let cont = fetchWaiters.remove(at: idx).1
                 flightLock.unlock(); cont.resume(returning: false)
             } else {
@@ -1504,17 +1517,24 @@ struct PosterImage: View {
             }
         }
     }
-    private static func fetchRelease() {
+    private static func fetchRelease(lazy: Bool = false) {
         flightLock.lock()
-        fetchRunning -= 1
         var wake: CheckedContinuation<Bool, Never>? = nil
-        if !fetchWaiters.isEmpty && fetchRunning < 12 {
-            wake = fetchWaiters.removeLast().1; fetchRunning += 1
+        if lazy {
+            lazyRunning -= 1
+            if !lazyWaiters.isEmpty && lazyRunning < 4 {
+                wake = lazyWaiters.removeLast().1; lazyRunning += 1
+            }
+        } else {
+            fetchRunning -= 1
+            if !fetchWaiters.isEmpty && fetchRunning < 12 {
+                wake = fetchWaiters.removeLast().1; fetchRunning += 1
+            }
         }
         flightLock.unlock()
         wake?.resume(returning: true)
     }
-    static func sharedFetch(key: String,
+    static func sharedFetch(key: String, lazy: Bool = false,
                             make: @escaping () async -> UIImage?) async -> UIImage? {
         flightLock.lock()
         if negativeUntil.count > 512 {
@@ -1533,22 +1553,24 @@ struct PosterImage: View {
         }
         let flightID = UUID()
         let t = Task { () -> (UIImage?, Bool) in
-            guard await fetchAcquire() else { return (nil, true) }
+            guard await fetchAcquire(lazy: lazy) else { return (nil, true) }
             flightLock.lock()
             if var e = inflight[key], e.id == flightID { e.started = true; inflight[key] = e }
             flightLock.unlock()
-            if Task.isCancelled { fetchRelease(); return (nil, true) }
+            if Task.isCancelled { fetchRelease(lazy: lazy); return (nil, true) }
             let r = await make()
-            fetchRelease()
+            fetchRelease(lazy: lazy)
             return (r, r == nil && Task.isCancelled)
         }
         inflight[key] = Flight(id: flightID, task: t, interested: 1, started: false)
         flightLock.unlock()
-        return await awaitFlight(key: key, flightID: flightID, task: t, creator: true)
+        return await awaitFlight(key: key, flightID: flightID, task: t,
+                                 creator: true, lazy: lazy)
     }
     private static func awaitFlight(key: String, flightID: UUID,
                                     task: Task<(UIImage?, Bool), Never>,
-                                    creator: Bool) async -> UIImage? {
+                                    creator: Bool,
+                                    lazy: Bool = false) async -> UIImage? {
         let (ui, cancelled) = await withTaskCancellationHandler {
             await task.value
         } onCancel: {
@@ -1569,7 +1591,7 @@ struct PosterImage: View {
             if inflight[key]?.id == flightID {
                 inflight[key] = nil
                 if !cancelled {
-                    if ui == nil { negativeUntil[key] = Date().addingTimeInterval(30) }
+                    if ui == nil { negativeUntil[key] = Date().addingTimeInterval(lazy ? 5 : 30) }
                     else { negativeUntil[key] = nil }
                 }
             }
@@ -1938,7 +1960,7 @@ struct PosterImage: View {
                     Self.removeDisk(lazyKey) // 坏文件删掉走 lazy 重取
                 }
                 // 在途去重+负缓存同网络路：同图多 cell 只调一次 lazyImage
-                let fetched = await Self.sharedFetch(key: lazyKey) {
+                let fetched = await Self.sharedFetch(key: lazyKey, lazy: true) {
                     struct LazyResult: Codable { var mimeType: String?; var base64: String }
                     let lazyResult: LazyResult?
                     do {
@@ -2283,15 +2305,23 @@ struct DetailView: View {
         // 头图认详情 backdrop 优先（旧版列表 backdrop 压详情图、
         // 空串还遮蔽全部兜底）；海报小图同走清洗链（监工 F3：
         // 逐候选清洗，代码串不遮蔽有效兜底）
-        let heroURL = PeopleCleaner.firstCleanAvatar(
-            [d.backdrop, d.backdropPaths?.first, item.backdrop,
-             item.backdropPaths?.first, d.detailPoster, d.coverUrl, d.poster,
-             item.detailPoster, item.coverUrl, item.poster])
+        // 封面主备双路：详情图与列表图全候选成链，主图过期/404
+        // 切备图（Stripchat 快照同图两处等待重试根因）
+        let heroChain = PeopleCleaner.cleanAvatarChain(
+            [d.backdrop] + (d.backdropPaths ?? []).map { $0 as String? }
+            + [item.backdrop]
+            + (item.backdropPaths ?? []).map { $0 as String? }
+            + [d.detailPoster, d.coverUrl, d.poster, d.previewPoster,
+               item.detailPoster, item.coverUrl, item.poster])
+        let posterChain = PeopleCleaner.cleanAvatarChain(
+            [d.detailPoster, d.poster, d.coverUrl, d.previewPoster,
+             item.detailPoster, item.poster, item.coverUrl,
+             d.backdrop, item.backdrop])
+        let heroURL = heroChain.first
         return DetailHeroHeader(
             title: d.title, meta: metaLine(d),
-            posterURL: PeopleCleaner.firstCleanAvatar(
-                [d.detailPoster, d.poster, d.coverUrl, d.previewPoster,
-                 item.detailPoster, item.poster, item.coverUrl]),
+            posterURL: posterChain.first,
+            posterFallbackURLStrings: Array(posterChain.dropFirst()),
             posterModule: module,
             posterBaseURL: PosterURLResolver.moduleBase(
                 module, itemTypes: [d.type, item.type]),
@@ -2300,7 +2330,8 @@ struct DetailView: View {
             PosterImage(urlString: heroURL, module: module,
                         baseURL: PosterURLResolver.moduleBase(
                             module, itemTypes: [d.type, item.type]),
-                        headers: d.customHeaders ?? item.customHeaders)
+                        headers: d.customHeaders ?? item.customHeaders,
+                        fallbackURLStrings: Array(heroChain.dropFirst()))
         }
     }
 
@@ -2701,10 +2732,16 @@ struct DetailView: View {
                                ? subGroup.entries.count : min(3, subGroup.entries.count))
                     }
                     VStack(alignment: .leading, spacing: 10) {
+                        // 通用名去重：单组「播放资源」组头与分区头
+                        // 同名同数，整行抑制（Stripchat 三层同名）
+                        if ResourceLabelPolicy.showsGroupHeader(
+                            sectionTitle: "播放资源", major: drive.major,
+                            groupCount: driveGroups.count) {
                         ResourceGroupHeader(
                             title: drive.major, strategy: "精选",
                             shown: driveShown, total: driveTotal,
                             font: .subheadline.bold())
+                        }
                         ForEach(drive.subs, id: \.sub) { subGroup in
                             if !subGroup.entries.isEmpty {
                                 let groupKey = "\(drive.major)|\(subGroup.sub)"
@@ -2757,8 +2794,13 @@ struct DetailView: View {
                                                 let bucket = QualityBucket.bucket(source.name + " " + ep.name)
                                                 let option = ResourceLineOption(
                                                     id: entryId,
-                                                    title: source.name.components(separatedBy: .whitespacesAndNewlines)
-                                                        .filter { !$0.isEmpty }.joined(separator: " "),
+                                                    title: ResourceLabelPolicy.cardTitle(
+                                                        sourceName: source.name
+                                                            .components(separatedBy: .whitespacesAndNewlines)
+                                                            .filter { !$0.isEmpty }
+                                                            .joined(separator: " "),
+                                                        episodeName: ep.name,
+                                                        index: idx),
                                                     path: ResourceLineOption.displayPath(
                                                         ep.id, fallback: "\(bucket) · \(ep.name)"),
                                                     source: module.name,
@@ -2772,7 +2814,11 @@ struct DetailView: View {
                                                         options: all.map { e in
                                                             let b = QualityBucket.bucket(e.2.name + " " + e.3.name)
                                                             return ResourceLineOption(
-                                                                id: e.0, title: e.2.name,
+                                                                id: e.0,
+                                                                title: ResourceLabelPolicy.cardTitle(
+                                                                    sourceName: e.2.name,
+                                                                    episodeName: e.3.name,
+                                                                    index: e.1),
                                                                 path: ResourceLineOption.displayPath(
                                                                     e.3.id, fallback: "\(b) · \(e.3.name)"),
                                                                 source: module.name,
@@ -3258,6 +3304,9 @@ struct PlayerPage: View {
     // 重封装失败回退状态位（按 URL 记）：压过分离音轨强制重封装条件，
     // 否则失败只改 kernel、useRemux 仍 true，停在 spinner 假出口。手动再选重封装时清除重试
     @State private var remuxFailedURL: String? = nil
+    // 过期重取计数上提宿主（半糖录屏）：跨内层视图重建保留，
+    // 同集封顶 1 次；切集/手动重试清零（resolve 非过期路清）
+    @State private var expiredRefetchCount = 0
     // Aether 自动失败状态位（按 URL 记）：杜比/HDR原样身份路由回
     // Aether 的防环凭据。旧版拿 kernel != "avplayer" 当防环，
     // 粘性/模块钉/默认选的 AV 也被当失败终点，身份压不过粘性
@@ -3554,7 +3603,10 @@ struct PlayerPage: View {
             playerTypeKernelApplied = false
             return
         }
-        let target = declared.hint == .system ? "avplayer" : "aether"
+        // 默认 Aether（2026-12-22 用户令）：playerType=system 只作
+        // 提示不钉 AV 起始，AV 只作失败回退/显性手动/设置默认；
+        // 旧版 system 钉 AV、AV 失败又罢工，别的内核能播也不换
+        let target = "aether"
         if userManuallyChoseKernel || explicitManualSelection {
             NSLog("[PlayerType] declared=%@ basis=%@ overriddenBy=manual kernel=%@",
                   declared.hint.rawValue, declared.basis, kernel)
@@ -3741,7 +3793,15 @@ struct PlayerPage: View {
                     || (kernel == "fsplayer"
                         && !(isHDR10Content && !hdrToSDRSetting)))
     }
+    // 直播 FLV/RTMP 不进重封装（半糖录屏）：粘性/卡顿/降档选的
+    // remux 被挡时落 Aether 分支，不落 AV 假出口
+    private var liveRemuxBlocked: Bool {
+        LiveClassifier.remuxBlockedForLive(
+            isLive: isLiveStream, url: currentURL?.absoluteString ?? "",
+            explicitManual: explicitManualSelection)
+    }
     private var useRemux: Bool {
+        if liveRemuxBlocked { return false }
         if remuxFailedURL != nil && remuxFailedURL == currentURL?.absoluteString { return false }
         // 分离音轨只能重封装合流（身份例外：有声优先）；直播分离音轨不进。
         if !isLiveStream && hasSeparateAudio && kernel != "avplayer" { return true }
@@ -3843,9 +3903,11 @@ struct PlayerPage: View {
             }
             if !didAutoFullscreen {
                 didAutoFullscreen = true
-                // 进全屏走统一动画事务（退修·disablesAnimations 残留清除），
-                // 与退出缩回同曲线，进退同路径
-                withAnimation(Theme.Motion.base) { showFullscreen = true }
+                // 进全屏黑底无动画挂载（半糖录屏斜转）：挂载与方向
+                // 请求同帧+布局动画把竖屏尺寸斜拉横屏；方向请求
+                // 在 PlayerOrientationModifier 延后一帧
+                var tx = Transaction(); tx.disablesAnimations = true
+                withTransaction(tx) { showFullscreen = true }
             }
         }
         .onChange(of: showFullscreen) { shown in
@@ -3875,7 +3937,8 @@ struct PlayerPage: View {
                     // 旧版整 overlay 门控，桥随锁钮一并被撤
                     PlayerLockOverlay(
                         interactive: currentURL != nil && !probePending
-                            && !exitingPlayer)
+                            && !loading && !exitingPlayer
+                            && startedPlayingURL == currentURL?.absoluteString)
                         .opacity(exitFade ? 0 : 1)
                 }
                 // 弹幕面板开合信号给宿主 PlayerLockOverlay：面板开时
@@ -3895,6 +3958,8 @@ struct PlayerPage: View {
                 .onDisappear {
                     PlayerPanelSignal.post(source: "danmaku-app", open: false)
                 }
+                .background(Color.black.ignoresSafeArea())
+                .ignoresSafeArea()
                 // 退出无缩放转场（斜转拉伸实锤）：淡出由 exitFade
                 // 在层内完成，移除本身无动画
                 .transition(.identity)
@@ -3922,7 +3987,8 @@ struct PlayerPage: View {
                             .clipped()
 
                         Button {
-                            withAnimation(Theme.Motion.base) { showFullscreen = true }
+                            var tx = Transaction(); tx.disablesAnimations = true
+                            withTransaction(tx) { showFullscreen = true }
                         } label: {
                             Label("继续播放", systemImage: "play.fill")
                                 .font(.headline)
@@ -4062,9 +4128,16 @@ struct PlayerPage: View {
                                                    ? "avplayer" : "aether")
                                         },
                                         onExpiredLink: {
-                                            // P1-播13 签名过期 403/410：重新 resolve
-                                            // 取新链（不记卡顿记忆、不断定内核坏）
-                                            Task { await resolve() }
+                                            // 过期重取同集封顶 1 次（半糖录屏循环）：
+                                            // 第二次直接错误页人话，不再探测-重取
+                                            guard LiveClassifier.expiredRefetchAllowed(
+                                                count: expiredRefetchCount) else {
+                                                error = "直播源拒绝访问，房间可能已下线"
+                                                currentURL = nil
+                                                return
+                                            }
+                                            expiredRefetchCount += 1
+                                            Task { await resolve(expiredRefetch: true) }
                                         },
                                         progressKey: progressKey,
                                         episodeNames: isLiveStream ? [] : source.episodes.map { $0.name },
@@ -4075,7 +4148,8 @@ struct PlayerPage: View {
                                         variantLabels: effectiveVariantLabels,
                                         currentVariant: currentVariant,
                                         onSelectVariant: effectiveVariantURLs.count > 1 ? { idx in selectEffectiveVariant(idx) } : nil,
-                                        onNext: playerNextAction,
+                                        onNext: manualNextAction,
+                                        autoNextEnabled: !continuousPlayDeclaredFalse,
                                         skipOutro: (isLiveStream || continuousPlayDeclaredFalse) ? 0 : Double(UserDefaults.standard.integer(forKey: "skipOutro." + detail.title)))
                             .ignoresSafeArea()
                             .id("remux" + url.absoluteString + "\(episodeIndex)|" + episode.id)
@@ -4093,7 +4167,8 @@ struct PlayerPage: View {
                             variantLabels: effectiveVariantLabels,
                             currentVariant: currentVariant,
                             onSelectVariant: effectiveVariantURLs.count > 1 ? { idx in selectEffectiveVariant(idx) } : nil,
-                            onNext: playerNextAction,
+                            onNext: manualNextAction,
+                                        autoNextEnabled: !continuousPlayDeclaredFalse,
                             isLive: isLiveStream, currentKernel: "fsplayer",
                             danmakuOn: danmaku.isOn, danmakuCount: danmaku.items.count,
                             onToggleDanmaku: { danmaku.isOn = $0 },
@@ -4150,7 +4225,8 @@ struct PlayerPage: View {
                                 }
                                 let wasHDR = isHDR10Content
                                 let dest = isDolbyContent ? "avplayer"
-                                    : (wasHDR || remuxFailedURL == url.absoluteString)
+                                    : (wasHDR || remuxFailedURL == url.absoluteString
+                                       || liveRemuxBlocked)
                                         ? "aether" : "remux"
                                 fsFailedURL = url.absoluteString
                                 manualKernelChosenURL = nil; userManuallyChoseKernel = false
@@ -4168,7 +4244,7 @@ struct PlayerPage: View {
                             .ignoresSafeArea()
                             .id("fsplayer" + url.absoluteString + "\(episodeIndex)|" + episode.id)
                             .onAppear { NativePiPSession.shared.takeover(except: nil) }
-                    } else if (dolbyRoutedAether || hdrOriginalRoutedAether || kernel == "aether" || kernel == "auto") && !hasSeparateAudio {
+                    } else if (dolbyRoutedAether || hdrOriginalRoutedAether || liveRemuxBlocked || kernel == "aether" || kernel == "auto") && !hasSeparateAudio {
                         makeAetherTrialView(url: url, headers: currentHeaders,
                                             onClose: { closeFullscreen() },
                                             onFullscreen: { OrientationResolver.toggleFullscreen() },
@@ -4181,7 +4257,8 @@ struct PlayerPage: View {
                                             variantLabels: effectiveVariantLabels,
                                             currentVariant: currentVariant,
                                             onSelectVariant: effectiveVariantURLs.count > 1 ? { idx in selectEffectiveVariant(idx) } : nil,
-                                            onNext: playerNextAction,
+                                            onNext: manualNextAction,
+                                        autoNextEnabled: !continuousPlayDeclaredFalse,
                                             isLive: isLiveStream,
                                             // 杜比守卫压粘性 FS 时实际播 Aether，菜单选中态显实际内核
                                             // （显 fsplayer 会误报且点 FS 同值无-op 成假出口）
@@ -4228,7 +4305,7 @@ struct PlayerPage: View {
                                                        ? "avplayer"
                                                        : (fsFailedURL != url.absoluteString ? "fsplayer"
                                                           : (isHDR10Content ? "avplayer"
-                                                             : (remuxFailedURL != url.absoluteString ? "remux" : "avplayer"))))
+                                                             : (remuxFailedURL != url.absoluteString && !liveRemuxBlocked ? "remux" : "avplayer"))))
                                             },
                                             // 粘性手动选的 Aether 黑屏不自动切走（同 Views2
                                             // autoRouteEligible 口径）；身份路由进的 Aether
@@ -4297,17 +4374,15 @@ struct PlayerPage: View {
                                           // 才成立，旧版手动 AV 的 HDR 集降 Aether 过亮）；分离音轨
                                           // 降重封装合流（已失败过不重进）；FS/重封装都失败过停
                                           // 错误页手动选，不回 Aether 互踢（同 Views2）。直播不进重封装。
-                                          if !isLiveStream && hasSeparateAudio
-                                              && remuxFailedURL != url.absoluteString {
-                                              kernel = "remux"
-                                          } else if hdrRoutedFS {
-                                              kernel = "fsplayer"
-                                          } else if aetherFailedURL != url.absoluteString
-                                                      && !(fsFailedURL == url.absoluteString
-                                                           && remuxFailedURL == url.absoluteString) {
-                                              // Aether 已失败过（杜比/HDR原样落 AV 后 AV
-                                              // 再失败）不弹回 Aether 互踢，停错误页手动选
-                                              kernel = "aether"
+                                          if let dest = KernelFallbackRoute.afterAVFailure(
+                                              isLive: isLiveStream,
+                                              hasSeparateAudio: hasSeparateAudio,
+                                              hdrRoutedFS: hdrRoutedFS,
+                                              aetherFailed: aetherFailedURL == url.absoluteString,
+                                              fsFailed: fsFailedURL == url.absoluteString,
+                                              remuxFailed: remuxFailedURL == url.absoluteString) {
+                                              NSLog("[Kernel] avplayer failure -> %@ pos=%.1f", dest, aetherTime)
+                                              kernel = dest
                                           }
                                       },
                                       episodeNames: isLiveStream ? [] : source.episodes.map { $0.name },
@@ -4318,7 +4393,8 @@ struct PlayerPage: View {
                                       variantLabels: effectiveVariantLabels,
                                       currentVariant: currentVariant,
                                       onSelectVariant: effectiveVariantURLs.count > 1 ? { idx in selectEffectiveVariant(idx) } : nil,
-                                      onNext: playerNextAction, isLive: isLiveStream,
+                                      onNext: manualNextAction,
+                                        autoNextEnabled: !continuousPlayDeclaredFalse, isLive: isLiveStream,
                                       notice: (hasSeparateAudio && (kernel == "avplayer" || isLiveStream))
                                           ? "分离音轨未合流（无声）· 切重封装可合流" : nil,
                                       // 错误页手动出口与自动降档同路：分离音轨切重封装合流
@@ -4388,29 +4464,9 @@ struct PlayerPage: View {
                     .padding(.top, 56)
                     .allowsHitTesting(false)
                 }
-                // continuousPlay=false：播放器 onNext 置 nil 断自动
-                // 连播/自动跳片尾（auto 标记，见 playerNextAction），
-                // 手动下一集由宿主胶囊保留，不靠位置猜自动/手动
-                if continuousPlayDeclaredFalse, let manualNext = manualNextAction,
-                   currentURL != nil, !probePending {
-                    VStack {
-                        Spacer()
-                        HStack {
-                            Spacer()
-                            Button {
-                                manualNext()
-                            } label: {
-                                Label("下一集", systemImage: "forward.end.fill")
-                                    .font(.subheadline.bold())
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 16).padding(.vertical, 10)
-                                    .background(.ultraThinMaterial, in: Capsule())
-                            }
-                            .buttonStyle(PressableButtonStyle())
-                        }
-                    }
-                    .padding(.trailing, 16).padding(.bottom, 110)
-                }
+                // 下一集只留底栏（用户令）：continuousPlay=false 时
+                // onNext 传手动通道、autoNextEnabled=false 断自动
+                // 连播/跳片尾，不再宿主浮钮压更多面板
                 // 弹幕已注入各内核分支内部（画面上、控制/等待下），
                 // 宿主只留面板（压弹幕）；锁钮在外层 overlay 更上
                 if showDanmakuPanel {
@@ -4643,7 +4699,11 @@ struct PlayerPage: View {
     // 已自动失败过、或本 URL 已起播，一律挡下停错误页手动选；
     // 放行即记账，同内核不二试，链走完不回头循环
     private func autoSwitchAllowed(url: URL, from: String) -> Bool {
-        if startedPlayingURL == url.absoluteString {
+        // AV 失败不认已起播守卫（2026-12-22 真机罢工）：AV 播几秒
+        // 后 item.failed/卡死看门狗触发，旧守卫挡下停错误页，
+        // AE/FS 明明能播也不换。防环靠下方 autoTried 一轮账
+        // （同内核只自动试一次），不靠已起播证据。
+        if from != "avplayer", startedPlayingURL == url.absoluteString {
             NSLog("[Kernel] auto-switch blocked startedPlaying from=%@ pos=%.1f",
                   from, aetherTime)
             return false
@@ -4997,8 +5057,13 @@ struct PlayerPage: View {
         return variants.indices
             .filter { playURL(variants[$0].url) != nil }
             .sorted {
-                variantScore(variants[$0].label)
-                    > variantScore(variants[$1].label)
+                // 数值 height/bandwidth 优先于 label 猜档：高档
+                // label 只有「原画」/无数字时不被低档压过
+                func s(_ v: ResolveResult.Variant) -> Int {
+                    max(variantScore(v.label), (v.height ?? 0) * 10)
+                        + min((v.bandwidth ?? 0) / 100_000, 9)
+                }
+                return s(variants[$0]) > s(variants[$1])
             }
     }
     private static func variantScore(_ label: String) -> Int {
@@ -5034,7 +5099,10 @@ struct PlayerPage: View {
         // 直达 FS（kernelManuallySet 置位后 autoRouteEligible 为 false，
         // 除非粘性本身不存在）。直播不应用粘性，守卫优先。粘性为
         // avplayer 且分离音轨时仍走既有强制/notice 口径（useRemux 例外）。
-        if !isLiveStream, let pref = KernelStickiness.preferred(line: stickyLine) {
+        // 自动粘性 AV（降档成功记的）不压默认 Aether 起始：每集
+        // 先 AE、失败会话内降档；手动粘性 AV 照旧尊重
+        if !isLiveStream, let pref = KernelStickiness.preferred(line: stickyLine),
+           pref.manual || pref.kernel != "avplayer" {
             kernel = pref.kernel
             kernelManuallySet = pref.manual
             userManuallyChoseKernel = pref.manual
@@ -5051,7 +5119,12 @@ struct PlayerPage: View {
                 // 清单只有几秒产出、贴直播边缘播一下就停且控制无反应；Aether 直开
                 // 低延迟。用户仍可在内核菜单手动切重封装。
                 kernel = "aether"
-            } else if k == "avplayer" || k == "aether" || k == "remux" || k == "auto" || k == "fsplayer" { kernel = k }
+            } else if k == "avplayer" {
+                // 默认 Aether：模块钉 avplayer 不起始 AV（同 system
+                // 声明口径），失败回退/手动仍可进 AV
+                NSLog("[Kernel] module pin avplayer overriddenBy=defaultAether")
+                kernel = "aether"
+            } else if k == "aether" || k == "remux" || k == "auto" || k == "fsplayer" { kernel = k }
             else if k == "ffmpeg" {
                 // 看剧AI海外线（wikjdd.cn）模块钉 ffmpeg：Aether 黑屏有声、重封装卡，
                 // FSPlayer 真机已验可播（2026-12-19），直达 FS 不再预探/降档绕圈。
@@ -5132,7 +5205,7 @@ struct PlayerPage: View {
             error = "这个地址播不了，换一条线路试试"
         }
     }
-    private func resolve() async {
+    private func resolve(expiredRefetch: Bool = false) async {
         resolveGen += 1; let gen = resolveGen
         // 直播判定要在清 resolved/currentURL 前捕获：显式 isLive
         // 只在旧 resolve 里，清完只剩名称兜底会误重置直播手动选择
@@ -5146,7 +5219,10 @@ struct PlayerPage: View {
         hlsVariantLabels = []; hlsVariantURLs = []; hlsVariantMaster = nil; currentVariant = 0
         // 切集/切线路/重试清旧 URL 绑定的预探残留（P1-6）：防同 URL 复用
         // 时误命中旧 autoFS/probeDone，手动切内核另在 manualKernelChosen 清
-        autoFSURL = nil; probeDoneURL = nil; probeGeneration += 1; probeDolbyURL = nil; probeHDRURL = nil; hdrNameRefutedURL = nil; detectedLiveURL = nil; detectedVODURL = nil; fsFailedURL = nil; remuxFailedURL = nil; nativeFallbackURL = nil; aetherFailedURL = nil; currentDuration = nil; durationProbeURL = nil; resetSuccessTracking(); resetAutoFallbackRound()
+        // 过期重取不清 remuxFailedURL/计数（半糖录屏：清了降档
+        // 与重取双循环）；切集/手动重试（非过期路）才清
+        if !expiredRefetch { expiredRefetchCount = 0 }
+        autoFSURL = nil; probeDoneURL = nil; probeGeneration += 1; probeDolbyURL = nil; probeHDRURL = nil; hdrNameRefutedURL = nil; detectedLiveURL = nil; detectedVODURL = nil; fsFailedURL = nil; if !expiredRefetch { remuxFailedURL = nil }; nativeFallbackURL = nil; aetherFailedURL = nil; currentDuration = nil; durationProbeURL = nil; resetSuccessTracking(); resetAutoFallbackRound()
         // 回退/模块钉残留不带入下一集：旧版 kernel+kernelManuallySet
         // 跨集残留，无粘性时上集回退落的 AV/重封装、模块钉的 FS
         // 直接成下一集起始且挡新模块钉。手动粘性由 applyResolved

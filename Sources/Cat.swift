@@ -1531,6 +1531,7 @@ struct CatDetailView: View {
                 // 转横；换 DirectPlayerPage 时其 beginPlayer 递增代次，
                 // 本页 endPlayer 延迟退出作废，不横→竖→横
                 .playerOrientation(isLive: playIsLive ?? false)
+                .presentationBackground(.black)
             } else {
             NavigationStack {
                 DirectPlayerPage(title: p.title, urlString: p.url,
@@ -1562,6 +1563,7 @@ struct CatDetailView: View {
                                                              variantURLs: r.variants.map { $0.1 })
                                  })
             }
+            .presentationBackground(.black)
             }
         }
     }

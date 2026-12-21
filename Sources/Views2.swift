@@ -89,6 +89,8 @@ struct RootView: View {
                 .tabItem { Label("设置", systemImage: "gearshape.fill") }
         }
         .tint(Theme.accent)
+        // 根层黑底：Tab/导航容器缝隙与旋转间隙不露白（播放白边）
+        .background(Color.black.ignoresSafeArea())
         .onAppear { FontLibraryStore.shared.registerAll() }
         .overlay(alignment: .top) {
             if let toast {
@@ -2194,6 +2196,9 @@ struct DetailHeroHeader<ImageContent: View>: View {
     // 整块不占位，标题仍在（模块 detail 不回 poster 时退 item 海报，
     // 调用方已兜底）。module/baseURL 透传保相对图解析不丢。
     var posterURL: String? = nil
+    // 海报备图链（Stripchat 快照过期：主图失败切列表新图，
+    // 不与头图同图一起等待重试）
+    var posterFallbackURLStrings: [String] = []
     var posterModule: JSModule? = nil
     var posterBaseURL: String? = nil
     var posterHeaders: [String: String]? = nil
@@ -2250,7 +2255,8 @@ struct DetailHeroHeader<ImageContent: View>: View {
                     if let cleanPoster {
                         PosterImage(urlString: cleanPoster, module: posterModule,
                                     baseURL: posterBaseURL,
-                                    headers: posterHeaders)
+                                    headers: posterHeaders,
+                                    fallbackURLStrings: posterFallbackURLStrings)
                             .frame(width: 78, height: 112)
                             .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.m))
                             .overlay(RoundedRectangle(cornerRadius: Theme.Radius.m)
@@ -2611,7 +2617,9 @@ struct ResourceLineSheetModifier: ViewModifier {
                     sheet = nil
                 })
             }
-            .fullScreenCover(item: $playCover) { $0.view }
+            .fullScreenCover(item: $playCover) {
+                $0.view.presentationBackground(.black)
+            }
     }
 }
 extension View {
@@ -3224,10 +3232,15 @@ struct TMDBDetailView: View {
                       }
                     : driveTotal
                 VStack(alignment: .leading, spacing: 10) {
+                    // 通用名去重同 App 详情：单组通用组头抑制
+                    if ResourceLabelPolicy.showsGroupHeader(
+                        sectionTitle: "播放资源", major: drive.major,
+                        groupCount: driveGroups.count) {
                     ResourceGroupHeader(
                         title: drive.major,
                         strategy: pickedStrategy ? "精选" : "全量",
                         shown: driveShown, total: driveTotal)
+                    }
                     ForEach(drive.subs, id: \.sub) { subGroup in
                         if !subGroup.entries.isEmpty {
                             let groupKey = "\(drive.major)|\(subGroup.sub)"
@@ -3280,7 +3293,11 @@ struct TMDBDetailView: View {
                                     LazyHStack(spacing: 10) {
                                         ForEach(shownEntries) { entry in
                                             let option = ResourceLineOption(
-                                                id: entry.id, title: entry.source.name,
+                                                id: entry.id,
+                                                title: ResourceLabelPolicy.cardTitle(
+                                                    sourceName: entry.source.name,
+                                                    episodeName: entry.episode.name,
+                                                    index: 0),
                                                 path: ResourceLineOption.displayPath(
                                                     entry.episode.id,
                                                     fallback: "\(entry.bucket) · \(entry.episode.name)"),
@@ -3294,7 +3311,11 @@ struct TMDBDetailView: View {
                                                     title: entry.module.name,
                                                     options: all.map { e in
                                                         ResourceLineOption(
-                                                            id: e.id, title: e.source.name,
+                                                            id: e.id,
+                                                            title: ResourceLabelPolicy.cardTitle(
+                                                                sourceName: e.source.name,
+                                                                episodeName: e.episode.name,
+                                                                index: 0),
                                                             path: ResourceLineOption.displayPath(
                                                                 e.episode.id,
                                                                 fallback: "\(e.bucket) · \(e.episode.name)"),
@@ -4004,6 +4025,7 @@ struct SettingsView: View {
             Form {
                 if matchSection("播放 倍速 内核 缓冲 旋转 进度 画质 HDR") {
                 Section("播放") {
+                    NavigationLink { MagnetTrialView() } label: { Label("磁力播放（试验）", systemImage: "link") }
                     Picker("默认播放倍速", selection: $defaultRate) {
                         ForEach([0.5, 0.75, 1.0, 1.25, 1.5, 2.0], id: \.self) { r in
                             Text(r == 1.0 ? "1×" : String(format: "%g×", r)).tag(r)
@@ -5514,6 +5536,11 @@ struct DirectPlayerPage: View {
     @State private var embyPlayMethod: String? = nil
     @State private var embyStartedEp: Int? = nil
     @State private var resolveError: String? = nil
+    // 过期重取同集封顶 1 次（半糖录屏循环）：计数宿主保留，
+    // 切集/手动重试清零；首帧 URL 供锁钮等待期撤下
+    @State private var expiredRefetchCount = 0
+    @State private var expiredRefetchEp: Int? = nil
+    @State private var firstFrameURL: String? = nil
     @State private var resolvingEpisode = false  // 切集取流中：旧 URL 不以新集号重建
     @State private var resolveErrorEp: Int? = nil
     @State private var initialRetryGeneration = 0
@@ -5588,6 +5615,9 @@ struct DirectPlayerPage: View {
     // 自动回退状态位（按 URL 记）：FS/重封装已失败过的 URL 不再自动进，防互踢成环
     @State private var fsFailedURL: String? = nil
     @State private var remuxFailedURL: String? = nil
+    // Aether 已自动失败 URL：AV 失败回退认它防弹回 AE 互踢
+    // （同 App 路 aetherFailedURL，旧版直连页缺此账）
+    @State private var aetherFailedURL: String? = nil
     @State private var probeDoneURL: String? = nil
     // AV 直连失败自动降 Aether 只降一次（按 URL 记，防环）
     @State private var nativeFallbackURL: String? = nil
@@ -5697,7 +5727,9 @@ struct DirectPlayerPage: View {
         // HDR 原样由预探 autoFS 搭车 FS 直出（allowDirect=原样），
         // Aether 失败回退落 AV 原样路，均不经此起始分支
         if isHDR10Content { return "aether" }
-        if let sticky = KernelStickiness.preferred(line: stickinessLine) {
+        // 自动粘性 AV 不压默认 Aether（同 App 路）；手动粘性尊重
+        if let sticky = KernelStickiness.preferred(line: stickinessLine),
+           sticky.manual || sticky.kernel != "avplayer" {
             return sticky.kernel
         }
         // Emby 直达 FS（用户拍板不再猜取流形态）：卡顿记忆不压过 FS 起始，手动切走仍可
@@ -5723,7 +5755,13 @@ struct DirectPlayerPage: View {
             && !explicitManualSelection
             && (kernel == "auto" || kernel == nil)
     }
+    private var liveRemuxBlocked: Bool {
+        LiveClassifier.remuxBlockedForLive(
+            isLive: isLive, url: activeURL,
+            explicitManual: explicitManualSelection)
+    }
     private var useRemux: Bool {
+        if liveRemuxBlocked { return false }
         // 本 URL 重封装已失败过不再自动进（P0-1）；手动菜单再选 remux 时
         // 各 setter 清 remuxFailedURL，手动重试仍可进。杜比身份禁重封装
         // （DV 被拆流丢配置）、HDR10 转 SDR 时 FS 优先于重封装，
@@ -5866,6 +5904,7 @@ struct DirectPlayerPage: View {
     }
     private func manualKernelChosen(_ k: String) {
         autoFSURL = nil
+        if k == "aether" || k == "auto" { aetherFailedURL = nil }
         // 身份是内容事实，手动选内核不清身份：旧版清 probeDolby/HDR，
         // 手动 Aether 失败后自动回退认不出杜比又送进 FS、手动 FS 失败
         // 认不出 HDR 降重封装。选「自动」才清身份重探（下方分支）
@@ -5897,6 +5936,8 @@ struct DirectPlayerPage: View {
         kernel = nil
         manualKernelSelected = false
         manualKernelScope = nil
+        aetherFailedURL = nil
+        nativeFallbackURL = nil
     }
     var body: some View {
         ZStack {
@@ -5931,10 +5972,12 @@ struct DirectPlayerPage: View {
             // 灵动岛 HUD（监工 FAIL F2；旧版整 overlay 门控桥未挂）
             PlayerLockOverlay(interactive: validURL != nil && resolveError == nil
                               && !probePending && !resolvingEpisode && !exitingPlayer
+                              && firstFrameURL == activeURL
                               && (initialResolved || resolveInitialURL == nil))
         }
         // 白边根治：宿主根层全屏+黑底，内核/弹幕不再被安全区收窄
         .background(Color.black.ignoresSafeArea())
+        .presentationBackground(.black)
         .ignoresSafeArea()
         .scaleEffect(exitingPlayer ? 0.96 : 1)
         .opacity(exitingPlayer ? 0 : 1)
@@ -6138,7 +6181,7 @@ struct DirectPlayerPage: View {
             remuxBranch(url: url)
         } else if useFS {
             fsBranch(url: url)
-        } else if dolbyRoutedAether || (kernel ?? effectiveStartKernel) == "aether" || (kernel ?? effectiveStartKernel) == "auto" {
+        } else if dolbyRoutedAether || liveRemuxBlocked || (kernel ?? effectiveStartKernel) == "aether" || (kernel ?? effectiveStartKernel) == "auto" {
             aetherBranch(url: url)
         } else {
             nativeBranch(url: url)
@@ -6161,7 +6204,7 @@ struct DirectPlayerPage: View {
                                         manualKernelChosen(k)
                                     },
                                     onFallback: {
-                                        guard aetherTime <= 2 else { NSLog("[Kernel] auto-switch blocked pos=%.1f", aetherTime); return }
+                                        // 不认位置守卫（同 AV 罢工修）：防环靠 remuxFailedURL
                                         remuxFailedURL = activeURL
                                         StallMemory.record(line: stallLine, badKernel: "remux")
                                         KernelStickiness.recordBad(line: stickinessLine, kernel: "remux")
@@ -6247,7 +6290,7 @@ struct DirectPlayerPage: View {
                         },
                         skipOutro: isLive ? 0 : Double(UserDefaults.standard.integer(forKey: "skipOutro." + showName)),
                         onFailure: fsFailedURL == activeURL ? nil : { reason in
-                            guard aetherTime <= 2 else { NSLog("[Kernel] auto-switch blocked pos=%.1f", aetherTime); return }
+                            // 不认位置守卫（同 AV 罢工修）：防环靠 fsFailedURL
                             // 先捕获身份再写失败位（写完 hdrRoutedFS 恒 false）；
                             // FS 内检出杜比（reason 前缀）补记身份，落 AV 杜比路
                             if reason.hasPrefix("dolby-vision-in-fs") {
@@ -6257,7 +6300,8 @@ struct DirectPlayerPage: View {
                             let wasHDR = isHDR10Content
                             let wasDolby = isDolbyContent
                             let dest = wasDolby ? "avplayer"
-                                : ((wasHDR || remuxFailedURL == activeURL)
+                                : ((wasHDR || remuxFailedURL == activeURL
+                                    || liveRemuxBlocked)
                                    ? "aether" : "remux")
                             fsFailedURL = activeURL
                             StallMemory.record(line: stallLine, badKernel: "fsplayer")
@@ -6308,7 +6352,10 @@ struct DirectPlayerPage: View {
                             manualKernelChosen(k)
                         },
                         onAutoFailure: {
-                                        guard aetherTime <= 2 else { NSLog("[Kernel] auto-switch blocked pos=%.1f", aetherTime); return }
+                            // 不认位置守卫（2026-12-22 罢工同族）：续播位/
+                            // 已播几秒后失败旧版恒挡自动换内核停黑屏；
+                            // 防环靠各 FailedURL 一轮账
+                            aetherFailedURL = activeURL
                             // Aether 黑屏/失败自动切 FS；FS 已失败过的 URL 改降重封装防环，
                             // 重封装也失败过则落 AV，不回已失败内核互踢
                             StallMemory.record(line: stallLine, badKernel: "aether")
@@ -6323,7 +6370,7 @@ struct DirectPlayerPage: View {
                                    ? "avplayer"
                                    : (fsFailedURL != activeURL ? "fsplayer"
                                       : (isHDR10Content ? "avplayer"
-                                         : (remuxFailedURL != activeURL ? "remux" : "avplayer"))))
+                                         : (remuxFailedURL != activeURL && !liveRemuxBlocked ? "remux" : "avplayer"))))
                         },
                         autoBlackScreenSwitch: autoRouteEligible && !isDolbyContent && fsFailedURL != activeURL,
                         onRateChange: { playbackRate = $0 },
@@ -6361,20 +6408,26 @@ struct DirectPlayerPage: View {
                                  }),
                                  progressKey: (progressKey.isEmpty ? "direct|\(title)|\(urlString)" : progressKey) + "|\(curEp)",
                                  onPlaybackFailure: {
-                                        guard aetherTime <= 2 else { NSLog("[Kernel] auto-switch blocked pos=%.1f", aetherTime); return }
-                                     // AV 直连失败自动降 Aether 一次，不只剩错误文字困死
+                                     // AV 失败自动换 AE/FS 不罢工（2026-12-22
+                                     // 真机）：不认 aetherTime<=2 位置守卫——
+                                     // 续播位>2/播几秒后失败旧版恒挡停错误
+                                     // 页。防环靠 nativeFallbackURL 一次+
+                                     // KernelFallbackRoute 只试未失败内核
                                      guard nativeFallbackURL != activeURL else { return }
                                      nativeFallbackURL = activeURL
                                      StallMemory.record(line: stallLine, badKernel: "avplayer")
                                      KernelStickiness.recordBad(line: stickinessLine, kernel: "avplayer")
                                         manualKernelSelected = false  // 自动降档后的成功不冒充手动选择
                                         manualKernelScope = nil
-                                     // HDR10 身份 AV 失败进 FS 转 SDR；链尾 FS/重封装都
-                                     // 失败过停错误页手动选，不回 Aether 互踢
-                                     if hdrRoutedFS {
-                                         kernel = "fsplayer"
-                                     } else if !(fsFailedURL == activeURL && remuxFailedURL == activeURL) {
-                                         kernel = "aether"
+                                     if let dest = KernelFallbackRoute.afterAVFailure(
+                                         isLive: isLive,
+                                         hasSeparateAudio: false,
+                                         hdrRoutedFS: hdrRoutedFS,
+                                         aetherFailed: aetherFailedURL == activeURL,
+                                         fsFailed: fsFailedURL == activeURL,
+                                         remuxFailed: remuxFailedURL == activeURL) {
+                                         NSLog("[Kernel] avplayer failure -> %@ pos=%.1f", dest, aetherTime)
+                                         kernel = dest
                                      }
                                  },
                                  episodeNames: branchEpisodeTitles,
@@ -6431,6 +6484,7 @@ struct DirectPlayerPage: View {
     }
     func retryResolve() {
         let ep = resolveErrorEp ?? curEp
+        expiredRefetchCount = 0; expiredRefetchEp = nil
         resolveError = nil
         resolveErrorEp = nil
         if !initialResolved, ep == startEpisode {
@@ -6496,7 +6550,10 @@ struct DirectPlayerPage: View {
         }
     }
     func handlePlayingChange(_ playing: Bool) {
-        if playing { OrientationResolver.reassertOnFirstFrame() }
+        if playing {
+            OrientationResolver.reassertOnFirstFrame()
+            firstFrameURL = activeURL
+        }
         danmakuPlaying = playing
         if !playing { lastGoodSampleTime = nil; lastGoodSampleWall = nil }
         // 成功记粘性改走 handlePlayerTime 的 2 秒推进门槛，不在此立即记
@@ -6591,6 +6648,13 @@ extension DirectPlayerPage {
     // 取不到保持旧链，Remux 侧同 URL 只触发一次后走错误页明示。
     func reResolveCurrentLink() {
         let ep = curEp
+        if expiredRefetchEp != ep { expiredRefetchEp = ep; expiredRefetchCount = 0 }
+        guard LiveClassifier.expiredRefetchAllowed(count: expiredRefetchCount) else {
+            resolveError = "直播源拒绝访问，房间可能已下线"
+            resolveErrorEp = ep
+            return
+        }
+        expiredRefetchCount += 1
         resolveGeneration += 1
         let gen = resolveGeneration
         if let resolveEpisodeURL {
@@ -6782,6 +6846,7 @@ extension DirectPlayerPage {
         preloadedVariantLabels = []; preloadedVariantURLs = []
         resolvedVariantLabels = []; resolvedVariantURLs = []
         resolveError = nil; resolveErrorEp = nil
+        expiredRefetchCount = 0; expiredRefetchEp = nil
         directDuration = nil; directDurationURL = nil; directDurationFailedAt = nil
         // 切集前给旧集报 stopped（此刻 aetherTime 还是旧集位置，归零后报 0 会清服务端续播）
         if idx != curEp { embyReport(.stopped, ep: curEp, paused: true) }
@@ -6878,6 +6943,8 @@ struct MerlinPlayerView: View {
     var currentVariant: Int = 0
     var onSelectVariant: ((Int) -> Void)? = nil
     var onNext: (() -> Void)? = nil
+    // 自动连播门：onNext 是手动通道（底栏/更多），播完自动触发须过此门
+    var autoNextEnabled = true
     var isLive = false
     // 重封装真实时长/产出完成态：EVENT 清单时长是产出量，不能拿它判播完/清进度
     var remuxState: (() -> (duration: Double, finished: Bool))? = nil
@@ -6930,6 +6997,7 @@ struct MerlinPlayerView: View {
         // 方向由宿主层（全屏 cover / 直连页外层）统一挂：本视图按集 .id
         // 重建，切集消失/出现不得触发方向退出转竖（退修：切集方向宿主层）
         playerContent
+            .ignoresSafeArea()
             .scaleEffect(nativeExiting ? 0.94 : 1)
             .opacity(nativeExiting ? 0 : 1)
             // 不要灵动岛波纹：清掉 Now Playing 信息，只留画中画小窗
@@ -7079,7 +7147,7 @@ struct MerlinPlayerView: View {
                            onNext: isLive ? nil : onNext,
                            isLive: isLive,
                            onSpeedChange: { speedOpen = $0; if !$0 { scheduleHide() } },
-                           chromeVisible: showControls,
+                           chromeVisible: showControls && panel == nil,
                            episodeCount: episodeNames.count, currentEpisode: currentEpisode)
             }
             if let panel {
@@ -7108,6 +7176,7 @@ struct MerlinPlayerView: View {
                 .transition(.opacity)
             }
         }
+        .ignoresSafeArea()
         .animation(Theme.Motion.base, value: showControls)
         .animation(Theme.Motion.drawer, value: panel)
         .animation(Theme.Motion.fast, value: seekHint)
@@ -7221,7 +7290,7 @@ struct MerlinPlayerView: View {
                         stallSeconds = 0
                         lastStallCheckTime = cur
                     }
-                    if !isLive, sawMidPlayback && !autoNextFired && !remuxUnfinished
+                    if autoNextEnabled, !isLive, sawMidPlayback && !autoNextFired && !remuxUnfinished
                         && effectiveTotal > 30 && cur >= effectiveTotal - 1,
                        let onNext {
                         autoNextFired = true
@@ -7778,9 +7847,14 @@ struct PlayerOrientationModifier: ViewModifier {
             .onAppear {
                 // onAppear 可重复触发（cover 盖上再揭开）且不配
                 // onDisappear：旧 token 被覆盖泄漏在栈里永不摘，
-                // 退出后栈非空方向锁死。已有 token 不重复 begin
+                // 退出后栈非空方向锁死。已有 token 不重复 begin。
+                // 方向请求延后一帧（半糖录屏斜转）：全屏层先黑底
+                // 挂载落定，再发方向，不与挂载同帧斜拉布局
                 if enabled, token == 0 {
-                    token = OrientationResolver.beginPlayer(isLive: isLive)
+                    DispatchQueue.main.async {
+                        guard enabled, token == 0 else { return }
+                        token = OrientationResolver.beginPlayer(isLive: isLive)
+                    }
                 }
             }
             .onChange(of: isLive) { live in
@@ -7810,6 +7884,14 @@ extension View {
 
 final class AppDelegate: NSObject, UIApplicationDelegate {
     static var orientationLock: UIInterfaceOrientationMask = .allButUpsideDown
+    func application(_ application: UIApplication,
+                     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        // 窗口根层黑底（真机一圈白边）：旋转/呈现间隙与播放页
+        // 安全区外露的都是窗口底色，默认白；各页自有 Theme.bg
+        // 盖满内容区，窗口黑只补缝不改浅色页观感
+        UIWindow.appearance().backgroundColor = .black
+        return true
+    }
     func application(_ application: UIApplication,
                      supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
         Self.orientationLock

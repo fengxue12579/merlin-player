@@ -878,6 +878,11 @@ final class EmbyClient {
             out.append(("stream-msId", "\(normalizedBase)/Videos/\(enc(msId))/stream?static=true&MediaSourceId=\(enc(msId))&PlaySessionId=\(enc(playSession))&DeviceId=\(enc(Self.deviceId))&api_key=\(enc(server.token))", 1))
             out.append(("stream-nostatic", "\(normalizedBase)/Videos/\(enc(itemId))/stream?MediaSourceId=\(enc(msId))&PlaySessionId=\(enc(playSession))&DeviceId=\(enc(Self.deviceId))&api_key=\(enc(server.token))", 1))
             out.append(("Download", "\(normalizedBase)/Items/\(enc(itemId))/Download?api_key=\(enc(server.token))", 1))
+            // 官方客户端大小写形态:/emby/videos小写+Static大写
+            // (社区日志实锤),聚合层路由大小写敏感时自拼全404
+            if !plan.container.isEmpty {
+                out.append(("stream-official", "\(normalizedBase)/emby/videos/\(enc(itemId))/stream.\(plan.container)?DeviceId=\(enc(Self.deviceId))&MediaSourceId=\(enc(msId))&Static=true&PlaySessionId=\(enc(playSession))&api_key=\(enc(server.token))", 1))
+            }
             var withVariants = out
             for cand in out {
                 if let v = embyPrefixedVariant(cand.url) {
@@ -898,9 +903,11 @@ final class EmbyClient {
         // 选中候选的播放头与探活同源构造：同源鉴权/异源只 UA，
         // 再叠 RequiredHttpHeaders，随 EmbyPlayback 透传宿主
         func candidateHeaders(url: String, plan: SourcePlan) -> [String: String] {
-            var h = headers(for: url)
-            for (k, v) in plan.requiredHeaders { h[k] = v }
-            return h
+            // 不叠服务端 RequiredHttpHeaders:聚合层下发非空占位
+            // token 头会覆盖真令牌致全候选404(2026-12-22真机);
+            // 鉴权只认本机 token 头+URL api_key。plan 保留作诊断指纹。
+            _ = plan
+            return headers(for: url)
         }
         var allResults: [ProbeRow] = []
         var seenURLs = Set<String>()
@@ -919,8 +926,23 @@ final class EmbyClient {
                        tierCands.filter { $0.label.contains("Transcoding") }]
                     : [tierCands]
                 for groupCands in groups where !groupCands.isEmpty {
-                    let extra = plan.requiredHeaders
-                    let probed: [(Int, EmbyProbeOutcome)] = await withTaskGroup(
+                    let extra: [String: String] = [:]  // 不叠服务端头,见 candidateHeaders
+                    // tier0串行首探:同PlaySessionId并行探活可能抢
+                    // 一次性会话,原样地址先行成功即停; tier1并行
+                    var probed: [(Int, EmbyProbeOutcome)] = []
+                    if tier == 0 {
+                        for (i, cand) in groupCands.enumerated() {
+                            var outcome = await self.probeStatus(cand.url, extraHeaders: extra)
+                            if [400, 403, 404, 405, 416].contains(outcome.status)
+                                || outcome.isWebPage || outcome.isEmpty {
+                                let plain = await self.probeStatus(cand.url, useRange: false, extraHeaders: extra)
+                                if plain.accepted { outcome = plain }
+                            }
+                            probed.append((i, outcome))
+                            if outcome.accepted { break }
+                        }
+                    } else {
+                    probed = await withTaskGroup(
                         of: (Int, EmbyProbeOutcome).self) { group in
                         for (i, cand) in groupCands.enumerated() {
                             group.addTask {
@@ -942,6 +964,7 @@ final class EmbyClient {
                         var out: [(Int, EmbyProbeOutcome)] = []
                         for await r in group { out.append(r) }
                         return out.sorted { $0.0 < $1.0 }
+                    }
                     }
                     for (i, outcome) in probed {
                         let cand = groupCands[i]
@@ -983,7 +1006,13 @@ final class EmbyClient {
         // 只报键名不报值，防诊断截图泄头
         let diagFields: [String] = plans.enumerated().map { idx, plan in
             let src = plan.src
-            let headerKeys = plan.requiredHeaders.keys.sorted().joined(separator: ",")
+            let headerKeys = plan.requiredHeaders.keys.sorted().map { k in
+                let v = plan.requiredHeaders[k] ?? ""
+                return "\(k)(长\(v.count)/\(v == server.token ? "等本机token" : "异值"))"
+            }.joined(separator: ",")
+            let directForm = (src["DirectStreamUrl"] as? String)
+                .map { Self.diagnosticForm(absolutize($0, addApiKey: false)) } ?? "无"
+            let baseForm = Self.diagnosticForm(normalizedBase)
             func has(_ key: String) -> String {
                 ((src[key] as? String)?.trimmingCharacters(in: .whitespaces).isEmpty == false)
                     ? "有" : "无"
@@ -995,7 +1024,7 @@ final class EmbyClient {
                 return (lower.hasPrefix("http://") || lower.hasPrefix("https://")
                     || t.hasPrefix("//")) ? "http" : "本地路径"
             } ?? "无"
-            return "版本\(idx + 1) Container=\(plan.container.isEmpty ? "无" : plan.container) \(plan.openDiag) DirectStreamUrl=\(has("DirectStreamUrl")) TranscodingUrl=\(has("TranscodingUrl")) Path=\(pathKind) RequiresOpening=\((src["RequiresOpening"] as? Bool) == true) SupportsDirectPlay=\((src["SupportsDirectPlay"] as? Bool) == true) SupportsDirectStream=\((src["SupportsDirectStream"] as? Bool) == true) SupportsTranscoding=\((src["SupportsTranscoding"] as? Bool) == true) AddApiKeyToDirectStreamUrl=\((src["AddApiKeyToDirectStreamUrl"] as? Bool).map { "\($0)" } ?? "未下发") LiveStreamId=\(plan.openLiveStreamId != nil || src["LiveStreamId"] != nil ? "有" : "无") RequiredHttpHeaders=\(headerKeys.isEmpty ? "无" : headerKeys) Protocol=\(src["Protocol"] as? String ?? "-")"
+            return "版本\(idx + 1) Container=\(plan.container.isEmpty ? "无" : plan.container) \(plan.openDiag) DirectStreamUrl=\(has("DirectStreamUrl")) TranscodingUrl=\(has("TranscodingUrl")) Path=\(pathKind) RequiresOpening=\((src["RequiresOpening"] as? Bool) == true) SupportsDirectPlay=\((src["SupportsDirectPlay"] as? Bool) == true) SupportsDirectStream=\((src["SupportsDirectStream"] as? Bool) == true) SupportsTranscoding=\((src["SupportsTranscoding"] as? Bool) == true) AddApiKeyToDirectStreamUrl=\((src["AddApiKeyToDirectStreamUrl"] as? Bool).map { "\($0)" } ?? "未下发") LiveStreamId=\(plan.openLiveStreamId != nil || src["LiveStreamId"] != nil ? "有" : "无") RequiredHttpHeaders=\(headerKeys.isEmpty ? "无" : headerKeys) DirectForm=\(directForm) BaseForm=\(baseForm) Protocol=\(src["Protocol"] as? String ?? "-")"
         }
         let candidateText = allResults.map {
             "\($0.label)=\($0.outcome.statusText)"

@@ -55,6 +55,11 @@ enum MemoryPlaylist {
         return materialize(raw)
     }
     static func materialize(_ raw: String) -> String {
+        // Stripchat/PUBJAV 高档：doppiocdn Mouflon 清单址改写
+        // 宿主本地清单端点（现拉现解密长播，不走 Worker/快照）
+        if MouflonLocal.isMouflonURL(raw) {
+            return LocalPlaylistServer.shared.rewriteIfNeeded(raw)
+        }
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if s.lowercased().hasPrefix("async:") { s = String(s.dropFirst(6)) }
         guard s.lowercased().hasPrefix("data:"),
@@ -207,6 +212,11 @@ enum PeopleCleaner {
             if let v = cleanAvatar(raw) { return v }
         }
         return nil
+    }
+    /// 封面候选全链清洗去重：头图/海报主备图共用，主图失败
+    /// 切下一候选，不只取首个就钉死等待重试。
+    static func cleanAvatarChain(_ raws: [String?]) -> [String] {
+        ResourceLabelPolicy.coverChain(raws.map { cleanAvatar($0) })
     }
     /// backdropPaths 原始表同口径逐条清洗：废条丢弃、去重保序，
     /// 非空全废回 nil 记 dropped；空集合回 [] 是「未报内容」
@@ -436,6 +446,28 @@ enum PlayerTypeHint: String, Codable, Hashable {
         case "auto": return .auto
         default: return nil
         }
+    }
+}
+
+/// AVPlayer 失败自动换内核单源（2026-12-22 真机：默认落 AV
+/// 后失败罢工、别的内核能播）：AV 只作回退/手动档，失败必
+/// 按序试未失败过的 AE/FS/重封装，不因已起播/续播位停错误
+/// 页。分离音轨先重封装合流、HDR 转 SDR 先 FS、其余先
+/// Aether；直播不进重封装；三者都失败过才回 nil 停错误页
+/// 手动选（防互踢成环）。
+enum KernelFallbackRoute {
+    static func afterAVFailure(isLive: Bool,
+                               hasSeparateAudio: Bool,
+                               hdrRoutedFS: Bool,
+                               aetherFailed: Bool,
+                               fsFailed: Bool,
+                               remuxFailed: Bool) -> String? {
+        if !isLive && hasSeparateAudio && !remuxFailed { return "remux" }
+        if hdrRoutedFS && !fsFailed { return "fsplayer" }
+        if !aetherFailed { return "aether" }
+        if !fsFailed { return "fsplayer" }
+        if !isLive && !remuxFailed { return "remux" }
+        return nil
     }
 }
 
@@ -917,6 +949,36 @@ enum LiveClassifier {
         guard let url else { return false }
         return urlIndicatesLive(url, duration: duration)
     }
+    // 直播 FLV/RTMP 硬守卫（半糖录屏 2026-12-22）：重封装本地
+    // EVENT 清单贴直播边缘起不来，粘性/卡顿记忆/自动降档一律
+    // 不进重封装；本集显性手动选仍尊重。HLS 直播不在此列。
+    static func isLiveStreamContainer(_ urlString: String) -> Bool {
+        let lower = urlString.lowercased()
+        if lower.hasPrefix("rtmp://") || lower.hasPrefix("rtmps://")
+            || lower.hasPrefix("rtsp://") { return true }
+        let path = lower.split(whereSeparator: { $0 == "?" || $0 == "#" })
+            .first.map(String.init) ?? lower
+        return path.hasSuffix(".flv")
+    }
+    static func remuxBlockedForLive(isLive: Bool, url: String,
+                                    explicitManual: Bool) -> Bool {
+        isLive && !explicitManual && isLiveStreamContainer(url)
+    }
+    // 过期重取封顶：同集最多 1 次（计数宿主 @State 跨视图重建
+    // 保留），第二次直接错误页，不探测-重取循环。
+    static func expiredRefetchAllowed(count: Int) -> Bool { count < 1 }
+}
+
+// 播放阶段文案人话单源：内部词（探测流形态/重封装/预缓冲）
+// 不上屏，等待页统一过此映射（半糖录屏 2026-12-22）。
+enum PlayerStageText {
+    static func human(_ stage: String) -> String {
+        if stage.hasPrefix("解析地址") { return "正在找播放地址…" }
+        if stage.hasPrefix("探测流形态") || stage.hasPrefix("重封装中")
+            || stage.hasPrefix("预缓冲") { return "正在准备播放…" }
+        if stage.hasPrefix("链接已过期") { return "正在重新连接…" }
+        return stage
+    }
 }
 
 struct JSModule: Codable, Identifiable, Hashable {
@@ -1073,8 +1135,10 @@ struct JSModule: Codable, Identifiable, Hashable {
         if !isRexDeclared { return parseIssues }
         // modules 未落盘 ≠ 模块没声明入口：旧版注入空数组再报
         // 「入口列表缺失或为空」是假诊断。未落盘时不查 modules
-        // 必填，只查已落盘的 params/actions 形态。
+        // 必填，只查已落盘的 params/actions 形态。落盘 null
+        // （NSNull，合并声明无此字段时写 null）同未落盘，不误报。
         let modulesPersisted = metadata["modules"] != nil
+            && !(metadata["modules"] is NSNull)
         return parseIssues + ModuleValidator.validate(
             metadata: metadata, requireModules: modulesPersisted)
     }
@@ -1117,6 +1181,37 @@ struct JSModule: Codable, Identifiable, Hashable {
                   with: Data(i18nJSON.utf8))) as? [String: [String: String]]
         else { return name }
         return ModuleI18n.translate(name, language: language, dictionaries: dicts)
+    }
+}
+
+// Rex 入口枚举子分类（2026-12-22 溏心次元分类空）：video 入口
+// 的分类型 enumeration 选项作二级 chip，子 id 编码入口/参数/值，
+// 宿主 resolve/compose 解码注入枚举参数。纯函数单源，测试直达。
+enum RexEnumChild {
+    static let separator = "\u{1F}"
+    static func childId(entryId: String, param: String,
+                        value: String) -> String {
+        [entryId, param, value].joined(separator: separator)
+    }
+    static func parse(_ id: String)
+        -> (entryId: String, param: String, value: String)? {
+        let parts = id.split(separator: "\u{1F}",
+                             maxSplits: 2,
+                             omittingEmptySubsequences: false)
+        guard parts.count == 3, !parts[0].isEmpty,
+              !parts[1].isEmpty else { return nil }
+        return (String(parts[0]), String(parts[1]),
+                String(parts[2]))
+    }
+    /// 枚举值域校验：值不在选项内（调用方传入口 id/旧保存值/
+    /// 声明默认写错）回落首选项，不把越界值喂模块致分类空。
+    static func sanitized(_ value: String?,
+                          options: [String]) -> String? {
+        guard let first = options.first else { return value }
+        guard let value, options.contains(value) else {
+            return first
+        }
+        return value
     }
 }
 
@@ -2194,6 +2289,55 @@ struct DetailResult: Codable {
     }
 }
 
+/// 资源区通用名去重单源（Stripchat 真机：分区头「播放资源/
+/// 1 条线路」+组头「播放资源 1」+卡标题「播放资源」三层同名）。
+/// 通用名只是宿主合成兜底、没有区分信息：单组时组头整行抑制，
+/// 卡标题退到集名/线路序号；多组真分组（网盘等）不受影响。
+enum ResourceLabelPolicy {
+    static let genericNames: Set<String> = [
+        "播放资源", "资源", "默认线路", "默认", "线路", "正片",
+    ]
+    static func isGeneric(_ name: String) -> Bool {
+        genericNames.contains(
+            name.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+    /// 组头是否显示：单组且组名通用（或与分区头同名）时抑制，
+    /// 分区头已报总数，组头再报一遍纯重复。
+    static func showsGroupHeader(sectionTitle: String, major: String,
+                                 groupCount: Int) -> Bool {
+        if groupCount > 1 { return true }
+        let m = major.trimmingCharacters(in: .whitespacesAndNewlines)
+        if isGeneric(m) { return false }
+        return m != sectionTitle.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+    }
+    /// 卡标题：线路名通用时退集名，集名也通用/空时退「线路 N」，
+    /// 不让卡标题与分区头同字。
+    static func cardTitle(sourceName: String, episodeName: String,
+                          index: Int) -> String {
+        let s = sourceName.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        if !s.isEmpty, !isGeneric(s) { return s }
+        let e = episodeName.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        if !e.isEmpty, !isGeneric(e) { return e }
+        return "线路 \(index + 1)"
+    }
+    /// 封面备图链单源：候选按序去重去空，主图失败逐个切备图
+    /// （详情快照过期时列表新图救回，不两处一起等待重试）。
+    static func coverChain(_ candidates: [String?]) -> [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        for c in candidates {
+            guard let s = c?.trimmingCharacters(
+                in: .whitespacesAndNewlines), !s.isEmpty,
+                  seen.insert(s).inserted else { continue }
+            out.append(s)
+        }
+        return out
+    }
+}
+
 extension DetailResult {
     /// 有无可播集单源：sources 空或全线 episodes 空都算无源，
     /// 合成兜底与播放键共用此判据，不各算各的。
@@ -2202,9 +2346,11 @@ extension DetailResult {
     }
     /// 无 sources 详情合成线路单源（Models 解码与 App 合并
     /// 条目兜底共用）：episodeItems > childItems 可播线路 >
-    /// videoUrl 直达 > link-only。下级 childItems（type:detail
-    /// 等）与导航型详情（person/genre/folder 等）不合成，
-    /// 不拿分类/人物 link 硬调 loadResource。
+    /// videoUrl 直达 > link-only。有下级 childItems 的目录页
+    /// 与导航型详情（person/genre/folder 等）不合成，不拿
+    /// 分类/人物 link 硬调 loadResource；type:detail 本身
+    /// 不是导航型（KBJ Panda 直播间即 detail+link-only），
+    /// childItems 空时照常合成，有下级时由 childItems 守卫拦。
     static func synthesizedSources(
         id: String, episodeItems: [Episode]?,
         childItems: [Item]?, videoUrl: String?, link: String?,
@@ -2259,9 +2405,11 @@ extension DetailResult {
             return [source]
         }
         // link-only：无分集/可播子项/直链、只带 link 的详情
-        // （SOOP/Stripchat 等 type:url 直播间、单片取流条目）。
-        // 有下级 childItems 时是目录页不合成；导航型不合成。
-        let navTypes: Set<String> = ["detail", "person", "genre",
+        // （SOOP/Stripchat 等 type:url 直播间、单片取流条目；
+        // KBJ Panda type:detail 直播间同形态，detail 不入
+        // navTypes——真机 0 线路实锤）。有下级 childItems 时
+        // 是目录页不合成（下方守卫）；导航型不合成。
+        let navTypes: Set<String> = ["person", "genre",
             "category", "folder", "album", "playlist", "series",
             "season", "search", "tmdb"]
         let typeKey = type?.trimmingCharacters(in: .whitespaces)
@@ -2596,10 +2744,15 @@ struct ResolveResult: Codable {
         // Rex loadResource 条目：name/description/playerType/customHeaders
         var description: String? = nil
         var playerType: PlayerTypeHint? = nil
+        // 画质数值字段保留（Stripchat 高档 height/bandwidth 只在
+        // 数值里、label 可能只有「原画」）：丢了排序只能靠 label
+        // 猜，最高档会被低档压过或菜单看不出档位。
+        var height: Int? = nil
+        var bandwidth: Int? = nil
         var droppedFields: [String] = []
         enum CodingKeys: String, CodingKey {
             case id, label, url, headers, name, description, playerType, customHeaders
-            case droppedFields
+            case height, bandwidth, resolution, droppedFields
         }
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -2609,6 +2762,13 @@ struct ResolveResult: Codable {
                             fallback: nonEmptyId(label, fallback: url))
             description = c.flexString(.description)
             playerType = PlayerTypeHint.parse(c.flexString(.playerType))
+            height = c.flexInt([.height])
+                ?? c.flexString(.resolution).flatMap {
+                    $0.split(separator: "x").last
+                        .flatMap { Int($0.trimmingCharacters(
+                            in: .whitespaces)) }
+                }
+            bandwidth = c.flexInt([.bandwidth])
             headers = c.flexStringDict(.customHeaders) ?? c.flexStringDict(.headers)
             droppedFields = (try? c.decodeIfPresent([String].self,
                                                     forKey: .droppedFields)) ?? nil ?? []
@@ -2629,6 +2789,8 @@ struct ResolveResult: Codable {
             try c.encodeIfPresent(headers, forKey: .customHeaders)
             try c.encodeIfPresent(description, forKey: .description)
             try c.encodeIfPresent(playerType, forKey: .playerType)
+            try c.encodeIfPresent(height, forKey: .height)
+            try c.encodeIfPresent(bandwidth, forKey: .bandwidth)
             if !droppedFields.isEmpty {
                 try c.encode(droppedFields, forKey: .droppedFields)
             }
@@ -2739,9 +2901,11 @@ enum ModuleValidator {
             }
         }
         // 集合形态错明示：modules/globalParams/globalActions 写成
-        // 对象/字符串时旧版 as? 失败当空表，要么假报缺失要么静默放行
+        // 对象/字符串时旧版 as? 失败当空表，要么假报缺失要么静默放行。
+        // null（NSNull）视为缺失不报形态错误：合并声明无此字段时
+        // 写 null（海角爱 globalActions/globalParams 诊断误报）。
         func dictList(_ raw: Any?, field: String) -> [[String: Any]]? {
-            guard let raw else { return nil }
+            guard let raw, !(raw is NSNull) else { return nil }
             guard let list = raw as? [[String: Any]] else {
                 out.append(ContractDiagnostic(
                     field: field, issue: "形态错误（须为对象数组）"))
@@ -2750,7 +2914,7 @@ enum ModuleValidator {
             return list
         }
         let modules = dictList(metadata["modules"], field: "modules")
-        if requireModules, metadata["modules"] == nil || modules?.isEmpty == true {
+        if requireModules, metadata["modules"] == nil || metadata["modules"] is NSNull || modules?.isEmpty == true {
             out.append(ContractDiagnostic(field: "modules", issue: "入口列表缺失或为空"))
         }
         for entry in modules ?? [] {

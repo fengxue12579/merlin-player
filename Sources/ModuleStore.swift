@@ -244,6 +244,7 @@ final class ModuleStore: ObservableObject {
                 // 先文件导入后被.rex收编，sourceURL不回填则更新检查
                 // 按url匹配不到、恒报新增角标不清）
                 if let src = m.sourceURL { modules[i].sourceURL = src }
+                if modules[i].icon == nil { modules[i].icon = m.icon }
                 if let subId = m.subscriptionId {
                     modules[i].subscriptionId = subId
                     modules[i].subscriptionName = m.subscriptionName
@@ -257,6 +258,10 @@ final class ModuleStore: ObservableObject {
                 // 契约字段同码迁移（旧导入无 paramsJSON 时重导补齐，
                 // 导入成功后 commit 落契约/空契约清旧，监工 F4）
                 var changed = false
+                if modules[i].icon != m.icon, m.icon != nil {
+                    modules[i].icon = m.icon
+                    changed = true
+                }
                 if modules[i].requiredVersion != m.requiredVersion
                     || modules[i].contentType != m.contentType
                     || modules[i].paramsJSON != m.paramsJSON
@@ -594,7 +599,7 @@ final class ModuleStore: ObservableObject {
                 version: manifestString(entry, ["version"]), url: url,
                 apiVersion: (entry["apiVersion"] as? NSNumber)?.intValue,
                 category: manifestString(entry, ["category"]).isEmpty ? nil : manifestString(entry, ["category"]),
-                icon: manifestString(entry, ["icon"]).isEmpty ? nil : manifestString(entry, ["icon"])))
+                icon: ["icon", "iconurl", "iconUrl", "iconURL"].lazy.map { manifestString(entry, [$0]) }.first { !$0.isEmpty }))
         }
         return entries
     }
@@ -625,6 +630,10 @@ final class ModuleStore: ObservableObject {
             var title: String
             var version: String
             var url: String
+            var icon: String?
+            var iconurl: String?
+            var iconUrl: String?
+            var iconURL: String?
         }
     }
 
@@ -646,7 +655,8 @@ final class ModuleStore: ObservableObject {
             modules: rex.widgets.map {
                 SubscriptionManifest.Entry(id: $0.id, name: $0.title, type: "source",
                                            version: $0.version, url: $0.url,
-                                           apiVersion: nil, category: nil, icon: nil)
+                                           apiVersion: nil, category: nil,
+                                           icon: $0.icon ?? $0.iconurl ?? $0.iconUrl ?? $0.iconURL)
             })
     }
 

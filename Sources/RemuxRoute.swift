@@ -3101,6 +3101,7 @@ struct RemuxPlayerView: View {
     var currentVariant: Int = 0
     var onSelectVariant: ((Int) -> Void)? = nil
     var onNext: (() -> Void)? = nil
+    var autoNextEnabled = true
     // 跳片尾标记透传内层 MerlinPlayerView（宿主按 continuousPlay
     // 声明门控后下传，旧版无此参数内层直读 UD 绕过门控）
     var skipOutro: Double = 0
@@ -3258,6 +3259,7 @@ struct RemuxPlayerView: View {
             currentVariant: currentVariant,
             onSelectVariant: onSelectVariant,
             onNext: onNext,
+            autoNextEnabled: autoNextEnabled,
             isLive: isLive,
             remuxState: stateProvider,
             notice: noticeText,
@@ -3290,7 +3292,7 @@ struct RemuxPlayerView: View {
             Text(title).font(.headline).foregroundStyle(.white)
                 .lineLimit(1).padding(.horizontal, 32)
             ProgressView().tint(.white).controlSize(.large)
-            Text(statusText).font(.footnote).foregroundStyle(.white.opacity(0.85))
+            Text(PlayerStageText.human(statusText)).font(.footnote).foregroundStyle(.white.opacity(0.85))
             capsuleButton("取消") { onClose() }
         }
     }
