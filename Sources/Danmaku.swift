@@ -941,12 +941,15 @@ final class DanmakuController: ObservableObject {
     /// 直接进 @Published 会在面板 Int(fontSize) 等处 trap，或
     /// speed=inf 让 velocity=inf 整屏弹幕消失。全部钳到面板
     /// 滑杆合法域，非有限回默认值。
-    static func clampedSetting(_ v: Double?, range: ClosedRange<Double>,
+    /// nonisolated：纯计算不碰实例状态。类为 @MainActor，
+    /// 不标则 Tests 非隔离同步调用在 Swift 6 下编译错误
+    /// （call to main actor-isolated static method）。
+    nonisolated static func clampedSetting(_ v: Double?, range: ClosedRange<Double>,
                                fallback: Double) -> Double {
         guard let v, v.isFinite else { return fallback }
         return min(max(v, range.lowerBound), range.upperBound)
     }
-    static func clampedSetting(_ v: Int?, range: ClosedRange<Int>,
+    nonisolated static func clampedSetting(_ v: Int?, range: ClosedRange<Int>,
                                fallback: Int) -> Int {
         guard let v else { return fallback }
         return min(max(v, range.lowerBound), range.upperBound)
