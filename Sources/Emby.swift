@@ -272,6 +272,8 @@ final class EmbyClient {
         req.setValue("MediaBrowser Client=\"MerlinPlayer\", Device=\"iPhone\", DeviceId=\"\(Self.deviceId)\", Version=\"\(appVersion)\"", forHTTPHeaderField: "X-Emby-Authorization")
         if !server.token.isEmpty {
             req.setValue(server.token, forHTTPHeaderField: "X-Emby-Token")
+            req.setValue(server.token, forHTTPHeaderField: "X-MediaBrowser-Token")
+            req.setValue("MediaBrowser Client=\"MerlinPlayer\", Device=\"iPhone\", DeviceId=\"\(Self.deviceId)\", Version=\"\(appVersion)\", Token=\"\(server.token)\"", forHTTPHeaderField: "Authorization")
         }
         if let body {
             req.httpBody = try JSONSerialization.data(withJSONObject: body)
@@ -409,7 +411,9 @@ final class EmbyClient {
     /// 只许同源 URL 用（见 headers(for:)），异源带 token 是泄漏。
     var playbackHeaders: [String: String] {
         ["X-Emby-Token": server.token,
-         "X-Emby-Authorization": "MediaBrowser Client=\"MerlinPlayer\", Device=\"iPhone\", DeviceId=\"\(Self.deviceId)\"",
+         "X-MediaBrowser-Token": server.token,
+         "Authorization": "MediaBrowser Client=\"MerlinPlayer\", Device=\"iPhone\", DeviceId=\"\(Self.deviceId)\", Version=\"1\", Token=\"\(server.token)\"",
+         "X-Emby-Authorization": "MediaBrowser Client=\"MerlinPlayer\", Device=\"iPhone\", DeviceId=\"\(Self.deviceId)\", Version=\"1\", Token=\"\(server.token)\"",
          "User-Agent": Self.userAgent]
     }
     /// origin 比较（scheme+host+有效端口全等）：不用字符串前缀，
@@ -471,7 +475,12 @@ final class EmbyClient {
         guard let raw = src["RequiredHttpHeaders"] as? [String: Any] else { return [:] }
         var out: [String: String] = [:]
         for (k, v) in raw {
-            if let s = v as? String, !k.trimmingCharacters(in: .whitespaces).isEmpty {
+            // 空值头不叠：聚合服务端常下发 X-Emby-Token/X-MediaBrowser-Token
+            // 空值占位（真机诊断键名实锤），叠上会把 playbackHeaders 的
+            // 真令牌覆盖成空，流端点认头鉴权即 404。空值=客户端自填。
+            if let s = v as? String,
+               !k.trimmingCharacters(in: .whitespaces).isEmpty,
+               !s.trimmingCharacters(in: .whitespaces).isEmpty {
                 out[k] = s
             }
         }
@@ -519,6 +528,23 @@ final class EmbyClient {
             }
         }
         return s
+    }
+
+    /// /emby 前缀变体：Emby 官方客户端 serverAddress 自带 /emby 后缀，
+    /// DirectStreamUrl 相对路径按 /emby 拼接；聚合兼容服务端 API 在根
+    /// 路径可达、流端点只挂 /emby/Videos/... 时，无前缀全候选 404
+    /// （真机全候选 404 形态）。同源且路径未带 /emby 时生成变体候选，
+    /// 原样候选仍首探，变体只作同层后备不抢原样。
+    func embyPrefixedVariant(_ urlString: String) -> String? {
+        guard Self.isSameOrigin(urlString, normalizedBase),
+              var c = URLComponents(string: urlString) else { return nil }
+        let basePath = URLComponents(string: normalizedBase)?.path ?? ""
+        if basePath == "/emby" || basePath.hasSuffix("/emby") { return nil }
+        if c.path == "/emby" || c.path.hasPrefix("/emby/") { return nil }
+        guard c.path.hasPrefix("/Videos/") || c.path.hasPrefix("/Items/")
+            || c.path.hasPrefix("/Audio/") else { return nil }
+        c.path = "/emby" + c.path
+        return c.string
     }
 
     /// 候选探活：GET Range bytes=0-0 拿到响应头即取消，不下整片
@@ -832,7 +858,14 @@ final class EmbyClient {
                     out.append(("Path", absolutize(path, addApiKey: false), 0))
                     noteCandidate(url: out.last?.url ?? "", raw: path)
                 }
-                return out.filter { !$0.url.isEmpty }
+                let tier0 = out.filter { !$0.url.isEmpty }
+                var withVariants = tier0
+                for cand in tier0 where !cand.label.contains("Transcoding") {
+                    if let v = embyPrefixedVariant(cand.url) {
+                        withVariants.append((cand.label + "-emby", v, 0))
+                    }
+                }
+                return withVariants
             }
             func constructed(ext: String, sourceId: String) -> String {
                 "\(normalizedBase)/Videos/\(enc(itemId))/stream\(ext)?static=true&MediaSourceId=\(enc(sourceId))&PlaySessionId=\(enc(playSession))&DeviceId=\(enc(Self.deviceId))&api_key=\(enc(server.token))"
@@ -845,7 +878,13 @@ final class EmbyClient {
             out.append(("stream-msId", "\(normalizedBase)/Videos/\(enc(msId))/stream?static=true&MediaSourceId=\(enc(msId))&PlaySessionId=\(enc(playSession))&DeviceId=\(enc(Self.deviceId))&api_key=\(enc(server.token))", 1))
             out.append(("stream-nostatic", "\(normalizedBase)/Videos/\(enc(itemId))/stream?MediaSourceId=\(enc(msId))&PlaySessionId=\(enc(playSession))&DeviceId=\(enc(Self.deviceId))&api_key=\(enc(server.token))", 1))
             out.append(("Download", "\(normalizedBase)/Items/\(enc(itemId))/Download?api_key=\(enc(server.token))", 1))
-            return out
+            var withVariants = out
+            for cand in out {
+                if let v = embyPrefixedVariant(cand.url) {
+                    withVariants.append((cand.label + "-emby", v, 1))
+                }
+            }
+            return withVariants
         }
         struct ProbeRow {
             var label: String
