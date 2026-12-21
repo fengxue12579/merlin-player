@@ -4583,10 +4583,14 @@ struct PlayerPage: View {
         return { advanceToNextEpisode(auto: false) }
     }
 
-    // 只认 http/https 绝对地址：相对串/垃圾串 URL(string:) 也非 nil，进播放器就是黑屏困死
+    // 只认 http/https 绝对地址 + 自家内存清单 file（FC async
+    // 清单落地）：相对串/垃圾串/任意本地 file 不进播放器黑屏困死
     static func playURL(_ s: String) -> URL? {
-        guard let u = URL(string: s.trimmingCharacters(in: .whitespacesAndNewlines)),
-              let scheme = u.scheme?.lowercased(), scheme == "http" || scheme == "https",
+        guard let u = URL(string: s.trimmingCharacters(in: .whitespacesAndNewlines))
+        else { return nil }
+        if MemoryPlaylist.isPlayableFile(u) { return u }
+        guard let scheme = u.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
               u.host != nil else { return nil }
         return u
     }

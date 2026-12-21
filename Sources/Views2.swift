@@ -5786,10 +5786,14 @@ struct DirectPlayerPage: View {
         // HLS master 当前 URL 不在档位表内，认预探选定档下标
         variantIndex = urls.firstIndex(of: url) ?? selectedIndex
     }
-    // 只认 http/https 绝对地址，垃圾串不进播放器黑屏
+    // 只认 http/https 绝对地址 + 自家内存清单 file（FC），
+    // 垃圾串/任意本地 file 不进播放器黑屏
     private var validURL: URL? {
-        guard let u = URL(string: activeURL.trimmingCharacters(in: .whitespacesAndNewlines)),
-              let scheme = u.scheme?.lowercased(), scheme == "http" || scheme == "https",
+        guard let u = URL(string: activeURL.trimmingCharacters(in: .whitespacesAndNewlines))
+        else { return nil }
+        if MemoryPlaylist.isPlayableFile(u) { return u }
+        guard let scheme = u.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
               u.host != nil else { return nil }
         return u
     }

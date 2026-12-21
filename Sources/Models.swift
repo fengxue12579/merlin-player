@@ -25,6 +25,67 @@ enum RegexCache {
     }
 }
 
+/// Rex 内存清单兼容（FCJAV 等模块）：loadResource 回
+/// `async:data:application/vnd.apple.mpegurl;base64,<清单>=/index.m3u8`，
+/// 清单本体 base64 塞 data: URL。Merlin 内核只认 http/file，
+/// async: scheme 直接交播放器必挂。解码层单源落地：剥 async:
+/// 与 =/index.m3u8 尾、base64 解出清单写临时 .m3u8 文件，
+/// 回 file:// 地址；分片在清单内为绝对地址、headers 仍走
+/// 资源 customHeaders 通道。非内存清单原样返回，解码失败
+/// 回原值不编造（下游报错留痕）。
+enum MemoryPlaylist {
+    /// file 放行单源（FC 真机：清单落地 file:// 后被两宿主
+    /// playURL/validURL 只认 http 拦下、进不了播放器）。
+    /// 只认自家临时目录 memory-playlists 下已存在的 .m3u8，
+    /// 模块直回任意 file://（本地文件）不放行。
+    static func isPlayableFile(_ u: URL) -> Bool {
+        guard u.isFileURL, u.pathExtension.lowercased() == "m3u8"
+        else { return false }
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("memory-playlists", isDirectory: true)
+            .standardizedFileURL.path
+        let path = u.standardizedFileURL.path
+        guard path.hasPrefix(dir + "/"),
+              !path.dropFirst(dir.count + 1).contains("/")
+        else { return false }
+        return FileManager.default.fileExists(atPath: path)
+    }
+    static func materialize(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        return materialize(raw)
+    }
+    static func materialize(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.lowercased().hasPrefix("async:") { s = String(s.dropFirst(6)) }
+        guard s.lowercased().hasPrefix("data:"),
+              let comma = s.firstIndex(of: ",") else { return raw }
+        let head = s[s.startIndex..<comma].lowercased()
+        guard head.contains("mpegurl") || head.contains("m3u8")
+                || head.contains("x-mpegurl") else { return raw }
+        var b64 = String(s[s.index(after: comma)...])
+        if let tail = b64.range(of: "=/") { b64 = String(b64[..<tail.lowerBound]) }
+        b64 = b64.replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        while b64.count % 4 != 0 { b64 += "=" }
+        guard let data = Data(base64Encoded: b64),
+              String(data: data, encoding: .utf8)?.contains("#EXTM3U") == true
+        else { return raw }
+        var hash: UInt64 = 1469598103934665603
+        for b in data { hash = (hash ^ UInt64(b)) &* 1099511628211 }
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("memory-playlists", isDirectory: true)
+        let file = dir.appendingPathComponent("pl-\(String(hash, radix: 16)).m3u8")
+        do {
+            try FileManager.default.createDirectory(
+                at: dir, withIntermediateDirectories: true)
+            if !FileManager.default.fileExists(atPath: file.path) {
+                try data.write(to: file, options: .atomic)
+            }
+        } catch { return raw }
+        return file.absoluteString
+    }
+}
+
 // 容错字符串：数字/布尔自动转字符串
 // P0-13：整数先走 Int64/UInt64 精确转串（大整数 id 不丢精度）；
 // 超出整数范围的数值（如模块回 id:1e30）只格式化 Double，
@@ -458,7 +519,7 @@ struct TrailerItem: Codable, Hashable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         coverUrl = c.firstString([.coverUrl, .poster])
-        videoUrl = c.firstString([.videoUrl, .url])
+        videoUrl = MemoryPlaylist.materialize(c.firstString([.videoUrl, .url]))
         title = c.firstString([.title, .name])
     }
     func encode(to encoder: Encoder) throws {
@@ -1097,7 +1158,7 @@ struct Item: Codable, Identifiable, Hashable {
         tmdbId = c.flexString(.tmdbId); imdbId = c.flexString(.imdbId)
         airDate = c.flexString(.airDate)
         runtime = c.flexInt([.runtime])
-        videoUrl = c.flexString(.videoUrl)
+        videoUrl = MemoryPlaylist.materialize(c.flexString(.videoUrl))
         duration = c.flexDouble([.duration])
         durationText = c.flexString(.durationText)
         previewUrl = c.flexString(.previewUrl)
@@ -1604,7 +1665,7 @@ struct DetailResult: Codable {
         tmdbId = c.flexString(.tmdbId); imdbId = c.flexString(.imdbId)
         season = c.flexInt([.season]); episode = c.flexInt([.episode])
         airDate = c.flexString(.airDate)
-        videoUrl = c.flexString(.videoUrl)
+        videoUrl = MemoryPlaylist.materialize(c.flexString(.videoUrl))
         // isLive/type 必须在 dropped 诊断之前赋值：旧版诊断段先读
         // 尚未赋值的 isLive（恒 nil），字段明明给了也误报 dropped
         type = LiveClassifier.firstNonEmpty([c.flexString(.type), c.flexString(.streamType)])
@@ -1916,7 +1977,7 @@ struct DetailResult: Codable {
             season = c.flexInt([.season])
             episodeNumber = c.flexInt([.episodeNumber, .episode])
             link = c.flexString(.link)
-            videoUrl = c.flexString(.videoUrl)
+            videoUrl = MemoryPlaylist.materialize(c.flexString(.videoUrl))
             playerType = PlayerTypeHint.parse(c.flexString(.playerType))
             droppedFields = (try? c.decodeIfPresent([String].self,
                                                     forKey: .droppedFields)) ?? nil ?? []
@@ -1990,7 +2051,7 @@ struct ResolveResult: Codable {
             return
         }
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        url = c.flexString(.url) ?? ""
+        url = MemoryPlaylist.materialize(c.flexString(.url) ?? "")
         name = c.flexString(.name)
         description = c.flexString(.description)
         playerType = PlayerTypeHint.parse(c.flexString(.playerType))
@@ -2146,7 +2207,7 @@ struct ResolveResult: Codable {
     init(url: String, headers: [String: String]? = nil,
          playerType: PlayerTypeHint? = nil,
          subtitles: [Subtitle]? = nil) {
-        self.url = url; self.headers = headers
+        self.url = MemoryPlaylist.materialize(url); self.headers = headers
         self.playerType = playerType; self.subtitles = subtitles
     }
     /// 字段诊断：无档/无字幕/无声明都明示，清晰度假档不再靠猜
@@ -2226,7 +2287,7 @@ struct ResolveResult: Codable {
         }
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
-            url = c.flexString(.url) ?? ""
+            url = MemoryPlaylist.materialize(c.flexString(.url) ?? "")
             label = c.firstString([.label, .name]) ?? ""
             id = nonEmptyId(c.flexString(.id),
                             fallback: nonEmptyId(label, fallback: url))
@@ -2263,7 +2324,7 @@ struct ResolveResult: Codable {
         enum CodingKeys: String, CodingKey { case url, headers }
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
-            url = c.flexString(.url) ?? ""
+            url = MemoryPlaylist.materialize(c.flexString(.url) ?? "")
             headers = c.flexStringDict(.headers)
         }
         func encode(to encoder: Encoder) throws {

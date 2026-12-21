@@ -482,10 +482,12 @@ enum RexContract {
         c.globalActions = try parseActions(obj["globalActions"], scope: "globalActions")
         if let rawSearch = obj["searchDecl"], !(rawSearch is NSNull) {
             if let search = rawSearch as? [String: Any] {
-                guard let fn = try rawString(search, "functionName",
-                                             scope: "search"),
-                      !fn.isEmpty else {
-                    throw JSError.message("search 声明缺 functionName（必填）")
+                // functionName 缺省（未写/null）认固定名 search；
+                // 显式空串/非字符串仍是畸形，不静默兜底
+                let fn = try rawString(search, "functionName",
+                                       scope: "search") ?? "search"
+                guard !fn.isEmpty else {
+                    throw JSError.message("search functionName 不能为空字符串（缺省认 search）")
                 }
                 guard isIdentifier(fn) else {
                     throw JSError.message("search functionName 不是合法函数名: \(fn)")
@@ -1732,8 +1734,34 @@ final class JSModuleHost {
                 .map { ["id": $0.id, "name": $0.title ?? $0.id] }
         }
         let page = Int(RexContract.stringify(params["page"]) ?? "") ?? 1
+        // 防御三件(1.2.1 审计):字符串数组档位/字幕归一 {url}
+        func urlDicts(_ v: Any?) -> [Any]? {
+            guard let arr = v as? [Any] else { return nil }
+            return arr.map { ($0 as? String).map { ["url": $0] } ?? $0 }
+        }
+        // 包装对象解包:{detail/data:{...}} 且外层无本体键才解,
+        // 本体自带 data 字段不误拆
+        // 返回 nil=未解包;解包即防御命中须回写,不靠
+        // count/id/url 比对判变化(等量包装/非字符串
+        // id/url 会漏检回原 json,监工退修)
+        func unwrapped(_ dict: [String: Any],
+                       coreKeys: [String]) -> [String: Any]? {
+            if coreKeys.contains(where: { dict[$0] != nil }) { return nil }
+            for k in ["detail", "data", "resource"] {
+                if let inner = dict[k] as? [String: Any],
+                   coreKeys.contains(where: { inner[$0] != nil }) {
+                    return inner
+                }
+            }
+            return nil
+        }
         // T 为数组且回包已是数组：原样交 Models 数组形态
         // （subtitle/danmu 等）；回包是对象才走下方抽数组归一
+        if resultIsArray, kind == "subtitle",
+           let arr0 = obj as? [Any],
+           arr0.contains(where: { $0 is String }) {
+            return try encode(urlDicts(arr0) ?? arr0)
+        }
         if resultIsArray, obj is [Any] { return json }
         if let arr = obj as? [Any] {
             switch kind {
@@ -1747,7 +1775,7 @@ final class JSModuleHost {
             case "search", "personCredits", "lyrics":
                 return try encode(["items": arr, "page": page])
             case "subtitle":
-                return try encode(["subtitles": arr])
+                return try encode(["subtitles": urlDicts(arr) ?? arr])
             case "lazyImage":
                 guard let first = arr.first else {
                     throw JSError.message("lazyImage 返回空数组")
@@ -1769,15 +1797,18 @@ final class JSModuleHost {
                 guard let first = arr.first else {
                     throw JSError.message("loadDetail 返回空数组（未找到应抛错，不返 []/null）")
                 }
-                guard first is [String: Any] else {
+                guard let firstDict = first as? [String: Any] else {
                     throw JSError.message("loadDetail 返回数组首项不是详情对象")
                 }
-                return try encode(first)
+                return try encode(unwrapped(firstDict, coreKeys: [
+                    "id", "title", "sources", "episodeItems", "videoUrl"])
+                    ?? firstDict)
             case "resolve":
-                guard let first = arr.first as? [String: Any] else {
+                let normArr = urlDicts(arr) ?? arr
+                guard let first = normArr.first as? [String: Any] else {
                     throw JSError.message("loadResource 返回空数组（无可用资源）")
                 }
-                var out: [String: Any] = ["variants": arr]
+                var out: [String: Any] = ["variants": normArr]
                 for k in ["url", "name", "description", "playerType",
                           "customHeaders", "headers", "continuousPlay",
                           "externalSubtitles"] where first[k] != nil {
@@ -1795,6 +1826,43 @@ final class JSModuleHost {
             }
         }
         if var dict = obj as? [String: Any] {
+            // 防御三件:详情/资源包装解包、列表 list/data 归一、
+            // variants/subtitles 字符串数组归一 {url}
+            var defensiveChanged = false
+            if kind == "detail",
+               let inner = unwrapped(dict, coreKeys: [
+                   "id", "title", "sources", "episodeItems", "videoUrl"]) {
+                dict = inner
+                defensiveChanged = true
+            }
+            if kind == "resolve" {
+                if let inner = unwrapped(dict,
+                                         coreKeys: ["url", "variants"]) {
+                    dict = inner
+                    defensiveChanged = true
+                }
+                for k in ["variants", "subtitles", "externalSubtitles"]
+                where (dict[k] as? [Any])?
+                    .contains(where: { $0 is String }) == true {
+                    if let norm = urlDicts(dict[k]) {
+                        dict[k] = norm
+                        defensiveChanged = true
+                    }
+                }
+            }
+            if ["home", "category", "search", "personCredits",
+                "lyrics"].contains(kind), dict["items"] == nil {
+                if let inner = (dict["list"] as? [Any])
+                    ?? (dict["data"] as? [Any]) {
+                    dict["items"] = inner
+                    defensiveChanged = true
+                } else if let wrap = dict["data"] as? [String: Any],
+                          let inner = (wrap["items"] as? [Any])
+                              ?? (wrap["list"] as? [Any]) {
+                    dict["items"] = inner
+                    defensiveChanged = true
+                }
+            }
             // T 为数组、回包为对象：抽内层数组（subtitle
             // {subtitles/items/data}、列表 {items}、danmu 三段）
             if resultIsArray {
@@ -1813,6 +1881,9 @@ final class JSModuleHost {
                 }
                 for k in innerKeys {
                     if let inner = dict[k] as? [Any] {
+                        if kind == "subtitle" {
+                            return try encode(urlDicts(inner) ?? inner)
+                        }
                         return try encode(inner)
                     }
                 }
@@ -1834,8 +1905,17 @@ final class JSModuleHost {
                 // 对象形态补内层键别名，对象模型调用方同认
                 if kind == "subtitle", dict["subtitles"] == nil,
                    let inner = (dict["items"] as? [Any])
-                       ?? (dict["data"] as? [Any]) {
-                    dict["subtitles"] = inner
+                       ?? (dict["data"] as? [Any])
+                       ?? (dict["list"] as? [Any]) {
+                    dict["subtitles"] = urlDicts(inner) ?? inner
+                    return try encode(dict)
+                }
+                if kind == "subtitle",
+                   let norm = urlDicts(dict["subtitles"]),
+                   norm.contains(where: { $0 is [String: Any] }),
+                   (dict["subtitles"] as? [Any])?
+                       .contains(where: { $0 is String }) == true {
+                    dict["subtitles"] = norm
                     return try encode(dict)
                 }
                 if kind == "lyrics", dict["items"] == nil,
@@ -1846,7 +1926,9 @@ final class JSModuleHost {
                     dict["page"] = page
                     return try encode(dict)
                 }
-                return json
+                // lyrics 防御 list/data 归一已设 items 时
+                // 须回写,不回原 json 吞归一(监工退修)
+                return defensiveChanged ? try encode(dict) : json
             }
             // 对象形态缺宿主必填键时补齐（Rex {items} 无 categories/page；
             // categories 空数组同样补声明分区，不让空表遮蔽真分区）
@@ -1881,7 +1963,15 @@ final class JSModuleHost {
                     changed = true
                 }
             }
-            if changed { return try encode(dict) }
+            if changed || defensiveChanged { return try encode(dict) }
+        }
+        if let str = obj as? String, kind == "resolve",
+           !str.trimmingCharacters(in: .whitespaces).isEmpty {
+            return try encode(["url": str])
+        }
+        if let str = obj as? String, kind == "subtitle",
+           !str.trimmingCharacters(in: .whitespaces).isEmpty {
+            return try encode(["subtitles": [["url": str]]])
         }
         if let str = obj as? String, kind == "lazyImage" {
             // 裸 base64/data URL 字符串 → {base64}（data: 前缀
@@ -2877,10 +2967,11 @@ final class JSModuleHost {
       var globalActions = Array.isArray(globalActionsMerged)
         ? globalActionsMerged : null;
       // search 双形态合并（F4）：任一形态在场畸形（非
-      // 字符串/对象、functionName 非非空字符串、params
+      // 字符串/对象、functionName 显式空串/非字符串、params
       // 非数组）→ __malformed，不被另一形态合法声明
-      // 盖掉；双形态同 functionName 时 params 按 name
-      // 合并，functionName 冲突亦畸形不静默取一
+      // 盖掉；对象缺 functionName（未写/null）缺省认固定名
+      // search 并归一写回；双形态同 functionName 时 params
+      // 按 name 合并，functionName 冲突亦畸形不静默取一
       var searchDecl = null, searchSaw = false;
       var searchBad = false, searchObj = null, searchFn = null;
       forms('search').forEach(function(v){
@@ -2891,9 +2982,11 @@ final class JSModuleHost {
           fn = v;
         } else if (v && typeof v === 'object'
                    && !Array.isArray(v)
-                   && typeof v.functionName === 'string'
-                   && v.functionName) {
-          fn = v.functionName;
+                   && (v.functionName === undefined
+                       || v.functionName === null
+                       || (typeof v.functionName === 'string'
+                           && v.functionName))) {
+          fn = v.functionName || 'search';
           obj = v;
           if (v.params !== undefined && v.params !== null
               && !Array.isArray(v.params)) searchBad = true;
@@ -2915,6 +3008,7 @@ final class JSModuleHost {
             && searchObj.params.__malformed) {
           searchDecl = {__malformed: true};
         } else {
+          searchObj.functionName = searchFn;
           searchDecl = J(searchObj) || {__malformed: true};
         }
       } else if (searchFn) {

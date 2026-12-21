@@ -461,7 +461,7 @@ final class ModuleStore: ObservableObject {
         return data
     }
 
-    /// 直链导入：自动识别单个 .js 模块与 .hawk 订阅清单（JSON）。
+    /// 直链导入：按内容识别单模块JS与订阅清单（.rex/.hawk/数组/包裹形态）。
     func importURL(_ urlString: String) async throws -> ModuleImportResult {
         let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
         let data = try await download(trimmed, maxBytes: 1_500_000, fresh: true)
@@ -479,7 +479,7 @@ final class ModuleStore: ObservableObject {
         return try await importAny(data: data, sourceURL: nil)
     }
 
-    /// 文件/直链/粘贴共用入口：带 schemaVersion+modules 的 JSON 按订阅处理，其余按单模块。
+    /// 文件/直链/粘贴共用入口：清单JSON按订阅、JS按单模块、网页/纯JSON人话拒。
     func importAny(data: Data, sourceURL: String?) async throws -> ModuleImportResult {
         guard data.count <= 1_500_000 else {
             throw JSError.message("文件过大（\(data.count) 字节，上限 1,500,000）")
@@ -490,21 +490,113 @@ final class ModuleStore: ObservableObject {
         if Self.looksLikeSubscription(data) {
             return try await importSubscription(data: data, sourceURL: sourceURL)
         }
-        guard let code = String(data: data, encoding: .utf8),
+        // 形态判定:网页/纯JSON不是单模块,人话报错不落JS解析SyntaxError
+        if let formError = Self.nonModuleFormError(data) {
+            throw JSError.message(formError)
+        }
+        guard let code = String(data: Self.strippingBOM(data), encoding: .utf8),
               !code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw JSError.message("内容不是 UTF-8 文本")
         }
         return try await importCode(code, sourceURL: sourceURL)
     }
 
-    private static func looksLikeSubscription(_ data: Data) -> Bool {
-        guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
-            return false
+    /// 直链形态判定只认内容不认扩展名:.js直链回清单JSON按订阅,
+    /// .rex/.hawk直链回单模块JS按单模块,扩展名与内容不一致不误判。
+    private static func strippingBOM(_ data: Data) -> Data {
+        data.starts(with: [0xEF, 0xBB, 0xBF]) ? Data(data.dropFirst(3)) : data
+    }
+
+    private static func jsonObject(_ data: Data) -> Any? {
+        try? JSONSerialization.jsonObject(with: strippingBOM(data))
+    }
+
+    /// 条目直链字段别名:url/downloadUrl/link/href,各面板写法不一
+    private static func entryURLValue(_ entry: [String: Any]) -> String? {
+        for key in ["url", "downloadUrl", "link", "href"] {
+            if let v = entry[key] as? String,
+               !v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return v
+            }
         }
+        return nil
+    }
+
+    /// data/result 包裹一层:内层带widgets/modules才解包,不乱剥
+    private static func unwrappedManifestObject(_ obj: [String: Any]) -> [String: Any] {
+        for key in ["data", "result"] {
+            if let inner = obj[key] as? [String: Any],
+               inner["widgets"] is [Any] || inner["modules"] is [Any] {
+                return inner
+            }
+        }
+        return obj
+    }
+
+    private static func looksLikeSubscription(_ data: Data) -> Bool {
+        let raw = jsonObject(data)
+        // 顶层数组清单:[{id,title,version,url},...]
+        if let arr = raw as? [Any] {
+            return arr.contains { ($0 as? [String: Any]).flatMap(entryURLValue) != nil }
+        }
+        guard let obj0 = raw as? [String: Any] else { return false }
+        let obj = unwrappedManifestObject(obj0)
         if obj["schemaVersion"] != nil && obj["modules"] != nil { return true }
+        // modules清单缺schemaVersion也认订阅,不落JS解析SyntaxError
+        if obj["modules"] is [Any] { return true }
         // Rex .rex 合集：{title,description,icon,widgets:[{id,title,version,url}]}
         // 旧版不认此形态，落到单模块 JS 解析报 SyntaxError（真机实锤）
         return obj["widgets"] is [Any]
+    }
+
+    /// 非模块形态人话判定:HTML登录/拦截页、纯JSON非清单
+    private static func nonModuleFormError(_ data: Data) -> String? {
+        if jsonObject(data) != nil {
+            return "内容是 JSON，但不是订阅清单（缺 widgets/modules 条目），未导入"
+        }
+        guard let text = String(data: strippingBOM(data), encoding: .utf8) else { return nil }
+        let head = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if head.hasPrefix("<!doctype html") || head.hasPrefix("<html") {
+            return "直链返回的是网页（可能是登录/拦截页），不是模块或订阅清单，未导入"
+        }
+        return nil
+    }
+
+    private static func manifestString(_ entry: [String: Any], _ keys: [String]) -> String {
+        for key in keys {
+            if let v = entry[key] as? String,
+               !v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return v.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if let v = entry[key] as? NSNumber { return v.stringValue }
+        }
+        return ""
+    }
+
+    /// 容错条目归一:缺id按序号、缺名认id、缺version留空(导入认脚本版),
+    /// 无直链条目跳过、同id/同直链去重保首条,不整单判格式不对
+    private static func tolerantEntries(_ raw: [Any], requireId: Bool, forceSource: Bool = false) -> [SubscriptionManifest.Entry] {
+        var entries: [SubscriptionManifest.Entry] = []
+        var seen = Set<String>()
+        for (index, item) in raw.enumerated() {
+            guard let entry = item as? [String: Any],
+                  let url = entryURLValue(entry) else { continue }
+            var eid = manifestString(entry, ["id"])
+            if eid.isEmpty {
+                if requireId { continue }
+                eid = "rex-entry-\(index + 1)"
+            }
+            guard seen.insert(eid).inserted, seen.insert("url:" + url).inserted else { continue }
+            let name = manifestString(entry, ["title", "name"])
+            entries.append(SubscriptionManifest.Entry(
+                id: eid, name: name.isEmpty ? eid : name,
+                type: forceSource || manifestString(entry, ["type"]).isEmpty ? "source" : manifestString(entry, ["type"]),
+                version: manifestString(entry, ["version"]), url: url,
+                apiVersion: (entry["apiVersion"] as? NSNumber)?.intValue,
+                category: manifestString(entry, ["category"]).isEmpty ? nil : manifestString(entry, ["category"]),
+                icon: manifestString(entry, ["icon"]).isEmpty ? nil : manifestString(entry, ["icon"])))
+        }
+        return entries
     }
 
     private struct SubscriptionManifest: Decodable {
@@ -538,7 +630,9 @@ final class ModuleStore: ObservableObject {
 
     private static func rexManifest(from data: Data, sourceURL: String?) -> SubscriptionManifest? {
         guard let rex = try? JSONDecoder().decode(RexManifest.self, from: data),
-              !rex.widgets.isEmpty else { return nil }
+              !rex.widgets.isEmpty else {
+            return tolerantRexManifest(from: data, sourceURL: sourceURL)
+        }
         let name = rex.title.trimmingCharacters(in: .whitespacesAndNewlines)
         // .rex 无订阅 id：直链用 host+path 稳定标识，粘贴/文件用标题
         let subId: String
@@ -556,6 +650,56 @@ final class ModuleStore: ObservableObject {
             })
     }
 
+    /// .rex容错形态:widgets缺title/version、用downloadUrl等别名、
+    /// data/result包裹、顶层数组清单,归一走同一导入链(relaxIdMatch)
+    private static func tolerantRexManifest(from data: Data, sourceURL: String?) -> SubscriptionManifest? {
+        let raw = jsonObject(data)
+        let title: String
+        let rawWidgets: [Any]
+        if let arr = raw as? [Any] {
+            title = ""
+            rawWidgets = arr
+        } else if let obj0 = raw as? [String: Any] {
+            let obj = unwrappedManifestObject(obj0)
+            guard let widgets = obj["widgets"] as? [Any] else { return nil }
+            title = manifestString(obj, ["title", "name"])
+            rawWidgets = widgets
+        } else {
+            return nil
+        }
+        let entries = tolerantEntries(rawWidgets, requireId: false, forceSource: true)
+        guard !entries.isEmpty else { return nil }
+        let subId: String
+        if let sourceURL, let u = URL(string: sourceURL), let host = u.host {
+            subId = "rex:" + host + u.path
+        } else {
+            subId = "rex:" + (title.isEmpty ? "collection" : title)
+        }
+        return SubscriptionManifest(
+            schemaVersion: 1, id: subId, name: title.isEmpty ? "Rex 合集" : title,
+            modules: entries)
+    }
+
+    /// .hawk容错形态:schemaVersion字符串/缺省、条目缺name/type/version、
+    /// 直链别名字段;id仍必填保严对账,不放宽冒认口径
+    private static func tolerantHawkManifest(from data: Data, sourceURL: String?) -> SubscriptionManifest? {
+        guard let obj0 = jsonObject(data) as? [String: Any] else { return nil }
+        let obj = unwrappedManifestObject(obj0)
+        guard let rawModules = obj["modules"] as? [Any] else { return nil }
+        let entries = tolerantEntries(rawModules, requireId: true)
+        guard !entries.isEmpty else { return nil }
+        let schemaRaw = manifestString(obj, ["schemaVersion"])
+        let schema = schemaRaw.isEmpty ? 1 : (Int(schemaRaw) ?? -1)
+        var subId = manifestString(obj, ["id"])
+        if subId.isEmpty, let sourceURL, let u = URL(string: sourceURL), let host = u.host {
+            subId = "hawk:" + host + u.path
+        }
+        let name = manifestString(obj, ["name", "title"])
+        return SubscriptionManifest(
+            schemaVersion: schema, id: subId,
+            name: name.isEmpty ? "订阅合集" : name, modules: entries)
+    }
+
     /// .hawk 订阅：逐项下载+校验脚本 meta.id 与清单一致后才落盘；
     /// 同订阅重导同步新增/更新/删除，失败项保留旧版不误删。
     func importSubscription(data: Data, sourceURL: String?) async throws -> ModuleImportResult {
@@ -571,9 +715,12 @@ final class ModuleStore: ObservableObject {
             relaxIdMatch = true
         } else {
             do {
-                manifest = try JSONDecoder().decode(SubscriptionManifest.self, from: data)
+                manifest = try JSONDecoder().decode(SubscriptionManifest.self, from: strippingBOM(data))
             } catch {
-                throw JSError.message("订阅清单格式不对：\(error.localizedDescription)")
+                guard let hawk = Self.tolerantHawkManifest(from: data, sourceURL: sourceURL) else {
+                    throw JSError.message("订阅清单格式不对：\(error.localizedDescription)")
+                }
+                manifest = hawk
             }
         }
         let subId = manifest.id.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -591,8 +738,8 @@ final class ModuleStore: ObservableObject {
         for e in manifest.modules {
             let eid = e.id.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !eid.isEmpty, !e.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                  !e.type.isEmpty, !e.version.isEmpty, !e.url.isEmpty else {
-                throw JSError.message("订阅条目缺必填字段（id/name/type/version/url）")
+                  !e.type.isEmpty, !e.url.isEmpty else {
+                throw JSError.message("订阅条目缺必填字段（id/name/type/url）")
             }
             guard seen.insert(eid).inserted else {
                 throw JSError.message("订阅条目 id 重复：\(eid)")
@@ -678,8 +825,10 @@ final class ModuleStore: ObservableObject {
         // 现行版更高不覆盖（旧订阅重导不降版），同版哈希不同热修替换，逐个报明
         for item in fetched {
             let m = item.module
-            let effective = Self.compareVersions(item.manifestVersion, m.version) <= 0
-                ? item.manifestVersion : m.version
+            // 清单缺version认脚本meta版,不拿空版把更新判成跳过
+            let effective = item.manifestVersion.isEmpty ? m.version
+                : (Self.compareVersions(item.manifestVersion, m.version) <= 0
+                    ? item.manifestVersion : m.version)
             switch upsertVersioned(m, effectiveVersion: effective) {
             case .installed: result.installed += 1
             case .updated: result.updated += 1
@@ -755,8 +904,17 @@ final class ModuleStore: ObservableObject {
             do {
                 let data = try await download(subURL, maxBytes: 1_500_000, fresh: true)
                 let rex = Self.rexManifest(from: data, sourceURL: subURL)
-                let manifest = rex
-                    ?? (try JSONDecoder().decode(SubscriptionManifest.self, from: data))
+                let manifest: SubscriptionManifest
+                if let rex {
+                    manifest = rex
+                } else if let strict = try? JSONDecoder().decode(
+                    SubscriptionManifest.self, from: Self.strippingBOM(data)) {
+                    manifest = strict
+                } else if let hawk = Self.tolerantHawkManifest(from: data, sourceURL: subURL) {
+                    manifest = hawk
+                } else {
+                    throw JSError.message("订阅清单格式不对")
+                }
                 // F1：.rex 导入 relaxIdMatch 以脚本 meta.id 落盘，清单
                 // entry.id 可能是面板 UUID，拿它查 installedById 恒查不到、
                 // 恒报新增角标不清。已装模块的 sourceURL 是导入时解析后
@@ -799,7 +957,8 @@ final class ModuleStore: ObservableObject {
                         cur = installedById[eid]
                     }
                     if let cur {
-                        if Self.compareVersions(cur.version, entry.version) < 0 {
+                        if !entry.version.isEmpty,
+                           Self.compareVersions(cur.version, entry.version) < 0 {
                             result.updates.append(ModuleUpdateInfo(
                                 moduleId: cur.id, name: cur.name,
                                 currentVersion: cur.version,
@@ -810,7 +969,7 @@ final class ModuleStore: ObservableObject {
                         result.updates.append(ModuleUpdateInfo(
                             moduleId: eid, name: entry.name,
                             currentVersion: nil,
-                            remoteVersion: entry.version,
+                            remoteVersion: entry.version.isEmpty ? "未知" : entry.version,
                             sourceLabel: manifest.name, sourceURL: subURL))
                     }
                 }
@@ -825,7 +984,10 @@ final class ModuleStore: ObservableObject {
             result.checkedSources += 1
             do {
                 let data = try await download(src, maxBytes: 1_500_000, fresh: true)
-                guard let code = String(data: data, encoding: .utf8), !code.isEmpty else {
+                if let formError = Self.nonModuleFormError(data) {
+                    throw JSError.message(formError)
+                }
+                guard let code = String(data: Self.strippingBOM(data), encoding: .utf8), !code.isEmpty else {
                     throw JSError.message("脚本不是 UTF-8 文本")
                 }
                 let remote = try await probeModule(code: code, sourceURL: src)
