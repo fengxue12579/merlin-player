@@ -2023,19 +2023,31 @@ struct CatDetailView: View {
             .resourceLineSheet($lineSheet)
         }
     }
-    // 演职员名字拆分：苹果 CMS 以逗号/顿号/斜杠分隔，空段剔除去重保序
+    // 演职员清洗走 PeopleCleaner 单源（同 Rex/详情口径）：猫源
+    // vod_actor/vod_director 可能是 BBCode 代码串
+    // `[a=cr:{"id":…,"name":"皮弗"}]皮弗[/a]`，旧版自拆逗号/
+    // 斜杠把 JSON 切碎上屏、导演原样上屏（2026-12-22 真机）。
+    // 详情清洗为空（全是代码无真名）时落列表字段，不被遮蔽。
     private var catCastNames: [String] {
-        let raw = LiveClassifier.firstNonEmpty(
-            [detail?.vod_actor, item.vod_actor]) ?? ""
-        var seen = Set<String>()
-        return raw.components(separatedBy: CharacterSet(charactersIn: ",，、/|"))
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty && seen.insert($0).inserted }
+        for raw in [detail?.vod_actor, item.vod_actor] {
+            guard let raw else { continue }
+            let names = PeopleCleaner.names(from: raw)
+            if !names.isEmpty { return names }
+        }
+        return []
+    }
+    private var catDirectorNames: [String] {
+        for raw in [detail?.vod_director, item.vod_director] {
+            guard let raw else { continue }
+            let names = PeopleCleaner.names(from: raw)
+            if !names.isEmpty { return names }
+        }
+        return []
     }
     @ViewBuilder private var catCastSection: some View {
         let names = catCastNames
-        let director = LiveClassifier.firstNonEmpty(
-            [detail?.vod_director, item.vod_director])
+        let director = catDirectorNames.isEmpty
+            ? nil : catDirectorNames.joined(separator: "、")
         if !names.isEmpty || director != nil {
             VStack(alignment: .leading, spacing: 14) {
                 Text("演员").font(.title3.bold())

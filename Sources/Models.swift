@@ -220,10 +220,16 @@ enum PeopleCleaner {
             .filter { seen.insert($0).inserted }
         return cleaned.isEmpty ? nil : cleaned
     }
-    /// 字符串形态人名表：JSON 数组/对象串、顿号/逗号/斜杠分隔串
+    /// 字符串形态人名表：JSON 数组/对象串、顿号/逗号/斜杠分隔串。
+    /// 猫源（玩偶系）演职员是 BBCode 串
+    /// `[a=cr:{"id":"s-1-x","name":"皮弗"}]皮弗[/a],…`：必须先
+    /// 整段抽段再拆分隔符，先按逗号/斜杠拆会把 JSON 内部切碎
+    /// 成 `[a=cr:{…`/`"name":"皮弗"}]皮弗[`/`a]` 碎片上屏
+    /// （2026-12-22 猫源详情真机实锤，导演同形态原样上屏）。
     static func names(from raw: String) -> [String] {
         let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty else { return [] }
+        if let bb = bbCodeNames(in: t) { return bb }
         if t.hasPrefix("[") || t.hasPrefix("{"),
            let data = t.data(using: .utf8),
            let obj = try? JSONSerialization.jsonObject(with: data) {
@@ -233,6 +239,44 @@ enum PeopleCleaner {
         }
         let parts = t.components(separatedBy: CharacterSet(charactersIn: "、，,;/|\n"))
         return deduped(parts.compactMap { cleanName($0) })
+    }
+    /// BBCode 人名段整段抽取：`[a=cr:{json}]显示名[/a]`（json 后
+    /// `]` 可缺）与通用 `[a=…]显示名[/a]`/`[url=…]显示名[/url]`。
+    /// 显示名优先、json 内 name/title 兜底；段外纯名按原序合并。
+    /// 无 BBCode 段回 nil 走原拆分；有段但全抽不到真名回 []
+    /// （原始代码绝不回退拆碎片上屏）。
+    private static func bbCodeNames(in t: String) -> [String]? {
+        let pattern = "\\[(?:a|url)(?:=cr:\\{(.*?)\\}|=[^\\]]*)\\]?\\s*([^\\[]*?)\\[/(?:a|url)\\]"
+        guard let re = try? NSRegularExpression(
+            pattern: pattern, options: [.dotMatchesLineSeparators])
+        else { return nil }
+        let full = NSRange(t.startIndex..., in: t)
+        let matches = re.matches(in: t, range: full)
+        guard !matches.isEmpty else { return nil }
+        var out: [String] = []
+        var cursor = t.startIndex
+        for m in matches {
+            guard let whole = Range(m.range, in: t) else { continue }
+            // 段外纯名（分隔符切分）按原序在段前并入
+            let between = String(t[cursor..<whole.lowerBound])
+            out += between
+                .components(separatedBy: CharacterSet(charactersIn: "、，,;/|\n"))
+                .compactMap { cleanName($0) }
+            let display = Range(m.range(at: 2), in: t).map { String(t[$0]) }
+            let jsonInner = Range(m.range(at: 1), in: t).map { String(t[$0]) }
+            let name = cleanName(display)
+                ?? jsonInner.flatMap { inner in
+                    ["name", "title", "actor", "director"]
+                        .lazy.compactMap { jsonField($0, in: inner) }
+                        .first.flatMap { cleanName($0) }
+                }
+            if let name { out.append(name) }
+            cursor = whole.upperBound
+        }
+        out += String(t[cursor...])
+            .components(separatedBy: CharacterSet(charactersIn: "、，,;/|\n"))
+            .compactMap { cleanName($0) }
+        return deduped(out)
     }
     private static func collectNames(_ obj: Any, into out: inout [String]) {
         if let s = obj as? String {
