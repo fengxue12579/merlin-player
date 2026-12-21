@@ -175,6 +175,29 @@ final class ModelsTests: XCTestCase {
         XCTAssertFalse(vod.isLiveContent)
     }
 
+    func testLiveFlvRemuxGuardExpiredCapAndStageText() {
+        // 半糖直播 FLV+粘性 remux：非显性手动一律挡重封装
+        XCTAssertTrue(LiveClassifier.remuxBlockedForLive(
+            isLive: true, url: "http://x/live/123.flv", explicitManual: false))
+        XCTAssertTrue(LiveClassifier.remuxBlockedForLive(
+            isLive: true, url: "rtmp://x/live/room", explicitManual: false))
+        XCTAssertFalse(LiveClassifier.remuxBlockedForLive(
+            isLive: true, url: "http://x/live/123.flv", explicitManual: true))
+        XCTAssertFalse(LiveClassifier.remuxBlockedForLive(
+            isLive: true, url: "https://x/live.m3u8", explicitManual: false))
+        XCTAssertFalse(LiveClassifier.remuxBlockedForLive(
+            isLive: false, url: "https://x/movie.flv", explicitManual: false))
+        // 过期重取同集封顶 1 次
+        XCTAssertTrue(LiveClassifier.expiredRefetchAllowed(count: 0))
+        XCTAssertFalse(LiveClassifier.expiredRefetchAllowed(count: 1))
+        // 内部话不上屏
+        XCTAssertEqual(PlayerStageText.human("探测流形态…"), "正在准备播放…")
+        XCTAssertEqual(PlayerStageText.human("重封装中（HEVC-in-TS）…"), "正在准备播放…")
+        XCTAssertEqual(PlayerStageText.human("预缓冲 3/12 秒…"), "正在准备播放…")
+        XCTAssertEqual(PlayerStageText.human("链接已过期，重新取链…"), "正在重新连接…")
+        XCTAssertEqual(PlayerStageText.human("正在准备播放…"), "正在准备播放…")
+    }
+
     func testItemLiveFlagNormalizesStatus() throws {
         let item = try decode(Item.self,
                               #"{"id":"i1","title":"主播名","type":"live"}"#)
@@ -307,14 +330,27 @@ final class ModelsTests: XCTestCase {
         """)
         XCTAssertEqual(plain.sources.count, 1)
         XCTAssertEqual(plain.sources.first?.name, "播放资源")
-        // 导航型详情（person/detail）只带 link 不合成
+        // 导航型详情（person）只带 link 不合成
         let person = try decode(DetailResult.self, """
         {"id": "a1", "type": "person", "mediaType": "person",
          "title": "演员", "link": "mod:a1"}
         """)
         XCTAssertTrue(person.sources.isEmpty)
+        // KBJ Panda 形态：type:detail 直播间只带 link、
+        // childItems 空，须合成单线（真机 0 线路实锤，
+        // detail 不是导航型）
+        let panda = try decode(DetailResult.self, """
+        {"id": "kbj:1", "type": "detail", "title": "直播间",
+         "link": "kbj:1", "isLive": true}
+        """)
+        XCTAssertEqual(panda.sources.count, 1)
+        XCTAssertEqual(panda.sources.first?.episodes.first?.link,
+                       "kbj:1")
+        // type:detail 带下级 childItems 是目录页，仍不合成
         let drill = try decode(DetailResult.self, """
-        {"id": "d9", "type": "detail", "title": "剧", "link": "mod:d9"}
+        {"id": "d9", "type": "detail", "title": "剧", "link": "mod:d9",
+         "childItems": [{"id": "v1", "type": "detail",
+                         "title": "某集", "link": "mod:v1"}]}
         """)
         XCTAssertTrue(drill.sources.isEmpty)
     }
@@ -504,6 +540,36 @@ final class ModelsTests: XCTestCase {
         XCTAssertEqual(PlayerTypeHint.parse("auto"), .auto)
         XCTAssertEqual(PlayerTypeHint.parse("system"), .system)
         XCTAssertNil(PlayerTypeHint.parse("weird"))
+    }
+
+    func testAVFailureFallbackRouteNeverStrikes() {
+        // AV 起始失败先 AE（默认 AE 口径的回退序）
+        XCTAssertEqual(KernelFallbackRoute.afterAVFailure(
+            isLive: false, hasSeparateAudio: false, hdrRoutedFS: false,
+            aetherFailed: false, fsFailed: false, remuxFailed: false), "aether")
+        // AE 已失败过试 FS，不弹回 AE 互踢也不罢工
+        XCTAssertEqual(KernelFallbackRoute.afterAVFailure(
+            isLive: false, hasSeparateAudio: false, hdrRoutedFS: false,
+            aetherFailed: true, fsFailed: false, remuxFailed: false), "fsplayer")
+        // AE/FS 都失败过试重封装
+        XCTAssertEqual(KernelFallbackRoute.afterAVFailure(
+            isLive: false, hasSeparateAudio: false, hdrRoutedFS: false,
+            aetherFailed: true, fsFailed: true, remuxFailed: false), "remux")
+        // 直播不进重封装，AE/FS 都失败过才停错误页
+        XCTAssertNil(KernelFallbackRoute.afterAVFailure(
+            isLive: true, hasSeparateAudio: false, hdrRoutedFS: false,
+            aetherFailed: true, fsFailed: true, remuxFailed: false))
+        // 分离音轨先重封装合流；HDR 转 SDR 先 FS
+        XCTAssertEqual(KernelFallbackRoute.afterAVFailure(
+            isLive: false, hasSeparateAudio: true, hdrRoutedFS: false,
+            aetherFailed: false, fsFailed: false, remuxFailed: false), "remux")
+        XCTAssertEqual(KernelFallbackRoute.afterAVFailure(
+            isLive: false, hasSeparateAudio: false, hdrRoutedFS: true,
+            aetherFailed: false, fsFailed: false, remuxFailed: false), "fsplayer")
+        // 三者都失败过回 nil 防环
+        XCTAssertNil(KernelFallbackRoute.afterAVFailure(
+            isLive: false, hasSeparateAudio: false, hdrRoutedFS: false,
+            aetherFailed: true, fsFailed: true, remuxFailed: true))
     }
 
     func testCrashClampBoundaries() throws {
@@ -802,6 +868,39 @@ final class ModelsTests: XCTestCase {
         })
     }
 
+    func testModuleValidatorNullCollectionsTreatedAsMissing() {
+        // 海角爱诊断误报：合并声明无 globalActions/globalParams
+        // 时落盘 null，旧版 dictList 把 NSNull 报形态错误。
+        // null 视为缺失：三集合全 null 不报形态错误；完整校验
+        // 下 modules null 只报入口缺失（缺失≠形态错误）。
+        let metadata: [String: Any] = [
+            "id": "haijiao", "title": "海角爱", "version": "1",
+            "requiredVersion": "0.0.6", "modules": NSNull(),
+            "globalActions": NSNull(), "globalParams": NSNull(),
+        ]
+        let issues = ModuleValidator.validate(metadata: metadata)
+        XCTAssertFalse(issues.contains { $0.issue.contains("形态错误") })
+        XCTAssertEqual(issues.map { $0.field }, ["modules"])
+        XCTAssertTrue(ModuleValidator.validate(
+            metadata: metadata, requireModules: false).isEmpty)
+        // 落盘 JSON null 同口径：诊断台不报形态错误/入口缺失
+        var module = JSModule(id: "haijiao", name: "海角爱",
+                              version: "1", code: "")
+        module.requiredVersion = "0.0.6"
+        module.paramsJSON = #"{"globalParams":null,"modules":null}"#
+        module.actionsJSON = #"{"globalActions":null}"#
+        XCTAssertTrue(module.contractDiagnostics.isEmpty)
+        // 真形态错误仍报（对象冒充数组不被 null 容忍吞掉）
+        let bad = ModuleValidator.validate(metadata: [
+            "id": "x", "title": "t", "version": "1",
+            "requiredVersion": "0.0.6", "modules": NSNull(),
+            "globalActions": ["id": "a"],
+        ])
+        XCTAssertTrue(bad.contains {
+            $0.field == "globalActions" && $0.issue.contains("形态错误")
+        })
+    }
+
     func testAuditP1ResolveEmptyURLVariantsAudioAndPromotion() throws {
         // keyed 主 url 空、variants 有可播档：首档提升主 url
         let promoted = try decode(ResolveResult.self, """
@@ -913,5 +1012,135 @@ final class ModelsTests: XCTestCase {
         XCTAssertEqual(detail.cast?.first?.link, "person:2")
         XCTAssertEqual(detail.cast?.first?.customHeaders?["Referer"],
                        "https://y/")
+    }
+
+    // MARK: RexEnumChild（溏心次元分类空：枚举越界回落+二级 chip 子 id）
+    func testRexEnumChildSanitizeAndRoundTrip() {
+        // 越界（入口 id 冒充枚举值/旧保存值）回落首选项
+        XCTAssertEqual(RexEnumChild.sanitized(
+            "loadCategory", options: ["all", "movie"]), "all")
+        XCTAssertEqual(RexEnumChild.sanitized(
+            nil, options: ["all", "movie"]), "all")
+        // 值域内原样、空选项不造值
+        XCTAssertEqual(RexEnumChild.sanitized(
+            "movie", options: ["all", "movie"]), "movie")
+        XCTAssertEqual(RexEnumChild.sanitized("x", options: []), "x")
+        // 子 id 往返：值含分隔符尾巴不丢、普通 id 不误认
+        let id = RexEnumChild.childId(
+            entryId: "category", param: "cat", value: "a/b")
+        let parsed = RexEnumChild.parse(id)
+        XCTAssertEqual(parsed?.entryId, "category")
+        XCTAssertEqual(parsed?.param, "cat")
+        XCTAssertEqual(parsed?.value, "a/b")
+        XCTAssertNil(RexEnumChild.parse("category"))
+        XCTAssertNil(RexEnumChild.parse(""))
+    }
+
+    func testSubFilterCategoryDecode() throws {
+        // entryCategories sub筛选行形态:children一级+filters子分类
+        let json = """
+        {"id":"hguo","name":"黄果短剧",
+         "children":[{"id":"c1","name":"AI短剧"}],
+         "filters":[{"key":"sub","name":"子分类","options":[
+           {"value":"","name":"默认"},
+           {"value":"latest","name":"最新更新"}]}]}
+        """
+        let cat = try JSONDecoder().decode(
+            Category.self, from: Data(json.utf8))
+        XCTAssertEqual(cat.children?.count, 1)
+        XCTAssertEqual(cat.filters?.first?.key, "sub")
+        XCTAssertEqual(cat.filters?.first?.options.count, 2)
+        XCTAssertEqual(cat.filters?.first?.options.last?.value,
+                       "latest")
+        // sub越界回落首项空串(默认),不把入口id喂模块
+        XCTAssertEqual(RexEnumChild.sanitized(
+            "hguo", options: ["", "latest"]), "")
+    }
+
+    func testStripchatCoverChainLabelDedupeVariantHeight() throws {
+        // 封面链：去空去重保序，详情过期图后有列表新图
+        XCTAssertEqual(ResourceLabelPolicy.coverChain(
+            ["https://a/snap.jpg", "", "https://a/snap.jpg",
+             "https://b/list.jpg", nil]),
+            ["https://a/snap.jpg", "https://b/list.jpg"])
+        XCTAssertEqual(PeopleCleaner.cleanAvatarChain(
+            ["https://a/1.jpg", "https://a/1.jpg", "https://a/2.jpg"]),
+            ["https://a/1.jpg", "https://a/2.jpg"])
+        // 标签去重：单组通用组头抑制，多组/真名保留
+        XCTAssertFalse(ResourceLabelPolicy.showsGroupHeader(
+            sectionTitle: "播放资源", major: "播放资源", groupCount: 1))
+        XCTAssertTrue(ResourceLabelPolicy.showsGroupHeader(
+            sectionTitle: "播放资源", major: "播放资源", groupCount: 2))
+        XCTAssertTrue(ResourceLabelPolicy.showsGroupHeader(
+            sectionTitle: "播放资源", major: "百度网盘", groupCount: 1))
+        XCTAssertEqual(ResourceLabelPolicy.cardTitle(
+            sourceName: "播放资源", episodeName: "正片", index: 0),
+            "线路 1")
+        XCTAssertEqual(ResourceLabelPolicy.cardTitle(
+            sourceName: "百度 4K", episodeName: "正片", index: 0),
+            "百度 4K")
+        // 最高档数值字段保留：height/bandwidth/resolution 不丢
+        let json = """
+        [{"name":"原画","url":"https://x/top.m3u8","height":1440,
+          "bandwidth":8000000},
+         {"name":"480p","url":"https://x/480.m3u8",
+          "resolution":"854x480"}]
+        """
+        let r = try JSONDecoder().decode(
+            ResolveResult.self, from: Data(json.utf8))
+        XCTAssertEqual(r.variants?.count, 2)
+        XCTAssertEqual(r.variants?.first?.height, 1440)
+        XCTAssertEqual(r.variants?.first?.bandwidth, 8000000)
+        XCTAssertEqual(r.variants?.last?.height, 480)
+    }
+
+    func testMouflonLocalDecryptShapeAndRewritePredicate() {
+        // 合成 Mouflon 清单：enc = reverse(base64(真token xor SHA256(pdkey)))
+        let pdkey = "testpdkey1234567"
+        let hash = MouflonLocal.sha256Bytes(pdkey)
+        func enc(_ plain: String) -> String {
+            let x = Array(plain.utf8).enumerated().map { $0.element ^ hash[$0.offset % 32] }
+            return String(Data(x).base64EncodedString().reversed())
+        }
+        let text = """
+        #EXTM3U
+        #EXT-X-MOUFLON:PSCH:v2:TestPkey12345678
+        #EXT-X-MEDIA-SEQUENCE:42
+        #EXT-X-MAP:URI="init.mp4"
+        #EXT-X-MOUFLON:URI:https://media-hls.doppiocdn.com/b-hls-1/9/9_100_\(enc("tokA"))_200.mp4
+        #EXTINF:2.0,
+        media.mp4
+        #EXT-X-MOUFLON:URI:https://media-hls.doppiocdn.com/b-hls-1/9/9_101_\(enc("tokB"))_201.mp4
+        #EXTINF:2.0,
+        media.mp4
+        """
+        XCTAssertEqual(MouflonLocal.extractPsch(text), ["TestPkey12345678"])
+        let decoded = MouflonLocal.decode(text, pdkey: pdkey)
+        XCTAssertNotNil(decoded)
+        XCTAssertFalse(decoded?.contains("MOUFLON") ?? true)
+        XCTAssertFalse(decoded?.contains("media.mp4\n") ?? true)
+        let shaped = MouflonLocal.shape(
+            decoded ?? "",
+            base: URL(string: "https://media-hls.doppiocdn.com/b-hls-1/9/9_1080p.m3u8")!)
+        XCTAssertTrue(shaped?.contains("#EXT-X-MEDIA-SEQUENCE:42") ?? false)
+        XCTAssertTrue(shaped?.contains("_tokA_") ?? false)
+        XCTAssertTrue(shaped?.contains("_tokB_") ?? false)
+        // MAP 相对址绝对化，不解析到 127.0.0.1
+        XCTAssertTrue(shaped?.contains(
+            "URI=\"https://media-hls.doppiocdn.com/b-hls-1/9/init.mp4\"") ?? false)
+        // 错钥匙全有全无回 nil，不出半截清单
+        XCTAssertNil(MouflonLocal.decode(text, pdkey: "wrongkey00000000"))
+        // 改写判定：只劫 doppiocdn 清单，worker/grow 不动
+        XCTAssertTrue(MouflonLocal.isMouflonURL(
+            "https://media-hls.doppiocdn.com/b-hls-1/9/9_1080p.m3u8?playlistType=standard&psch=v2&pkey=x"))
+        XCTAssertFalse(MouflonLocal.isMouflonURL(
+            "https://media-hls.growcdnssedge.com/b-hls-1/9/9_480p.m3u8"))
+        XCTAssertFalse(MouflonLocal.isMouflonURL(
+            "https://sc-proxy.example/dproxy/media-hls.doppiocdn.com/b-hls-1/9/9_1080p.m3u8"))
+        XCTAssertTrue(MouflonLocal.withPsch(
+            "https://media-hls.doppiocdn.com/b-hls-1/9/9_1080p.m3u8?playlistType=lowLatency",
+            pkey: "pk").contains("playlistType=standard&psch=v2&pkey=pk"))
+        XCTAssertTrue(MouflonLocal.isSnapshotOrAdvert(
+            "#EXTM3U\n#EXT-X-MOUFLON-ADVERT\n#EXTINF:2,\nx.mp4"))
     }
 }
