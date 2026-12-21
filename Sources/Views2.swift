@@ -5309,8 +5309,8 @@ struct EmbyDetailView: View {
                                      itemId: episodes[idx].Id, preferredRank: preferredRank)
                                  return DirectResolvedURL(url: r.url, playSessionId: r.playSessionId,
                                                           mediaSourceId: r.mediaSourceId,
-                                                          diag: "\(r.candidateLabel) HTTP\(r.probeStatus)", playMethod: r.playMethod,
-                                                          headers: r.headers, isDolbyVision: r.isDolbyVision, isHDR10: r.isHDR10)
+                                                          diag: "\(r.candidateLabel) HTTP\(r.probeStatus)", headers: r.headers,
+                                                          playMethod: r.playMethod, isDolbyVision: r.isDolbyVision, isHDR10: r.isHDR10)
                              },
                              embyServer: server,
                              embyItemId: { idx in episodes.indices.contains(idx) ? episodes[idx].Id : nil },
@@ -5326,8 +5326,8 @@ struct EmbyDetailView: View {
                                      preferredRank: preferredRank)
                                  return DirectResolvedURL(url: r.url, playSessionId: r.playSessionId,
                                                           mediaSourceId: r.mediaSourceId,
-                                                          diag: "\(r.candidateLabel) HTTP\(r.probeStatus)", playMethod: r.playMethod,
-                                                          headers: r.headers, isDolbyVision: r.isDolbyVision, isHDR10: r.isHDR10)
+                                                          diag: "\(r.candidateLabel) HTTP\(r.probeStatus)", headers: r.headers,
+                                                          playMethod: r.playMethod, isDolbyVision: r.isDolbyVision, isHDR10: r.isHDR10)
                              })
         } else {
             DirectPlayerPage(title: item.Name, urlString: client.streamURL(itemId: item.Id), headers: client.playbackHeaders, startKernel: "fsplayer", progressKey: "emby|\(server.id)|\(item.Id)",
@@ -5345,8 +5345,8 @@ struct EmbyDetailView: View {
                                      preferredRank: preferredRank)
                                  return DirectResolvedURL(url: r.url, playSessionId: r.playSessionId,
                                                           mediaSourceId: r.mediaSourceId,
-                                                          diag: "\(r.candidateLabel) HTTP\(r.probeStatus)", playMethod: r.playMethod,
-                                                          headers: r.headers, isDolbyVision: r.isDolbyVision, isHDR10: r.isHDR10)
+                                                          diag: "\(r.candidateLabel) HTTP\(r.probeStatus)", headers: r.headers,
+                                                          playMethod: r.playMethod, isDolbyVision: r.isDolbyVision, isHDR10: r.isHDR10)
                              })
         }
     }
