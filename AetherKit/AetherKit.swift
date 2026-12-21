@@ -318,6 +318,7 @@ struct AetherTrialView: View {
     var currentVariant: Int = 0
     var onSelectVariant: ((Int) -> Void)? = nil
     var onNext: (() -> Void)? = nil
+    var autoNextEnabled = true
     var onKernel: ((String) -> Void)? = nil
     // 自动失败出口（黑屏/超时/stalled/error）：宿主接 FS 自动切换；nil 时旧路降重封装
     var onAutoFailure: (() -> Void)? = nil
@@ -662,7 +663,7 @@ struct AetherTrialView: View {
                            isLive: isLive, streamURL: url.absoluteString,
                            onSpeedChange: { showSpeed = $0; if !$0 { scheduleHide() } },
                            danmakuOnOverride: danmakuOn,
-                           chromeVisible: showControls)
+                           chromeVisible: showControls && panel == nil)
             }
             if let panel {
                 panelView(panel, width: geo.size.width)
@@ -913,12 +914,12 @@ struct AetherTrialView: View {
                             resumeStartAt = 0
                             resumeURL = nil
                         }
-                        if !effectiveLive && autoSkip && !didSkipOutro && !didEnd && effectiveSkipOutro > 0 && dur > effectiveSkipOutro + 30 && pos > 5 && pos >= dur - effectiveSkipOutro {
+                        if autoNextEnabled && !effectiveLive && autoSkip && !didSkipOutro && !didEnd && effectiveSkipOutro > 0 && dur > effectiveSkipOutro + 30 && pos > 5 && pos >= dur - effectiveSkipOutro {
                             didSkipOutro = true
                             didEnd = true
                             if let onNext { onNext() } else { await engine.seek(to: dur) }
                         }
-                        if !didEnd && dur > 0 && pos >= dur - 1 {
+                        if autoNextEnabled && !didEnd && dur > 0 && pos >= dur - 1 {
                             didEnd = true
                             onNext?()
                         }
@@ -1878,7 +1879,7 @@ public func stopAetherPiPSession() {
                                 title: String = "", episodeNames: [String] = [], currentEpisode: Int = 0,
                                 onSelectEpisode: ((Int) -> Void)? = nil, variantLabels: [String] = [],
                                 currentVariant: Int = 0, onSelectVariant: ((Int) -> Void)? = nil,
-                                onNext: (() -> Void)? = nil, isLive: Bool = false, currentKernel: String = "aether",
+                                onNext: (() -> Void)? = nil, autoNextEnabled: Bool = true, isLive: Bool = false, currentKernel: String = "aether",
                                 danmakuOn: Bool = true, danmakuCount: Int = 0, onToggleDanmaku: ((Bool) -> Void)? = nil,
                                 onOpenDanmakuPanel: (() -> Void)? = nil,
                                 danmakuLayer: AnyView = AnyView(EmptyView()),
@@ -1897,6 +1898,7 @@ public func stopAetherPiPSession() {
     v.currentVariant = currentVariant
     v.onSelectVariant = onSelectVariant
     v.onNext = onNext
+    v.autoNextEnabled = autoNextEnabled
     v.isLive = isLive
     v.currentKernel = currentKernel
     v.danmakuOn = danmakuOn
