@@ -359,8 +359,8 @@ final class NativePlayerCoordinator: NSObject, ObservableObject, AVPictureInPict
         guard let item = player.currentItem else { return }
         // 首帧/就绪后恢复设置缓冲（load 时封顶10秒保首帧速度）
         if item.status == .readyToPlay {
-            let want = isLive ? min(max(bufferSeconds, 0), 10)
-                              : max(0, min(bufferSeconds, 120))
+            let want = isLivePlayback ? min(max(lastBufferSeconds, 0), 10)
+                              : max(0, min(lastBufferSeconds, 120))
             if item.preferredForwardBufferDuration != want {
                 item.preferredForwardBufferDuration = want
             }

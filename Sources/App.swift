@@ -3147,7 +3147,9 @@ struct DetailView: View {
         // 声明集号 > 跨线路 id+name/name（线路 id 失效时）。
         let savedSource = parts[2], savedEpId = parts[3], savedEpName = parts[4]
         let savedNumber = DanmakuTitle.episodeNumber(in: savedEpName)
-        func episodeIndex(in source: DetailResult.Source) -> Int? {
+        // 勿命名 episodeIndex：嵌套函数遮蔽 @State episodeIndex，
+        // 下方 episodeIndex = ei 赋值会落到函数上编译不过
+        func savedEpisodeIndex(in source: DetailResult.Source) -> Int? {
             if let i = source.episodes.firstIndex(where: {
                 $0.id == savedEpId && $0.name == savedEpName }) { return i }
             if let i = source.episodes.firstIndex(where: {
@@ -3158,7 +3160,7 @@ struct DetailView: View {
             return nil
         }
         if let si = d.sources.firstIndex(where: { $0.id == savedSource }),
-           let ei = episodeIndex(in: d.sources[si]) {
+           let ei = savedEpisodeIndex(in: d.sources[si]) {
             sourceIndex = si; episodeIndex = ei; return
         }
         for (si, source) in d.sources.enumerated() {
