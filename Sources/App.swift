@@ -4433,7 +4433,8 @@ struct PlayerPage: View {
                     ?? episode.declaredNumber ?? (episodeIndex + 1)
                 danmaku.prepare(title: ctx.title, episodeIndex: epNum - 1,
                                 isLive: isLiveStream, providedURL: resolved?.danmaku,
-                                identity: progressKey)
+                                identity: progressKey,
+                                season: Int(ctx.season))
             }
             .task(id: (currentURL?.absoluteString ?? "") + "|probe|\(probeGeneration)") {
                 // 身份/直播预探不看 autoRouteEligible、不被名称误判直播或

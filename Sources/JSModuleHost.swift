@@ -1240,10 +1240,11 @@ enum ModuleDanmuSource {
     /// 回包转 DanmakuItem：{comments:[{p,m}]}/[{p,m}]/
     /// {danmuku:[[…]]}/XML 文本全走 DanmakuLoader.parse。
     static func loadItems(moduleId: String, animeId: String,
-                          episode: Int, seriesName: String)
-        async -> [DanmakuItem] {
+                          episode: Int, season: Int? = nil,
+                          seriesName: String)
+        async -> (items: [DanmakuItem], episodeTitle: String) {
         guard let m = installedModules()
-            .first(where: { $0.id == moduleId }) else { return [] }
+            .first(where: { $0.id == moduleId }) else { return ([], "") }
         let host = JSModuleHost(module: m)
         do {
             let detailRaw: JSONValue = try await host.call(
@@ -1255,30 +1256,28 @@ enum ModuleDanmuSource {
                 ])
             let eps = rows(detailRaw,
                            keys: ["episodes", "items", "data"])
-            guard !eps.isEmpty else { return [] }
+            guard !eps.isEmpty else { return ([], "") }
             func epId(_ o: [String: Any]) -> String? {
                 RexContract.stringify(o["episodeId"])
                     ?? RexContract.stringify(o["commentId"])
                     ?? RexContract.stringify(o["id"])
             }
-            var pick = eps.first {
+            let titles = eps.map {
+                RexContract.stringify($0["episodeTitle"])
+                    ?? RexContract.stringify($0["title"]) ?? ""
+            }
+            let declared = eps.map {
                 RexContract.stringify($0["episodeNumber"])
-                    .flatMap { Int($0) } == episode
+                    .flatMap { Int($0) }
             }
-            if pick == nil {
-                pick = eps.first {
-                    DanmakuTitle.episodeNumber(
-                        in: RexContract.stringify(
-                            $0["episodeTitle"])
-                            ?? RexContract.stringify($0["title"])
-                            ?? "") == episode
-                }
-            }
-            if pick == nil, eps.indices.contains(episode - 1) {
-                pick = eps[episode - 1]
-            }
-            guard let pick, let commentId = epId(pick),
-                  !commentId.isEmpty else { return [] }
+            guard let pickIdx = DanmakuEpisodeMapping.pickIndex(
+                titles: titles, declared: declared,
+                episode: episode, season: season)
+            else { return ([], "") }
+            let pick = eps[pickIdx]
+            let pickTitle = titles[pickIdx]
+            guard let commentId = epId(pick),
+                  !commentId.isEmpty else { return ([], pickTitle) }
             let contract = RexContract.contract(for: m)
             let hasSegment = contract?.entries.contains {
                 $0.id == "getCommentsWithSegmentTime"
@@ -1296,7 +1295,7 @@ enum ModuleDanmuSource {
                         "title": seriesName,
                     ]) {
                     let items = items(from: raw)
-                    if !items.isEmpty { return items }
+                    if !items.isEmpty { return (items, pickTitle) }
                 }
             }
             let raw: JSONValue = try await host.call(
@@ -1307,12 +1306,12 @@ enum ModuleDanmuSource {
                     "seriesName": seriesName,
                     "title": seriesName,
                 ])
-            return items(from: raw)
+            return (items(from: raw), pickTitle)
         } catch {
             JSModuleHost.recordDiagError(
                 moduleId: m.id,
                 message: "模块弹幕取集失败: \(error.localizedDescription)")
-            return []
+            return ([], "")
         }
     }
     private static func items(from raw: JSONValue) -> [DanmakuItem] {
@@ -2563,8 +2562,13 @@ final class JSModuleHost {
             throw JSError.message("模块上次执行超时仍未恢复，已暂停重试（约 \(Int(left.rounded())) 秒后再试）")
         }
         let token = JSCallToken()
-        // 超时分档（P0-9）：meta 10 秒、封面 lazyImage 30 秒、其余入口 90 秒
-        let timeout: TimeInterval = isMeta ? 10 : (entry == "lazyImage" ? 30 : 90)
+        // 超时分档（P0-9）：meta 10 秒、封面 lazyImage 30 秒、
+        // 弹幕搜索10秒/取集20秒（慢模块不堵面板搜索按钮）、其余90秒
+        let timeout: TimeInterval = isMeta ? 10
+            : entry == "lazyImage" ? 30
+            : entry == "searchDanmu" ? 10
+            : ["getDetail", "getComments",
+               "getCommentsWithSegmentTime"].contains(entry) ? 20 : 90
         return try await withCheckedThrowingContinuation { cont in
             let queue: DispatchQueue = DispatchQueue(label: "js.host.\(module.id)")
             queue.async(execute: DispatchWorkItem {

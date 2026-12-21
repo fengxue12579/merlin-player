@@ -5825,9 +5825,17 @@ struct DirectPlayerPage: View {
     private var showName: String {
         title.components(separatedBy: "·").first?.trimmingCharacters(in: .whitespaces) ?? title
     }
-    // 集号优先集名解析（第X集/EPX），解析不到用集序；废弃标题末数字组猜集
+    // 集号只解析集名段（剧名本体含EP数字不冒充集号），
+    // 解析不到用集序；季号从剧名解析供映射消歧
     private var danmakuEpisode: Int {
-        DanmakuTitle.episodeNumber(in: activeTitle) ?? (curEp + 1)
+        let epTitle = episodeTitles.indices.contains(curEp)
+            ? episodeTitles[curEp] : (currentTitle ?? "")
+        let segment = epTitle.components(separatedBy: "·").last?
+            .trimmingCharacters(in: .whitespaces) ?? epTitle
+        return DanmakuTitle.episodeNumber(in: segment) ?? (curEp + 1)
+    }
+    private var danmakuSeason: Int? {
+        DanmakuTitle.seasonNumber(in: showName)
     }
     private var danmakuKey: String {
         // 带 progressKey+集序唯一键：同名同集号不同剧/线路切过去必须重跑，不串弹幕
@@ -5995,7 +6003,8 @@ struct DirectPlayerPage: View {
                             episodeIndex: danmakuEpisode - 1,
                             isLive: isLive,
                             providedURL: curEp == startEpisode ? danmakuURL : nil,
-                            identity: "\(progressKey)|\(curEp)")
+                            identity: "\(progressKey)|\(curEp)",
+                            season: danmakuSeason)
         }
         // 身份预探不看自动路由资格：手动粘性/默认 FS·AV·重封装起始时
         // 旧版不预探，流内杜比/HDR 身份永远未知，粘性与自动回退把杜比

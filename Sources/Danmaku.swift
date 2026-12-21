@@ -441,7 +441,7 @@ enum DanmakuSearch {
     /// 不回退第 1 集（旧版越界播第 1 集弹幕，错集静默上屏）。
     /// 只查命中源：animeId 跨源不通用，逐源试同一 id 会取到别源同 id 的番（串台）。
     /// base 为 nil 仅旧版落盘记忆无源信息时兼容逐源试，新路径恒带 base。
-    static func episodeCommentURL(animeId: Int, episode: Int, base: String? = nil) async -> (url: String, episodeId: Int)? {
+    static func episodeCommentURL(animeId: Int, episode: Int, season: Int? = nil, base: String? = nil) async -> (url: String, episodeId: Int, episodeTitle: String)? {
         let targets: [String]
         if let base {
             // 带了命中源就只查它，基址非法也不逐源试同 id 串台
@@ -450,27 +450,24 @@ enum DanmakuSearch {
             targets = await bases()
         }
         for base in targets {
-            if let hit = await episodeCommentURL(base: base, animeId: animeId, episode: episode) {
+            if let hit = await episodeCommentURL(base: base, animeId: animeId, episode: episode, season: season) {
                 return hit
             }
         }
         return nil
     }
 
-    private static func episodeCommentURL(base: String, animeId: Int, episode: Int) async -> (url: String, episodeId: Int)? {
+    private static func episodeCommentURL(base: String, animeId: Int, episode: Int, season: Int?) async -> (url: String, episodeId: Int, episodeTitle: String)? {
         guard let obj = await getJSON("\(base)/api/v2/bangumi/\(animeId)", timeout: 8),
         let bangumi = obj["bangumi"] as? [String: Any],
         let eps = bangumi["episodes"] as? [[String: Any]], !eps.isEmpty else { return nil }
-        var pick: [String: Any]? = nil
-        if episode > 1 || eps.count > 1 {
-            pick = eps.first { ep in
-                let name = (ep["episodeTitle"] as? String) ?? ""
-                return DanmakuTitle.episodeNumber(in: name) == episode
-            }
-        }
-        if pick == nil, eps.indices.contains(episode - 1) { pick = eps[episode - 1]}
-        guard let pick, let eid = safeInt(pick["episodeId"]) else { return nil}
-        return ("\(base)/api/v2/comment/\(eid)?format=xml", eid)
+        let titles = eps.map { ($0["episodeTitle"] as? String) ?? "" }
+        let declared = eps.map { safeInt($0["episodeNumber"]) }
+        guard let idx = DanmakuEpisodeMapping.pickIndex(
+            titles: titles, declared: declared,
+            episode: episode, season: season),
+              let eid = safeInt(eps[idx]["episodeId"]) else { return nil }
+        return ("\(base)/api/v2/comment/\(eid)?format=xml", eid, titles[idx])
     }
 
     /// 分段加载（R-55 getCommentsWithSegmentTime 口径）：长片按
@@ -805,6 +802,63 @@ enum DanmakuTitle {
     }
 }
 
+/// 集数映射单源（danmu_api 与模块源共用）：声明集号/标题集号
+/// 重复命中时按季消歧，不 first 盲取；索引兜底先剔第0集/特别篇/
+/// 总集篇/番外等非正片，防集表首位特别篇把正片整体错位一集。
+/// EP0 只对 EP0/特别篇，无对应回 nil，不钳第1集串正片弹幕。
+enum DanmakuEpisodeMapping {
+    static func isSpecial(title: String, declared: Int?) -> Bool {
+        if declared == 0 { return true }
+        if DanmakuTitle.episodeNumber(in: title) == 0 { return true }
+        let t = title.lowercased()
+        return ["特别篇", "特别集", "总集篇", "番外", "ova", "oad",
+                "special", "sp集", "第0集", "第0话", "ep0"]
+            .contains { t.contains($0) }
+    }
+    static func pickIndex(titles: [String], declared: [Int?],
+                          episode: Int, season: Int?) -> Int? {
+        guard !titles.isEmpty, episode >= 0 else { return nil }
+        func declaredAt(_ i: Int) -> Int? {
+            declared.indices.contains(i) ? declared[i] : nil
+        }
+        if episode == 0 {
+            return titles.indices.first {
+                isSpecial(title: titles[$0], declared: declaredAt($0))
+            }
+        }
+        let matches = titles.indices.filter {
+            !isSpecial(title: titles[$0], declared: declaredAt($0))
+                && (declaredAt($0) == episode
+                    || DanmakuTitle.episodeNumber(in: titles[$0]) == episode)
+        }
+        if matches.count == 1 { return matches[0] }
+        if matches.count > 1 {
+            if let season {
+                let seasoned = matches.filter {
+                    DanmakuTitle.seasonNumber(in: titles[$0]) == season
+                }
+                if seasoned.count == 1 { return seasoned[0] }
+                if !seasoned.isEmpty { return seasoned[0] }
+            }
+            // 无季信息且同集号重复（多季合并表）：按正片序位取
+            // 第 episode 个正片位置附近的同号命中，避免恒取首季。
+            let regular = titles.indices.filter {
+                !isSpecial(title: titles[$0], declared: declaredAt($0))
+            }
+            if regular.indices.contains(episode - 1),
+               matches.contains(regular[episode - 1]) {
+                return regular[episode - 1]
+            }
+            return matches[0]
+        }
+        let regular = titles.indices.filter {
+            !isSpecial(title: titles[$0], declared: declaredAt($0))
+        }
+        guard regular.indices.contains(episode - 1) else { return nil }
+        return regular[episode - 1]
+    }
+}
+
 // MARK: - 宿主控制器（状态/加载/匹配一份）
 
 @MainActor
@@ -828,6 +882,7 @@ final class DanmakuController: ObservableObject {
     @Published private(set) var searching = false
     @Published private(set) var searchResults: [DanmakuAnime] = []
     @Published private(set) var searchDone = false
+    @Published private(set) var pickingAnimeId: String? = nil
 
     // 设置与旧 key 同源落盘，两页同状态；改一处两页生效
     @Published var isOn: Bool { didSet { UserDefaults.standard.set(isOn, forKey: "danmakuOn")}}
@@ -887,6 +942,7 @@ final class DanmakuController: ObservableObject {
 
     private(set) var queryTitle = ""
     private var episodeIndex = 0
+    private var seasonNumber: Int? = nil
     private var isLive = false
     private var providedURL: String? = nil
     private var lastKey = ""
@@ -1035,9 +1091,9 @@ final class DanmakuController: ObservableObject {
 
     /// 进页/切集调用。切内核不调（同 key 直接返回，不重下不丢手动导入）。
     func prepare(title: String, episodeIndex: Int, isLive: Bool, providedURL: String?,
-                 identity: String = "") {
+                 identity: String = "", season: Int? = nil) {
         // identity 带模块/剧/线路/集唯一键：同名同集号的不同剧不得共用 lastKey 串弹幕
-        let key = "\(identity)|\(title)|\(episodeIndex)|\(isLive)|\(providedURL ?? "")"
+        let key = "\(identity)|\(title)|\(episodeIndex)|\(season ?? -1)|\(isLive)|\(providedURL ?? "")"
         guard key != lastKey else { return}
         lastKey = key
         // P1-播5 手动选番只属于选番时那部剧：换剧（规范化剧名变）清掉，
@@ -1052,9 +1108,10 @@ final class DanmakuController: ObservableObject {
             manualModuleAnime = nil
         }
         queryTitle = title
-        // 集号解析出 0（EP0 等）时宿主传 -1：钳到第 1 集，
-        // 不让 episodeNumber=0 去取集/报「第 0 集」。
-        self.episodeIndex = max(episodeIndex, 0)
+        // EP0 宿主传 -1：保留第0集口径只对特别篇，
+        // 不钳第1集串正片弹幕（映射层无对应明示无弹幕）。
+        self.episodeIndex = max(episodeIndex, -1)
+        self.seasonNumber = season ?? DanmakuTitle.seasonNumber(in: title)
         self.isLive = isLive
         self.providedURL = providedURL
         startLoad(skipProvided: false)
@@ -1112,42 +1169,57 @@ final class DanmakuController: ObservableObject {
         }
     }
 
+    /// 取消手动搜索：作废代次立即解除 searching，慢源迟到回包丢弃。
+    func cancelSearch() {
+        guard searching else { return }
+        invalidateSearch(clearResults: false)
+        searchDone = true
+        panelMessage = "已取消搜索"
+    }
+
     func search(keyword: String) {
         let kw = keyword.trimmingCharacters(in:.whitespaces)
-        guard !kw.isEmpty else { return}
+        guard !kw.isEmpty else {
+            panelMessage = "先填剧名再搜索"
+            return
+        }
         DanmakuSearch.resetBasesCache() // 手动搜索同 rematch 口径，不吃负缓存
         searchGeneration += 1
         let gen = searchGeneration
         searching = true
         searchDone = false
+        searchResults = []
         panelMessage = nil
         Task {
-            // 原词优先，搜空再试清洗变体（尾巴/繁简/冒号副标题）
+            let deadline = Date().addingTimeInterval(15)
             var variants = [kw]
             for v in DanmakuTitle.searchKeywords(kw) where variants.contains(v) == false {
                 variants.append(v)
             }
             var results: [DanmakuAnime]? = nil
             var seen = Set<String>()
-            // 全变体都搜不截断：原词+searchKeywords 封顶 8 共至多 9 个，
-            // prefix(8) 会截掉末位全名变体（监工 FAIL 实锤），手动路全量
+            // 早停+增量回写：任一变体有结果立即上屏并停，
+            // 不等全变体跑完（旧版搜到也串行跑满9变体，
+            // 模块源慢时按钮恒 disabled 观感点不动）。
+            // 总封顶15秒，单变体两源并行各等较大者。
             for v in variants {
-                // danmu_api 与模块弹幕源并列（片②-2）：一源
-                // 不可用不堵另一源，两源皆不可用才报源不可用。
-                // 两源并行（真机匹配长等）：旧版串行逐变体，
-                // 每变体耗时=api+模块之和；并行后=两者较大者，
-                // 合并顺序仍 api 在前、去重口径不变。
+                if Date() >= deadline { break }
                 async let apiTask = DanmakuSearch.search(keyword: v)
                 async let moduleTask = ModuleDanmuSource.search(
                     keyword: v, seriesName: kw)
                 let apiHits = await apiTask
                 let moduleHits = await moduleTask?
                     .map { DanmakuAnime.fromModule($0) }
+                guard gen == searchGeneration else { return }
                 if apiHits == nil, moduleHits == nil { break }
                 if results == nil { results = [] }
                 for hit in (apiHits ?? []) + (moduleHits ?? [])
                 where seen.insert(hit.id).inserted {
                     results?.append(hit)
+                }
+                if let results, !results.isEmpty {
+                    searchResults = results
+                    break
                 }
             }
             guard gen == searchGeneration else { return }
@@ -1155,7 +1227,10 @@ final class DanmakuController: ObservableObject {
             searchDone = true
             if let results {
                 searchResults = results
-                if results.isEmpty { panelMessage = "没搜到，换个剧名试试" }
+                if results.isEmpty {
+                    panelMessage = Date() >= deadline
+                        ? "搜索超时，换个剧名或重试" : "没搜到，换个剧名试试"
+                }
             } else {
                 searchResults = []
                 panelMessage = "弹幕搜索源不可用（\(DanmakuSearch.lastSourceDescription)），可用导入地址"
@@ -1182,12 +1257,15 @@ final class DanmakuController: ObservableObject {
         invalidateSearch(clearResults: false) // 选番后旧搜索不得覆盖取集状态，列表保留
         let gen = generation
         isLoading = true
-        panelMessage = nil
+        pickingAnimeId = anime.id
+        panelMessage = "正在取《\(anime.title)》第 \(episodeNumber) 集弹幕…"
         Task {
             let ok = await loadFromAnime(anime, gen: gen, manual: true)
             if gen == generation {
                 isLoading = false
-                if !ok { panelMessage = "《\(anime.title)》第 \(episodeNumber) 集弹幕取不到（集数越界或为空）"}
+                pickingAnimeId = nil
+                if ok { panelMessage = nil }
+                else { panelMessage = "《\(anime.title)》第 \(episodeNumber) 集弹幕取不到（集数越界或为空）"}
             }
         }
     }
@@ -1424,9 +1502,11 @@ final class DanmakuController: ObservableObject {
         // getComments/分段转 DanmakuItem（片②-2）
         if let moduleId = anime.moduleId,
            let moduleAnimeId = anime.moduleAnimeId {
-            let loaded = await ModuleDanmuSource.loadItems(
+            let loadedResult = await ModuleDanmuSource.loadItems(
                 moduleId: moduleId, animeId: moduleAnimeId,
-                episode: episodeNumber, seriesName: queryTitle)
+                episode: episodeNumber, season: seasonNumber,
+                seriesName: queryTitle)
+            let loaded = loadedResult.items
             guard gen == generation else { return false }
             guard !loaded.isEmpty else {
                 statusText = "《\(anime.title)》第 \(episodeNumber) 集模块弹幕为空"
@@ -1438,11 +1518,11 @@ final class DanmakuController: ObservableObject {
             matchedBase = anime.base
             candidates = []
             sourceText = "模块弹幕\(anime.moduleName.map { " \($0)" } ?? "")"
-            statusText = "已匹配《\(anime.title)》第 \(episodeNumber) 集 · \(loaded.count) 条"
+            statusText = "已匹配《\(anime.title)》第 \(episodeNumber) 集（源集名：\(loadedResult.episodeTitle)）· \(loaded.count) 条"
             return true
         }
         guard let hit = await DanmakuSearch.episodeCommentURL(animeId: anime.animeId,
-        episode: episodeNumber, base: anime.base) else {
+        episode: episodeNumber, season: seasonNumber, base: anime.base) else {
             if gen == generation {
                 statusText = "《\(anime.title)》无第 \(episodeNumber) 集弹幕"
                 sourceText = "无"
@@ -1461,7 +1541,7 @@ final class DanmakuController: ObservableObject {
         matchedBase = anime.base
         candidates = []
         sourceText = manual ? "手动匹配" : "自动匹配"
-        statusText = "已匹配《\(anime.title)》第 \(episodeNumber) 集 · \(loaded.count) 条"
+        statusText = "已匹配《\(anime.title)》第 \(episodeNumber) 集（源集名：\(hit.episodeTitle)）· \(loaded.count) 条"
         return true
     }
 }
@@ -2637,11 +2717,14 @@ struct DanmakuPanel: View {
                         HStack {
                             TextField("搜索弹幕（剧名）", text: $keyword)
                             .textFieldStyle(.roundedBorder)
-                            Button(controller.searching ? "搜索中" : "搜索") {
-                                controller.search(keyword: keyword)
+                            Button(controller.searching ? "取消" : "搜索") {
+                                if controller.searching {
+                                    controller.cancelSearch()
+                                } else {
+                                    controller.search(keyword: keyword)
+                                }
                             }
                             .foregroundStyle(.white)
-                            .disabled(controller.searching)
                         }
                         if controller.searching { ProgressView().tint(.white)}
                         if controller.searchResults.isEmpty {
@@ -2747,7 +2830,9 @@ struct DanmakuPanel: View {
                     }
                 }
                 Spacer()
-                if controller.matchedAnimeId == anime.animeId,
+                if controller.pickingAnimeId == anime.id {
+                    ProgressView().tint(.white)
+                } else if controller.matchedAnimeId == anime.animeId,
                    controller.matchedBase == anime.base {
                     Image(systemName: "checkmark").foregroundStyle(.white)
                 }
