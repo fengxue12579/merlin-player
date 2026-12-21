@@ -715,7 +715,7 @@ final class ModuleStore: ObservableObject {
             relaxIdMatch = true
         } else {
             do {
-                manifest = try JSONDecoder().decode(SubscriptionManifest.self, from: strippingBOM(data))
+                manifest = try JSONDecoder().decode(SubscriptionManifest.self, from: Self.strippingBOM(data))
             } catch {
                 guard let hawk = Self.tolerantHawkManifest(from: data, sourceURL: sourceURL) else {
                     throw JSError.message("订阅清单格式不对：\(error.localizedDescription)")
