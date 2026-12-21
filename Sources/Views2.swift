@@ -1695,11 +1695,15 @@ enum DriveGroup {
                     ($0.contains("无限") ? 0 : 1) < ($1.contains("无限") ? 0 : 1)
                 }
                 for s in claimOrder {
-                    grouped[m]?[s] = (grouped[m]?[s] ?? []).filter {
+                    // 先拷本地再赋值：grouped[m]?[s] = grouped[m]?[s]…
+                    // 是 overlapping access，swiftc 独占访问报错
+                    let entries = grouped[m]?[s] ?? []
+                    grouped[m]?[s] = entries.filter {
                         claimed.insert(dedupeKey($0)).inserted
                     }
                 }
-                subOrder[m] = (subOrder[m] ?? []).filter { !(grouped[m]?[$0] ?? []).isEmpty }
+                let subs = subOrder[m] ?? []
+                subOrder[m] = subs.filter { !(grouped[m]?[$0] ?? []).isEmpty }
             }
         }
         return majorOrder.map { m in
