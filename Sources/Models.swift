@@ -161,9 +161,14 @@ enum PeopleCleaner {
         t = t.replacingOccurrences(of: "\\{[^}]*\\}", with: " ",
                                    options: .regularExpression)
         for label in ["演员", "导演", "主演", "饰演"] {
-            if t.hasPrefix(label) {
-                t = String(t.dropFirst(label.count))
-                    .trimmingCharacters(in: CharacterSet(charactersIn: "：: 　"))
+            guard t.hasPrefix(label) else { continue }
+            let rest = String(t.dropFirst(label.count))
+            // 标签须带分隔符才剥（演员：张三/导演 李四）；无分隔
+            // 的演员甲/导演甲是真名，剥了只剩甲（#414 实锤）
+            if rest.isEmpty
+                || rest.first.map({ "：: 　\t".contains($0) }) == true {
+                t = rest.trimmingCharacters(
+                    in: CharacterSet(charactersIn: "：: 　"))
             }
         }
         t = t.trimmingCharacters(in: CharacterSet(charactersIn: " \t\n\"'“”‘’·•|/\\"))
@@ -204,9 +209,12 @@ enum PeopleCleaner {
         return nil
     }
     /// backdropPaths 原始表同口径逐条清洗：废条丢弃、去重保序，
-    /// 全废回 nil（空集合不遮蔽兜底，同 genres 口径）
+    /// 非空全废回 nil 记 dropped；空集合回 [] 是「未报内容」
+    /// 不是形态错，不误报 dropped（同 stringList/genres 口径，
+    /// #414 实锤：[] 清洗回 nil 被 dropped 误报）
     static func cleanAvatarList(_ raws: [String]?) -> [String]? {
         guard let raws else { return nil }
+        if raws.isEmpty { return [] }
         var seen = Set<String>()
         let cleaned = raws.compactMap { cleanAvatar($0) }
             .filter { seen.insert($0).inserted }
@@ -269,6 +277,14 @@ extension KeyedDecodingContainer {
     /// （relatedItems:null 旧版误报丢弃，监工 F5）
     func presentNonNull(_ key: Key) -> Bool {
         contains(key) && (try? decodeNil(forKey: key)) != true
+    }
+    /// 字段是空数组：空集合是「未报内容」不是形态错，dropped
+    /// 判定不误报（peoples:[] 合并回 nil 同 backdropPaths:[]）
+    func isEmptyArray(_ key: Key) -> Bool {
+        guard let v = (try? decodeIfPresent(JSONValue.self,
+                                            forKey: key)) ?? nil,
+              case .array(let a) = v else { return false }
+        return a.isEmpty
     }
     func flexString(_ key: Key) -> String? {
         (try? decodeIfPresent(FlexString.self, forKey: key))??.value
@@ -1223,7 +1239,7 @@ struct Item: Codable, Identifiable, Hashable {
             let ok: Bool
             switch key {
             case .genreItems: ok = genreItems != nil
-            case .peoples: ok = peoples != nil
+            case .peoples: ok = peoples != nil || c.isEmptyArray(.peoples)
             case .trailers: ok = trailers != nil
             case .externalSubtitles: ok = externalSubtitles != nil
             case .episodeItems: ok = episodeItems != nil
@@ -1685,7 +1701,7 @@ struct DetailResult: Codable {
             let ok: Bool
             switch key {
             case .genreItems: ok = genreItems != nil
-            case .peoples: ok = peoplesList != nil
+            case .peoples: ok = (peoplesList?.isEmpty == false) || c.isEmptyArray(.peoples)
             case .relatedItems: ok = relatedItems != nil
             case .childItems: ok = childItems != nil
             case .episodeItems: ok = episodeItems != nil
