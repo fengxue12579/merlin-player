@@ -64,8 +64,9 @@ enum ModuleDanmuSource {
     static func search(keyword: String, seriesName: String)
         async -> [ModuleDanmuHit]? { nil }
     static func loadItems(moduleId: String, animeId: String,
-                          episode: Int, seriesName: String)
-        async -> [DanmakuItem] { [] }
+                          episode: Int, season: Int? = nil,
+                          seriesName: String)
+        async -> (items: [DanmakuItem], episodeTitle: String) { ([], "") }
 }
 
 // ModuleStore commitContract/purge 引用 RexContract.commit/clear

@@ -185,4 +185,26 @@ final class DanmakuLoaderParseTests: XCTestCase {
         XCTAssertEqual(DanmakuController.clampedSetting(
             nil as Int?, range: 0...3, fallback: 1), 1)
     }
+
+    // 集数映射：特别篇不占正片序位、多季同集号按季消歧、EP0不钳第1集
+    func testEpisodeMappingSpecialSeasonAndZero() {
+        let titles = ["特别篇", "第1集", "第2集"]
+        XCTAssertEqual(DanmakuEpisodeMapping.pickIndex(
+            titles: titles, declared: [0, 1, 2],
+            episode: 1, season: nil), 1)
+        XCTAssertEqual(DanmakuEpisodeMapping.pickIndex(
+            titles: titles, declared: [0, 1, 2],
+            episode: 0, season: nil), 0)
+        XCTAssertNil(DanmakuEpisodeMapping.pickIndex(
+            titles: ["第1集"], declared: [1],
+            episode: 0, season: nil))
+        let merged = ["S01E01", "S01E02", "S02E01", "S02E02"]
+        XCTAssertEqual(DanmakuEpisodeMapping.pickIndex(
+            titles: merged, declared: [1, 2, 1, 2],
+            episode: 1, season: 2), 2)
+        // 无集号纯集名：剔总集篇后按正片序位
+        XCTAssertEqual(DanmakuEpisodeMapping.pickIndex(
+            titles: ["总集篇", "序章", "决战"],
+            declared: [nil, nil, nil], episode: 2, season: nil), 2)
+    }
 }
