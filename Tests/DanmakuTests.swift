@@ -15,6 +15,29 @@ final class DanmakuTitleTests: XCTestCase {
         XCTAssertEqual(DanmakuTitle.searchKeyword("某剧第11集"), "某剧")
     }
 
+    // 翻拍同名剧年份消歧：悠长假期2026（港版）vs 1996 日版，
+    // clean 剥年份保搜索，年份提示另留作选定/记忆消歧
+    func testYearHintRemakeDisambiguation() {
+        XCTAssertEqual(DanmakuTitle.searchKeyword("悠长假期2026"),
+                       "悠长假期")
+        XCTAssertEqual(DanmakuTitle.yearHint(in: "悠长假期2026"), 2026)
+        XCTAssertEqual(DanmakuTitle.yearHint(in: "悠长假期 (1996)"), 1996)
+        XCTAssertNil(DanmakuTitle.yearHint(in: "悠长假期"))
+        let variants = DanmakuTitle.searchKeywords("悠长假期2026")
+        XCTAssertEqual(variants.first, "悠长假期")
+        XCTAssertTrue(variants.contains("悠长假期 2026"))
+        XCTAssertTrue(variants.contains("悠长假期2026"))
+        XCTAssertTrue(DanmakuTitle.yearCompatible(
+            candidateTitle: "悠長假期 (2026)", hint: 2026))
+        XCTAssertFalse(DanmakuTitle.yearCompatible(
+            candidateTitle: "悠长假期 (1996)", hint: 2026))
+        // 候选无年份不否决、目标无年份不否决
+        XCTAssertTrue(DanmakuTitle.yearCompatible(
+            candidateTitle: "悠长假期", hint: 2026))
+        XCTAssertTrue(DanmakuTitle.yearCompatible(
+            candidateTitle: "悠长假期 (1996)", hint: nil))
+    }
+
     func testSearchKeywordKeepsSeasonMark() {
         XCTAssertEqual(DanmakuTitle.searchKeyword("斗破苍穹 第二季 第5集"),
                        "斗破苍穹 第二季")

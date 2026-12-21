@@ -1094,6 +1094,70 @@ final class ModelsTests: XCTestCase {
         XCTAssertEqual(r.variants?.last?.height, 480)
     }
 
+// 自动识别默认 AE/FS：卡顿坏账不得把起始顶成重封装/AV，
+    // AE/FS 全坏回 nil 按 AE 起始，会话内降档才落重封装
+    func testStallMemoryNeverStartsRemuxOrAV() {
+        let line = "gate-g103|stall"
+        StallMemory.clear(line: line)
+        defer { StallMemory.clear(line: line) }
+        StallMemory.record(line: line, badKernel: "aether")
+        XCTAssertEqual(StallMemory.preferredKernel(line: line, selected: "auto"),
+                       "fsplayer")
+        StallMemory.record(line: line, badKernel: "fsplayer")
+        XCTAssertNil(StallMemory.preferredKernel(line: line, selected: "auto"))
+        XCTAssertNil(StallMemory.preferredKernel(line: line, selected: "fsplayer"))
+    }
+
+    // Da小影详情暂无播放源（2026-12-22）：detail 回包数组/异名键/
+    // 业务错误/数字 id 四形态 + 诊断脱敏，纯解析单源 CatDetailPlay
+    func testCatDetailPlayArrayAliasBusinessErrorNumericId() {
+        // 数组形态：逐项一线路 join $$$
+        let arr: [String: Any] = ["list": [[
+            "vod_name": "古乐风华录",
+            "vod_play_from": ["线路一", "线路二"],
+            "vod_play_url": ["第1集$https://a/1.m3u8", "第1集$https://b/1.m3u8"],
+        ]]]
+        let hit1 = CatDetailPlay.findPlay(in: arr)
+        XCTAssertEqual(hit1?.1,
+                       "第1集$https://a/1.m3u8$$$第1集$https://b/1.m3u8")
+        XCTAssertEqual(hit1.flatMap { CatDetailPlay.playFrom(in: $0.0) },
+                       "线路一$$$线路二")
+        // 异名键：play_url 字符串 / episodes 集对象数组
+        XCTAssertEqual(
+            CatDetailPlay.findPlay(in: ["data": ["play_url": "正片$https://a/x.m3u8"]])?.1,
+            "正片$https://a/x.m3u8")
+        XCTAssertEqual(
+            CatDetailPlay.findPlay(in: ["episodes": [
+                ["name": "第1集", "url": "https://a/1.m3u8"],
+                ["title": "第2集", "link": "https://a/2.m3u8"],
+            ]])?.1,
+            "第1集$https://a/1.m3u8#第2集$https://a/2.m3u8")
+        XCTAssertEqual(
+            CatDetailPlay.findPlay(in: ["episodes": ["第1集$u1", "第2集$u2"]])?.1,
+            "第1集$u1#第2集$u2")
+        // 空 list + 业务错误原样；成功词不误报；有播放串不报错误
+        XCTAssertNil(CatDetailPlay.findPlay(in: ["list": [Any]()]))
+        XCTAssertEqual(
+            CatDetailPlay.businessError(in: ["list": [Any](),
+                                             "message": "需要登录后观看"]),
+            "需要登录后观看")
+        XCTAssertNil(CatDetailPlay.businessError(
+            in: ["message": "ok", "list": [Any]()]))
+        XCTAssertNil(CatDetailPlay.businessError(
+            in: ["message": "需要登录",
+                 "vod_play_url": "正片$https://a/x.m3u8"]))
+        // 数字 id 变体：纯数字才有、去重
+        XCTAssertEqual(CatDetailPlay.numericIds(from: ["123", "abc", "123", ""]),
+                       [123])
+        XCTAssertEqual(CatDetailPlay.numericIds(from: ["a:b"]), [])
+        // 诊断脱敏：token 键值与 URL 查询串抹掉，截 400
+        let diag = CatDetailPlay.diagnostic(
+            raw: "{\"token\":\"secret123\",\"u\":\"https://a/x.m3u8?sign=abc\"}")
+        XCTAssertFalse(diag.contains("secret123"))
+        XCTAssertFalse(diag.contains("sign=abc"))
+        XCTAssertTrue(diag.contains("https://a/x.m3u8?***"))
+    }
+
     func testMouflonLocalDecryptShapeAndRewritePredicate() {
         // 合成 Mouflon 清单：enc = reverse(base64(真token xor SHA256(pdkey)))
         let pdkey = "testpdkey1234567"
