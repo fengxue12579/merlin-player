@@ -138,6 +138,14 @@ struct CatItem: Codable, Identifiable, Hashable {
     // 苹果 CMS 站方评分/豆瓣分（可选字段，站方不给则评分行明说暂无）
     var vod_score: String?
     var vod_douban_score: String?
+    // 苹果 CMS 详情常见字段（演职员/类型/地区/语言/导演）：站方
+    // detail 给了才解码展示，列表多不给；无则详情整段隐藏不编造
+    // （1.2.0 片C 补，旧版详情演员段恒缺、元信息只有年份备注）
+    var vod_actor: String?
+    var vod_director: String?
+    var vod_class: String?
+    var vod_area: String?
+    var vod_lang: String?
     var id: String { vod_id }
     // 列表 cell 身份：归属+id+封面+标题（见列表 ForEach 处）
     func catCellIdentity(owner: String) -> String {
@@ -146,14 +154,21 @@ struct CatItem: Codable, Identifiable, Hashable {
     enum CodingKeys: String, CodingKey {
         case vod_id, vod_name, vod_pic, vod_remarks, vod_year, vod_content, vod_play_from, vod_play_url
         case vod_score, vod_douban_score
+        case vod_actor, vod_director, vod_class, vod_area, vod_lang
     }
     init(vod_id: String, vod_name: String, vod_pic: String?, vod_remarks: String?,
          vod_year: String?, vod_content: String?, vod_play_from: String?, vod_play_url: String?,
-         vod_score: String? = nil, vod_douban_score: String? = nil) {
+         vod_score: String? = nil, vod_douban_score: String? = nil,
+         vod_actor: String? = nil, vod_director: String? = nil,
+         vod_class: String? = nil, vod_area: String? = nil,
+         vod_lang: String? = nil) {
         self.vod_id = vod_id; self.vod_name = vod_name; self.vod_pic = vod_pic
         self.vod_remarks = vod_remarks; self.vod_year = vod_year; self.vod_content = vod_content
         self.vod_play_from = vod_play_from; self.vod_play_url = vod_play_url
         self.vod_score = vod_score; self.vod_douban_score = vod_douban_score
+        self.vod_actor = vod_actor; self.vod_director = vod_director
+        self.vod_class = vod_class; self.vod_area = vod_area
+        self.vod_lang = vod_lang
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -171,6 +186,11 @@ struct CatItem: Codable, Identifiable, Hashable {
             ?? (try? c.decode(Double.self, forKey: .vod_score)).map { String($0) }
         vod_douban_score = (try? c.decode(String.self, forKey: .vod_douban_score))
             ?? (try? c.decode(Double.self, forKey: .vod_douban_score)).map { String($0) }
+        vod_actor = try? c.decode(String.self, forKey: .vod_actor)
+        vod_director = try? c.decode(String.self, forKey: .vod_director)
+        vod_class = try? c.decode(String.self, forKey: .vod_class)
+        vod_area = try? c.decode(String.self, forKey: .vod_area)
+        vod_lang = try? c.decode(String.self, forKey: .vod_lang)
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -184,6 +204,11 @@ struct CatItem: Codable, Identifiable, Hashable {
         try c.encodeIfPresent(vod_play_url, forKey: .vod_play_url)
         try c.encodeIfPresent(vod_score, forKey: .vod_score)
         try c.encodeIfPresent(vod_douban_score, forKey: .vod_douban_score)
+        try c.encodeIfPresent(vod_actor, forKey: .vod_actor)
+        try c.encodeIfPresent(vod_director, forKey: .vod_director)
+        try c.encodeIfPresent(vod_class, forKey: .vod_class)
+        try c.encodeIfPresent(vod_area, forKey: .vod_area)
+        try c.encodeIfPresent(vod_lang, forKey: .vod_lang)
     }
 }
 
@@ -1380,8 +1405,12 @@ struct CatDetailView: View {
     // 部分站 detail 不回图，旧版 (detail ?? item).vod_pic 用空图盖掉列表图，
     // 详情/资源行/继续观看全占位
     private var effectivePic: String? {
-        if let p = detail?.vod_pic, !p.trimmingCharacters(in: .whitespaces).isEmpty { return p }
-        return item.vod_pic
+        LiveClassifier.firstNonEmpty([detail?.vod_pic, item.vod_pic])
+    }
+    // 标题详情优先、空则回列表：旧版恒认 item.vod_name，folder
+    // 合成条目/列表名为空时详情已回真名头图仍空白（同 effectivePic）
+    private var effectiveTitle: String {
+        LiveClassifier.firstNonEmpty([detail?.vod_name, item.vod_name]) ?? ""
     }
     // 猫源入口直播判定单一口径 LiveClassifier（集数不参与）：play 回包
     // 显式 isLive > type > 时长点播实锤（.flv 点播纠回）> 流形态
@@ -1410,8 +1439,10 @@ struct CatDetailView: View {
                    baseURL: base) {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
-                DetailHeroHeader(title: item.vod_name, meta: catMetaLine) {
-                    // 定框裁切：海报只在头图框（屏高 0.42，Views2 定高）
+                DetailHeroHeader(title: effectiveTitle, meta: catMetaLine,
+                                 posterURL: effectivePic, posterBaseURL: base,
+                                 hasImage: effectivePic != nil) {
+                    // 定框裁切：海报只在头图框（屏高 0.46，Views2 定高）
                     // 内 aspectFill，溢出 clipped 不撑宽/不溢下半页
                     PosterImage(urlString: effectivePic, baseURL: base)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1423,7 +1454,7 @@ struct CatDetailView: View {
                 // →(演员/剧照无数据隐藏)
                 playRow
                 if let c = DetailIntroCleaner.clean((detail ?? item).vod_content,
-                                                    title: item.vod_name) {
+                                                    title: effectiveTitle) {
                     ExpandableText(text: c)
                 }
                 DetailRatingRow(primaryLabel: "站方评分",
@@ -1438,7 +1469,7 @@ struct CatDetailView: View {
                     } else if detailLoading {
                         VStack(alignment: .leading, spacing: 10) {
                             Text("加载播放源中…").font(.subheadline).foregroundStyle(.secondary)
-                            // 骨架与共用选集卡同形（196x110+三行预留高，
+                            // 骨架与共用选集卡同形（168x94+单行集名，
                             // 同模块详情骨架）：旧 3 条 56 高整宽灰条与
                             // 到齐后的选集横滚异形、整段跳版（片②残留）
                             EpisodeStillCardSkeleton()
@@ -1451,6 +1482,11 @@ struct CatDetailView: View {
                     episodeSection
                     fullResourceSection
                 }
+                // 演员段与 TMDB/Emby 同壳同位（资源后）：猫源只有
+                // vod_actor/vod_director 名字串、无头像无剧照无相似
+                // 接口，名字横滚+首字圆，有名才显、无名整段隐藏，
+                // 不编造头像/剧照/相似（站方数据边界）
+                catCastSection
                 }
                 .padding(.horizontal, 20)
                 .padding(.bottom, 32)
@@ -1625,6 +1661,10 @@ struct CatDetailView: View {
     // 绿勾每档首卡各一张，切集还不重置 tab/选中，三处必分叉。
     // 猫源不归池不留三，资源区全量展示（归池留三只模块 Hamo/TMDB）
     private func catEntries(choice: CatEpisodeChoice) -> [CatResourceEntry] {
+        // 大组内同卡去重在条目层先行：tab 计数/将播目标/选中
+        // 勾与分组卡同认去重后条目（旧版只分组时去重，目标卡
+        // 可被去重掉、计数对不上卡数）
+        DriveGroup.dedupeWithinMajor(
         groups.enumerated().flatMap { i, g in
             matchedEpisodes(in: g, choice: choice).enumerated().map { j, ep in
                 CatResourceEntry(
@@ -1634,7 +1674,10 @@ struct CatDetailView: View {
                     ep: ep,
                     bucket: QualityBucket.bucket(g.0 + " " + ep.0))
             }
-        }
+        },
+            line: { $0.line },
+            key: { DriveGroup.dedupeKey(name: $0.ep.0, bucket: $0.bucket)
+                + "|\(QualityBucket.parseSize($0.ep.0))" })
     }
     // tab 生效值：旧档位在本集消失回落全部，高亮/过滤/播放同认
     private func resolvedQualityTab(entries: [CatResourceEntry]) -> String {
@@ -1668,7 +1711,7 @@ struct CatDetailView: View {
         Item(id: effItemId, title: item.vod_name, poster: effectivePic)
     }
     private var playRow: some View {
-        HStack(spacing: 12) {
+        DetailGlassActionBar {
             if let choice = selectedChoice,
                let target = catPlayTarget(entries: catEntries(choice: choice)) {
                 Button {
@@ -1678,7 +1721,7 @@ struct CatDetailView: View {
                     Label(episodeChoices.count > 1 ? "播放\(choice.name)" : "播放",
                           systemImage: "play.fill")
                         .font(.headline).lineLimit(1)
-                        .frame(maxWidth: .infinity).padding(.vertical, 16)
+                        .frame(maxWidth: .infinity).padding(.vertical, 13)
                         .background(Color.white, in: Capsule())
                         .foregroundStyle(.black)
                 }
@@ -1686,7 +1729,7 @@ struct CatDetailView: View {
             } else {
                 Label(detailLoading ? "加载播放源中…" : "暂无播放源", systemImage: "play.fill")
                     .font(.headline).lineLimit(1)
-                    .frame(maxWidth: .infinity).padding(.vertical, 16)
+                    .frame(maxWidth: .infinity).padding(.vertical, 13)
                     .background(Color.gray.opacity(0.35), in: RoundedRectangle(cornerRadius: Theme.Radius.xl))
                     .foregroundStyle(.white)
             }
@@ -1696,15 +1739,14 @@ struct CatDetailView: View {
                 Image(systemName: watchlist.containsModule(moduleId: favoriteModuleId, item: favoriteItem)
                       || watchlist.contains(item.vod_name) ? "bookmark.fill" : "bookmark")
                     .font(.title3)
-                    .frame(width: 54, height: 54)
-                    .background(.ultraThinMaterial, in: Circle())
+                    .frame(width: 48, height: 48)
                     .shadow(color: .black.opacity(0.08), radius: 6, y: 2)
             }
             .buttonStyle(PressableButtonStyle())
             .accessibilityLabel("收藏")
         }
     }
-    // 选集横滚：共用 EpisodeStillCard 196x110+集号角标，选中 accent 描边并滚入视野；单集（电影）整段隐藏
+    // 选集横滚：共用 EpisodeStillCard 168x94+集号角标，选中 accent 描边并滚入视野；单集（电影）整段隐藏
     @ViewBuilder private var episodeSection: some View {
         let choices = episodeChoices
         if choices.count > 1 {
@@ -1736,7 +1778,7 @@ struct CatDetailView: View {
                                 } label: {
                                     let epNo = Self.displayEpisodeNumber(
                                         name: choice.name, index: choice.index)
-                                    // 共用选集剧照卡 196x110（旧 168x94 手写卡）；
+                                    // 共用选集剧照卡 168x94；
                                     // 猫源无单集剧照/日期/时长/简介数据，传空图
                                     // 走集号占位（BUG-44：旧版退详情海报，
                                     // 全集同图分不清集），其余传空不编造，
@@ -1783,7 +1825,7 @@ struct CatDetailView: View {
                         guard let newKey,
                               let sel = selectedChoice, sel.key == newKey,
                               let pos = slice.firstIndex(of: sel.index), pos >= 2 else { return }
-                        withAnimation { proxy.scrollTo(newKey, anchor: .leading) }
+                        withAnimation(Theme.Motion.scroll) { proxy.scrollTo(newKey, anchor: .leading) }
                     }
                     // 换区间复位:ScrollView身份不变offset保留,旧区间滑多远
                     // 新区间停多远集号错位;选中在新区间滚选中否则滚首集
@@ -1825,7 +1867,9 @@ struct CatDetailView: View {
                 line: { $0.line },
                 bucket: { $0.bucket },
                 size: { QualityBucket.parseSize($0.ep.0) },
-                formatRank: { QualityBucket.formatRank($0.line + " " + $0.ep.0) })
+                formatRank: { QualityBucket.formatRank($0.line + " " + $0.ep.0) },
+                dedupeKey: { DriveGroup.dedupeKey(name: $0.ep.0, bucket: $0.bucket)
+                    + "|\(QualityBucket.parseSize($0.ep.0))" })
             // 绿勾只认大播放键将播目标一张（旧版每档首卡都绿勾）
             let effectiveSelectedResourceId = catPlayTarget(entries: allEntries)?.id
             // 默认展开含将播目标的大组（旧版恒首组，目标在折叠组里
@@ -1951,7 +1995,7 @@ struct CatDetailView: View {
                                                     guard let newId,
                                                           bucketEntries.contains(where: { $0.id == newId })
                                                     else { return }
-                                                    withAnimation { proxy.scrollTo(newId, anchor: .leading) }
+                                                    withAnimation(Theme.Motion.scroll) { proxy.scrollTo(newId, anchor: .leading) }
                                                 }
                                                 }
                                             }
@@ -1966,12 +2010,76 @@ struct CatDetailView: View {
             .resourceLineSheet($lineSheet)
         }
     }
+    // 演职员名字拆分：苹果 CMS 以逗号/顿号/斜杠分隔，空段剔除去重保序
+    private var catCastNames: [String] {
+        let raw = LiveClassifier.firstNonEmpty(
+            [detail?.vod_actor, item.vod_actor]) ?? ""
+        var seen = Set<String>()
+        return raw.components(separatedBy: CharacterSet(charactersIn: ",，、/|"))
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
+    }
+    @ViewBuilder private var catCastSection: some View {
+        let names = catCastNames
+        let director = LiveClassifier.firstNonEmpty(
+            [detail?.vod_director, item.vod_director])
+        if !names.isEmpty || director != nil {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("演员").font(.title3.bold())
+                if let director {
+                    Text("导演：\(director)")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+                if !names.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        LazyHStack(alignment: .top, spacing: 18) {
+                            ForEach(names, id: \.self) { name in
+                                VStack(spacing: 8) {
+                                    ZStack {
+                                        Circle().fill(Theme.accentSoft)
+                                            .frame(width: 76, height: 76)
+                                        Text(String(name.prefix(1)))
+                                            .font(.title2.bold())
+                                            .foregroundStyle(Theme.accent)
+                                    }
+                                    Text(name).font(.caption)
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(2).frame(width: 84)
+                                        .multilineTextAlignment(.center)
+                                }
+                            }
+                        }
+                        .padding(.trailing, 4)
+                        .horizontalScrollSnapLayout()
+                    }
+                    .horizontalScrollSnap()
+                    .detailHorizontalBleed()
+                }
+            }
+        }
+    }
     private var catMetaLine: String {
         let d = detail ?? item
+        // 纯空白段不进胶囊（旧版 " ·  · 站名" 空段残留）；
+        // 年份/备注详情空则回列表同 effectivePic 口径
         var parts: [String] = []
-        if let y = d.vod_year, !y.isEmpty { parts.append(y) }
-        if let r = d.vod_remarks, !r.isEmpty { parts.append(r) }
-        parts.append(site.name)
+        if let y = LiveClassifier.firstNonEmpty([d.vod_year, item.vod_year]) {
+            parts.append(y)
+        }
+        if let r = LiveClassifier.firstNonEmpty([d.vod_remarks, item.vod_remarks]) {
+            parts.append(r)
+        }
+        // 类型/地区/语言有才进胶囊（vod_class 等站方字段），与
+        // TMDB/Emby 元信息同口径；备注已含同词不重复拼
+        for extra in [LiveClassifier.firstNonEmpty([d.vod_class, item.vod_class]),
+                      LiveClassifier.firstNonEmpty([d.vod_area, item.vod_area]),
+                      LiveClassifier.firstNonEmpty([d.vod_lang, item.vod_lang])] {
+            if let extra, !parts.contains(extra) { parts.append(extra) }
+        }
+        if let name = LiveClassifier.firstNonEmpty([site.name]) {
+            parts.append(name)
+        }
         return parts.joined(separator: " · ")
     }
     private func loadDetail() async {

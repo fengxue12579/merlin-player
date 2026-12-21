@@ -29,6 +29,62 @@ struct ModuleImportResult {
     }
 }
 
+/// Rex 式模块更新：检查新版只报不装，一键更新才落盘。
+struct ModuleUpdateInfo: Identifiable, Equatable {
+    var id: String { moduleId }
+    var moduleId: String
+    var name: String
+    var currentVersion: String?   // nil = 订阅新增、尚未安装
+    var remoteVersion: String
+    var sourceLabel: String       // 订阅名 / 直链
+    var sourceURL: String = ""    // 来源直链，检查失败时保留旧新版提示认它
+    var isHotfix = false          // 同版代码哈希不同
+    var line: String {
+        if let cur = currentVersion {
+            return isHotfix ? "\(name)：v\(cur) 同版热修（\(sourceLabel)）"
+                            : "\(name)：v\(cur) → v\(remoteVersion)（\(sourceLabel)）"
+        }
+        return "\(name)：新增 v\(remoteVersion)（\(sourceLabel)）"
+    }
+}
+
+struct ModuleUpdateCheckResult {
+    var updates: [ModuleUpdateInfo] = []
+    var checkedSources = 0        // 尝试检查的来源数
+    var succeededSources = 0      // 真正拉到并解析成功的来源数
+    var failedSourceURLs: [String] = []
+    var noSource: [String] = []   // 文件/粘贴导入、无直链可查
+    var failures: [String] = []
+    var summary: String {
+        var lines: [String] = []
+        if !updates.isEmpty {
+            lines.append("发现 \(updates.count) 个模块有新版：")
+            lines.append(contentsOf: updates.map { "· " + $0.line })
+            lines.append("点「一键更新全部」即可更新。")
+            if !failures.isEmpty {
+                lines.append("另有来源检查失败，不能确认全部最新。")
+            }
+        } else if succeededSources == 0 {
+            // 全失败/无可查来源绝不谎报最新
+            lines.append(failures.isEmpty
+                ? "没有可检查的来源，不能确认是否最新。"
+                : "检查失败，未能确认是否最新（旧版保留）。")
+        } else if !failures.isEmpty || !noSource.isEmpty {
+            lines.append("已检查的 \(succeededSources) 个来源没有新版，但有来源未查成，不能确认全部最新。")
+        } else {
+            lines.append("已是最新：检查了 \(succeededSources) 个来源，没有新版。")
+        }
+        if !noSource.isEmpty {
+            lines.append("无直链无法检查 \(noSource.count) 个（文件/粘贴导入）："
+                + noSource.joined(separator: "、"))
+        }
+        if !failures.isEmpty {
+            lines.append("检查失败 \(failures.count) 个（旧版保留）：\n" + failures.joined(separator: "\n"))
+        }
+        return lines.joined(separator: "\n")
+    }
+}
+
 @MainActor
 final class ModuleStore: ObservableObject {
     @Published var modules: [JSModule] = []
@@ -39,6 +95,10 @@ final class ModuleStore: ObservableObject {
     /// 双槽都不可读时为 true：暂停一切自动保存防覆盖原文件，
     /// 直到用户确认 discardCorruptDataAndResume() 隔离损坏文件。
     @Published private(set) var dataRecoveryBlocked = false
+    /// Rex 式更新状态：检查出的新版（角标/横幅认它）、检查中、上次检查时刻
+    @Published private(set) var availableUpdates: [ModuleUpdateInfo] = []
+    @Published private(set) var checkingUpdates = false
+    @Published private(set) var lastUpdateCheck: Date?
     private var importing = false
     private let key = "modules.v1"
     private let guarded = GuardedFileStore<[JSModule]>(name: "模块库", fileName: "modules.json")
@@ -183,15 +243,36 @@ final class ModuleStore: ObservableObject {
                 return .skipped(existingVersion: existing.version)
             }
             if cmp == 0 && Self.codeHash(existing.code) == Self.codeHash(m.code) {
-                // 同版同码订阅重导只补订阅归属（长按更新入口/同步删除），不换代码
+                // 同版同码订阅重导只补订阅归属（长按更新入口/同步删除），不换代码；
+                // 契约字段同码迁移（旧导入无 paramsJSON 时重导补齐，
+                // 导入成功后 commit 落契约/空契约清旧，监工 F4）
+                var changed = false
+                if modules[i].requiredVersion != m.requiredVersion
+                    || modules[i].contentType != m.contentType
+                    || modules[i].paramsJSON != m.paramsJSON
+                    || modules[i].actionsJSON != m.actionsJSON
+                    || modules[i].i18nJSON != m.i18nJSON
+                    || modules[i].baseUrl != m.baseUrl
+                    || modules[i].capabilities != m.capabilities {
+                    modules[i].requiredVersion = m.requiredVersion
+                    modules[i].contentType = m.contentType
+                    modules[i].paramsJSON = m.paramsJSON
+                    modules[i].actionsJSON = m.actionsJSON
+                    modules[i].i18nJSON = m.i18nJSON
+                    modules[i].baseUrl = m.baseUrl
+                    modules[i].capabilities = m.capabilities
+                    changed = true
+                }
                 if let subId = m.subscriptionId {
                     modules[i].subscriptionId = subId
                     modules[i].subscriptionName = m.subscriptionName
                     // 文件/粘贴重导无直链（subscriptionURL=nil）不冲掉已存订阅直链，
                     // 否则长按「更新订阅」入口丢失（FEAT-04 边界）
                     if let url = m.subscriptionURL { modules[i].subscriptionURL = url }
-                    save()
+                    changed = true
                 }
+                if changed { save() }
+                commitContract(modules[i])
                 return .skipped(existingVersion: existing.version)
             }
             // cmp < 0 正常更新；cmp == 0 哈希不同 = 同版热修，强制替换（P0-10）
@@ -207,11 +288,33 @@ final class ModuleStore: ObservableObject {
             }
             modules[i] = next
             save()
+            commitContract(next)
+            JSModuleHost.clearResultCache(moduleId: next.id)
             return cmp == 0 ? .replacedSameVersion : .updated
         }
         modules.append(m)
         save()
+        commitContract(m)
         return .installed
+    }
+    /// 导入成功后提交 Rex 契约（meta 探针不 persist，监工 F4）：
+    /// 有契约落兜底、空契约清旧 rexContract；提交失败可见化。
+    private func commitContract(_ m: JSModule) {
+        if let err = RexContract.commit(for: m) {
+            dataError = "模块 \(m.name) 契约提交失败：\(err)"
+        }
+        // 导入调 Validator 落诊断台（片⑤集成）：contractDiagnostics
+        // 内走 ModuleValidator.validate（落盘声明拼回 metadata），
+        // 结果逐条落 moduleDiag.contract.<id>，诊断台直读；
+        // 无诊断清旧键不留过期报错。旧 Hamo 无 Rex 声明回空不误报
+        let diags = m.contractDiagnostics
+        let key = "moduleDiag.contract.\(m.id)"
+        if diags.isEmpty {
+            UserDefaults.standard.removeObject(forKey: key)
+        } else {
+            UserDefaults.standard.set(
+                diags.map { "\($0.field)：\($0.issue)" }, forKey: key)
+        }
     }
     func remove(_ m: JSModule) {
         modules.removeAll { $0.id == m.id }
@@ -231,13 +334,34 @@ final class ModuleStore: ObservableObject {
     /// 结尾的模块与短 id 模块可能前缀相撞（KVStore.clearPrefix 同口径既有问题）。
     private func purgeModuleData(_ m: JSModule) {
         let defaults = UserDefaults.standard
+        // KV 全清走运行时单源（监工二轮片②-5）：storageClear
+        // 清 Keychain 新旧两格式+storageIndex、cacheClear 清
+        // escaped/legacy 前缀、cookie jar 同清；旧版只扫 UD
+        // 未转义前缀，Keychain token/escaped 键/jar 全残留，
+        // 同 id 重装继承旧登录态
+        JSModuleHost.purgeModuleData(moduleId: m.id)
         for k in defaults.dictionaryRepresentation().keys
-            where k.hasPrefix("kv.\(m.id).cache.") || k.hasPrefix("kv.\(m.id).storage.") {
+            where k.hasPrefix("kv.\(m.id).cache.")
+                || k.hasPrefix("kv.\(m.id).storage.")
+                || k.hasPrefix("kv.\(m.id).storageIndex") {
             defaults.removeObject(forKey: k)
         }
         defaults.removeObject(forKey: "moduleConfig.\(m.id)")
+        // configId 稳定 id 同清，重装不继承旧 config 身份
+        defaults.removeObject(forKey: "rexConfigId.\(m.id)")
+        // Rex 契约兜底/结果缓存/诊断同清，同 id 重装不继承旧契约
+        RexContract.clear(moduleId: m.id)
+        JSModuleHost.clearResultCache(moduleId: m.id)
+        for k in ["moduleDiag.lastError.\(m.id)",
+                  "moduleDiag.requestLog.\(m.id)",
+                  "moduleDiag.consoleLog.\(m.id)",
+                  "moduleDiag.contract.\(m.id)"] {
+            defaults.removeObject(forKey: k)
+        }
         HamoFile.purge(moduleId: m.id, version: m.version)
         HistoryStore.shared.removeModule(m.id)
+        // 删模块同步清新版提示，角标/横幅不留已删模块（片⑤）
+        availableUpdates.removeAll { $0.moduleId == m.id }
     }
 
     // MARK: - 订阅来源绑定（P0-10：订阅 id 绑首次来源，异源同 id 清单拒绝）
@@ -273,7 +397,10 @@ final class ModuleStore: ObservableObject {
                         icon: meta.icon, code: code, sourceURL: sourceURL, configSchemaJSON: meta.configSchemaJSON,
                         capabilities: meta.capabilities, envPaths: meta.envPaths, readme: meta.readme,
                         subscriptionId: subscriptionId, subscriptionName: subscriptionName,
-                        subscriptionURL: subscriptionURL)
+                        subscriptionURL: subscriptionURL,
+                        requiredVersion: meta.requiredVersion, contentType: meta.contentType,
+                        paramsJSON: meta.paramsJSON, actionsJSON: meta.actionsJSON,
+                        i18nJSON: meta.i18nJSON, baseUrl: meta.baseUrl)
     }
 
     /// 手动单导入与订阅同口径版本择优：旧版/同版不覆盖现行版，明细报跳过。
@@ -297,7 +424,7 @@ final class ModuleStore: ObservableObject {
         return result
     }
 
-    private func download(_ urlString: String, maxBytes: Int) async throws -> Data {
+    private func download(_ urlString: String, maxBytes: Int, fresh: Bool = false) async throws -> Data {
         let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: trimmed),
               let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
@@ -306,6 +433,8 @@ final class ModuleStore: ObservableObject {
         }
         var req = URLRequest(url: url)
         req.timeoutInterval = 30
+        // Rex 式刷新：更新检查/导入绕过缓存，否则清单被 CDN/本地缓存钉死查不到新版
+        if fresh { req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData }
         let (data, response) = try await URLSession.shared.data(for: req)
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             throw JSError.message("下载失败 HTTP \(http.statusCode)")
@@ -320,7 +449,7 @@ final class ModuleStore: ObservableObject {
     /// 直链导入：自动识别单个 .js 模块与 .hawk 订阅清单（JSON）。
     func importURL(_ urlString: String) async throws -> ModuleImportResult {
         let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
-        let data = try await download(trimmed, maxBytes: 1_500_000)
+        let data = try await download(trimmed, maxBytes: 1_500_000, fresh: true)
         return try await importAny(data: data, sourceURL: trimmed)
     }
 
@@ -453,7 +582,7 @@ final class ModuleStore: ObservableObject {
                 } else {
                     throw JSError.message("条目 URL 是相对地址且订阅无直链基准：\(entry.url)")
                 }
-                let codeData = try await download(entryURL, maxBytes: 1_500_000)
+                let codeData = try await download(entryURL, maxBytes: 1_500_000, fresh: true)
                 guard let code = String(data: codeData, encoding: .utf8), !code.isEmpty else {
                     throw JSError.message("脚本不是 UTF-8 文本")
                 }
@@ -522,5 +651,151 @@ final class ModuleStore: ObservableObject {
             result.failures.append("落盘状态：\(dataError)")
         }
         return result
+    }
+
+    // MARK: - Rex 式模块更新（检查新版 / 一键更新全部 / 单模块更新）
+
+    /// 可更新来源去重：订阅按 subscriptionURL 一组，单模块按 sourceURL；
+    /// 文件/粘贴导入无直链的列入 noSource 明说，不假装查过。
+    private func updateSources() -> (subscriptions: [String], singles: [JSModule], noSource: [String]) {
+        var subs: [String] = []
+        var seenSub = Set<String>()
+        var singles: [JSModule] = []
+        var noSource: [String] = []
+        for m in modules {
+            if let sub = m.subscriptionURL, !sub.isEmpty {
+                if seenSub.insert(sub).inserted { subs.append(sub) }
+            } else if let src = m.sourceURL, !src.isEmpty {
+                singles.append(m)
+            } else {
+                noSource.append(m.name)
+            }
+        }
+        return (subs, singles, noSource)
+    }
+
+    /// 检查新版（只查不装）：订阅拉清单比版本+新增，单模块拉脚本探 meta
+    /// 比版本/同版哈希。结果写 availableUpdates 供角标/横幅，失败逐项报。
+    @discardableResult
+    func checkForUpdates() async -> ModuleUpdateCheckResult {
+        var result = ModuleUpdateCheckResult()
+        guard !checkingUpdates, !importing else {
+            result.failures.append("正在导入/检查中，请稍候")
+            return result
+        }
+        checkingUpdates = true
+        defer { checkingUpdates = false }
+        let sources = updateSources()
+        result.noSource = sources.noSource
+        let installedById = Dictionary(modules.map { ($0.id, $0) },
+                                       uniquingKeysWith: { first, _ in first })
+        for subURL in sources.subscriptions {
+            result.checkedSources += 1
+            do {
+                let data = try await download(subURL, maxBytes: 1_500_000, fresh: true)
+                let manifest = try JSONDecoder().decode(SubscriptionManifest.self, from: data)
+                for entry in manifest.modules where entry.type == "source" {
+                    let eid = entry.id.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let cur = installedById[eid] {
+                        if Self.compareVersions(cur.version, entry.version) < 0 {
+                            result.updates.append(ModuleUpdateInfo(
+                                moduleId: eid, name: cur.name,
+                                currentVersion: cur.version,
+                                remoteVersion: entry.version,
+                                sourceLabel: manifest.name, sourceURL: subURL))
+                        }
+                    } else {
+                        result.updates.append(ModuleUpdateInfo(
+                            moduleId: eid, name: entry.name,
+                            currentVersion: nil,
+                            remoteVersion: entry.version,
+                            sourceLabel: manifest.name, sourceURL: subURL))
+                    }
+                }
+                result.succeededSources += 1
+            } catch {
+                result.failedSourceURLs.append(subURL)
+                result.failures.append("订阅 \(subURL)：\(error.localizedDescription)")
+            }
+        }
+        for m in sources.singles {
+            guard let src = m.sourceURL else { continue }
+            result.checkedSources += 1
+            do {
+                let data = try await download(src, maxBytes: 1_500_000, fresh: true)
+                guard let code = String(data: data, encoding: .utf8), !code.isEmpty else {
+                    throw JSError.message("脚本不是 UTF-8 文本")
+                }
+                let remote = try await probeModule(code: code, sourceURL: src)
+                guard remote.id == m.id else {
+                    throw JSError.message("直链脚本 id \(remote.id) 与已装 \(m.id) 不一致，未更新")
+                }
+                let cmp = Self.compareVersions(m.version, remote.version)
+                if cmp < 0 {
+                    result.updates.append(ModuleUpdateInfo(
+                        moduleId: m.id, name: m.name,
+                        currentVersion: m.version, remoteVersion: remote.version,
+                        sourceLabel: "直链", sourceURL: src))
+                } else if cmp == 0, Self.codeHash(m.code) != Self.codeHash(remote.code) {
+                    result.updates.append(ModuleUpdateInfo(
+                        moduleId: m.id, name: m.name,
+                        currentVersion: m.version, remoteVersion: remote.version,
+                        sourceLabel: "直链", sourceURL: src, isHotfix: true))
+                }
+                result.succeededSources += 1
+            } catch {
+                result.failedSourceURLs.append(src)
+                result.failures.append("\(m.name)：\(error.localizedDescription)")
+            }
+        }
+        // 检查失败的来源保留上次新版提示，不被空结果冲掉谎报最新
+        let retained = availableUpdates.filter { info in
+            result.failedSourceURLs.contains(info.sourceURL)
+                && !result.updates.contains(where: { $0.moduleId == info.moduleId })
+        }
+        availableUpdates = result.updates + retained
+        if result.succeededSources > 0 { lastUpdateCheck = Date() }
+        return result
+    }
+
+    /// 一键更新全部：逐来源走既有 importURL（版本择优/冒认防护/同步删除
+    /// 口径不变，旧版不降、同版热修替换），汇总后自动复查刷新角标。
+    func updateAllModules() async -> ModuleImportResult {
+        let sources = updateSources()
+        var total = ModuleImportResult(title: "模块更新")
+        if sources.subscriptions.isEmpty && sources.singles.isEmpty {
+            total.notes.append("没有可更新的来源（模块均为文件/粘贴导入，无直链）。")
+            return total
+        }
+        for url in sources.subscriptions + sources.singles.compactMap({ $0.sourceURL }) {
+            do {
+                let r = try await importURL(url)
+                total.installed += r.installed
+                total.updated += r.updated
+                total.removed += r.removed
+                total.skipped.append(contentsOf: r.skipped)
+                total.failures.append(contentsOf: r.failures)
+                total.notes.append(contentsOf: r.notes)
+            } catch {
+                total.failures.append("\(url)：\(error.localizedDescription)")
+            }
+        }
+        await checkForUpdates()
+        return total
+    }
+
+    /// 单模块更新：订阅模块更新整个订阅，单模块拉直链；无直链明说。
+    func updateModule(_ m: JSModule) async throws -> ModuleImportResult {
+        if let sub = m.subscriptionURL, !sub.isEmpty {
+            let r = try await importURL(sub)
+            await checkForUpdates()
+            return r
+        }
+        if let src = m.sourceURL, !src.isEmpty {
+            let r = try await importURL(src)
+            await checkForUpdates()
+            return r
+        }
+        throw JSError.message("「\(m.name)」是文件/粘贴导入，没有直链可更新；请重新导入新版文件。")
     }
 }

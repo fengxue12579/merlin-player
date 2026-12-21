@@ -59,6 +59,25 @@ final class NativePlayerCoordinator: NSObject, ObservableObject, AVPictureInPict
     }
 
     let player = AVPlayer()
+    // 1.1.27 单源控制层状态（RexOverlay 共用一份，AV 路同步进来）
+    let chromeState = RexChromeState()
+    func syncChrome() {
+        if chromeState.onPlay == nil {
+            chromeState.onPlay = { [weak self] in self?.play() }
+            chromeState.onPause = { [weak self] in self?.pause() }
+            chromeState.onSeek = { [weak self] t in self?.seek(time: t) }
+            chromeState.onRate = { [weak self] r in self?.rate = r }
+            chromeState.onAspectFill = { [weak self] f in self?.aspectFill = f }
+            chromeState.onRetry = { [weak self] in self?.retryPlayback() }
+            chromeState.onPiP = { [weak self] in self?.startPictureInPicture() }
+        }
+        chromeState.sync(currentTime: currentTime, totalTime: totalTime,
+                         isPaused: isPaused, naturalSize: naturalSize,
+                         rate: rate, aspectFill: aspectFill,
+                         videoBitrate: videoBitrate, seekableEnd: seekableEnd,
+                         hasItem: player.currentItem != nil,
+                         pipSupported: pipSupported)
+    }
     private(set) var playerLayer: AVPlayerLayer?
     private var timeObserver: Any?
     private var statusObservation: NSKeyValueObservation?
@@ -198,15 +217,16 @@ final class NativePlayerCoordinator: NSObject, ObservableObject, AVPictureInPict
         // 下次 load 生效（规则随 item 创建时定版）。
         item.textStyleRules = Self.subtitleTextStyleRules()
         // P2-8 直播缓冲封顶 10 秒防延迟越积越大；点播才用设置秒数（上限 120）
-        item.preferredForwardBufferDuration = isLive ? min(max(bufferSeconds, 0), 10)
-                                                     : max(0, min(bufferSeconds, 120))
+        // 首帧前缓冲封顶10秒：切内核冷启动等60秒缓冲积累黑屏
+        // （真机切AV黑屏数秒）；出帧后由updateTimes恢复设置值
+        item.preferredForwardBufferDuration = min(max(bufferSeconds, 0), 10)
         item.canUseNetworkResourcesForLiveStreamingWhilePaused = !isLive
         // PiP/后台音频前提：playback 类别（Info.plist 已有 UIBackgroundModes audio）
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
         try? AVAudioSession.sharedInstance().setActive(true)
         player.replaceCurrentItem(with: item)
         player.volume = volume
-        player.automaticallyWaitsToMinimizeStalling = true
+        player.automaticallyWaitsToMinimizeStalling = false // 首帧优先，切内核不等缓冲积累
 
         statusObservation?.invalidate()
         statusObservation = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
@@ -337,6 +357,17 @@ final class NativePlayerCoordinator: NSObject, ObservableObject, AVPictureInPict
 
     private func updateTimes() {
         guard let item = player.currentItem else { return }
+        // 首帧/就绪后恢复设置缓冲（load 时封顶10秒保首帧速度）
+        if item.status == .readyToPlay {
+            let want = isLive ? min(max(bufferSeconds, 0), 10)
+                              : max(0, min(bufferSeconds, 120))
+            if item.preferredForwardBufferDuration != want {
+                item.preferredForwardBufferDuration = want
+            }
+            if !player.automaticallyWaitsToMinimizeStalling {
+                player.automaticallyWaitsToMinimizeStalling = true
+            }
+        }
         // 节流：0.5 秒周期回调只在值真变时写 @Published，免控制层 2fps 空转重绘；
         // accessLog 较贵，降到约 4 秒查一次码率
         let waiting = player.timeControlStatus == .waitingToPlayAtSpecifiedRate
@@ -364,6 +395,7 @@ final class NativePlayerCoordinator: NSObject, ObservableObject, AVPictureInPict
             videoBitrate = event.indicatedBitrate
         }
         applyPendingStartAt()
+        syncChrome()
         // P1-播4：小窗活跃时每约 5 秒（0.5s 观察器×10）落盘一次。
         // 只在 PiP 时写：页内进度由宿主 skipTask/onDisappear 既有逻辑管，
         // 不双写；小窗看 20 分钟杀 App，续播误差 ≤5 秒。

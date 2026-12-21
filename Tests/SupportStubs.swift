@@ -37,11 +37,43 @@ enum JSError: LocalizedError {
 
 struct JSModuleHost {
     init(module: JSModule) {}
-    func meta() async throws -> (id: String, name: String, version: String, icon: String?,
-                                  configSchemaJSON: String?, capabilities: [String]?,
-                                  envPaths: [String]?, readme: String?) {
+    // 元组形态与生产 JSModuleHost.meta() 14 元组逐字同步（监工 F3：
+    // 旧桩 8 元组，ModuleStore 解构时测试 target 编不过；i18nJSON
+    // 为片⑤集成第 13 项、baseUrl 为集成收口片①第 14 项，桩同步）
+    func meta() async throws -> (id: String, name: String, version: String, icon: String?, configSchemaJSON: String?, capabilities: [String]?, envPaths: [String]?, readme: String?, requiredVersion: String?, contentType: String?, paramsJSON: String?, actionsJSON: String?, i18nJSON: String?, baseUrl: String?) {
         throw JSError.message("测试桩：纯逻辑单测不执行 JS 模块")
     }
+    // ModuleStore upsert/purge 引用（片② F4）：桩空实现，
+    // 纯逻辑用例不真清缓存
+    static func clearResultCache(moduleId: String) {}
+    static func purgeModuleData(moduleId: String) {}
+}
+
+// Danmaku 控制器并列模块弹幕源引用 ModuleDanmuHit/Source
+// （监工二轮片②-2，定义在 JSModuleHost.swift 不进测试
+// target）；桩回无模块源，纯逻辑用例走 danmu_api 口径
+struct ModuleDanmuHit {
+    var moduleId: String
+    var moduleName: String
+    var animeId: String
+    var title: String
+    var episodeCount: Int?
+    var typeDescription: String?
+}
+enum ModuleDanmuSource {
+    static func search(keyword: String, seriesName: String)
+        async -> [ModuleDanmuHit]? { nil }
+    static func loadItems(moduleId: String, animeId: String,
+                          episode: Int, seriesName: String)
+        async -> [DanmakuItem] { [] }
+}
+
+// ModuleStore commitContract/purge 引用 RexContract.commit/clear
+// （片② F4，定义在 JSModuleHost.swift 不进测试 target）；桩与
+// 生产同签名，commit 回 nil=无错误，纯逻辑用例不落契约兜底
+enum RexContract {
+    static func commit(for module: JSModule) -> String? { nil }
+    static func clear(moduleId: String) {}
 }
 
 // 值必须与 Sources/Views2.swift 的 SettingsKey.danmakuBase 逐字一致，

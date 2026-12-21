@@ -290,52 +290,11 @@ enum AetherTheme {
 }
 
 // 按压反馈：缩放 0.96 + 轻触觉，与主模块 PressableButtonStyle 同参数
-struct AetherPressableButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .scaleEffect(configuration.isPressed ? 0.96 : 1)
-            .opacity(configuration.isPressed ? 0.85 : 1)
-            .animation(AetherTheme.Motion.base, value: configuration.isPressed)
-            .onChange(of: configuration.isPressed) { pressed in
-                if pressed { UIImpactFeedbackGenerator(style: .light).impactOccurred() }
-            }
-    }
-}
 
 // 等待屏小组件（补-06+13/17）：独立 target 不能引主模块
 // PixelWaitBar/WaitStageText，此处复制同规格小视图。
 /// 像素条：7 个小方块依次点亮（accent），未亮 accentSoft，替菊花。
-struct AetherPixelWaitBar: View {
-    var body: some View {
-        TimelineView(.periodic(from: .now, by: 0.18)) { ctx in
-            let lit = Int(ctx.date.timeIntervalSinceReferenceDate / 0.18) % 8
-            HStack(spacing: 5) {
-                ForEach(0..<7, id: \.self) { i in
-                    RoundedRectangle(cornerRadius: 2)
-                        .fill(i < lit ? AetherTheme.accent : AetherTheme.accentSoft)
-                        .frame(width: 9, height: 9)
-                }
-            }
-            .padding(.horizontal, 10).padding(.vertical, 7)
-            .background(AetherTheme.accentSoft, in: Capsule())
-        }
-        .accessibilityLabel("加载中")
-    }
-}
 /// 当前等待段 + 本段已等待秒（补-17）。
-struct AetherWaitStageText: View {
-    let stage: String
-    let since: Date
-    var body: some View {
-        if !stage.isEmpty {
-            TimelineView(.periodic(from: since, by: 1)) { ctx in
-                Text("\(stage) · 本段 \(max(0, Int(ctx.date.timeIntervalSince(since)))) 秒")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.white.opacity(0.75))
-            }
-        }
-    }
-}
 
 public struct AetherExternalSubtitle: Equatable {
     public var url: URL
@@ -378,12 +337,15 @@ struct AetherTrialView: View {
     var isLive: Bool = false
     // 当前内核（宿主传入）：菜单勾选与 pill 标签以真实值为准，不硬编码勾 Aether
     var currentKernel: String = "aether"
-    // 弹幕由宿主 overlay 呈现，状态下传供顶栏「弹」入口与面板开关（同 Native 位）
+    // 弹幕层由宿主注入本页 ZStack 呈现，状态下传供顶栏「弹」入口与面板开关（同 Native 位）
     var danmakuOn: Bool = true
     var danmakuCount: Int = 0
     var onToggleDanmaku: ((Bool) -> Void)? = nil
     // 弹幕面板收宿主一份（与 Native 同规格）：顶栏「弹」只回调，状态/匹配在宿主 controller
     var onOpenDanmakuPanel: (() -> Void)? = nil
+    // 弹幕层宿主注入（独立 target 不能引 DanmakuOverlay 类型）：
+    // 挂画面层之上、字幕/错误/等待/控制/面板之下，层序见 body
+    var danmakuLayer: AnyView = AnyView(EmptyView())
     var externalSubtitles: [AetherExternalSubtitle] = []
     // P1-播4：与宿主 onTime 落盘同 key，登记给 PiP session 退页后落盘
     var progressKey: String = ""
@@ -401,6 +363,7 @@ struct AetherTrialView: View {
     @State private var playing = true
     @State private var showControls = true
     @State private var showSpeed = false
+    @StateObject private var chromeState = RexChromeState()
     @State private var panel: String? = nil
     @State private var scrubTime: Double? = nil
     @AppStorage("chrome.showCast") private var showCastBtn = true
@@ -426,8 +389,6 @@ struct AetherTrialView: View {
     @AppStorage("gesture.longPressRate") private var gestureLongPressRate = 2.0
     // 靠齐2 字幕字体与弹幕共用 danmakuFontName（字体库选中即生效）
     @AppStorage("danmakuFontName") private var subtitleFontName = ""
-    @State private var longPressActive = false
-    @State private var longPressEndedAt = Date.distantPast
     @State private var waitStage = ""
     @State private var waitStageSince = Date()
     @State private var dismissedIntro = false
@@ -575,23 +536,33 @@ struct AetherTrialView: View {
     }
     // 补-08 长按临时倍速：只改引擎倍速+上报宿主（弹幕同步），
     // 不写 rate 偏好状态/UD，松手恢复 rate；直播/面板/倍速浮层不生效。
-    private func beginLongPressRate() {
-        guard gestureLongPress, !effectiveLive, !longPressActive,
-              panel == nil, !showSpeed, !failed else { return }
-        longPressActive = true
-        engine?.setRate(Float(gestureLongPressRate))
-        onRateChange?(gestureLongPressRate)
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-    }
-    private func endLongPressRate() {
-        guard longPressActive else { return }
-        longPressActive = false
-        longPressEndedAt = Date()
-        let restore: Float = effectiveLive ? 1 : rate
-        engine?.setRate(restore)
-        onRateChange?(Double(restore))
-    }
 
+    // 1.1.27 单源控制层：状态同步进 RexChromeState，动作闭包回本内核。
+    // 闭包每轮 poll 重绑（struct 拷贝的 @State 包装器同存储，防旧值）。
+    @MainActor private func syncChrome() {
+        chromeState.onPlay = { if !playing { togglePlay() } }
+        chromeState.onPause = { if playing { togglePlay() } }
+        chromeState.onSeek = { t in Task { await engine?.seek(to: t) } }
+        chromeState.onRate = { r in
+            rate = r; engine?.setRate(r); onRateChange?(Double(r))
+        }
+        chromeState.onAspectFill = { f in
+            aspectFill = f
+            UserDefaults.standard.set(f, forKey: "settings.aspectFill")
+            applyGravity()
+        }
+        chromeState.onRetry = {
+            resumeStartAt = isLive ? 0 : pos; resumeURL = url
+            wantsPlayback = true; failed = false; loadAttempt += 1
+            loadStart = Date(); loadElapsed = 0
+        }
+        chromeState.onPiP = { AetherPiPSession.shared.startPiP() }
+        chromeState.sync(currentTime: Int(pos), totalTime: Int(dur),
+                         isPaused: !playing, naturalSize: videoSize,
+                         rate: rate, aspectFill: aspectFill,
+                         seekableEnd: dur, hasItem: engine != nil,
+                         pipSupported: pipReady, sawFirstFrame: sawPlaying || reportedVideoSize)
+    }
     init(url: URL, headers: [String: String]) {
         self.url = url
         self.headers = headers
@@ -601,6 +572,9 @@ struct AetherTrialView: View {
         _rate = State(initialValue: Float(saved))
         _aspectFill = State(initialValue: UserDefaults.standard.bool(forKey: "settings.aspectFill"))
     }
+
+    // 安全区单一真源：宿主 ignoresSafeArea 后 geo.safeAreaInsets
+    // 归零，控制层贴刘海裁切（真机进度/底栏）；认 keyWindow
     var body: some View {
         GeometryReader { geo in
         ZStack {
@@ -628,8 +602,6 @@ struct AetherTrialView: View {
                         }
                         .exclusively(before: TapGesture().onEnded {
                             // 长按松手不触发单击显隐（tap/drag onEnded 顺序不定双守卫）
-                            guard !longPressActive,
-                                  Date().timeIntervalSince(longPressEndedAt) > 0.35 else { return }
                             if showControls { showSpeed = false }
                             withAnimation(AetherTheme.Motion.base) { showControls.toggle() }
                             if showControls { scheduleHide() }
@@ -638,8 +610,7 @@ struct AetherTrialView: View {
                         .onChanged { v in
                             // 进度条/底栏区域让行：外层横滑不在底部 150pt 内抢 seek（双 seek/底栏误 seek）
                             guard v.startLocation.y <= geo.size.height - 150 else { return }
-                            if abs(v.translation.width) > 30 { endLongPressRate() }
-                            guard gestureHorizontalSeek, !effectiveLive, dur > 0 else { return }
+                                                        guard gestureHorizontalSeek, !effectiveLive, dur > 0 else { return }
                             let target = min(max(pos + v.translation.width / 5, 0), dur)
                             let delta = Int(target - pos)
                             seekHintText = "\(delta >= 0 ? "+" : "")\(delta)s  \(fmt(target)) / \(fmt(dur))"
@@ -651,17 +622,12 @@ struct AetherTrialView: View {
                             Task { await engine.seek(to: target) }
                             Task { try? await Task.sleep(nanoseconds: 600_000_000); seekHintText = nil }
                         })
-                    // 补-08 长按倍速：simultaneous 不抢单击/双击/横滑；
-                    // 横滑位移超阈值时在上方 Drag onChanged 取消（见下注），
-                    // 松手由 minDistance=0 Drag onEnded 恢复。直播守卫在
-                    // beginLongPressRate 内。
-                    .simultaneousGesture(LongPressGesture(minimumDuration: 0.45, maximumDistance: 20)
-                        .onEnded { _ in beginLongPressRate() })
-                    .simultaneousGesture(DragGesture(minimumDistance: 0)
-                        .onEnded { _ in endLongPressRate() })
                     .frame(width: geo.size.width, height: geo.size.height,
                            alignment: .topLeading)
             }
+            // 弹幕层序：画面 < 弹幕 < 字幕/错误/手势提示 <
+            // RexOverlay(控制+等待) < 面板；宿主锁钮更在其上
+            danmakuLayer.frame(width: geo.size.width, height: geo.size.height)
             subtitleOverlay(width: geo.size.width, height: geo.size.height)
             failedOverlay
             if let seekHintText {
@@ -676,18 +642,31 @@ struct AetherTrialView: View {
                 .allowsHitTesting(false)
                 .transition(.opacity)
             }
-            if longPressActive {
-                Text("\(String(format: "%.2gx", gestureLongPressRate)) 长按倍速")
-                    .font(.headline.monospacedDigit()).foregroundStyle(.white)
-                    .padding(.horizontal, 18).padding(.vertical, 10)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .offset(y: -110).allowsHitTesting(false)
+            if !failed {
+                RexOverlay(coordinator: chromeState, title: title,
+                           kernel: Binding(get: { currentKernel },
+                                           set: { switchKernel($0) }),
+                           onClose: { close() },
+                           onFullscreen: { onFullscreen() },
+                           onInteract: { pokeControls() },
+                           onPanel: { kind in
+                               if kind == "danmaku" { onOpenDanmakuPanel?() }
+                               else if panel == kind { closePanel() }
+                               else { openPanel(kind) }
+                           },
+                           hasEpisodes: !effectiveLive && !episodeNames.isEmpty,
+                           hasVariants: variantLabels.count > 1 && onSelectVariant != nil,
+                           variantLabel: variantLabels.indices.contains(currentVariant)
+                               ? variantLabels[currentVariant] : "线路",
+                           onNext: effectiveLive ? nil : onNext,
+                           isLive: isLive, streamURL: url.absoluteString,
+                           onSpeedChange: { showSpeed = $0; if !$0 { scheduleHide() } },
+                           danmakuOnOverride: danmakuOn,
+                           chromeVisible: showControls)
             }
-            controlsOverlay(geo)
             if let panel {
                 panelView(panel, width: geo.size.width)
             }
-            speedOverlay(geo)
         }
         .animation(AetherTheme.Motion.base, value: showControls)
         .onAppear {
@@ -701,12 +680,16 @@ struct AetherTrialView: View {
                 applyGravity()
             }
         }
+        .onChange(of: playing) { _ in syncChrome() }
         .onChange(of: pos) { t in
             if skipIntroMark > 0, t >= skipIntroMark { sawPastIntro = true }
+            syncChrome()
         }
         .animation(AetherTheme.Motion.base, value: showSpeed)
+        .onChange(of: videoSize) { _ in postVideoRect() }
+        .onChange(of: aspectFill) { _ in postVideoRect() }
         .onChange(of: effectiveLive) { live in
-            if live { endLongPressRate(); lockForLive() } else { unlockFromLive() }
+            if live { lockForLive() } else { unlockFromLive() }
         }
         .onChange(of: currentWaitStage) { noteWaitStage($0) }
         .animation(AetherTheme.Motion.drawer, value: panel)
@@ -720,11 +703,17 @@ struct AetherTrialView: View {
         .animation(AetherTheme.Motion.fast, value: seekHintText)
         .ignoresSafeArea()
         }
+        // 白边根治：ignoresSafeArea 只挂内层 ZStack 时 GeometryReader
+        // 仍按安全区提案定尺寸，横屏左右各留安全区宽白边（真机截图
+        // 四周白边）。根层 ignores+黑底，geo 即全屏尺寸。
+        .background(Color.black.ignoresSafeArea())
+        .ignoresSafeArea()
         .onAppear {
             // 补发当前面板/倍速态（同宿主弹幕面板口径）：overlay 条件
             // 重挂时 onChange 不触发，不补发边缘条/锁定钮压回面板
             postPanelSignal()
             postControlsSignal()
+            postVideoRect()
             networkMonitor.start()
             loadStart = Date()
             if engine == nil { do { engine = try AetherEngine() } catch { failed = true; failMsg = String(describing: error) } }
@@ -736,12 +725,12 @@ struct AetherTrialView: View {
             AetherPiPSession.shared.generation += 1
             myGeneration = AetherPiPSession.shared.generation
             scheduleHide()
+            syncChrome()
             // 初始即直播 onChange 不触发：进页补锁（同 RexOverlay），
             // 否则 rate 状态仍是保存的 2x、与引擎实际 1x 不一致
             if effectiveLive { lockForLive() }
         }
         .onDisappear {
-            endLongPressRate()
             noteWaitStage("")
             postPanelSignal(open: false)
             resumeTask?.cancel(); resumeTask = nil
@@ -836,6 +825,12 @@ struct AetherTrialView: View {
         }
     }
     // 锁定钮跟随控制层显隐：通知名与 Extras.PlayerControlsSignal 同字面
+    private func postVideoRect() {
+        NotificationCenter.default.post(
+            name: Notification.Name("MerlinPlayerVideoRect"), object: nil,
+            userInfo: ["w": Double(videoSize.width), "h": Double(videoSize.height),
+                       "fill": effectiveAspectFill])
+    }
     private func postControlsSignal() {
         NotificationCenter.default.post(
             name: Notification.Name("MerlinPlayerControlsVisible"), object: nil,
@@ -1059,313 +1054,17 @@ struct AetherTrialView: View {
     // 选集/清晰度/内核/跳过/倍速/下一集/PiP/填充全部进底栏或更多，与 Native 同位同序。
     // FEAT-06/07：AetherEngine 7.83.1 有 audioTracks/subtitleTracks/select*/clearSubtitle
     // 公开 API（源码实锤），字幕/音轨进更多菜单 tracks 面板；旋转画面仍无 API 不加假按钮。
-    private var topBar: some View {
-        GeometryReader { geo in
-        HStack(spacing: 10) {
-            glassButton("xmark") { close() }
-                .accessibilityLabel("关闭")
-            Text(title).font(.headline).foregroundStyle(.white)
-                .lineLimit(1).truncationMode(.tail)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .layoutPriority(-1)
-            Text("LIVE").font(.caption.bold()).foregroundStyle(.white).lineLimit(1)
-                .frame(width: effectiveLive ? 44 : 0, height: 22)
-                .background(AetherTheme.live, in: Capsule())
-                .opacity(effectiveLive ? 1 : 0)
-                .accessibilityHidden(effectiveLive == false)
-            if true { // 窄屏也保留档位胶囊+时钟（定版），槽位常驻不跳位
-                Text(infoText ?? " ").font(.caption2.monospacedDigit()).lineLimit(1)
-                    .truncationMode(.tail)
-                    .frame(width: geo.size.width >= 700 ? 110 : 0, height: 24)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .foregroundStyle(.white)
-                    .opacity(geo.size.width >= 700 && infoText != nil ? 1 : 0)
-                Text(clockText).font(.subheadline.monospacedDigit())
-                    .foregroundStyle(.white).lineLimit(1)
-                    .frame(width: geo.size.width >= 700 ? 48 : 0)
-                    .opacity(geo.size.width >= 700 ? 1 : 0)
-            }
-            if geo.size.width >= 700 {
-                Text(statusText).font(.caption2.monospacedDigit()).lineLimit(1)
-                    .frame(width: 104, height: 24)
-                    .background(.ultraThinMaterial, in: Capsule()).foregroundStyle(.white)
-                if showTracksBtn { glassButton("captions.bubble") { pokeControls(); openPanel("tracks") }
-                    .accessibilityLabel("字幕音轨") }
-                if showFullscreenBtn { glassButton("arrow.up.left.and.arrow.down.right") { pokeControls(); onFullscreen() }
-                    .accessibilityLabel("全屏旋转") }
-                if showPiPBtn { glassButton("pip.enter") { pokeControls(); AetherPiPSession.shared.startPiP() }
-                    .opacity(pipReady ? 1 : 0.35).disabled(pipReady == false)
-                    .accessibilityLabel("画中画") }
-            }
-            if showCastBtn { KernelAirPlayButton().frame(width: 44, height: 44).accessibilityLabel("AirPlay 投屏") }
-            Button {
-                    pokeControls()
-                    if let onOpenDanmakuPanel { onOpenDanmakuPanel() } else { openPanel("danmaku") }
-                } label: {
-                    Text("弹").font(.headline.bold()).foregroundStyle(.white)
-                        .frame(width: 44, height: 44)
-                        .background(.ultraThinMaterial, in: Circle())
-                        .overlay(Circle().fill(AetherTheme.accent.opacity(danmakuOn ? 0.85 : 0)))
-                        .overlay(Circle().stroke(danmakuOn ? AetherTheme.accent : .white.opacity(0.25),
-                                                 lineWidth: danmakuOn ? 1.5 : 0.5))
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(AetherPressableButtonStyle())
-                .accessibilityLabel("弹幕")
-                .accessibilityAddTraits(danmakuOn ? .isSelected : [])
-                .frame(width: showDanmakuBtn ? 44 : 0, height: 44).clipped().opacity(showDanmakuBtn ? 1 : 0).disabled(!showDanmakuBtn).accessibilityHidden(!showDanmakuBtn)
-                .disabled(onOpenDanmakuPanel == nil && onToggleDanmaku == nil)
-                .opacity(onOpenDanmakuPanel == nil && onToggleDanmaku == nil ? 0.35 : 1)
-            // 更多菜单转毛玻璃面板（扩围退修）：系统 Menu 浅色白卡
-            // 无法 regularMaterial；改走 panelView("more") 深色
-            // regularMaterial，三内核同口径，项一一对应真接线
-            Button { pokeControls(); openPanel("more") } label: {
-                Image(systemName: "ellipsis").font(.headline.bold()).foregroundStyle(.white)
-                    .frame(width: 44, height: 44)
-                    .background(.ultraThinMaterial, in: Circle())
-                    .overlay(Circle().stroke(.white.opacity(0.25), lineWidth: 0.5))
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(AetherPressableButtonStyle())
-            .accessibilityLabel("更多")
-        }
-        .frame(width: geo.size.width, height: 44)
-        }
-        .frame(height: 44)
-        .transition(.asymmetric(insertion: .move(edge: .top).combined(with: .opacity),
-                                removal: .move(edge: .top).combined(with: .opacity)))
-    }
 
-    private var centerControls: some View {
-        HStack(spacing: 36) {
-            glassButton("gobackward") {
-                    pokeControls()
-                    if let engine { let target = max(pos - Double(seekSeconds), 0); Task { await engine.seek(to: target) } }
-                }
-                .opacity(showShortcuts && effectiveLive == false ? 1 : 0)
-                .disabled(showShortcuts == false || effectiveLive)
-                .accessibilityHidden(showShortcuts == false || effectiveLive)
-            Button { togglePlay(); pokeControls() } label: {
-                Image(systemName: playing ? "pause.fill" : "play.fill")
-                    .font(.title2).foregroundStyle(.white)
-                    .frame(width: 56, height: 56)
-                    .background(.ultraThinMaterial, in: Circle())
-                    .overlay(Circle().stroke(.white.opacity(0.25), lineWidth: 0.5))
-                    .contentShape(Rectangle())
-            }
-            .accessibilityLabel(playing ? "暂停" : "播放")
-            .buttonStyle(AetherPressableButtonStyle())
-            glassButton("goforward") {
-                    pokeControls()
-                    if let engine { let target = pos + Double(seekSeconds); Task { await engine.seek(to: target) } }
-                }
-                .opacity(showShortcuts && effectiveLive == false ? 1 : 0)
-                .disabled(showShortcuts == false || effectiveLive)
-                .accessibilityHidden(showShortcuts == false || effectiveLive)
-        }
-        .transition(.opacity)
-    }
 
     // Rex 跳过浮钮：区间内右下毛玻璃胶囊+圆叉；自动跳开起播已跳不弹，拖回才弹
-    @ViewBuilder private var skipFloatingButton: some View {
-        let needles = validNeedles(total: dur)
-        let inIntro = needles.intro.map { pos < $0 } ?? false
-        let inOutro = needles.outroStart.map { pos >= $0 } ?? false
-        if inIntro, !dismissedIntro, !autoSkip || sawPastIntro, let target = needles.intro {
-            skipCapsule("跳过片头", dismiss: { dismissedIntro = true }) {
-                pokeControls(); if let engine { Task { await engine.seek(to: target) } }
-            }
-        } else if inOutro, !dismissedOutro, !autoSkip {
-            skipCapsule("跳过片尾", dismiss: { dismissedOutro = true }) {
-                pokeControls()
-                if let onNext { onNext() } else { if let engine { Task { await engine.seek(to: dur) } } }
-            }
-        }
-    }
-    private func skipCapsule(_ label: String, dismiss: @escaping () -> Void,
-                             action: @escaping () -> Void) -> some View {
-        HStack(spacing: 8) {
-            Spacer()
-            Button(action: action) {
-                Text(label).font(.subheadline.bold()).foregroundStyle(.white)
-                    .padding(.horizontal, 16).frame(height: 40)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .overlay(Capsule().stroke(.white.opacity(0.25), lineWidth: 0.5))
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(AetherPressableButtonStyle())
-            Button(action: dismiss) {
-                Image(systemName: "xmark").font(.caption.bold()).foregroundStyle(.white)
-                    .frame(width: 32, height: 32)
-                    .background(.ultraThinMaterial, in: Circle())
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(AetherPressableButtonStyle())
-            .accessibilityLabel("本集不再提示")
-        }
-        .padding(.horizontal, 16).padding(.bottom, 4)
-        .transition(.move(edge: .bottom).combined(with: .opacity))
-    }
-    private func textButton(_ label: String, width: CGFloat, selected: Bool = false,
-                            enabled: Bool = true) -> some View {
-        Text(label).font(.headline.bold())
-            .foregroundStyle(selected ? AetherTheme.accent : .white)
-            .lineLimit(1).minimumScaleFactor(0.75)
-            .frame(width: width, height: 36)
-            .background(.ultraThinMaterial, in: Capsule()) // 底栏文字钮毛玻璃胶囊三内核统一（退修）
-            .frame(width: width, height: 44)
-            .opacity(enabled ? 1 : 0.35)
-            .contentShape(Rectangle())
-            .shadow(color: .black.opacity(0.5), radius: 2, y: 1)
-    }
 
     // 进度条：44 热区自绘（替 Slider 紫轨），拖动气泡定宽 140 跟圆点比例钳制，松手才 seek
-    private var progressBar: some View {
-        HStack(spacing: 10) {
-            Text(fmt(scrubTime ?? pos)).font(.caption.monospacedDigit()).foregroundStyle(.white)
-                .lineLimit(1).frame(width: 56, alignment: .trailing)
-            GeometryReader { geo in
-                let total = max(1, dur)
-                // 时长未知不冒充播满：比例 0、右显 --:--、禁拖（照 Rex 路）
-                let frac = dur > 0 ? min(1, max(0, (scrubTime ?? pos) / total)) : 0
-                let knobX = min(max(geo.size.width * frac, 6), max(6, geo.size.width - 6))
-                let needles = validNeedles(total: dur)
-                ZStack(alignment: .leading) {
-                    Capsule().fill(.white.opacity(0.35)).frame(height: 3)
-                    Capsule().fill(.white).frame(width: geo.size.width * frac, height: 3)
-                    if let intro = needles.intro {
-                        Capsule().fill(.white.opacity(0.9)).frame(width: 2, height: 10)
-                            .offset(x: geo.size.width * intro / total - 1)
-                    }
-                    if let outro = needles.outroStart {
-                        Capsule().fill(.white.opacity(0.9)).frame(width: 2, height: 10)
-                            .offset(x: geo.size.width * outro / total - 1)
-                    }
-                    Circle().fill(.white).frame(width: 10, height: 10)
-                        .offset(x: knobX - 5)
-                }
-                .frame(height: 44)
-                .contentShape(Rectangle())
-                .gesture(DragGesture(minimumDistance: 0)
-                    .onChanged { v in
-                        guard dur > 0 else { return }
-                        scrubbing = true
-                        hideTask?.cancel()
-                        scrubTime = min(total, max(0, Double(v.location.x / max(geo.size.width, 1)) * total))
-                    }
-                    .onEnded { _ in
-                        if let target = scrubTime, let engine {
-                            Task { await engine.seek(to: target) }
-                        }
-                        scrubTime = nil
-                        scrubbing = false
-                        scheduleHide()
-                    })
-                .overlay(alignment: .topLeading) {
-                    if let s = scrubTime {
-                        Text("\(fmt(s)) / \(dur > 0 ? fmt(dur) : "--:--")")
-                            .font(.caption.bold().monospacedDigit())
-                            .foregroundStyle(.white).lineLimit(1).minimumScaleFactor(0.8)
-                            .padding(.horizontal, 10).padding(.vertical, 6)
-                            .frame(width: 140)
-                            .background(.regularMaterial, in: Capsule())
-                            .offset(x: min(max(knobX - 70, 0), max(0, geo.size.width - 140)), y: -30)
-                    }
-                }
-            }
-            .frame(height: 44)
-            Text(dur > 0 ? fmt(dur) : "--:--").font(.caption.monospacedDigit()).foregroundStyle(.white)
-                .lineLimit(1).frame(width: 56, alignment: .leading)
-        }
-        .padding(.horizontal, 16)
-        .transition(.asymmetric(insertion: .move(edge: .bottom).combined(with: .opacity),
-                                removal: .move(edge: .bottom).combined(with: .opacity)))
-    }
 
     // 底栏照 Rex：左播放/暂停+下一集，右清晰度/选集/倍速文字钮；
     // 内核/适应/跳过/全屏归顶栏与更多，槽位定宽禁用变暗不移位
-    private var bottomBar: some View {
-        HStack(spacing: 6) {
-            Button { togglePlay(); pokeControls() } label: {
-                Image(systemName: playing ? "pause.fill" : "play.fill")
-                    .font(.title3).foregroundStyle(.white)
-                    .frame(width: 44, height: 44).contentShape(Rectangle())
-                    .shadow(color: .black.opacity(0.5), radius: 2, y: 1)
-            }
-            .buttonStyle(AetherPressableButtonStyle())
-            .accessibilityLabel(playing ? "暂停" : "播放")
-            if showNextBtn { Button { pokeControls(); onNext?() } label: {
-                Image(systemName: "forward.end.fill").font(.title3).foregroundStyle(.white)
-                    .frame(width: 44, height: 44).contentShape(Rectangle())
-                    .opacity(effectiveLive ? 0 : (onNext != nil ? 1 : 0.35)) // 直播不显下一集，留槽不移位
-                    .shadow(color: .black.opacity(0.5), radius: 2, y: 1)
-            }
-            .buttonStyle(AetherPressableButtonStyle())
-            .disabled(onNext == nil || effectiveLive)
-            .accessibilityLabel("下一集")
-            .accessibilityHidden(effectiveLive) // 与选集/倍速同口径，VO 不停在隐形钮
-            }
-            Spacer(minLength: 8)
-            if showQualityBtn { Button { pokeControls(); openPanel("variants") } label: {
-                textButton(variantLabels.indices.contains(currentVariant) ? variantLabels[currentVariant] : "清晰度", width: 72, selected: panel == "variants",
-                           enabled: variantLabels.count > 1)
-            }
-            .buttonStyle(AetherPressableButtonStyle())
-            .disabled(variantLabels.count <= 1)
-            }
-            if showEpisodesBtn { Button { pokeControls(); openPanel("episodes") } label: {
-                textButton("选集", width: 52, selected: panel == "episodes",
-                           enabled: !episodeNames.isEmpty && !effectiveLive)
-            }
-            .buttonStyle(AetherPressableButtonStyle())
-            .disabled(episodeNames.isEmpty || effectiveLive)
-            .opacity(effectiveLive ? 0 : 1) // 直播底栏不显选集（新视频实锤），留槽不移位
-            .accessibilityHidden(effectiveLive)
-            }
-            if showSpeedBtn { Button { pokeControls(); setSpeed(!showSpeed) } label: {
-                textButton(rate == 1 ? "倍速" : String(format: "%.2gx", rate), width: 60,
-                           selected: showSpeed || rate != 1, enabled: !effectiveLive)
-            }
-            .buttonStyle(AetherPressableButtonStyle())
-            .disabled(effectiveLive)
-            .opacity(effectiveLive ? 0 : 1) // 直播不显倍速死钮，留槽不移位（监工04:19）
-            .accessibilityHidden(effectiveLive)
-            }
-            if showFullscreenBtn {
-                Button { pokeControls(); onFullscreen() } label: {
-                    Image(systemName: "arrow.up.left.and.arrow.down.right")
-                        .font(.title3).foregroundStyle(.white)
-                        .frame(width: 44, height: 44).contentShape(Rectangle())
-                        .shadow(color: .black.opacity(0.5), radius: 2, y: 1)
-                }
-                .buttonStyle(AetherPressableButtonStyle())
-                .accessibilityLabel("全屏")
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.bottom, 10)
-        .transition(.asymmetric(insertion: .move(edge: .bottom).combined(with: .opacity),
-                                removal: .move(edge: .bottom).combined(with: .opacity)))
-    }
 
     // Aether 无码率公开 API：只显真实电量，不编网速（Native/FS 有码率才显 MB/s）
-    private var statusText: String {
-        UIDevice.current.isBatteryMonitoringEnabled = true
-        let lvl = UIDevice.current.batteryLevel
-        return lvl >= 0 ? "电量 \(Int((lvl * 100).rounded()))%" : "电量 --%"
-    }
-    private var clockText: String {
-        let f = DateFormatter(); f.dateFormat = "HH:mm"
-        return f.string(from: Date())
-    }
     // 信息胶囊：分辨率档位（探针尺寸，拿不到就不显示，不编；码率 Aether 无公开 API 不显）
-    private var infoText: String? {
-        guard videoSize.width > 0 else { return nil }
-        if videoSize.width >= 3500 || videoSize.height >= 2000 { return "4K" }
-        if videoSize.width >= 1900 || videoSize.height >= 1000 { return "1080P" }
-        if videoSize.width >= 1200 || videoSize.height >= 700 { return "720P" }
-        return "\(Int(videoSize.width))×\(Int(videoSize.height))"
-    }
 
     private var kernelLabel: String {
         switch currentKernel {
@@ -1380,44 +1079,6 @@ struct AetherTrialView: View {
     }
 
     // 倍速面板照 Rex：右侧竖列贴边毛玻璃，选中 accent+勾
-    private var speedPopover: some View {
-        ScrollView(.vertical, showsIndicators: false) {
-            VStack(spacing: 2) {
-                ForEach([Float(0.5), 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3], id: \.self) { r in
-                    Button {
-                        guard !effectiveLive else { setSpeed(false); return }
-                        rate = r
-                        onRateChange?(Double(r))
-                        UserDefaults.standard.set(Double(r), forKey: "aether.rate")
-                        UserDefaults.standard.set(Double(r), forKey: "settings.defaultRate")
-                        engine?.setRate(r)
-                        setSpeed(false)
-                        pokeControls()
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "checkmark").font(.caption.bold())
-                                .opacity(rate == r ? 1 : 0)
-                            Text(String(format: "%.2gx", r)).monospacedDigit()
-                            Spacer(minLength: 0)
-                        }
-                        .font(.subheadline.bold())
-                        .foregroundStyle(rate == r ? AetherTheme.accent : .white)
-                        .padding(.horizontal, 14).frame(width: 116, height: 38)
-                        .background(rate == r ? Color.white.opacity(0.16) : .clear,
-                                    in: RoundedRectangle(cornerRadius: AetherTheme.Radius.m))
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(AetherPressableButtonStyle())
-                }
-            }
-            .padding(8)
-        }
-        .frame(width: 132)
-        .frame(maxHeight: 330)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: AetherTheme.Radius.l))
-        .environment(\.colorScheme, .dark) // 倍速面板恒深色玻璃：旧版漏此行，浅色模式白卡+白字割裂（Rex/FS 面板同口径）
-        .shadow(color: .black.opacity(0.25), radius: 16, y: 6)
-    }
 
 
     // run340: body:458 type-check 超时拆分——失败/控制/倍速三层抽独立 builder，
@@ -1425,25 +1086,6 @@ struct AetherTrialView: View {
     // 起播/黑屏出口真接线（扩围退修）：等待>8 秒出重试（真重建
     // 续原位置，同失败页）/切 FSPlayer/返回；文案「可切或关闭」
     // 此前无按钮、控制层隐藏后困黑屏。毛玻璃胶囊恒深色。
-    @ViewBuilder private var loadingActions: some View {
-        if loadElapsed > 8 {
-            HStack(spacing: 12) {
-                Button("重试") {
-                    resumeStartAt = isLive ? 0 : pos
-                    resumeURL = url
-                    wantsPlayback = true
-                    failed = false; loadAttempt += 1
-                    loadStart = Date(); loadElapsed = 0
-                }
-                Button("切 FSPlayer") { switchKernel("fsplayer") }
-                Button("返回") { close() }
-            }
-            .font(.subheadline.bold()).foregroundStyle(.white)
-            .padding(.horizontal, 18).padding(.vertical, 10)
-            .background(.regularMaterial, in: Capsule())
-            .environment(\.colorScheme, .dark)
-        }
-    }
     @ViewBuilder private var failedOverlay: some View {
             if failed {
                 // 错误页压过控制层（控制层已隐藏）：按钮不被中央键/pill 压住
@@ -1474,148 +1116,6 @@ struct AetherTrialView: View {
                 }
                 }
                 .zIndex(2)
-            } else if !sawPlaying {
-                // 片C：旧判据带 pos==0，续播 pos>0 未首播时黑屏无文案，
-                // 去掉 pos 条件只认首播信号。直播/点播阶段文案同口径：
-                // 已等待秒数 + >15 秒诊断（控制层叉始终可点退出）。
-                if effectiveLive {
-                    // 直播模糊加载：海报未下传到本层，用模糊 material 占位不黑屏等首帧
-                    ZStack {
-                        // 底图不拦点按：出口钮可点、画面手势照常
-                        AetherTheme.liveBackdrop
-                            .blur(radius: 24)
-                            .allowsHitTesting(false)
-                        Rectangle().fill(.ultraThinMaterial)
-                            .allowsHitTesting(false)
-                        VStack(spacing: 10) {
-                            AetherPixelWaitBar()
-                            AetherWaitStageText(stage: currentWaitStage, since: waitStageSince)
-                            Text("直播加载中").font(.footnote).foregroundStyle(.white.opacity(0.9))
-                            if loadElapsed > 15 {
-                                Text("已等待 \(loadElapsed) 秒仍无首帧：源站慢或流形态异常，可切重封装或关闭")
-                                    .font(.footnote).foregroundStyle(.orange)
-                                    .multilineTextAlignment(.center).padding(.horizontal, 32)
-                            } else if loadElapsed > 3 {
-                                Text("已等待 \(loadElapsed) 秒")
-                                    .font(.footnote).foregroundStyle(.white.opacity(0.7))
-                            }
-                            loadingActions
-                        }
-                        .padding(.horizontal, 22).padding(.vertical, 18)
-                        .background(.regularMaterial,
-                                    in: RoundedRectangle(cornerRadius: AetherTheme.Radius.xl))
-                        .overlay(RoundedRectangle(cornerRadius: AetherTheme.Radius.xl)
-                            .stroke(AetherTheme.accentSoft, lineWidth: 1))
-                        .environment(\.colorScheme, .dark)
-                    }
-                    .ignoresSafeArea()
-                    .transition(.opacity)
-                } else {
-                    VStack(spacing: 10) {
-                        AetherPixelWaitBar()
-                        AetherWaitStageText(stage: currentWaitStage, since: waitStageSince)
-                        Text("连接源站 · 缓冲中…").font(.footnote).foregroundStyle(.white.opacity(0.9))
-                        if loadElapsed > 15 {
-                            Text("已等待 \(loadElapsed) 秒仍无首帧：源站慢或流形态异常，可切重封装或关闭")
-                                .font(.footnote).foregroundStyle(.orange)
-                                .multilineTextAlignment(.center).padding(.horizontal, 32)
-                        } else if loadElapsed > 3 {
-                            Text("已等待 \(loadElapsed) 秒")
-                                .font(.footnote).foregroundStyle(.white.opacity(0.7))
-                        }
-                        loadingActions
-                    }
-                    .padding(.horizontal, 22).padding(.vertical, 18)
-                    .background(.regularMaterial,
-                                in: RoundedRectangle(cornerRadius: AetherTheme.Radius.xl))
-                    .overlay(RoundedRectangle(cornerRadius: AetherTheme.Radius.xl)
-                        .stroke(AetherTheme.accentSoft, lineWidth: 1))
-                    .environment(\.colorScheme, .dark)
-                    .transition(.opacity)
-                }
-            } else if blackScreenSuspect && !reportedVideoSize {
-                // 片C 黑屏诊断接线真缺口：疑似黑屏此前只进信息面板，
-                // 黑屏当下无任何提示。现当屏出诊断文案（不拦点按，
-                // 自动切 FS 资格/门槛不变；纯音频源同形态只诊断）。
-                VStack(spacing: 10) {
-                    AetherWaitStageText(stage: currentWaitStage, since: waitStageSince)
-                    Text("疑似黑屏：进度在走但无画面，可切内核或关闭")
-                        .font(.footnote).foregroundStyle(.orange)
-                        .multilineTextAlignment(.center).padding(.horizontal, 32)
-                    HStack(spacing: 12) {
-                        Button("切 FSPlayer") { switchKernel("fsplayer") }
-                        Button("切重封装") { switchKernel("remux") }
-                        Button("返回") { close() }
-                    }
-                    .font(.subheadline.bold()).foregroundStyle(.white)
-                    .padding(.horizontal, 18).padding(.vertical, 10)
-                    .background(.regularMaterial, in: Capsule())
-                    .environment(\.colorScheme, .dark)
-                }
-                .transition(.opacity)
-            } else if phaseBuffering {
-                VStack(spacing: 10) {
-                    AetherPixelWaitBar()
-                    AetherWaitStageText(stage: currentWaitStage, since: waitStageSince)
-                    Text("缓冲中…").font(.footnote).foregroundStyle(.white.opacity(0.9))
-                }
-                .padding(.horizontal, 22).padding(.vertical, 18)
-                .background(.regularMaterial,
-                            in: RoundedRectangle(cornerRadius: AetherTheme.Radius.xl))
-                .overlay(RoundedRectangle(cornerRadius: AetherTheme.Radius.xl)
-                    .stroke(AetherTheme.accentSoft, lineWidth: 1))
-                .environment(\.colorScheme, .dark)
-                .allowsHitTesting(false)
-                .transition(.opacity)
-            }
-    }
-    @ViewBuilder private func controlsOverlay(_ geo: GeometryProxy) -> some View {
-            if showControls && !failed {
-                VStack(spacing: 0) {
-                    topBar
-                    Spacer()
-                    // 等待卡居中时撤中央钮留槽防压卡遮文案（同 Rex/FS）；
-                    // 底栏播放键仍可暂停
-                    centerControls
-                        .opacity(wantsPlayback && (!sawPlaying || phaseBuffering
-                                 || (blackScreenSuspect && !reportedVideoSize)) ? 0 : 1)
-                        .disabled(wantsPlayback && (!sawPlaying || phaseBuffering
-                                  || (blackScreenSuspect && !reportedVideoSize)))
-                        .accessibilityHidden(wantsPlayback && (!sawPlaying || phaseBuffering
-                                             || (blackScreenSuspect && !reportedVideoSize)))
-                    Spacer()
-                    skipFloatingButton
-                    if !effectiveLive { progressBar } else { Color.clear.frame(height: 44) }
-                    bottomBar
-                }
-                .padding(.top, max(12, geo.safeAreaInsets.top + 4))
-                .padding(.bottom, max(12, geo.safeAreaInsets.bottom + 4))
-                .padding(.leading, max(12, geo.safeAreaInsets.leading + 4))
-                .padding(.trailing, max(12, geo.safeAreaInsets.trailing + 4))
-                .background(
-                    LinearGradient(colors: [.black.opacity(0.45), .clear, .clear, .black.opacity(0.45)],
-                                   startPoint: .top, endPoint: .bottom)
-                        .allowsHitTesting(false)
-                )
-                .buttonStyle(AetherPressableButtonStyle())
-                .simultaneousGesture(TapGesture().onEnded { pokeControls() })
-            }
-    }
-    @ViewBuilder private func speedOverlay(_ geo: GeometryProxy) -> some View {
-            if showSpeed && showControls && !effectiveLive {
-                // 点外关闭层避开顶栏区：浮层开着时叉仍可点
-                VStack(spacing: 0) {
-                    Color.clear.frame(height: max(12, geo.safeAreaInsets.top + 4) + 64)
-                        .allowsHitTesting(false)
-                    Color.black.opacity(0.001)
-                        .onTapGesture { setSpeed(false) }
-                }
-                .ignoresSafeArea()
-                speedPopover
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
-                    .padding(.trailing, 16)
-                    .padding(.bottom, 96)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
             }
     }
     // 直播成立即锁（同 RexOverlay）：关倍速/选集/跳过面板，倍速
@@ -1625,20 +1125,10 @@ struct AetherTrialView: View {
     @MainActor private func lockForLive() {
         if showSpeed { setSpeed(false) }
         if panel == "episodes" || panel == "skip" { panel = nil }
-        if rateBeforeLive == nil { rateBeforeLive = rate }
-        rate = 1
-        engine?.setRate(1)
-        onRateChange?(1)
+        // 倍速/填充直播锁只 RexOverlay 一处（双锁存错值），此处只关面板
         applyGravity()
     }
-    @MainActor private func unlockFromLive() {
-        if let r = rateBeforeLive {
-            rate = r; rateBeforeLive = nil
-            engine?.setRate(r)
-            onRateChange?(Double(r))
-        }
-        applyGravity()
-    }
+    @MainActor private func unlockFromLive() { applyGravity() }
 
     // run340: 三内核同构缺口——RexOverlay/FSKit 均有 setSpeed，Aether 漏定义致
     // cannot find in scope。语义照 FS：动画切换，关闭后恢复自动隐藏计时。
@@ -1694,16 +1184,11 @@ struct AetherTrialView: View {
                                     .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: AetherTheme.Radius.m))
                             }
                             // 靠齐3：底栏钮关掉后功能保留在更多面板
-                            if variantLabels.count > 1 {
-                                moreRow("清晰度", icon: "4k.tv") { panel = "variants" }
+                            if variantLabels.count > 1 && onSelectVariant != nil {
+                                moreRow("线路", icon: "4k.tv") { panel = "variants" }
                             }
                             if !effectiveLive && !episodeNames.isEmpty {
                                 moreRow("选集", icon: "list.bullet.rectangle") { panel = "episodes" }
-                            }
-                            if !effectiveLive {
-                                moreRow("倍速", icon: "gauge.with.dots.needle.67percent") {
-                                    closePanel(); pokeControls(); setSpeed(true)
-                                }
                             }
                             if !effectiveLive && onNext != nil {
                                 moreRow("下一集", icon: "forward.end.fill") { closePanel(); onNext?() }
@@ -1779,7 +1264,7 @@ struct AetherTrialView: View {
                             infoRow("标题", title)
                             infoRow("内核", kernelLabel == "AV" ? "AVPlayer" : kernelLabel)
                             if variantLabels.count > 1 {
-                                infoRow("清晰度", variantLabels.indices.contains(currentVariant) ? variantLabels[currentVariant] : "-")
+                                infoRow("播放档位", variantLabels.indices.contains(currentVariant) ? variantLabels[currentVariant] : "-")
                             }
                             if !effectiveLive, !episodeNames.isEmpty {
                                 infoRow("选集", "\(currentEpisode + 1) / \(episodeNames.count)")
@@ -1985,7 +1470,7 @@ struct AetherTrialView: View {
         switch kind {
         case "more": return "更多"
         case "episodes": return "选集"
-        case "variants": return "清晰度"
+        case "variants": return "线路"
         case "kernel": return "内核"
         case "skip": return "跳过片头 / 片尾"
         case "danmaku": return "弹幕"
@@ -1994,16 +1479,6 @@ struct AetherTrialView: View {
         }
     }
 
-    private func glassButton(_ icon: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: icon).font(.headline).foregroundStyle(.white)
-                .frame(width: 44, height: 44)
-                .background(.ultraThinMaterial, in: Circle())
-                .overlay(Circle().stroke(.white.opacity(0.25), lineWidth: 0.5))
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(AetherPressableButtonStyle())
-    }
 
     // HLS TARGETDURATION 探针：master 先取首个 variant 再读 media 清单；
     // 3 秒超时/256KB 封顶，失败回 nil 走 /4 回退，不挡起播（load 前 await
@@ -2406,6 +1881,7 @@ public func stopAetherPiPSession() {
                                 onNext: (() -> Void)? = nil, isLive: Bool = false, currentKernel: String = "aether",
                                 danmakuOn: Bool = true, danmakuCount: Int = 0, onToggleDanmaku: ((Bool) -> Void)? = nil,
                                 onOpenDanmakuPanel: (() -> Void)? = nil,
+                                danmakuLayer: AnyView = AnyView(EmptyView()),
                                 externalSubtitles: [AetherExternalSubtitle] = [],
                                 onKernel: ((String) -> Void)? = nil, onAutoFailure: (() -> Void)? = nil, autoBlackScreenSwitch: Bool = false, onRateChange: ((Double) -> Void)? = nil, onTime: ((Double) -> Void)? = nil, onPlayingChange: ((Bool) -> Void)? = nil, onVideoSize: ((CGSize) -> Void)? = nil, startAt: Double = 0,
                                 onMarkIntro: ((Double) -> Void)? = nil, onMarkOutro: ((Double) -> Void)? = nil, onResetSkip: (() -> Void)? = nil, skipOutro: Double = 0,
@@ -2427,6 +1903,7 @@ public func stopAetherPiPSession() {
     v.danmakuCount = danmakuCount
     v.onToggleDanmaku = onToggleDanmaku
     v.onOpenDanmakuPanel = onOpenDanmakuPanel
+    v.danmakuLayer = danmakuLayer
     v.externalSubtitles = externalSubtitles
     v.onKernel = onKernel
     v.onAutoFailure = onAutoFailure
@@ -2445,13 +1922,3 @@ public func stopAetherPiPSession() {
 }
 
 // 真投屏选择器（系统 AVRoutePickerView）：三内核同槽同位，不做假图标占位
-private struct KernelAirPlayButton: UIViewRepresentable {
-    func makeUIView(context: Context) -> AVRoutePickerView {
-        let v = AVRoutePickerView()
-        v.tintColor = .white
-        v.activeTintColor = .systemPurple
-        v.prioritizesVideoDevices = true
-        return v
-    }
-    func updateUIView(_ uiView: AVRoutePickerView, context: Context) {}
-}

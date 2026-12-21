@@ -353,12 +353,14 @@ struct ModulePersonView: View {
     var body: some View {
         // 宿主统一同 PersonView：非沉浸 DetailHost 单源父提案定宽/钉宽/硬裁
         DetailHost(backdropURL: person?.avatar ?? cast.avatar, module: module,
+                   baseURL: module.imageBaseURL,
                    title: cast.name, immersive: false) {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 if loading { ProgressView().frame(maxWidth: .infinity) }
                 HStack(alignment: .top, spacing: 16) {
-                    PosterImage(urlString: person?.avatar ?? cast.avatar, module: module)
+                    PosterImage(urlString: person?.avatar ?? cast.avatar, module: module,
+                                baseURL: module.imageBaseURL)
                         .frame(width: 110, height: 150)
                         .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.l))
                     VStack(alignment: .leading, spacing: 8) {
@@ -377,7 +379,9 @@ struct ModulePersonView: View {
                         ForEach(Array(credits.enumerated()), id: \.element.id) { idx, item in
                             NavigationLink { DetailView(module: module, item: item) } label: {
                                 VStack(alignment: .leading, spacing: 6) {
-                                    PosterImage(urlString: item.poster, module: module)
+                                    PosterImage(urlString: item.poster, module: module,
+                                                baseURL: PosterURLResolver.moduleBase(
+                                                    module, itemTypes: [item.type]))
                                         .aspectRatio(2 / 3, contentMode: .fit)
                                         .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.m))
                                     Text(item.title).font(.caption.bold())

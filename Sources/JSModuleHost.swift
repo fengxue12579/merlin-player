@@ -13,6 +13,1010 @@ enum JSError: LocalizedError {
     }
 }
 
+// MARK: - Rex 运行时契约（1.2.0 片B + 监工五片 FAIL 退修片②）
+// 口径源：Rex 官方 skill 提炼（官网 2026-12-17 复核，引擎最高 0.1.0）。
+// 声明来源两路同认：Hamo 形态 hawk.{globalParams,modules,globalActions,
+// meta.requiredVersion/contentType/detailCacheDuration} 与 Rex 形态
+// WidgetMetadata 同名字段（title/iconurl 别名认）；双形态并存时
+// 门禁字段取严。契约交付：①meta() tuple requiredVersion/
+// contentType/paramsJSON/actionsJSON 落 JSModule 同名字段；
+// ②configSchemaJSON 通道并入 Rex 全局参数原始声明；③导入成功后
+// ModuleStore 调 RexContract.commit 落 UserDefaults
+// rexContract.<id> 兜底（meta 探针不 persist，空契约清旧）。
+// 入口契约 entries 驱动：id→functionName 映射、loadDetail 无条件
+// 别名、数组返回 run 层归一。旧 Hamo 模块无任何 Rex 声明时
+// contract=nil，行为与 1.1.x 一致（不加结果缓存、不改参数形态，
+// 仅 detail/resolve/subtitle 函数缺失时认 Rex 固定名兜底）。
+
+struct RexParamDeclRuntime: Codable {
+    var name: String
+    var title: String
+    var type: String
+    var value: String?
+    var description: String?
+    var enumOptions: [[String: String]] = []
+    var placeholders: [[String: String]] = []
+    var belongTo: [RexBelongTo] = []
+    var startPage: Int?
+    /// Rex 默认值：value > input 首 placeholders / enumeration 首
+    /// enumOptions > 类型默认（count/offset "0"、page startPage??1、
+    /// folder "-1"）；constant 须显式 value（解析期校验）；注入型无默认。
+    var defaultValue: String? {
+        if let value { return value }
+        switch type {
+        case "input": return placeholders.first?["value"] ?? ""
+        case "enumeration": return enumOptions.first?["value"]
+        case "count", "offset": return "0"
+        case "page": return String(startPage ?? 1)
+        case "folder": return "-1"
+        case "password": return ""
+        default: return nil
+        }
+    }
+    var isInjected: Bool {
+        ["language", "timezone", "userId", "configId"].contains(type)
+    }
+}
+
+struct RexBelongTo: Codable {
+    var paramName: String
+    var values: [String]
+}
+
+struct RexActionDeclRuntime: Codable {
+    var id: String
+    var title: String
+    var functionName: String
+}
+
+struct RexEntryDeclRuntime: Codable {
+    var id: String
+    var functionName: String
+    var type: String            // video/person/stream/subtitle/danmu
+    var title: String?
+    var subtitle: String?
+    var iconurl: String?
+    var cacheDuration: Double   // 秒，默认 86400，0=不缓存
+    var params: [RexParamDeclRuntime] = []
+    var editActions: [RexActionDeclRuntime] = []
+}
+
+struct RexModuleContract: Codable {
+    var requiredVersion: String?
+    var contentType: String?
+    var detailCacheDuration: Double = 60
+    var continuousPlay: Bool = false
+    var globalParams: [RexParamDeclRuntime] = []
+    var entries: [RexEntryDeclRuntime] = []
+    var globalActions: [RexActionDeclRuntime] = []
+    var searchFunctionName: String?
+    var searchParams: [RexParamDeclRuntime] = []
+    // 显式声明标记（可选字段保旧 rexContract 解码兼容）：只声明
+    // detailCacheDuration=60 / continuousPlay=false 也是契约，
+    // 不能因等于默认值被 isEmpty 吞掉（监工 F4）。
+    var detailCacheDurationDeclared: Bool? = nil
+    var continuousPlayDeclared: Bool? = nil
+
+    var isEmpty: Bool {
+        requiredVersion == nil && contentType == nil
+            && globalParams.isEmpty && entries.isEmpty
+            && globalActions.isEmpty && searchFunctionName == nil
+            && searchParams.isEmpty
+            && !(detailCacheDurationDeclared ?? (detailCacheDuration != 60))
+            && !(continuousPlayDeclared ?? continuousPlay)
+    }
+    func entry(for name: String) -> RexEntryDeclRuntime? {
+        entries.first { $0.functionName == name || $0.id == name }
+    }
+    /// 声明里能查到的 functionName 全集。条目 actions 写在返回
+    /// 条目里、不在声明中，天然不在此表——条目动作走专用放行
+    /// 通道（callAction / actionId+itemId 形态），不靠此表（F2）。
+    var declaredFunctionNames: Set<String> {
+        var s = Set(entries.map { $0.functionName })
+        s.formUnion(globalActions.map { $0.functionName })
+        for e in entries { s.formUnion(e.editActions.map { $0.functionName }) }
+        if let f = searchFunctionName { s.insert(f) }
+        // loadDetail 是 Rex 固定名、不在 modules[] 声明，但属契约
+        // 入口：别名无条件触发，不以声明为前提（监工 F1）。
+        s.insert("loadDetail")
+        return s
+    }
+    func isGlobalAction(_ functionName: String) -> Bool {
+        globalActions.contains { $0.functionName == functionName }
+    }
+    func isAction(_ functionName: String) -> Bool {
+        isGlobalAction(functionName)
+            || entries.contains { $0.editActions.contains { $0.functionName == functionName } }
+    }
+}
+
+/// 三档按钮回调结果（global/edit/条目 actions 共用）。globalParams
+/// 只回写已声明全局参数；openUrl 交 UI 呈现网页（运行时不擅自跳）。
+struct RexActionResult {
+    var message: String?
+    var refresh: Bool = false
+    var globalParams: [String: String] = [:]
+    var openUrl: String?
+    var callbackAction: String?
+}
+
+/// 网页回调 URL 解析结果：action 非空交 UI 调 host.call(action,…)
+/// （query 为网页追加参数）；否则 KV 已回写（written* 为实际落盘键）。
+struct RexCallbackOutcome {
+    var moduleId: String
+    var actionFunctionName: String?
+    var query: [String: String] = [:]
+    var writtenGlobalParams: [String] = []
+    var writtenStorageKeys: [String] = []
+}
+
+enum RexContract {
+    /// 宿主能力档位定死：支持到 Rex 引擎 0.1.0 语义
+    /// （0.0.6 基线/0.0.7 contentType/0.0.9 按钮/0.1.0 全局动作+
+    /// openWebView/alert/网页回调）。超档可读报错，不静默失效。
+    static let hostCapabilityVersion = "0.1.0"
+    static let paramTypes: Set<String> = [
+        "input", "enumeration", "password", "language", "page",
+        "count", "offset", "folder", "constant", "timezone",
+        "userId", "configId",
+    ]
+    static let entryTypes: Set<String> = [
+        "video", "person", "stream", "subtitle", "danmu",
+    ]
+
+    static func stringify(_ v: Any?) -> String? {
+        guard let v, !(v is NSNull) else { return nil }
+        if let s = v as? String { return s }
+        if let n = v as? NSNumber {
+            // Bool 在 JSON 里也是 NSNumber：objCType "c" 区分
+            if String(cString: n.objCType) == "c" {
+                return n.boolValue ? "true" : "false"
+            }
+            return n.stringValue
+        }
+        return nil
+    }
+
+    /// 版本比较：点分数字段逐段比，缺段补 0；非法格式回 nil。
+    static func versionParts(_ v: String) -> [Int]? {
+        let parts = v.split(separator: ".").map(String.init)
+        guard !parts.isEmpty, parts.count <= 4 else { return nil }
+        var out: [Int] = []
+        for p in parts {
+            guard let n = Int(p), n >= 0 else { return nil }
+            out.append(n)
+        }
+        return out
+    }
+    static func versionExceeds(_ v: String, _ cap: String) -> Bool? {
+        guard let a = versionParts(v), let b = versionParts(cap) else { return nil }
+        for i in 0..<max(a.count, b.count) {
+            let x = i < a.count ? a[i] : 0
+            let y = i < b.count ? b[i] : 0
+            if x != y { return x > y }
+        }
+        return false
+    }
+
+    /// 能力门禁：超档/音乐听书/未知 contentType 一律可读错误。
+    /// shortDrama 允许运行（无专用壳，边界见报告）；video/未声明放行。
+    static func gateError(requiredVersion: String?,
+                          contentType: String?) -> String? {
+        if let rv = requiredVersion, !rv.isEmpty {
+            guard let over = versionExceeds(rv, hostCapabilityVersion) else {
+                return "模块 requiredVersion 格式不合法: \(rv)（须点分数字，如 0.1.0）"
+            }
+            if over {
+                return "模块需要 Rex 引擎 \(rv)，MerlinPlayer 宿主能力档位到 \(hostCapabilityVersion)，缺 \(rv) 能力，未运行（不静默失效）"
+            }
+        }
+        if let ct = contentType, !ct.isEmpty {
+            switch ct {
+            case "video", "shortDrama":
+                break
+            case "music", "audiobook":
+                return "该模块是\(ct == "music" ? "音乐" : "听书")模块（contentType=\(ct)），MerlinPlayer 不做音乐/听书原生页，无法运行"
+            default:
+                return "模块 contentType 不支持: \(ct)（只认 video/shortDrama，音乐/听书不做）"
+            }
+        }
+        return nil
+    }
+
+    // MARK: 声明解析（meta 原始 JSON → 契约，非法声明可读报错）
+    // 畸形声明一律抛可读错误，不静默丢弃/降级（监工 F5）。
+    static func isIdentifier(_ s: String) -> Bool {
+        guard let first = s.first,
+              first.isLetter || first == "_" || first == "$" else { return false }
+        return s.allSatisfy { $0.isLetter || $0.isNumber || $0 == "_" || $0 == "$" }
+    }
+    /// 声明字段若出现必须是字符串（数字/对象不静默 stringify 掩盖畸形）。
+    private static func rawString(_ o: [String: Any], _ key: String,
+                                  scope: String) throws -> String? {
+        guard let v = o[key], !(v is NSNull) else { return nil }
+        guard let s = v as? String else {
+            throw JSError.message("\(scope) 字段 \(key) 必须是字符串")
+        }
+        return s
+    }
+    private static func options(_ raw: Any?, scope: String,
+                                field: String) throws -> [[String: String]] {
+        guard let raw, !(raw is NSNull) else { return [] }
+        guard let arr = raw as? [Any] else {
+            throw JSError.message("\(scope) \(field) 必须是数组")
+        }
+        return try arr.enumerated().map { idx, el in
+            if let s = el as? String { return ["value": s, "title": s] }
+            guard let o = el as? [String: Any] else {
+                throw JSError.message("\(scope) \(field)[\(idx)] 必须是字符串或 {value,title} 对象")
+            }
+            guard let v = stringify(o["value"]) else {
+                throw JSError.message("\(scope) \(field)[\(idx)] 缺 value")
+            }
+            if let t = o["title"], !(t is NSNull), stringify(t) == nil {
+                throw JSError.message("\(scope) \(field)[\(idx)] title 必须是字符串")
+            }
+            return ["value": v, "title": stringify(o["title"]) ?? v]
+        }
+    }
+    static func parseParams(_ raw: Any?, scope: String) throws -> [RexParamDeclRuntime] {
+        guard let raw, !(raw is NSNull) else { return [] }
+        guard let arr = raw as? [Any] else {
+            throw JSError.message("\(scope) 必须是参数声明数组")
+        }
+        var seen = Set<String>()
+        return try arr.enumerated().map { idx, el in
+            guard let o = el as? [String: Any] else {
+                throw JSError.message("\(scope)[\(idx)] 必须是参数声明对象")
+            }
+            guard let name = try rawString(o, "name", scope: scope),
+                  !name.isEmpty else {
+                throw JSError.message("\(scope) 有参数缺 name（必填）")
+            }
+            guard seen.insert(name).inserted else {
+                throw JSError.message("\(scope) 参数重名: \(name)")
+            }
+            // Rex 参数必填 name/title/type，缺 title 不再拿 name 冒充
+            guard let title = try rawString(o, "title", scope: scope),
+                  !title.isEmpty else {
+                throw JSError.message("\(scope) 参数 \(name) 缺 title（必填）")
+            }
+            guard let type = try rawString(o, "type", scope: scope),
+                  paramTypes.contains(type) else {
+                throw JSError.message("\(scope) 参数 \(name) 类型不支持: \(stringify(o["type"]) ?? "未声明")（类型表 input/enumeration/password/language/page/count/offset/folder/constant/timezone/userId/configId）")
+            }
+            if let v = o["value"], !(v is NSNull), stringify(v) == nil {
+                throw JSError.message("\(scope) 参数 \(name) value 必须是字符串")
+            }
+            let value = stringify(o["value"])
+            let enums = try options(o["enumOptions"], scope: "\(scope) 参数 \(name)",
+                                    field: "enumOptions")
+            if type == "constant", value == nil {
+                throw JSError.message("\(scope) 参数 \(name) 是 constant，必须显式写 value")
+            }
+            if type == "enumeration", enums.isEmpty {
+                throw JSError.message("\(scope) 参数 \(name) 是 enumeration，必须给 enumOptions")
+            }
+            var belong: [RexBelongTo] = []
+            if let rawBelong = o["belongTo"], !(rawBelong is NSNull) {
+                let belongList: [[String: Any]]
+                if let d = rawBelong as? [String: Any] { belongList = [d] }
+                else if let a = rawBelong as? [Any] {
+                    belongList = try a.enumerated().map { bi, bel in
+                        guard let bd = bel as? [String: Any] else {
+                            throw JSError.message("\(scope) 参数 \(name) belongTo[\(bi)] 必须是 {paramName,value} 对象")
+                        }
+                        return bd
+                    }
+                } else {
+                    throw JSError.message("\(scope) 参数 \(name) belongTo 必须是 {paramName,value} 或其数组")
+                }
+                for b in belongList {
+                    guard let pn = stringify(b["paramName"]) ?? stringify(b["name"]),
+                          !pn.isEmpty else {
+                        throw JSError.message("\(scope) 参数 \(name) belongTo 缺 paramName")
+                    }
+                    let vals: [String]
+                    if let list = b["value"] as? [Any] {
+                        vals = try list.map { v in
+                            guard let sv = stringify(v) else {
+                                throw JSError.message("\(scope) 参数 \(name) belongTo value 必须是字符串数组")
+                            }
+                            return sv
+                        }
+                    } else if let one = stringify(b["value"]) {
+                        vals = [one]
+                    } else {
+                        throw JSError.message("\(scope) 参数 \(name) belongTo 缺 value")
+                    }
+                    guard !vals.isEmpty else {
+                        throw JSError.message("\(scope) 参数 \(name) belongTo value 不能为空数组")
+                    }
+                    belong.append(RexBelongTo(paramName: pn, values: vals))
+                }
+            }
+            var startPage: Int?
+            if let sp = o["startPage"], !(sp is NSNull) {
+                guard let n = sp as? NSNumber,
+                      String(cString: n.objCType) != "c",
+                      n.doubleValue == Double(n.intValue), n.intValue >= 0 else {
+                    throw JSError.message("\(scope) 参数 \(name) startPage 必须是非负整数")
+                }
+                startPage = n.intValue
+            }
+            if let d = o["description"], !(d is NSNull), stringify(d) == nil {
+                throw JSError.message("\(scope) 参数 \(name) description 必须是字符串")
+            }
+            return RexParamDeclRuntime(
+                name: name, title: title, type: type, value: value,
+                description: stringify(o["description"]),
+                enumOptions: enums,
+                placeholders: try options(o["placeholders"],
+                                          scope: "\(scope) 参数 \(name)",
+                                          field: "placeholders"),
+                belongTo: belong,
+                startPage: startPage)
+        }
+    }
+    static func parseActions(_ raw: Any?, scope: String) throws -> [RexActionDeclRuntime] {
+        guard let raw, !(raw is NSNull) else { return [] }
+        guard let arr = raw as? [Any] else {
+            throw JSError.message("\(scope) 必须是按钮声明数组")
+        }
+        var seen = Set<String>()
+        return try arr.enumerated().map { idx, el in
+            guard let o = el as? [String: Any] else {
+                throw JSError.message("\(scope)[\(idx)] 必须是按钮声明对象")
+            }
+            guard let fn = try rawString(o, "functionName", scope: scope),
+                  !fn.isEmpty else {
+                throw JSError.message("\(scope) 有按钮缺 functionName（必填）")
+            }
+            guard isIdentifier(fn) else {
+                throw JSError.message("\(scope) 按钮 functionName 不是合法函数名: \(fn)")
+            }
+            // Rex 按钮必填 {id,title,functionName}，缺 id/title 不再兜底冒充
+            guard let aid = try rawString(o, "id", scope: scope),
+                  !aid.isEmpty else {
+                throw JSError.message("\(scope) 按钮 \(fn) 缺 id（必填）")
+            }
+            guard seen.insert(aid).inserted else {
+                throw JSError.message("\(scope) 按钮 id 重复: \(aid)")
+            }
+            guard let title = try rawString(o, "title", scope: scope),
+                  !title.isEmpty else {
+                throw JSError.message("\(scope) 按钮 \(aid) 缺 title（必填）")
+            }
+            return RexActionDeclRuntime(id: aid, title: title, functionName: fn)
+        }
+    }
+    /// 从 meta 脚本回包解析契约。固定名门禁：stream 入口 id 与
+    /// functionName 必须都是 loadResource，subtitle 必须
+    /// loadSubtitle（换名 App 不会调用，声明期就可读报错）；
+    /// danmu 入口 id 固定三段+分段，functionName 任意但须合法
+    /// 标识符且函数真实存在（存在性在 meta() 用 present 验，F5）。
+    /// 双形态（hawk + WidgetMetadata）requiredVersion 取最高、
+    /// contentType 取最严，不许一形态声明绕过另一形态门禁（F5）。
+    static func parse(meta obj: [String: Any]) throws -> RexModuleContract {
+        var c = RexModuleContract()
+        // requiredVersion 候选（单值 + 双形态数组）：逐个验字符串
+        // 与格式，取最高档作门禁口径
+        var rvCandidates: [String] = []
+        if let v = obj["requiredVersion"], !(v is NSNull) {
+            guard let s = v as? String else {
+                throw JSError.message("requiredVersion 必须是字符串（如 \"0.1.0\"）")
+            }
+            if !s.isEmpty { rvCandidates.append(s) }
+        }
+        if let raw = obj["requiredVersions"], !(raw is NSNull) {
+            guard let arr = raw as? [Any] else {
+                throw JSError.message("requiredVersion 声明畸形（双形态候选非数组）")
+            }
+            for v in arr where !(v is NSNull) {
+                // candidates 畸形标记（循环引用等）抛错不跳过绕门禁
+                if let d = v as? [String: Any],
+                   d["__malformed"] != nil {
+                    throw JSError.message("requiredVersion 声明畸形（不可 JSON 化）")
+                }
+                guard let s = v as? String else {
+                    throw JSError.message("requiredVersion 必须是字符串（如 \"0.1.0\"）")
+                }
+                if !s.isEmpty, !rvCandidates.contains(s) { rvCandidates.append(s) }
+            }
+        }
+        for rv in rvCandidates where versionParts(rv) == nil {
+            throw JSError.message("模块 requiredVersion 格式不合法: \(rv)（须点分数字，如 0.1.0）")
+        }
+        c.requiredVersion = rvCandidates.max {
+            (versionExceeds($1, $0) ?? false)
+        }
+        var ctCandidates: [String] = []
+        if let v = obj["contentType"], !(v is NSNull) {
+            guard let s = v as? String else {
+                throw JSError.message("contentType 必须是字符串")
+            }
+            if !s.isEmpty { ctCandidates.append(s) }
+        }
+        if let raw = obj["contentTypes"], !(raw is NSNull) {
+            guard let arr = raw as? [Any] else {
+                throw JSError.message("contentType 声明畸形（双形态候选非数组）")
+            }
+            for v in arr where !(v is NSNull) {
+                if let d = v as? [String: Any],
+                   d["__malformed"] != nil {
+                    throw JSError.message("contentType 声明畸形（不可 JSON 化）")
+                }
+                guard let s = v as? String else {
+                    throw JSError.message("contentType 必须是字符串")
+                }
+                if !s.isEmpty, !ctCandidates.contains(s) { ctCandidates.append(s) }
+            }
+        }
+        // 最严优先：任一形态声明 music/audiobook/未知值都进门禁，
+        // 不被另一形态的 video 盖掉
+        c.contentType = ctCandidates.first {
+            !["video", "shortDrama"].contains($0)
+        } ?? ctCandidates.first
+        if let raw = obj["detailCacheDuration"], !(raw is NSNull) {
+            guard let n = raw as? NSNumber,
+                  String(cString: n.objCType) != "c",
+                  n.doubleValue.isFinite, n.doubleValue >= 0 else {
+                throw JSError.message("detailCacheDuration 必须是非负数字（秒）")
+            }
+            c.detailCacheDuration = min(n.doubleValue, 86400 * 30)
+            c.detailCacheDurationDeclared = true
+        }
+        if let raw = obj["continuousPlay"], !(raw is NSNull) {
+            guard let n = raw as? NSNumber,
+                  String(cString: n.objCType) == "c" else {
+                throw JSError.message("continuousPlay 必须是布尔值")
+            }
+            c.continuousPlay = n.boolValue
+            c.continuousPlayDeclared = true
+        }
+        c.globalParams = try parseParams(obj["globalParams"], scope: "globalParams")
+        c.globalActions = try parseActions(obj["globalActions"], scope: "globalActions")
+        if let rawSearch = obj["searchDecl"], !(rawSearch is NSNull) {
+            if let search = rawSearch as? [String: Any] {
+                guard let fn = try rawString(search, "functionName",
+                                             scope: "search"),
+                      !fn.isEmpty else {
+                    throw JSError.message("search 声明缺 functionName（必填）")
+                }
+                guard isIdentifier(fn) else {
+                    throw JSError.message("search functionName 不是合法函数名: \(fn)")
+                }
+                c.searchFunctionName = fn
+                c.searchParams = try parseParams(search["params"],
+                                                 scope: "search.params")
+            } else if let s = rawSearch as? String, !s.isEmpty {
+                guard isIdentifier(s) else {
+                    throw JSError.message("search functionName 不是合法函数名: \(s)")
+                }
+                c.searchFunctionName = s
+            } else {
+                throw JSError.message("search 声明必须是 {functionName,params} 对象或函数名字符串")
+            }
+        }
+        if let raw = obj["modules"], !(raw is NSNull) {
+            guard let arr = raw as? [Any] else {
+                throw JSError.message("modules 必须是入口声明数组")
+            }
+            var seenIds = Set<String>()
+            c.entries = try arr.enumerated().map { idx, el in
+                guard let o = el as? [String: Any] else {
+                    throw JSError.message("modules[\(idx)] 必须是入口声明对象")
+                }
+                guard let fn = try rawString(o, "functionName",
+                                             scope: "modules[\(idx)]"),
+                      !fn.isEmpty else {
+                    throw JSError.message("modules 有入口缺 functionName（必填）")
+                }
+                guard isIdentifier(fn) else {
+                    throw JSError.message("入口 functionName 不是合法函数名: \(fn)")
+                }
+                var type: String
+                let typeDeclared: Bool
+                if let t = try rawString(o, "type", scope: "入口 \(fn)") {
+                    type = t
+                    typeDeclared = true
+                } else {
+                    type = "video"
+                    typeDeclared = false
+                }
+                guard entryTypes.contains(type) else {
+                    throw JSError.message("入口 \(fn) type 不支持: \(type)（video/person/stream/subtitle/danmu）")
+                }
+                // id 缺省：Rex 用标题计算（算法未公开不猜），
+                // Merlin 用 functionName 兜底，改标题不丢入口身份；
+                // id 出现则必须是非空字符串且不重复
+                let eid: String
+                if let declaredId = try rawString(o, "id", scope: "入口 \(fn)") {
+                    guard !declaredId.isEmpty else {
+                        throw JSError.message("入口 \(fn) id 不能为空字符串")
+                    }
+                    eid = declaredId
+                } else {
+                    eid = fn
+                }
+                guard seenIds.insert(eid).inserted else {
+                    throw JSError.message("modules 入口 id 重复: \(eid)")
+                }
+                // type 未声明时按固定 id 推断（danmu 三段/
+                // loadResource/loadSubtitle），不让弹幕/资源入口
+                // 冒充 video 分区进首页 categories（片②二轮）
+                if !typeDeclared {
+                    if ["searchDanmu", "getDetail", "getComments",
+                        "getCommentsWithSegmentTime"].contains(eid) {
+                        type = "danmu"
+                    } else if eid == "loadResource" {
+                        type = "stream"
+                    } else if eid == "loadSubtitle" {
+                        type = "subtitle"
+                    }
+                }
+                if type == "stream", eid != "loadResource" || fn != "loadResource" {
+                    throw JSError.message("资源入口 id 与 functionName 必须都是 loadResource（当前 id=\(eid) functionName=\(fn)），换名不会被调用")
+                }
+                if type == "subtitle", eid != "loadSubtitle" || fn != "loadSubtitle" {
+                    throw JSError.message("字幕入口 id 与 functionName 必须都是 loadSubtitle（当前 id=\(eid) functionName=\(fn)），换名不会被调用")
+                }
+                if type == "danmu",
+                   !["searchDanmu", "getDetail", "getComments",
+                     "getCommentsWithSegmentTime"].contains(eid) {
+                    throw JSError.message("弹幕入口 id 必须是 searchDanmu/getDetail/getComments/getCommentsWithSegmentTime（当前 \(eid)）")
+                }
+                var cache = 86400.0
+                if let rawCache = o["cacheDuration"], !(rawCache is NSNull) {
+                    guard let n = rawCache as? NSNumber,
+                          String(cString: n.objCType) != "c",
+                          n.doubleValue.isFinite, n.doubleValue >= 0 else {
+                        throw JSError.message("入口 \(eid) cacheDuration 必须是非负数字（秒）")
+                    }
+                    cache = min(n.doubleValue, 86400 * 30)
+                }
+                for field in ["title", "subtitle", "iconurl", "iconUrl", "iconURL"] {
+                    _ = try rawString(o, field, scope: "入口 \(eid)")
+                }
+                return RexEntryDeclRuntime(
+                    id: eid, functionName: fn, type: type,
+                    title: stringify(o["title"]),
+                    subtitle: stringify(o["subtitle"]),
+                    iconurl: stringify(o["iconurl"]) ?? stringify(o["iconUrl"])
+                        ?? stringify(o["iconURL"]),
+                    cacheDuration: cache,
+                    params: try parseParams(o["params"], scope: "入口 \(eid) params"),
+                    editActions: try parseActions(o["editActions"],
+                                                  scope: "入口 \(eid) editActions"))
+            }
+        }
+        // belongTo 目标必须真实声明（全局或同入口/search），
+        // 指向不存在参数的声明是畸形，不静默当永远隐藏
+        func checkBelong(_ params: [RexParamDeclRuntime],
+                         scopeNames: Set<String>, scope: String) throws {
+            for p in params {
+                for cond in p.belongTo where !scopeNames.contains(cond.paramName) {
+                    throw JSError.message("\(scope) 参数 \(p.name) belongTo 指向未声明参数: \(cond.paramName)")
+                }
+            }
+        }
+        let globalNames = Set(c.globalParams.map { $0.name })
+        try checkBelong(c.globalParams, scopeNames: globalNames,
+                        scope: "globalParams")
+        try checkBelong(c.searchParams,
+                        scopeNames: globalNames.union(c.searchParams.map { $0.name }),
+                        scope: "search.params")
+        for e in c.entries {
+            try checkBelong(e.params,
+                            scopeNames: globalNames.union(e.params.map { $0.name }),
+                            scope: "入口 \(e.id) params")
+        }
+        return c
+    }
+
+    // MARK: 契约持久化与读取
+    // 优先 JSModule 落盘字段（paramsJSON/actionsJSON/requiredVersion/
+    // contentType），否则读导入成功后 commit 落的 rexContract.<id>
+    // 兜底。meta 探针不 persist（探针可能被跳过/拒绝，落盘归导入
+    // 成功后 ModuleStore 调 commit，监工 F4）。模块字段在场时解析
+    // 结果为权威：解析失败/空契约不回退旧 rexContract（防旧门禁/
+    // 旧入口复活），失败以可读错误上抛不静默当无契约运行。
+    private static let cacheLock = NSLock()
+    private static var cache: [String: (fingerprint: String,
+                                        contract: RexModuleContract)] = [:]
+    private static func fingerprint(_ module: JSModule) -> String {
+        "\(module.version)|\(module.code.utf8.count)|\(module.paramsJSON?.count ?? -1)|\(module.actionsJSON?.count ?? -1)"
+    }
+    static func persist(_ contract: RexModuleContract, moduleId: String) {
+        // 编码失败记诊断不静默（监工二轮片②-8）：内存缓存仍更新，
+        // 但兜底落盘缺失须可见，不冒充已 persist
+        do {
+            let data = try JSONEncoder().encode(contract)
+            guard let s = String(data: data, encoding: .utf8) else {
+                throw JSError.message("契约编码非 UTF-8")
+            }
+            UserDefaults.standard.set(s, forKey: "rexContract.\(moduleId)")
+        } catch {
+            JSModuleHost.recordDiagError(
+                moduleId: moduleId,
+                message: "rexContract 兜底落盘失败: \(error.localizedDescription)")
+        }
+        cacheLock.lock()
+        cache[moduleId] = ("", contract)
+        cacheLock.unlock()
+    }
+    /// 清旧契约（空契约导入成功/删模块）：UD 兜底 + 内存缓存同清。
+    static func clear(moduleId: String) {
+        UserDefaults.standard.removeObject(forKey: "rexContract.\(moduleId)")
+        cacheLock.lock(); cache[moduleId] = nil; cacheLock.unlock()
+    }
+    /// 导入成功后提交契约（ModuleStore upsert 成功路调用）：
+    /// 有契约字段则解析落兜底，无字段（空契约）则清旧契约。
+    /// 解析失败清旧并回可读错误串，调用方记导入结果不静默。
+    @discardableResult
+    static func commit(for module: JSModule) -> String? {
+        let hasFields = module.paramsJSON != nil || module.actionsJSON != nil
+            || module.requiredVersion != nil || module.contentType != nil
+        guard hasFields else {
+            clear(moduleId: module.id)
+            return nil
+        }
+        do {
+            let c = try parsePersistedFields(module)
+            if c.isEmpty {
+                clear(moduleId: module.id)
+            } else {
+                persist(c, moduleId: module.id)
+                cacheLock.lock()
+                cache[module.id] = (fingerprint(module), c)
+                cacheLock.unlock()
+            }
+            return nil
+        } catch {
+            clear(moduleId: module.id)
+            return error.localizedDescription
+        }
+    }
+    /// 契约加载结果：error 非空 = 声明在场但解析失败，调用方须
+    /// 抛错（不回退旧契约、不当无契约 Hamo 放行绕门禁）。
+    static func load(for module: JSModule)
+        -> (contract: RexModuleContract?, error: String?) {
+        let hasFields = module.paramsJSON != nil || module.actionsJSON != nil
+            || module.requiredVersion != nil || module.contentType != nil
+        if hasFields {
+            do {
+                let c = try parsePersistedFields(module)
+                if c.isEmpty {
+                    // 空契约权威：清旧兜底防复活
+                    clear(moduleId: module.id)
+                    return (nil, nil)
+                }
+                cacheLock.lock()
+                cache[module.id] = (fingerprint(module), c)
+                cacheLock.unlock()
+                return (c, nil)
+            } catch {
+                // 解析失败不回退旧契约：兜底记录同清，防字段移除后复活
+                clear(moduleId: module.id)
+                return (nil, "模块契约声明解析失败: \(error.localizedDescription)（请重新导入模块）")
+            }
+        }
+        cacheLock.lock()
+        let hit = cache[module.id]
+        cacheLock.unlock()
+        if let hit, hit.fingerprint.isEmpty
+            || hit.fingerprint == fingerprint(module) {
+            return (hit.contract.isEmpty ? nil : hit.contract, nil)
+        }
+        guard let s = UserDefaults.standard.string(forKey: "rexContract.\(module.id)")
+        else { return (nil, nil) }
+        guard let data = s.data(using: .utf8),
+              let c = try? JSONDecoder().decode(RexModuleContract.self, from: data)
+        else {
+            return (nil, "模块契约兜底记录损坏，无法校验门禁（请重新导入模块）")
+        }
+        if c.isEmpty {
+            clear(moduleId: module.id)
+            return (nil, nil)
+        }
+        cacheLock.lock()
+        cache[module.id] = (fingerprint(module), c)
+        cacheLock.unlock()
+        return (c, nil)
+    }
+    static func contract(for module: JSModule) -> RexModuleContract? {
+        load(for: module).contract
+    }
+    /// paramsJSON 形态 {globalParams,modules[],detailCacheDuration,
+    /// continuousPlay,search}；actionsJSON {globalActions,modules[]}
+    /// （与 meta() 产出同形，UI 片多形态认读兼容）。JSON 本身
+    /// 损坏也抛可读错误，不静默当空声明。
+    private static func parsePersistedFields(_ module: JSModule) throws -> RexModuleContract {
+        var obj: [String: Any] = [:]
+        if let rv = module.requiredVersion { obj["requiredVersion"] = rv }
+        if let ct = module.contentType { obj["contentType"] = ct }
+        func merge(_ raw: String?, field: String) throws {
+            guard let raw else { return }
+            guard let data = raw.data(using: .utf8),
+                  let dict = (try? JSONSerialization.jsonObject(with: data))
+                    as? [String: Any] else {
+                throw JSError.message("\(field) 不是合法 JSON 对象")
+            }
+            for (k, v) in dict where obj[k] == nil { obj[k] = v }
+            // actionsJSON.modules 只带 editActions：按 id 并回
+            // paramsJSON.modules 全声明，不整表覆盖丢入口
+            if field == "actionsJSON",
+               let actMods = dict["modules"] as? [[String: Any]],
+               var mods = obj["modules"] as? [[String: Any]] {
+                for am in actMods {
+                    guard let aid = am["id"] as? String,
+                          let edits = am["editActions"] else { continue }
+                    if let i = mods.firstIndex(where: {
+                        ($0["id"] as? String) == aid
+                            || ($0["functionName"] as? String) == aid
+                    }), mods[i]["editActions"] == nil {
+                        mods[i]["editActions"] = edits
+                    }
+                }
+                obj["modules"] = mods
+            }
+        }
+        try merge(module.paramsJSON, field: "paramsJSON")
+        try merge(module.actionsJSON, field: "actionsJSON")
+        if obj["searchDecl"] == nil, let s = obj["search"] {
+            obj["searchDecl"] = s
+        }
+        return try parse(meta: obj)
+    }
+    /// paramsJSON/actionsJSON 产出（meta tuple 与落盘同形）
+    static func paramsJSON(_ c: RexModuleContract,
+                           rawGlobalParams: Any?, rawModules: Any?,
+                           rawSearch: Any?) throws -> String {
+        var obj: [String: Any] = [
+            "globalParams": rawGlobalParams ?? [],
+            "modules": rawModules ?? [],
+            "detailCacheDuration": c.detailCacheDuration,
+            "continuousPlay": c.continuousPlay,
+        ]
+        if let rawSearch, !(rawSearch is NSNull) { obj["search"] = rawSearch }
+        // 序列化失败抛可读错不回 nil 静默丢声明（片②-8）
+        let data: Data
+        do {
+            data = try JSONSerialization.data(withJSONObject: obj)
+        } catch {
+            throw JSError.message("paramsJSON 序列化失败: \(error.localizedDescription)")
+        }
+        guard let s = String(data: data, encoding: .utf8) else {
+            throw JSError.message("paramsJSON 序列化非 UTF-8")
+        }
+        return s
+    }
+    static func actionsJSON(rawGlobalActions: Any?,
+                            rawModules: Any?) throws -> String {
+        var obj: [String: Any] = ["globalActions": rawGlobalActions ?? []]
+        if let mods = rawModules as? [[String: Any]] {
+            obj["modules"] = mods.compactMap { m -> [String: Any]? in
+                guard m["editActions"] != nil else { return nil }
+                return ["id": m["id"] ?? m["functionName"] ?? "",
+                        "editActions": m["editActions"] ?? []]
+            }
+        }
+        let data: Data
+        do {
+            data = try JSONSerialization.data(withJSONObject: obj)
+        } catch {
+            throw JSError.message("actionsJSON 序列化失败: \(error.localizedDescription)")
+        }
+        guard let s = String(data: data, encoding: .utf8) else {
+            throw JSError.message("actionsJSON 序列化非 UTF-8")
+        }
+        return s
+    }
+
+    // MARK: 参数组合六步（Rex 定死顺序，监工 F3 重排）
+    // ①调用方传入（标量一律字符串化，未声明 page 也不数字直达）
+    // ②用户保存的全局参数覆盖同名（含空串；只覆盖 globalParams
+    //   声明名，不覆盖 page/offset/constant/注入型——page/offset
+    //   是宿主翻页位置、constant 只读、注入型宿主给）
+    // ③补默认：global 与入口同名时入口声明生效（入口默认优先于
+    //   全局默认），其余依次 globalParams、入口 params
+    // ④belongTo 隐藏不补默认、已保存值仍传（②已生效）；快照取
+    //   ②覆盖后的有效值（保存值决定显隐，不被调用方旧值误导）
+    // ⑤language/timezone/userId/configId 声明才注入（覆盖一切）
+    // ⑥page/offset 无显式值宿主提供（可见才补；隐藏不补值）
+    // constant 可见时恒为声明 value，调用方/保存值都改不了；
+    // constant 隐藏时不传（④）。未声明调用方参数原样透传但标量
+    // 字符串化（Rex 函数收到的参数全是字符串；extra/ref 等对象
+    // 形态是 Merlin 宿主上下文，保留对象不猜）。
+    static func compose(contract: RexModuleContract,
+                        entryDecl: RexEntryDeclRuntime?,
+                        includeSearchParams: Bool,
+                        caller: [String: Any],
+                        saved: [String: Any],
+                        moduleId: String) -> [String: Any] {
+        let globalNames = Set(contract.globalParams.map { $0.name })
+        // 同名去重：入口/search 声明替换全局声明（入口默认生效）
+        var declared = contract.globalParams
+        var extra: [RexParamDeclRuntime] = []
+        if includeSearchParams { extra += contract.searchParams }
+        if let entryDecl { extra += entryDecl.params }
+        for d in extra {
+            declared.removeAll { $0.name == d.name }
+            declared.append(d)
+        }
+        var result = caller
+        // ① 调用方标量字符串化（含未声明 page/keyword 等）
+        for (k, v) in result {
+            if let s = stringify(v) { result[k] = s }
+        }
+        // ② 保存全局覆盖（含空串）：只认 globalParams 声明名，
+        // 不覆盖 page/offset/constant/注入型
+        for d in declared where globalNames.contains(d.name)
+            && !d.isInjected && d.type != "constant"
+            && d.type != "page" && d.type != "offset" {
+            if let v = saved[d.name], let s = stringify(v) {
+                result[d.name] = s
+            }
+        }
+        // belongTo 快照：②覆盖后的有效值，缺失用声明默认
+        // （控制参数未传时其默认值决定显隐）
+        var snapshot: [String: String] = [:]
+        for d in declared {
+            // constant 以声明值为准（调用方值不算），注入型以宿主
+            // 将注入的值为准，其余取②后有效值/声明默认
+            let effective: String?
+            if d.type == "constant" {
+                effective = d.value
+            } else if d.type == "language" {
+                effective = Locale.preferredLanguages.first ?? "zh-CN"
+            } else if d.type == "timezone" {
+                effective = TimeZone.current.identifier
+            } else if d.type == "userId" {
+                // 注入型快照须与⑤注入值同源，否则 belongTo
+                // 指向 userId/configId 恒判隐藏（片②二轮）
+                effective = stableId(key: "rexUserId")
+            } else if d.type == "configId" {
+                effective = stableId(key: "rexConfigId.\(moduleId)")
+            } else {
+                effective = stringify(result[d.name]) ?? d.defaultValue
+            }
+            if let effective { snapshot[d.name] = effective }
+        }
+        func visible(_ d: RexParamDeclRuntime) -> Bool {
+            d.belongTo.allSatisfy { cond in
+                guard let cur = snapshot[cond.paramName] else { return false }
+                return cond.values.contains(cur)
+            }
+        }
+        // ③④ 补默认（隐藏不补；已保存的隐藏参数②已传入保留）。
+        // constant 例外：可见恒声明值（防调用方/保存值改），
+        // 隐藏则删调用方值不传。
+        for d in declared {
+            if d.type == "constant" {
+                if visible(d), let v = d.value {
+                    result[d.name] = v
+                } else {
+                    result[d.name] = nil
+                }
+                continue
+            }
+            guard result[d.name] == nil, visible(d),
+                  let def = d.defaultValue else { continue }
+            result[d.name] = def
+        }
+        // ⑤ 注入型声明才注入（覆盖调用方/保存值）
+        for d in declared where d.isInjected {
+            switch d.type {
+            case "language":
+                result[d.name] = Locale.preferredLanguages.first ?? "zh-CN"
+            case "timezone":
+                result[d.name] = TimeZone.current.identifier
+            case "userId":
+                result[d.name] = stableId(key: "rexUserId")
+            case "configId":
+                result[d.name] = stableId(key: "rexConfigId.\(moduleId)")
+            default:
+                break
+            }
+        }
+        // ⑥ page/offset 无显式值宿主提供：可见才补，隐藏不补值
+        for d in declared where (d.type == "page" || d.type == "offset")
+            && result[d.name] == nil && visible(d) {
+            result[d.name] = d.defaultValue ?? (d.type == "page" ? "1" : "0")
+        }
+        return result
+    }
+    /// 表单 belongTo/只读展示与运行时注入同源（监工二轮片②-4）：
+    /// userId/configId 读同一 stableId 落盘键，不各造一份。
+    static func injectedStableId(moduleId: String, type: String) -> String? {
+        switch type {
+        case "userId": return stableId(key: "rexUserId")
+        case "configId": return stableId(key: "rexConfigId.\(moduleId)")
+        default: return nil
+        }
+    }
+    private static func stableId(key: String) -> String {
+        if let s = UserDefaults.standard.string(forKey: key), !s.isEmpty {
+            return s
+        }
+        let s = UUID().uuidString
+        UserDefaults.standard.set(s, forKey: key)
+        return s
+    }
+
+    // MARK: 网页回调
+    /// callback URL 形态 merlin://module-kv|module-callback
+    /// ?moduleId=<id>&action=<callbackAction>（scheme 注册与
+    /// onOpenURL 转发归 App/UI 片；运行时只生成与解析）。
+    static func callbackURL(moduleId: String, action: String?) -> String {
+        var comps = URLComponents()
+        comps.scheme = "merlin"
+        comps.host = (action?.isEmpty == false) ? "module-callback" : "module-kv"
+        var items = [URLQueryItem(name: "moduleId", value: moduleId)]
+        if let action, !action.isEmpty {
+            items.append(URLQueryItem(name: "action", value: action))
+        }
+        comps.queryItems = items
+        return comps.string ?? "merlin://module-kv"
+    }
+    /// 解析网页跳回的 callback URL：带 action → 交 UI 调全局动作
+    /// （query 全量透传，含网页追加 KV）；无 action → KV 回写，
+    /// 已声明全局参数进 moduleConfig、其余进模块 storage。
+    /// 不读网页 Cookie/DOM（Rex 安全边界照守）。
+    static func handleCallbackURL(_ url: URL) throws -> RexCallbackOutcome {
+        guard url.scheme?.lowercased() == "merlin",
+              let host = url.host?.lowercased(),
+              host == "module-kv" || host == "module-callback" else {
+            // 错误信息只带 scheme/host，不带 query（可能含 token）
+            throw JSError.message("不是模块回调 URL: \(url.scheme ?? "?")://\(url.host ?? "?")")
+        }
+        let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+            .queryItems ?? []
+        var query: [String: String] = [:]
+        for item in items { query[item.name] = item.value ?? "" }
+        guard let moduleId = query["moduleId"], !moduleId.isEmpty else {
+            throw JSError.message("模块回调 URL 缺 moduleId")
+        }
+        let action = query["action"]
+        query.removeValue(forKey: "moduleId")
+        query.removeValue(forKey: "action")
+        var outcome = RexCallbackOutcome(moduleId: moduleId,
+                                         actionFunctionName: nil)
+        let probe = JSModule(id: moduleId, name: moduleId, version: "0",
+                             icon: nil, code: "", sourceURL: nil)
+        let knownContract = contract(for: probe)
+        if host == "module-callback", let action, !action.isEmpty {
+            // callbackAction 必须是已声明全局动作；契约已知时
+            // 未声明动作拒绝，不许网页任意指定函数名回调（F6）。
+            // 契约未知（旧导入无兜底记录）时生成侧已校验，放行
+            // 交 UI 用真实模块 callAction，边界见报告。
+            if let knownContract,
+               !knownContract.isGlobalAction(action) {
+                throw JSError.message("模块回调动作未声明为 globalActions: \(action)")
+            }
+            outcome.actionFunctionName = action
+            outcome.query = query
+            return outcome
+        }
+        let declared = Set(knownContract?.globalParams.map { $0.name } ?? [])
+        var saved = UserDefaults.standard
+            .dictionary(forKey: "moduleConfig.\(moduleId)") ?? [:]
+        for (k, v) in query {
+            if declared.contains(k) {
+                saved[k] = v
+                outcome.writtenGlobalParams.append(k)
+            } else if KVStore.shared.storageSet(moduleId, k, v) {
+                outcome.writtenStorageKeys.append(k)
+            }
+        }
+        if !outcome.writtenGlobalParams.isEmpty {
+            UserDefaults.standard.set(saved, forKey: "moduleConfig.\(moduleId)")
+        }
+        outcome.query = query
+        return outcome
+    }
+}
+
 /// 单次 JS 调用的取消令牌（P0-9）：超时/结束即取消，桥入口与回调投递都查它，
 /// 超时后 toast/openURL/storage/http 回调一律不再触发。同步死循环线程本身
 /// JSCore 无公开中断 API 停不掉，靠 JSRunLimiter 毒化+并发上限 bound 住。
@@ -86,6 +1090,225 @@ final class JSRunLimiter {
     }
 }
 
+/// 数组结果标记：call<T> 的 T 是数组时不做对象归一
+/// （调用方明确要 [Variant] 等原始数组形态，Models 数组解码接）
+protocol RexArrayResult {}
+extension Array: RexArrayResult where Element: Decodable {}
+
+// MARK: - 模块弹幕源（监工二轮片②-2：三段接播放弹幕源）
+// Rex 弹幕三段固定 id searchDanmu → getDetail → getComments
+// （commentId=episodeId），分段 getCommentsWithSegmentTime
+// （segmentTime 参数）。与 danmu_api 并列：DanmakuController
+// 搜索合并两源候选、loadFromAnime 按来源分发；本源只管
+// 模块调用与条目转换（comments/{p,m}/danmuku/XML 复用
+// DanmakuLoader.parse 钳制口径），匹配/候选 UI 归控制器。
+struct ModuleDanmuHit {
+    var moduleId: String
+    var moduleName: String
+    var animeId: String
+    var title: String
+    var episodeCount: Int?
+    var typeDescription: String?
+}
+enum ModuleDanmuSource {
+    /// 已装弹幕模块：契约 danmu 入口或 capabilities 声明
+    /// searchDanmu 者。模块库读 GuardedFileStore 同一文件
+    /// （只读加载，不写盘），与 ModuleStore 现行列表同源。
+    static func installedModules() -> [JSModule] {
+        let store = GuardedFileStore<[JSModule]>(
+            name: "模块库", fileName: "modules.json")
+        let modules: [JSModule]
+        switch store.load() {
+        case .loaded(let loadedList):
+            modules = loadedList
+        case .recoveredFromBackup(let recoveredList, _):
+            modules = recoveredList
+        case .empty, .corrupt:
+            modules = []
+        }
+        return modules.filter { m in
+            if (m.capabilities ?? []).contains("searchDanmu") {
+                return true
+            }
+            return RexContract.contract(for: m)?.entries
+                .contains { $0.type == "danmu" } == true
+        }
+    }
+    private static func rows(_ v: JSONValue, keys: [String])
+        -> [[String: Any]] {
+        let f = v.foundation
+        if let arr = f as? [Any] {
+            return arr.compactMap { $0 as? [String: Any] }
+        }
+        if let dict = f as? [String: Any] {
+            for k in keys {
+                if let arr = dict[k] as? [Any], !arr.isEmpty {
+                    return arr.compactMap { $0 as? [String: Any] }
+                }
+            }
+            for k in keys {
+                if let arr = dict[k] as? [Any] {
+                    return arr.compactMap { $0 as? [String: Any] }
+                }
+            }
+        }
+        return []
+    }
+    /// searchDanmu 一段：params 带 title/seriesName（Rex 弹幕
+    /// 上下文口径，值全字符串经 compose 组合）。无弹幕模块
+    /// 回 nil（与 danmu_api 无基址同口径），搜了无结果回 []。
+    static func search(keyword: String, seriesName: String)
+        async -> [ModuleDanmuHit]? {
+        let modules = Array(installedModules().prefix(4))
+        guard !modules.isEmpty else { return nil }
+        var hits: [ModuleDanmuHit] = []
+        var searched = false
+        await withTaskGroup(of: [ModuleDanmuHit]?.self) { group in
+            for m in modules {
+                group.addTask {
+                    do {
+                        let raw: JSONValue = try await JSModuleHost(
+                            module: m).call("searchDanmu", params: [
+                                "title": keyword,
+                                "seriesName": seriesName,
+                                "keyword": keyword,
+                            ])
+                        return rows(raw, keys: ["animes", "items", "data"])
+                            .compactMap { o in
+                                // bangumiId 优先（Rex 口径），
+                                // animeId 兜底；id 字符串化保形态
+                                guard let aid = RexContract.stringify(
+                                        o["bangumiId"])
+                                        ?? RexContract.stringify(
+                                            o["animeId"])
+                                        ?? RexContract.stringify(o["id"]),
+                                      !aid.isEmpty,
+                                      let title = RexContract.stringify(
+                                        o["animeTitle"])
+                                        ?? RexContract.stringify(o["title"])
+                                        ?? RexContract.stringify(o["name"]),
+                                      !title.isEmpty
+                                else { return nil }
+                                return ModuleDanmuHit(
+                                    moduleId: m.id, moduleName: m.name,
+                                    animeId: aid, title: title,
+                                    episodeCount: RexContract.stringify(
+                                        o["episodeCount"])
+                                        .flatMap { Int($0) },
+                                    typeDescription: RexContract.stringify(
+                                        o["typeDescription"])
+                                        ?? RexContract.stringify(o["type"]))
+                            }
+                    } catch {
+                        JSModuleHost.recordDiagError(
+                            moduleId: m.id,
+                            message: "searchDanmu 失败: \(error.localizedDescription)")
+                        return nil
+                    }
+                }
+            }
+            for await part in group {
+                if let part {
+                    searched = true
+                    hits += part
+                }
+            }
+        }
+        return searched ? hits : nil
+    }
+    /// getDetail → 选集（集号对位 episodeNumber/标题集号，
+    /// 对不上按索引，越界不回退第 1 集）→ getComments；
+    /// 模块声明分段入口时先试 getCommentsWithSegmentTime
+    /// （segmentTime=0 整集段），空/失败回退 getComments。
+    /// 回包转 DanmakuItem：{comments:[{p,m}]}/[{p,m}]/
+    /// {danmuku:[[…]]}/XML 文本全走 DanmakuLoader.parse。
+    static func loadItems(moduleId: String, animeId: String,
+                          episode: Int, seriesName: String)
+        async -> [DanmakuItem] {
+        guard let m = installedModules()
+            .first(where: { $0.id == moduleId }) else { return [] }
+        let host = JSModuleHost(module: m)
+        do {
+            let detailRaw: JSONValue = try await host.call(
+                "getDetail", params: [
+                    "animeId": animeId,
+                    "seriesName": seriesName,
+                    "title": seriesName,
+                    "episode": String(episode),
+                ])
+            let eps = rows(detailRaw,
+                           keys: ["episodes", "items", "data"])
+            guard !eps.isEmpty else { return [] }
+            func epId(_ o: [String: Any]) -> String? {
+                RexContract.stringify(o["episodeId"])
+                    ?? RexContract.stringify(o["commentId"])
+                    ?? RexContract.stringify(o["id"])
+            }
+            var pick = eps.first {
+                RexContract.stringify($0["episodeNumber"])
+                    .flatMap { Int($0) } == episode
+            }
+            if pick == nil {
+                pick = eps.first {
+                    DanmakuTitle.episodeNumber(
+                        in: RexContract.stringify(
+                            $0["episodeTitle"])
+                            ?? RexContract.stringify($0["title"])
+                            ?? "") == episode
+                }
+            }
+            if pick == nil, eps.indices.contains(episode - 1) {
+                pick = eps[episode - 1]
+            }
+            guard let pick, let commentId = epId(pick),
+                  !commentId.isEmpty else { return [] }
+            let contract = RexContract.contract(for: m)
+            let hasSegment = contract?.entries.contains {
+                $0.id == "getCommentsWithSegmentTime"
+            } == true
+                || (m.capabilities ?? [])
+                    .contains("getCommentsWithSegmentTime")
+            if hasSegment {
+                if let raw: JSONValue = try? await host.call(
+                    "getCommentsWithSegmentTime", params: [
+                        "commentId": commentId,
+                        "episodeId": commentId,
+                        "animeId": animeId,
+                        "segmentTime": "0",
+                        "seriesName": seriesName,
+                        "title": seriesName,
+                    ]) {
+                    let items = items(from: raw)
+                    if !items.isEmpty { return items }
+                }
+            }
+            let raw: JSONValue = try await host.call(
+                "getComments", params: [
+                    "commentId": commentId,
+                    "episodeId": commentId,
+                    "animeId": animeId,
+                    "seriesName": seriesName,
+                    "title": seriesName,
+                ])
+            return items(from: raw)
+        } catch {
+            JSModuleHost.recordDiagError(
+                moduleId: m.id,
+                message: "模块弹幕取集失败: \(error.localizedDescription)")
+            return []
+        }
+    }
+    private static func items(from raw: JSONValue) -> [DanmakuItem] {
+        if case .string(let text) = raw {
+            // XML 文本形态
+            return DanmakuLoader.parse(Data(text.utf8))
+        }
+        guard let data = try? JSONSerialization.data(
+            withJSONObject: raw.foundation) else { return [] }
+        return DanmakuLoader.parse(data)
+    }
+}
+
 /// Hamo 协议 (apiVersion 3) JS 宿主：每次调用新建 JSContext，顶层代码重跑，
 /// 状态走 $cache/$storage（UserDefaults，按模块隔离）。
 final class JSModuleHost {
@@ -114,25 +1337,798 @@ final class JSModuleHost {
     }
 
     // MARK: - 对外入口
+    /// 本模块 Rex 契约（UI 片生成设置页/三档按钮/分区声明用）；
+    /// 无 Rex 声明的旧 Hamo 模块为 nil。
+    var rexContract: RexModuleContract? { RexContract.contract(for: module) }
+    static func contract(moduleId: String) -> RexModuleContract? {
+        RexContract.contract(for: JSModule(id: moduleId, name: moduleId,
+                                           version: "0", icon: nil,
+                                           code: "", sourceURL: nil))
+    }
+    /// 清本模块声明式结果缓存（动作 refresh/参数回写后 UI 可调；
+    /// 参数回写另有 moduleConfig 哈希进缓存键自动失效双保险）。
+    static func clearResultCache(moduleId: String) {
+        KVStore.shared.clearCachePrefix(moduleId, prefix: "rexResult.")
+    }
+    /// 删模块清 cookie jar（监工二轮片②-5）：进程内 jar 按
+    /// moduleId 隔离，删模块不清则同 id 重装继承旧登录态
+    static func clearCookieJar(moduleId: String) {
+        jarLock.lock()
+        jars[moduleId] = nil
+        jarLock.unlock()
+    }
+    /// 删模块清全部 KV（片②-5）：storageClear（Keychain 新旧
+    /// 两格式+storageIndex）+ cacheClear（escaped/legacy 前缀）
+    /// + cookie jar，ModuleStore.purgeModuleData 调用
+    static func purgeModuleData(moduleId: String) {
+        KVStore.shared.storageClear(moduleId)
+        KVStore.shared.cacheClear(moduleId)
+        clearCookieJar(moduleId: moduleId)
+    }
+    // 模块诊断落盘（与 UI 片 ModuleDiagStore 同键同格式，运行时
+    // 写最近错误/请求日志，诊断台直接读；请求只记方法+host+状态，
+    // 不记 query/token）
+    static func recordDiagError(moduleId: String, message: String) {
+        let f = DateFormatter()
+        f.dateFormat = "MM-dd HH:mm:ss"
+        UserDefaults.standard.set(
+            "\(f.string(from: Date())) \(sanitizeError(message))",
+            forKey: "moduleDiag.lastError.\(moduleId)")
+    }
+    static func recordDiagRequest(moduleId: String, line: String) {
+        let key = "moduleDiag.requestLog.\(moduleId)"
+        var log = UserDefaults.standard.stringArray(forKey: key) ?? []
+        let f = DateFormatter()
+        f.dateFormat = "MM-dd HH:mm:ss"
+        log.insert("\(f.string(from: Date())) \(line)", at: 0)
+        UserDefaults.standard.set(Array(log.prefix(20)), forKey: key)
+    }
+    // console.log 进诊断台（监工 F7）：写诊断台现读的 requestLog
+    // 键（前缀 console）+ 专用 consoleLog 键（50 条）；限频
+    // 30 条/分钟/模块防刷爆请求日志，行脱敏截断。Rex 口径正常
+    // 运行不记录，Merlin 诊断台取舍与请求日志同口径。
+    private static let diagLogLock = NSLock()
+    private static var diagLogTimes: [String: [Date]] = [:]
+    static func recordDiagConsole(moduleId: String, message: String) {
+        diagLogLock.lock()
+        let now = Date()
+        var times = (diagLogTimes[moduleId] ?? [])
+            .filter { now.timeIntervalSince($0) < 60 }
+        let allowed = times.count < 30
+        if allowed { times.append(now) }
+        diagLogTimes[moduleId] = times
+        diagLogLock.unlock()
+        guard allowed else { return }
+        let line = String(sanitizeError(message).prefix(240))
+        recordDiagRequest(moduleId: moduleId, line: "console \(line)")
+        let key = "moduleDiag.consoleLog.\(moduleId)"
+        var log = UserDefaults.standard.stringArray(forKey: key) ?? []
+        let f = DateFormatter()
+        f.dateFormat = "MM-dd HH:mm:ss"
+        log.insert("\(f.string(from: Date())) \(line)", at: 0)
+        UserDefaults.standard.set(Array(log.prefix(50)), forKey: key)
+    }
+
+    // MARK: - 入口解析（契约 entries 驱动，监工 F1/F2）
+    /// 宿主固定名 → 实际 JS 函数候选。纯 Rex：loadDetail 不在
+    /// modules[] 声明也无条件别名；video/search 入口 functionName
+    /// 任意，靠入口 id→functionName 映射（home→loadHome 等）；
+    /// category 靠 categoryId=入口 id 映射；条目 actions 不在
+    /// 声明表，走专用放行通道（actionChannel）。
+    struct ResolvedEntry {
+        var raw: String
+        var functionName: String
+        var candidates: [String]
+        var decl: RexEntryDeclRuntime?
+        var isSearch = false
+        var isAction = false
+        var isGlobalAction = false
+        var actionChannel = false
+    }
+    static func resolveEntry(raw: String, params: [String: Any],
+                             contract: RexModuleContract?,
+                             actionChannel: Bool) -> ResolvedEntry {
+        // 别名单源（negative-gate G63 针脚字面量保留）
+        let alias = ["resolve": "loadResource",
+                     "detail": "loadDetail",
+                     "subtitle": "loadSubtitle"]
+        if actionChannel {
+            // 同名冒用防线（监工二轮片②-3）：通道默认非全局，
+            // isGlobalAction 只由 callInternal 按 actionId 精确
+            // 对上 globalActions 声明 id 才置真，同 functionName
+            // 的条目/edit 动作不借 global 名开 openWebView/alert
+            return ResolvedEntry(
+                raw: raw, functionName: raw, candidates: [raw], decl: nil,
+                isAction: true,
+                isGlobalAction: false,
+                actionChannel: true)
+        }
+        guard let contract else {
+            // 无契约旧模块：固定名优先，Rex 固定名作函数缺失兜底
+            // （旧导入纯 Rex 模块 detail 仍能落 loadDetail）
+            let candidates: [String]
+            switch raw {
+            case "detail": candidates = ["detail", "loadDetail"]
+            case "loadDetail": candidates = ["loadDetail", "detail"]
+            case "resolve": candidates = ["resolve", "loadResource"]
+            case "loadResource": candidates = ["loadResource", "resolve"]
+            case "subtitle": candidates = ["subtitle", "loadSubtitle"]
+            case "loadSubtitle": candidates = ["loadSubtitle", "subtitle"]
+            default: candidates = [raw]
+            }
+            return ResolvedEntry(raw: raw, functionName: raw,
+                                 candidates: candidates, decl: nil)
+        }
+        func unique(_ list: [String]) -> [String] {
+            var seen = Set<String>()
+            return list.filter { seen.insert($0).inserted }
+        }
+        switch raw {
+        case "detail", "loadDetail":
+            // 无条件别名：不以 modules[] 声明为前提；loadDetail
+            // 缺失时 JS 侧回退 detail(params) 保混合模块
+            return ResolvedEntry(raw: raw, functionName: alias["detail"]!,
+                                 candidates: ["loadDetail", "detail"],
+                                 decl: nil)
+        case "resolve", "loadResource":
+            let decl = contract.entries.first { $0.type == "stream" }
+            if decl != nil || raw == "loadResource" {
+                return ResolvedEntry(raw: raw,
+                                     functionName: alias["resolve"]!,
+                                     candidates: ["loadResource", "resolve"],
+                                     decl: decl)
+            }
+            return ResolvedEntry(raw: raw, functionName: "resolve",
+                                 candidates: ["resolve"], decl: nil)
+        case "subtitle", "loadSubtitle":
+            let decl = contract.entries.first { $0.type == "subtitle" }
+            if decl != nil || raw == "loadSubtitle" {
+                return ResolvedEntry(raw: raw,
+                                     functionName: alias["subtitle"]!,
+                                     candidates: ["loadSubtitle", "subtitle"],
+                                     decl: decl)
+            }
+            return ResolvedEntry(raw: raw, functionName: "subtitle",
+                                 candidates: ["subtitle"], decl: nil)
+        case "home":
+            let decl = contract.entries.first { $0.id == "home" }
+                ?? contract.entries.first { $0.functionName == "home" }
+                ?? contract.entries.first { $0.type == "video" }
+            let fn = decl?.functionName ?? "home"
+            return ResolvedEntry(raw: raw, functionName: fn,
+                                 candidates: unique([fn, "home"]), decl: decl)
+        case "category":
+            let catId = RexContract.stringify(params["categoryId"]) ?? ""
+            let decl = contract.entries.first { $0.id == catId }
+                ?? contract.entries.first { $0.functionName == catId }
+            if let decl {
+                return ResolvedEntry(raw: raw, functionName: decl.functionName,
+                                     candidates: unique([decl.functionName, "category"]),
+                                     decl: decl)
+            }
+            return ResolvedEntry(raw: raw, functionName: "category",
+                                 candidates: ["category"], decl: nil)
+        case "search":
+            let decl = contract.entries.first { $0.id == "search" }
+            let fn = contract.searchFunctionName
+                ?? decl?.functionName ?? "search"
+            return ResolvedEntry(raw: raw, functionName: fn,
+                                 candidates: unique([fn, "search"]),
+                                 decl: decl, isSearch: true)
+        case "person":
+            let decl = contract.entries.first { $0.type == "person" }
+                ?? contract.entries.first { $0.id == "person" }
+            let fn = decl?.functionName ?? "person"
+            return ResolvedEntry(raw: raw, functionName: fn,
+                                 candidates: unique([fn, "person"]), decl: decl)
+        default:
+            if let decl = contract.entries.first(where: {
+                $0.id == raw || $0.functionName == raw
+            }) {
+                return ResolvedEntry(raw: raw, functionName: decl.functionName,
+                                     candidates: [decl.functionName], decl: decl,
+                                     isSearch: decl.functionName
+                                         == contract.searchFunctionName)
+            }
+            if raw == contract.searchFunctionName {
+                return ResolvedEntry(raw: raw, functionName: raw,
+                                     candidates: [raw], decl: nil,
+                                     isSearch: true)
+            }
+            let isAct = contract.isAction(raw)
+            // 直调同名函数不算全局上下文（无 actionId 精确对位，
+            // 见 callInternal 复核）；isAction 仍认声明动作归一
+            return ResolvedEntry(raw: raw, functionName: raw,
+                                 candidates: [raw], decl: nil,
+                                 isAction: isAct,
+                                 isGlobalAction: false)
+        }
+    }
+    /// 入口放行判定：宿主固定名 / 契约声明入口 id 与 functionName /
+    /// search / 动作通道。未声明任意名拒绝并列出已声明入口。
+    static func entryAllowed(_ resolved: ResolvedEntry,
+                             contract: RexModuleContract?) -> Bool {
+        if resolved.actionChannel { return true }
+        let fixed: Set<String> = ["home", "category", "search", "detail",
+                                  "resolve", "lyrics", "lazyImage", "person",
+                                  "personCredits", "subtitle", "loadDetail",
+                                  "loadResource", "loadSubtitle",
+                                  "searchDanmu", "getDetail", "getComments",
+                                  "getCommentsWithSegmentTime", "__meta"]
+        if fixed.contains(resolved.raw) { return true }
+        guard let contract else { return false }
+        if resolved.decl != nil || resolved.isSearch { return true }
+        return contract.declaredFunctionNames.contains(resolved.raw)
+    }
+
+    /// 声明式缓存时长（秒）：入口 cacheDuration（默认 86400）/
+    /// detail·loadDetail 用 detailCacheDuration（默认 60）。
+    /// 无契约的旧 Hamo 模块不加结果缓存（防首页 24h 陈旧回归）；
+    /// resolve/loadResource/lazyImage/动作/search 不缓存
+    /// （流地址会过期、动作有副作用、搜索须实时）。
+    private func resultCacheTTL(resolved: ResolvedEntry,
+                                contract: RexModuleContract?) -> Double? {
+        guard let contract, !resolved.actionChannel, !resolved.isAction
+        else { return nil }
+        if resolved.functionName == "loadDetail" {
+            return contract.detailCacheDuration > 0
+                ? contract.detailCacheDuration : nil
+        }
+        guard let decl = resolved.decl,
+              decl.type == "video" || decl.type == "person",
+              decl.cacheDuration > 0 else { return nil }
+        return decl.cacheDuration
+    }
+    /// 缓存键带 version/code 哈希/契约哈希/组合后有效参数
+    /// （含默认值与保存值），任一变化自动失效（监工 F4）。
+    /// 缓存键序列化失败回 nil 禁用本次缓存（监工片②三轮
+    /// F7）：旧版 jsonOf 失败回 "{}" 与空参数碰撞、契约
+    /// 编码失败回 "none" 与无契约碰撞，不同参数/契约
+    /// 共用一键串缓存。失败记诊断，本次真跑不读不写缓存。
+    private func resultCacheKey(resolved: ResolvedEntry,
+                                effectiveParams: [String: Any],
+                                contract: RexModuleContract?,
+                                resultType: String) -> String? {
+        func jsonOf(_ v: Any) -> String? {
+            (try? JSONSerialization.data(withJSONObject: v,
+                                         options: [.sortedKeys]))
+                .flatMap { String(data: $0, encoding: .utf8) }
+        }
+        let saved = UserDefaults.standard
+            .dictionary(forKey: "moduleConfig.\(module.id)") ?? [:]
+        var contractHash = "none"
+        if let contract {
+            let enc = JSONEncoder()
+            enc.outputFormatting = [.sortedKeys]
+            guard let data = try? enc.encode(contract),
+                  let text = String(data: data,
+                                    encoding: .utf8) else {
+                Self.recordDiagError(
+                    moduleId: module.id,
+                    message: "结果缓存键契约序列化失败，本次禁用缓存")
+                return nil
+            }
+            contractHash = HamoFile.sha256(text)
+        }
+        guard let paramsJSON = jsonOf(effectiveParams),
+              let savedJSON = jsonOf(saved) else {
+            Self.recordDiagError(
+                moduleId: module.id,
+                message: "结果缓存键参数序列化失败，本次禁用缓存")
+            return nil
+        }
+        let material = [
+            module.version,
+            HamoFile.sha256(module.code),
+            contractHash,
+            resolved.raw, resolved.functionName,
+            resolved.decl?.id ?? "",
+            resultType,
+            paramsJSON,
+            savedJSON,
+        ].joined(separator: "|")
+        return "rexResult.\(resolved.functionName)."
+            + HamoFile.sha256(material)
+    }
+
+    /// 数组返回归一（run 层，配合 Models 数组解码）：Rex 入口回
+    /// [条目]/[详情]/[资源]，宿主模型认对象形态。home 另合成
+    /// categories=video 入口声明（分区切换靠 categoryId=入口 id
+    /// 映射回任意 functionName，F1）。
+    static func normalizeResult(resolved: ResolvedEntry,
+                                params: [String: Any],
+                                contract: RexModuleContract?,
+                                json: String,
+                                resultIsArray: Bool = false) throws -> String {
+        // null 前移（监工二轮片②-1）：未知 kind 也先判 null 可读
+        // 抛错，不落解码格式错；解析失败的非 JSON 原样交解码器
+        guard let data = json.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(
+                with: data, options: [.fragmentsAllowed])
+        else { return json }
+        if obj is NSNull {
+            throw JSError.message("\(resolved.functionName) 返回 null（无结果应返回 [] 或空对象，不返 null）")
+        }
+        // 归一键认 resolved 种类（decl type/id/functionName/isSearch），
+        // 不只认 raw 固定名：直调入口 id/functionName（如 loadHome、
+        // 自定义 search/personCredits 名、danmu 三段）同样归一
+        let kind: String
+        if resolved.isSearch || resolved.raw == "search" {
+            kind = "search"
+        } else if resolved.functionName == "loadDetail"
+            || ["detail", "loadDetail"].contains(resolved.raw) {
+            kind = "detail"
+        } else if resolved.decl?.type == "stream"
+            || ["resolve", "loadResource"].contains(resolved.raw) {
+            kind = "resolve"
+        } else if resolved.decl?.type == "danmu"
+            || ["searchDanmu", "getDetail", "getComments",
+                "getCommentsWithSegmentTime"].contains(resolved.raw) {
+            kind = resolved.decl?.id ?? resolved.raw
+        } else if resolved.decl?.type == "subtitle"
+            || ["subtitle", "loadSubtitle"].contains(resolved.raw)
+            || resolved.functionName == "loadSubtitle" {
+            kind = "subtitle"
+        } else if resolved.raw == "personCredits"
+            || resolved.decl?.id == "personCredits" {
+            // 自定义 functionName 直调：decl.id 认 personCredits
+            kind = "personCredits"
+        } else if resolved.raw == "lyrics"
+            || resolved.decl?.id == "lyrics" {
+            kind = "lyrics"
+        } else if resolved.raw == "lazyImage"
+            || resolved.decl?.id == "lazyImage" {
+            kind = "lazyImage"
+        } else if resolved.decl?.type == "person"
+            || resolved.raw == "person" {
+            kind = "person"
+        } else if resolved.raw == "home"
+            || resolved.decl?.id == "home" {
+            kind = "home"
+        } else if resolved.raw == "category"
+            || resolved.decl?.type == "video" {
+            kind = "category"
+        } else {
+            return json
+        }
+        // 归一编码失败抛可读错（监工片②三轮 F7）：旧版回
+        // 原始 json 冒充归一成功，宿主按归一形态解码错位
+        // （如 1e999 解析成 inf 后重编码必失败）
+        func encode(_ v: Any) throws -> String {
+            do {
+                let d = try JSONSerialization.data(
+                    withJSONObject: v)
+                guard let s = String(data: d,
+                                     encoding: .utf8) else {
+                    throw JSError.message(
+                        "\(resolved.functionName) 返回归一序列化非 UTF-8")
+                }
+                return s
+            } catch let e as JSError {
+                throw e
+            } catch {
+                throw JSError.message(
+                    "\(resolved.functionName) 返回归一序列化失败: \(error.localizedDescription)")
+            }
+        }
+        func entryCategories() -> [[String: Any]] {
+            (contract?.entries ?? [])
+                .filter { $0.type == "video" }
+                .map { ["id": $0.id, "name": $0.title ?? $0.id] }
+        }
+        let page = Int(RexContract.stringify(params["page"]) ?? "") ?? 1
+        // T 为数组且回包已是数组：原样交 Models 数组形态
+        // （subtitle/danmu 等）；回包是对象才走下方抽数组归一
+        if resultIsArray, obj is [Any] { return json }
+        if let arr = obj as? [Any] {
+            switch kind {
+            case "home":
+                return try encode(["items": arr,
+                               "categories": entryCategories(),
+                               "page": page])
+            case "category":
+                return try encode(["items": arr, "page": page,
+                               "categories": entryCategories()])
+            case "search", "personCredits", "lyrics":
+                return try encode(["items": arr, "page": page])
+            case "subtitle":
+                return try encode(["subtitles": arr])
+            case "lazyImage":
+                guard let first = arr.first else {
+                    throw JSError.message("lazyImage 返回空数组")
+                }
+                if let str = first as? String {
+                    return try encode(["base64": str])
+                }
+                guard first is [String: Any] else {
+                    throw JSError.message("lazyImage 返回数组首项不是图片对象")
+                }
+                return try encode(first)
+            case "searchDanmu":
+                return try encode(["animes": arr])
+            case "getDetail":
+                return try encode(["episodes": arr])
+            case "getComments", "getCommentsWithSegmentTime":
+                return try encode(["comments": arr])
+            case "detail":
+                guard let first = arr.first else {
+                    throw JSError.message("loadDetail 返回空数组（未找到应抛错，不返 []/null）")
+                }
+                guard first is [String: Any] else {
+                    throw JSError.message("loadDetail 返回数组首项不是详情对象")
+                }
+                return try encode(first)
+            case "resolve":
+                guard let first = arr.first as? [String: Any] else {
+                    throw JSError.message("loadResource 返回空数组（无可用资源）")
+                }
+                var out: [String: Any] = ["variants": arr]
+                for k in ["url", "name", "description", "playerType",
+                          "customHeaders", "headers", "continuousPlay",
+                          "externalSubtitles"] where first[k] != nil {
+                    out[k] = first[k]
+                }
+                if out["url"] == nil { out["url"] = "" }
+                return try encode(out)
+            case "person":
+                guard let first = arr.first, first is [String: Any] else {
+                    throw JSError.message("person 入口返回空数组")
+                }
+                return try encode(first)
+            default:
+                return json
+            }
+        }
+        if var dict = obj as? [String: Any] {
+            // T 为数组、回包为对象：抽内层数组（subtitle
+            // {subtitles/items/data}、列表 {items}、danmu 三段）
+            if resultIsArray {
+                let innerKeys: [String]
+                switch kind {
+                case "subtitle":
+                    innerKeys = ["subtitles", "items", "data", "list"]
+                case "searchDanmu":
+                    innerKeys = ["animes", "items", "data"]
+                case "getDetail":
+                    innerKeys = ["episodes", "items", "data"]
+                case "getComments", "getCommentsWithSegmentTime":
+                    innerKeys = ["comments", "danmuku", "data"]
+                default:
+                    innerKeys = ["items", "data", "list"]
+                }
+                for k in innerKeys {
+                    if let inner = dict[k] as? [Any] {
+                        return try encode(inner)
+                    }
+                }
+                if kind == "subtitle", dict["url"] is String {
+                    return try encode([dict])
+                }
+            }
+            if kind == "lazyImage" {
+                // {data:"base64…"}/{image:…} 归一到宿主 {base64}
+                if dict["base64"] == nil,
+                   let b64 = (dict["data"] as? String)
+                       ?? (dict["image"] as? String) {
+                    dict["base64"] = b64
+                    return try encode(dict)
+                }
+                return json
+            }
+            if kind == "subtitle" || kind == "lyrics" {
+                // 对象形态补内层键别名，对象模型调用方同认
+                if kind == "subtitle", dict["subtitles"] == nil,
+                   let inner = (dict["items"] as? [Any])
+                       ?? (dict["data"] as? [Any]) {
+                    dict["subtitles"] = inner
+                    return try encode(dict)
+                }
+                if kind == "lyrics", dict["items"] == nil,
+                   let inner = (dict["lyrics"] as? [Any])
+                       ?? (dict["lines"] as? [Any])
+                       ?? (dict["data"] as? [Any]) {
+                    dict["items"] = inner
+                    dict["page"] = page
+                    return try encode(dict)
+                }
+                return json
+            }
+            // 对象形态缺宿主必填键时补齐（Rex {items} 无 categories/page；
+            // categories 空数组同样补声明分区，不让空表遮蔽真分区）
+            var changed = false
+            if ["home", "category"].contains(kind),
+               dict["items"] != nil {
+                let cats = entryCategories()
+                let cur = dict["categories"] as? [Any]
+                if !cats.isEmpty, cur == nil || cur?.isEmpty == true {
+                    dict["categories"] = cats
+                    changed = true
+                }
+            }
+            if ["home", "category", "search", "personCredits"].contains(kind),
+               dict["items"] != nil, dict["page"] == nil {
+                dict["page"] = page
+                changed = true
+            }
+            if kind == "resolve",
+               let variants = dict["variants"] as? [[String: Any]],
+               let first = variants.first(where: {
+                   !(($0["url"] as? String) ?? "").isEmpty
+               }) {
+                let curURL = (dict["url"] as? String) ?? ""
+                if curURL.isEmpty {
+                    for k in ["url", "name", "description", "playerType",
+                              "customHeaders", "headers", "continuousPlay",
+                              "externalSubtitles"]
+                    where dict[k] == nil && first[k] != nil {
+                        dict[k] = first[k]
+                    }
+                    changed = true
+                }
+            }
+            if changed { return try encode(dict) }
+        }
+        if let str = obj as? String, kind == "lazyImage" {
+            // 裸 base64/data URL 字符串 → {base64}（data: 前缀
+            // 剥离并带 mimeType，宿主 LazyResult 直认）
+            if str.hasPrefix("data:"),
+               let comma = str.firstIndex(of: ",") {
+                let head = String(str[str.startIndex..<comma])
+                let mime = head.dropFirst(5)
+                    .split(separator: ";").first.map(String.init)
+                var out: [String: Any] = [
+                    "base64": String(str[str.index(after: comma)...])]
+                if let mime, !mime.isEmpty { out["mimeType"] = mime }
+                return try encode(out)
+            }
+            return try encode(["base64": str])
+        }
+        return json
+    }
     func call<T: Decodable>(_ entry: String, params: [String: Any], forceRefresh: Bool = false) async throws -> T {
+        // 条目 actions 专用放行通道（F2）：UI 条目长按菜单走
+        // call 通道带 actionId+itemId，函数名不在声明表也放行，
+        // 结果归一与声明动作同口径（run 内 isAction）。
+        let itemAction = params["actionId"] != nil
+            && params["itemId"] != nil
+            && !(params["actionId"] is NSNull)
+            && !(params["itemId"] is NSNull)
+        return try await callInternal(entry, params: params,
+                                      forceRefresh: forceRefresh,
+                                      actionChannel: itemAction)
+    }
+    private func callInternal<T: Decodable>(
+        _ entry: String, params: [String: Any],
+        forceRefresh: Bool, actionChannel: Bool) async throws -> T {
+        // 门禁先于缓存（F4）：契约解析失败/超档/音乐听书先抛，
+        // 缓存命中不许绕过
+        let loaded = RexContract.load(for: module)
+        if let loadError = loaded.error {
+            Self.recordDiagError(moduleId: module.id,
+                                 message: "\(entry): \(loadError)")
+            throw JSError.message(loadError)
+        }
+        let contract = loaded.contract
+        if let contract,
+           let gate = RexContract.gateError(
+               requiredVersion: contract.requiredVersion,
+               contentType: contract.contentType) {
+            Self.recordDiagError(moduleId: module.id,
+                                 message: "\(entry): \(gate)")
+            throw JSError.message(gate)
+        }
+        var resolved = Self.resolveEntry(raw: entry, params: params,
+                                         contract: contract,
+                                         actionChannel: actionChannel)
+        // 全局动作上下文按 actionId 精确复核（监工二轮片②-3）：
+        // 仅 actionId == 已声明 globalActions 的 id 且该声明
+        // functionName == entry 才算全局；actionId=functionName、
+        // 缺 actionId、条目 itemId/edit entryId 在场一律非全局，
+        // 同名条目/edit 动作不借 global 名开 openWebView/alert。
+        // 网页回调路由 Views2 按 functionName 查声明 id 后传入。
+        if let contract,
+           let actionId = RexContract.stringify(params["actionId"]),
+           !actionId.isEmpty,
+           params["itemId"] == nil, params["entryId"] == nil {
+            resolved.isGlobalAction = contract.globalActions.contains {
+                $0.id == actionId && $0.functionName == entry
+            }
+        }
+        // edit 动作按 entryId 查 decl compose（监工二轮片②-3）：
+        // 入口 params 默认/belongTo 与入口调用同口径组合；entryId
+        // 对不上入口或该入口 editActions 未声明此 id+functionName
+        // 时不冒用入口参数（decl 保持 nil，只组合全局参数）
+        if actionChannel, let contract,
+           let entryId = RexContract.stringify(params["entryId"]),
+           !entryId.isEmpty,
+           let decl = contract.entries.first(where: { $0.id == entryId }),
+           decl.editActions.contains(where: {
+               $0.functionName == entry
+                   && $0.id == RexContract.stringify(params["actionId"])
+           }) {
+            resolved.decl = decl
+        }
+        guard Self.entryAllowed(resolved, contract: contract) else {
+            let declared = (contract?.entries.map {
+                "\($0.id)→\($0.functionName)"
+            } ?? []).joined(separator: ", ")
+            let msg = "入口不合法: \(entry)（Rex 入口/动作须先在 modules/globalActions/editActions 声明，条目 actions 走 actionId+itemId 通道；已声明入口: \(declared.isEmpty ? "无" : declared)）"
+            Self.recordDiagError(moduleId: module.id, message: msg)
+            throw JSError.message(msg)
+        }
+        let effectiveParams: [String: Any]
+        if let contract {
+            let saved = UserDefaults.standard
+                .dictionary(forKey: "moduleConfig.\(module.id)") ?? [:]
+            effectiveParams = RexContract.compose(
+                contract: contract,
+                // edit 动作 decl 已按 entryId 精确查得（见上），
+                // 条目/global 动作 decl 为 nil 只组合全局参数
+                entryDecl: resolved.decl,
+                includeSearchParams: resolved.isSearch,
+                caller: params, saved: saved, moduleId: module.id)
+        } else {
+            effectiveParams = params
+        }
+        let ttl = resultCacheTTL(resolved: resolved, contract: contract)
+        let cacheKey = ttl != nil
+            ? resultCacheKey(resolved: resolved,
+                             effectiveParams: effectiveParams,
+                             contract: contract,
+                             resultType: String(describing: T.self))
+            : nil
+        if let cacheKey, !forceRefresh,
+           let hit = KVStore.shared.cacheGet(module.id, cacheKey) as? String,
+           let data = hit.data(using: .utf8) {
+            do {
+                return try JSONDecoder().decode(T.self, from: data)
+            } catch {
+                // 缓存解码失败：逐出坏缓存并记 codingPath 后真跑
+                KVStore.shared.cacheDelete(module.id, cacheKey)
+                Self.recordDiagError(
+                    moduleId: module.id,
+                    message: "\(entry) 缓存解码失败已逐出: \(Self.describeDecodeError(error))")
+            }
+        }
+        let rawJSON: String
+        do {
+            rawJSON = try await runResolved(resolved,
+                                           params: effectiveParams,
+                                           forceRefresh: forceRefresh,
+                                           contract: contract)
+        } catch {
+            let msg = Self.sanitizeError(error.localizedDescription)
+            Self.recordDiagError(moduleId: module.id, message: "\(entry): \(msg)")
+            throw JSError.message(msg)
+        }
         let json: String
-        do { json = try await run(entry: entry, params: params, forceRefresh: forceRefresh) }
-        catch { throw JSError.message(Self.sanitizeError(error.localizedDescription)) }
-        guard let data = json.data(using: .utf8) else { throw JSError.message("返回为空") }
-        do { return try JSONDecoder().decode(T.self, from: data) }
-        catch {
-            // P1-宿1/宿7：报字段错误，不再附原始回包（可能含签名直链/token）
-            throw JSError.message("\(entry) 返回格式不对: \(Self.sanitizeError(error.localizedDescription))")
+        do {
+            // T 为数组时回包数组原样保留、回包对象抽内层数组
+            // （subtitle {subtitles:[…]} 等）；null 一律前移抛错
+            json = try Self.normalizeResult(
+                resolved: resolved, params: effectiveParams,
+                contract: contract, json: rawJSON,
+                resultIsArray: T.self is RexArrayResult.Type)
+        } catch {
+            let msg = Self.sanitizeError(error.localizedDescription)
+            Self.recordDiagError(moduleId: module.id, message: "\(entry): \(msg)")
+            throw JSError.message(msg)
+        }
+        guard let data = json.data(using: .utf8) else {
+            throw JSError.message("返回为空")
+        }
+        do {
+            let decoded = try JSONDecoder().decode(T.self, from: data)
+            if let cacheKey, let ttl, json.utf8.count < 4_000_000 {
+                KVStore.shared.cacheSet(module.id, cacheKey, json, ttl: ttl)
+            }
+            return decoded
+        } catch {
+            // P1-宿1/宿7：报字段错误+codingPath，不附原始回包
+            let msg = "\(entry) 返回格式不对: \(Self.describeDecodeError(error))"
+            Self.recordDiagError(moduleId: module.id, message: msg)
+            throw JSError.message(msg)
         }
     }
 
-    // P1-宿7：错误信息脱敏——URL 只留 scheme://host，敏感参数/Bearer 值打码
+    /// 三档按钮回调（运行时 canonical 入口）：global/edit/条目
+    /// actions 共用专用放行通道（条目动作不在声明表，F2），
+    /// 额外做 globalParams 回写与结果归一。params 须含 actionId
+    /// （+条目 itemId/分区 entryId/回调 query），全局参数组合
+    /// 六步在 callInternal 内完成。openUrl 交 UI 呈现。
+    func callAction(functionName: String,
+                    params: [String: Any]) async throws -> RexActionResult {
+        struct Raw: Decodable {
+            var message: String?
+            var refresh: Bool?
+            var globalParams: [String: JSONValue]?
+            var openUrl: String?
+            var callbackAction: String?
+        }
+        let raw: Raw = try await callInternal(functionName, params: params,
+                                              forceRefresh: false,
+                                              actionChannel: true)
+        var result = RexActionResult(message: raw.message,
+                                     refresh: raw.refresh ?? false,
+                                     openUrl: raw.openUrl,
+                                     callbackAction: raw.callbackAction)
+        if let gp = raw.globalParams, !gp.isEmpty {
+            let declared = Set(rexContract?.globalParams.map { $0.name } ?? [])
+            var saved = UserDefaults.standard
+                .dictionary(forKey: "moduleConfig.\(module.id)") ?? [:]
+            var dropped: [String] = []
+            for (k, v) in gp {
+                // 未声明键/非标量值不静默丢弃：记诊断明示
+                // （动作已执行不回滚，不抛错冒充动作失败）
+                guard declared.contains(k),
+                      let s = RexContract.stringify(v.foundation) else {
+                    dropped.append(k)
+                    continue
+                }
+                saved[k] = s
+                result.globalParams[k] = s
+            }
+            if !dropped.isEmpty {
+                Self.recordDiagError(
+                    moduleId: module.id,
+                    message: "动作 globalParams 回写丢弃未声明/非字符串键: \(dropped.sorted().joined(separator: ", "))")
+            }
+            if !result.globalParams.isEmpty {
+                UserDefaults.standard.set(saved,
+                                          forKey: "moduleConfig.\(module.id)")
+                Self.clearResultCache(moduleId: module.id)
+            }
+        }
+        if result.refresh { Self.clearResultCache(moduleId: module.id) }
+        return result
+    }
+
+    /// 解码错误带 codingPath（监工 F7）：items[3].title 形态，
+    /// 不附原始回包值。
+    static func describeDecodeError(_ error: Error) -> String {
+        func path(_ keys: [CodingKey]) -> String {
+            var out = ""
+            for k in keys {
+                if let i = k.intValue {
+                    out += "[\(i)]"
+                } else {
+                    if !out.isEmpty { out += "." }
+                    out += k.stringValue
+                }
+            }
+            return out.isEmpty ? "(根)" : out
+        }
+        let detail: String
+        switch error {
+        case let DecodingError.keyNotFound(key, ctx):
+            detail = "缺字段 \(path(ctx.codingPath + [key]))"
+        case let DecodingError.typeMismatch(type, ctx):
+            detail = "字段 \(path(ctx.codingPath)) 类型不对（期望 \(type)）"
+        case let DecodingError.valueNotFound(type, ctx):
+            detail = "字段 \(path(ctx.codingPath)) 为空（期望 \(type)）"
+        case let DecodingError.dataCorrupted(ctx):
+            detail = "字段 \(path(ctx.codingPath)) 数据损坏: \(ctx.debugDescription)"
+        default:
+            detail = error.localizedDescription
+        }
+        return sanitizeError(detail)
+    }
+
+    // P1-宿7/F7：错误信息脱敏——URL 只留 scheme://host（去
+    // userinfo 账密），敏感参数/Bearer/Basic 值打码
     static func sanitizeError(_ msg: String) -> String {
         var out = msg
         let subs: [(String, String)] = [
-            (#"https?://([^/\s"']+)\S*"#, "https://$1/…"),
-            (#"(?i)(token|cookie|sign|signature|api[_-]?key|password|secret|authorization)(\s*[:=]\s*)[^\s&"',}]+"#, "$1$2***"),
+            (#"file://\S*"#, "file:///…"),
+            // Bearer/Basic 先打码，防通用敏感参数式只吃掉 Bearer 词
             (#"(?i)bearer\s+[A-Za-z0-9._~+/=-]+"#, "Bearer ***"),
+            (#"(?i)basic\s+[A-Za-z0-9+/=]+"#, "Basic ***"),
+            // scheme://user:pass@host/path → scheme://host/…
+            // host 字符集排除 ?#，无路径带 query 时不把 query 吃进 host
+            (#"([a-zA-Z][a-zA-Z0-9+.-]*)://(?:[^@/\s"']+@)?([^/\s"':?#]+(?::\d+)?)\S*"#, "$1://$2/…"),
+            // 裸 user:pass@host 形态
+            (#"[^\s"':@]+:[^\s"'@]+@"#, "***@"),
+            (#"(?i)(access[_-]?token|refresh[_-]?token|token|cookie|sign|signature|api[_-]?key|password|passwd|pwd|secret|client[_-]?secret|authorization|sesskey|session[_-]?id|auth)(\s*[:=]\s*)[^\s&"',};)]+"#, "$1$2***"),
         ]
         for (pat, tpl) in subs {
             if let re = try? NSRegularExpression(pattern: pat) {
@@ -141,7 +2137,6 @@ final class JSModuleHost {
         }
         return String(out.prefix(500))
     }
-
 
     // 旧模块（P0-1 前导入）envPaths 为 nil，网盘 Cookie 全空致 401。
     // 从代码字面引用推断声明：env:[...] 数组 + $env.cookies/custom.<name> 直引，
@@ -160,12 +2155,37 @@ final class JSModuleHost {
         }
         return found.isEmpty ? nil : Array(found.prefix(128))
     }
-    func meta() async throws -> (id: String, name: String, version: String, icon: String?, configSchemaJSON: String?, capabilities: [String]?, envPaths: [String]?, readme: String?) {
-        let json = try await run(entry: "__meta", params: [:])
-        let obj = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any] ?? [:]
+    func meta() async throws -> (id: String, name: String, version: String, icon: String?, configSchemaJSON: String?, capabilities: [String]?, envPaths: [String]?, readme: String?, requiredVersion: String?, contentType: String?, paramsJSON: String?, actionsJSON: String?, i18nJSON: String?, baseUrl: String?) {
+        // meta 探针只读声明不 persist（落盘归导入成功后 commit，
+        // 监工 F4）：探针被跳过/拒绝时不污染现行模块契约。
+        let metaResolved = ResolvedEntry(raw: "__meta",
+                                         functionName: "__meta",
+                                         candidates: ["__meta"], decl: nil)
+        let json = try await runResolved(metaResolved, params: [:],
+                                         forceRefresh: false, contract: nil)
+        guard let obj = (try? JSONSerialization.jsonObject(
+            with: Data(json.utf8))) as? [String: Any] else {
+            throw JSError.message("模块 meta 读取失败（回包不是 JSON 对象）")
+        }
+        let isHawk = (obj["isHawk"] as? NSNumber)?.boolValue ?? false
+        let isRex = (obj["isRex"] as? NSNumber)?.boolValue ?? false
+        // Rex 必填 enforced（F5）：纯 Rex 形态 id/title/version/
+        // requiredVersion/modules 缺一逐项可读报错；混合形态
+        // hawk 必填在场时不拿 Rex 必填误杀，但双形态门禁字段
+        // 仍合并取严（parse 内）。
+        if isRex && !isHawk {
+            let missing = (obj["rexMissing"] as? [String]) ?? []
+            if !missing.isEmpty {
+                throw JSError.message("WidgetMetadata 缺必填字段: \(missing.joined(separator: ", "))（必填 id/title/version/requiredVersion/modules）")
+            }
+        }
+        if let d = obj["id"] as? [String: Any],
+           d["__malformed"] != nil {
+            throw JSError.message("模块 id 声明畸形（双形态任一 id 必须是字符串，不被另一形态合法 id 盖掉）")
+        }
         guard let id = obj["id"] as? String, !id.isEmpty,
               let name = obj["name"] as? String, !name.isEmpty else {
-            throw JSError.message("模块 meta 无效（需要 apiVersion:3 + type:source + meta.id/name）")
+            throw JSError.message("模块 meta 无效（需要 apiVersion:3 + type:source + meta.id/name，或 Rex WidgetMetadata id/title/modules）")
         }
         // P1-宿6：meta.id 限定字符集（字母数字 . _ -，1-128，不以点起止、无连续点），
         // 防 id 含路径/分隔符污染 KV 键与配置键跨模块串扰
@@ -175,25 +2195,191 @@ final class JSModuleHost {
         guard idOK else {
             throw JSError.message("meta.id 不合法: \(id)（只许字母数字 . _ -，长度 1-128，不以点起止）")
         }
-        var schemaJSON: String?
-        if let schema = obj["configSchema"], !(schema is NSNull),
-           let data = try? JSONSerialization.data(withJSONObject: schema) {
-            schemaJSON = String(data: data, encoding: .utf8)
+        if let rexId = obj["rexId"] as? String,
+           let hawkId = obj["hawkId"] as? String,
+           rexId != hawkId {
+            throw JSError.message("双形态模块 id 不一致: hawk meta.id=\(hawkId) 与 WidgetMetadata.id=\(rexId)")
         }
-        // capabilities 校验：声明了就必须在白名单内且函数真实存在；personCredits 须同声明 detail
+        if let d = obj["version"] as? [String: Any],
+           d["__malformed"] != nil {
+            throw JSError.message("模块 version 声明畸形（双形态任一 version 必须是字符串）")
+        }
+        if let v = obj["version"], !(v is NSNull), !(v is String) {
+            throw JSError.message("模块 version 必须是字符串")
+        }
+        // 图片基址声明校验（集成收口片①）：metadata 顶层
+        // baseUrl/imageBaseUrl 非字符串声明可读报错（同
+        // version 口径），不静默当未声明丢相对图基址
+        if let v = obj["baseUrl"], !(v is NSNull), !(v is String) {
+            throw JSError.message("模块 baseUrl 必须是字符串")
+        }
+        // i18n 词典形态校验（畸形不静默丢）：{locale:{原文:译文}}；
+        // meta 脚本逐形态验对象，任一形态畸形回 __malformed
+        if let rawI18n = obj["i18n"], !(rawI18n is NSNull) {
+            if let d = rawI18n as? [String: Any],
+               d["__malformed"] != nil {
+                throw JSError.message("i18n 声明畸形（须 {语言:{原文:译文}} 对象，逐形态验）")
+            }
+            guard let dict = rawI18n as? [String: Any] else {
+                throw JSError.message("i18n 必须是 {语言:{原文:译文}} 对象")
+            }
+            for (locale, table) in dict {
+                guard let table = table as? [String: Any],
+                      table.values.allSatisfy({ $0 is String }) else {
+                    throw JSError.message("i18n[\(locale)] 必须是 {原文:译文} 字符串表")
+                }
+            }
+        }
+        // Rex 契约解析+能力门禁（超档/音乐听书/非法声明导入期可读
+        // 报错，不静默失效）；无声明旧模块 contract 为空、原行为
+        let contract = try RexContract.parse(meta: obj)
+        if let gate = RexContract.gateError(
+            requiredVersion: contract.requiredVersion,
+            contentType: contract.contentType) {
+            throw JSError.message(gate)
+        }
+        let present = Set((obj["present"] as? [String]) ?? [])
+        // 声明 functionName 必须真实存在（入口/search/三档动作，
+        // 含 danmu 入口 functionName，监工 F5）；loadDetail 固定名
+        // 不在声明表，不在此强求（列表直达播放模块可无详情）。
+        var declaredFns: [(String, String)] = []
+        for e in contract.entries {
+            declaredFns.append(("入口 \(e.id)", e.functionName))
+            for a in e.editActions {
+                declaredFns.append(("入口 \(e.id) editActions \(a.id)",
+                                    a.functionName))
+            }
+        }
+        for a in contract.globalActions {
+            declaredFns.append(("globalActions \(a.id)", a.functionName))
+        }
+        if let sf = contract.searchFunctionName {
+            declaredFns.append(("search", sf))
+        }
+        for (scope, fn) in declaredFns where !present.contains(fn) {
+            throw JSError.message("\(scope) 声明 functionName=\(fn) 但模块没有该函数")
+        }
+        let paramsJSON = contract.isEmpty ? nil : try RexContract.paramsJSON(
+            contract, rawGlobalParams: obj["globalParams"],
+            rawModules: obj["modules"], rawSearch: obj["searchDecl"])
+        let actionsJSON = contract.isEmpty ? nil : try RexContract.actionsJSON(
+            rawGlobalActions: obj["globalActions"],
+            rawModules: obj["modules"])
+        // configSchema 通道并存：旧字段原样 + Rex 全局参数原始声明
+        // （name/type/enumOptions/belongTo 原样追加；旧表单认 key
+        // 自动跳过、新设置页按 Rex 声明生成，同名以 Rex 为准去重）
+        var schemaJSON: String?
+        var schemaFields: [[String: Any]] = []
+        if let rawSchema = obj["configSchema"], !(rawSchema is NSNull) {
+            guard let schema = rawSchema as? [[String: Any]] else {
+                throw JSError.message("configSchema 必须是字段声明数组")
+            }
+            schemaFields = schema
+        }
+        if let rexParams = obj["globalParams"] as? [[String: Any]],
+           !rexParams.isEmpty {
+            let rexNames = Set(rexParams.compactMap { $0["name"] as? String })
+            schemaFields.removeAll {
+                ($0["key"] as? String).map { rexNames.contains($0) } ?? false
+            }
+            schemaFields += rexParams
+        }
+        if !schemaFields.isEmpty {
+            // 序列化失败抛错不静默丢配置声明（片②-8）
+            do {
+                let data = try JSONSerialization.data(
+                    withJSONObject: schemaFields)
+                schemaJSON = String(data: data, encoding: .utf8)
+                if schemaJSON == nil {
+                    throw JSError.message("configSchema 序列化非 UTF-8")
+                }
+            } catch let e as JSError {
+                throw e
+            } catch {
+                throw JSError.message(
+                    "configSchema 序列化失败: \(error.localizedDescription)")
+            }
+        }
+        // capabilities 校验：声明了就必须在白名单内且函数真实存在
+        // （别名等价认：detail↔loadDetail、resolve↔loadResource、
+        // subtitle↔loadSubtitle、home/category 认 video 入口）；
+        // personCredits 认 detail 或 loadDetail（监工 F5）；
+        // 白名单含 subtitle（片⑤F3）与弹幕四名。
         var caps: [String]?
         if let raw = obj["capabilities"], !(raw is NSNull) {
-            guard let list = raw as? [String] else { throw JSError.message("capabilities 必须是字符串数组") }
-            let allowed: Set<String> = ["home", "category", "search", "detail", "resolve", "lyrics", "lazyImage", "person", "personCredits"]
-            let present = Set((obj["present"] as? [String]) ?? [])
-            for c in list {
-                if !allowed.contains(c) { throw JSError.message("capabilities 含不支持的入口: \(c)") }
-                if !present.contains(c) { throw JSError.message("capabilities 声明了 \(c) 但模块没有该函数") }
+            guard let list = raw as? [String] else {
+                throw JSError.message("capabilities 必须是字符串数组")
             }
-            if list.contains("personCredits") && !list.contains("detail") {
-                throw JSError.message("声明 personCredits 必须同时声明 detail")
+            let allowed: Set<String> = ["home", "category", "search", "detail", "resolve", "lyrics", "lazyImage", "person", "personCredits", "subtitle", "loadDetail", "loadResource", "loadSubtitle", "searchDanmu", "getDetail", "getDanmuDetail", "getComments", "getCommentsWithSegmentTime"]
+            let hasVideoEntry = contract.entries.contains { $0.type == "video" }
+            func capPresent(_ c: String) -> Bool {
+                if present.contains(c) { return true }
+                switch c {
+                case "detail": return present.contains("loadDetail")
+                case "loadDetail": return present.contains("detail")
+                case "resolve": return present.contains("loadResource")
+                case "loadResource": return present.contains("resolve")
+                case "subtitle": return present.contains("loadSubtitle")
+                case "loadSubtitle": return present.contains("subtitle")
+                case "home", "category": return hasVideoEntry
+                case "search":
+                    return contract.searchFunctionName
+                        .map { present.contains($0) } ?? false
+                case "person":
+                    return contract.entries.contains { $0.type == "person" }
+                default: return false
+                }
+            }
+            for c in list {
+                if !allowed.contains(c) {
+                    throw JSError.message("capabilities 含不支持的入口: \(c)")
+                }
+                if !capPresent(c) {
+                    throw JSError.message("capabilities 声明了 \(c) 但模块没有该函数")
+                }
+            }
+            if list.contains("personCredits"),
+               !list.contains("detail"), !list.contains("loadDetail"),
+               !present.contains("detail"), !present.contains("loadDetail") {
+                throw JSError.message("声明 personCredits 必须同时声明 detail 或 loadDetail")
             }
             caps = list
+        } else if !contract.isEmpty || isRex {
+            // 未声明 capabilities 的 Rex/契约模块按声明+present
+            // 合成（App 字幕/人物门禁认 capabilities，纯 Rex 模块
+            // 不合成则 loadSubtitle/person 永不被调，F1 链断点）
+            var synth: [String] = []
+            if contract.entries.contains(where: { $0.type == "video" }) {
+                synth += ["home", "category"]
+            }
+            if contract.searchFunctionName != nil || present.contains("search") {
+                synth.append("search")
+            }
+            if present.contains("loadDetail") { synth.append("loadDetail") }
+            if present.contains("detail") { synth.append("detail") }
+            // present 固定名同样合成：函数在场但 modules[] 未
+            // 声明 stream/subtitle/danmu 入口时，App 门禁不
+            // 误杀（片②二轮）
+            if contract.entries.contains(where: { $0.type == "stream" })
+                || present.contains("loadResource") {
+                synth += ["resolve", "loadResource"]
+            }
+            if contract.entries.contains(where: { $0.type == "subtitle" })
+                || present.contains("loadSubtitle") {
+                synth += ["subtitle", "loadSubtitle"]
+            }
+            if contract.entries.contains(where: { $0.type == "person" }) {
+                synth.append("person")
+            }
+            for e in contract.entries where e.type == "danmu" {
+                synth.append(e.id)
+            }
+            for name in ["searchDanmu", "getDetail", "getComments",
+                         "getCommentsWithSegmentTime"]
+            where present.contains(name) && !synth.contains(name) {
+                synth.append(name)
+            }
+            caps = synth.isEmpty ? nil : synth
         }
         // env 声明校验：路径形如 cookies.xxx / custom.xxx，≤128 条不重复
         var envPaths: [String]?
@@ -208,12 +2394,46 @@ final class JSModuleHost {
             }
             envPaths = list
         }
-        return (id, name, (obj["version"] as? String) ?? "1.0.0", obj["icon"] as? String, schemaJSON, caps, envPaths, obj["readme"] as? String)
+        // i18n 词典落盘（片⑤集成）：形态已在上方校验，序列化原样
+        // 带回 ModuleStore 存 JSModule.i18nJSON，展示名真翻译
+        var i18nJSON: String?
+        if let rawI18n = obj["i18n"], !(rawI18n is NSNull) {
+            do {
+                let data = try JSONSerialization.data(
+                    withJSONObject: rawI18n)
+                i18nJSON = String(data: data, encoding: .utf8)
+                if i18nJSON == nil {
+                    throw JSError.message("i18n 序列化非 UTF-8")
+                }
+            } catch let e as JSError {
+                throw e
+            } catch {
+                throw JSError.message(
+                    "i18n 序列化失败: \(error.localizedDescription)")
+            }
+        }
+        // 图片基址落盘带回（集成收口片①）：空串归 nil，
+        // ModuleStore 落 JSModule.baseUrl，相对图解析第一来源
+        let baseUrl = (obj["baseUrl"] as? String)
+            .flatMap { $0.isEmpty ? nil : $0 }
+        return (id, name, (obj["version"] as? String) ?? "1.0.0", obj["icon"] as? String, schemaJSON, caps, envPaths, obj["readme"] as? String, contract.requiredVersion, contract.contentType, paramsJSON, actionsJSON, i18nJSON, baseUrl)
     }
 
     // MARK: - 核心执行
-    private func run(entry: String, params: [String: Any], forceRefresh: Bool = false) async throws -> String {
+    /// 已解析入口执行：门禁/组合/放行判定在 callInternal 完成，
+    /// 这里只管 JSContext、桥、候选函数分发与超时毒化。
+    /// __meta 探针走同一路（contract=nil、不组合不门禁，门禁在
+    /// meta() 解析声明后判，探针须先读到声明）。
+    private func runResolved(_ resolved: ResolvedEntry,
+                             params effectiveParams: [String: Any],
+                             forceRefresh: Bool,
+                             contract: RexModuleContract?) async throws -> String {
         let module = self.module
+        let entry = resolved.functionName
+        let isMeta = resolved.raw == "__meta"
+        // openWebView/alert 仅全局动作/网页回调上下文可用
+        let actionContext = resolved.isGlobalAction
+        let isActionEntry = resolved.isAction
         // probe 占位 id 按代码哈希区分，毒化/限流不误伤其他模块导入（P0-9）
         let runKey = module.id == "probe" ? "probe:" + HamoFile.sha256(module.code) : module.id
         // lazyImage 不毒化：一张封面超时不能连坐整屏封面，靠并发上限+30 秒分档 bound
@@ -229,7 +2449,7 @@ final class JSModuleHost {
         }
         let token = JSCallToken()
         // 超时分档（P0-9）：meta 10 秒、封面 lazyImage 30 秒、其余入口 90 秒
-        let timeout: TimeInterval = entry == "__meta" ? 10 : (entry == "lazyImage" ? 30 : 90)
+        let timeout: TimeInterval = isMeta ? 10 : (entry == "lazyImage" ? 30 : 90)
         return try await withCheckedThrowingContinuation { cont in
             let queue: DispatchQueue = DispatchQueue(label: "js.host.\(module.id)")
             queue.async(execute: DispatchWorkItem {
@@ -263,9 +2483,18 @@ final class JSModuleHost {
                 // 尚不可知（探针模块 envPaths 恒为 nil），故 meta 阶段一律不注入任何凭据、
                 // 不开放真实 $http/openURL；正式入口也只按已存声明逐项注入，未声明
                 // （envPaths == nil）给空 cookies/custom，绝不给八家全集。
-                let isMeta = entry == "__meta"
-                self.installBridges(ctx: ctx, queue: queue, token: token, allowNetwork: !isMeta)
+                self.installBridges(ctx: ctx, queue: queue, token: token,
+                                    allowNetwork: !isMeta,
+                                    actionContext: actionContext,
+                                    globalActionNames: Set(contract?.globalActions.map { $0.functionName } ?? []))
                 ctx.evaluateScript(Self.shim)
+                // i18n 查找 locale 注入（词典在模块 WidgetMetadata/
+                // hawk.i18n，shim Widget.i18n 按查找链取，F6）
+                let locale = Locale.preferredLanguages.first ?? "zh-CN"
+                let localeJSON = (try? JSONSerialization.data(
+                    withJSONObject: locale, options: [.fragmentsAllowed]))
+                    .flatMap { String(data: $0, encoding: .utf8) } ?? "\"zh-CN\""
+                ctx.evaluateScript("globalThis.__merlinLocale = \(localeJSON);")
                 var envObj: [String: Any] = ["cookies": [String: Any](), "custom": [String: Any]()]
                 let declaredPaths = module.envPaths ?? Self.inferredEnvPaths(code: module.code)
                 if !isMeta, let paths = declaredPaths {
@@ -312,10 +2541,30 @@ final class JSModuleHost {
                         }
                     }
                 }
-                let cfgJSON = (try? JSONSerialization.data(withJSONObject: cfgObj)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+                // moduleConfig 不可 JSON 化（UD 里 Date/Data
+                // 等 plist 型）抛可读错（监工片②三轮 F7）：
+                // 旧版静默 {} 让模块拿空配置跑（token 类字段
+                // 消失还查不到因），不冒充无配置
+                let cfgJSON: String
+                do {
+                    let data = try JSONSerialization.data(
+                        withJSONObject: cfgObj)
+                    guard let text = String(
+                        data: data, encoding: .utf8) else {
+                        throw JSError.message(
+                            "moduleConfig 序列化非 UTF-8")
+                    }
+                    cfgJSON = text
+                } catch {
+                    let msg = "moduleConfig 不可 JSON 化，未运行: \(error.localizedDescription)"
+                    Self.recordDiagError(
+                        moduleId: module.id, message: msg)
+                    finish(.failure(JSError.message(msg)))
+                    return
+                }
                 ctx.evaluateScript("var __config = \(cfgJSON);")
                 let idJSON = (try? JSONSerialization.data(withJSONObject: module.id, options: [.fragmentsAllowed]))
-                    .flatMap { String(data: $0, encoding: .utf8) } ?? "\"\"" 
+                    .flatMap { String(data: $0, encoding: .utf8) } ?? "\"\""
                 let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
                 let appBuild = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
                 ctx.evaluateScript("$env.module.id = \(idJSON); $env.app.version = '\(appVersion)'; $env.app.build = '\(appBuild)'; Object.assign($env, \(envJSON));")
@@ -328,22 +2577,14 @@ final class JSModuleHost {
                     finish(.failure(JSError.message(recordedException)))
                     return
                 }
-                                guard let paramsJSON = (try? JSONSerialization.data(withJSONObject: params))
+                guard let paramsJSON = (try? JSONSerialization.data(withJSONObject: effectiveParams))
                     .flatMap({ String(data: $0, encoding: .utf8) }) else {
                     finish(.failure(JSError.message("params 序列化失败")))
                     return
                 }
                 let script: String
-                if entry == "__meta" {
-                    script = """
-                    (function(){
-                      var h = globalThis.hawk;
-                      if (!h || h.apiVersion !== 3 || h.type !== 'source') throw new Error('不是 apiVersion 3 source 模块');
-                      var names=['home','category','search','detail','resolve','lyrics','lazyImage','person','personCredits'];
-                      var present=names.filter(function(n){return typeof h[n]==='function';});
-                      return JSON.stringify({id:h.meta.id, name:h.meta.name, version:h.meta.version, icon:h.meta.icon||null, configSchema:h.configSchema||null, capabilities:h.capabilities||null, env:h.env||null, readme:(h.meta&&h.meta.readme)||h.readme||null, present:present});
-                    })()
-                    """
+                if isMeta {
+                    script = Self.metaScript
                     ctx.exception = nil
                     recordedException = nil
                     if let v = ctx.evaluateScript(script), !v.isUndefined {
@@ -357,22 +2598,60 @@ final class JSModuleHost {
                     }
                     return
                 }
-                let allowedEntries: Set<String> = ["home", "category", "search", "detail", "resolve", "lyrics", "lazyImage", "person", "personCredits", "__meta"]
-                guard allowedEntries.contains(entry) else {
-                    finish(.failure(JSError.message("入口不合法: \(entry)")))
-                    return
-                }
-                let entryJSON = (try? JSONSerialization.data(withJSONObject: entry, options: [.fragmentsAllowed]))
-                    .flatMap { String(data: $0, encoding: .utf8) } ?? "\"\""
+                let candidatesJSON = (try? JSONSerialization.data(
+                    withJSONObject: resolved.candidates))
+                    .flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
                 script = """
                 (async function(){
                   var h = globalThis.hawk;
-                  var __entry = \(entryJSON);
-                  if (!h || typeof h[__entry] !== 'function') throw new Error('模块没有 ' + __entry + ' 入口');
+                  var wm = globalThis.WidgetMetadata;
+                  var __candidates = \(candidatesJSON);
+                  function lookup(name){
+                    if (h && typeof h[name] === 'function') return h[name];
+                    if (typeof globalThis[name] === 'function') return globalThis[name];
+                    if (wm && typeof wm[name] === 'function') return wm[name];
+                    // const/let 顶层声明不挂 globalThis，间接 eval 认全局词法域
+                    if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name)) return null;
+                    try {
+                      var v = (0, eval)(name);
+                      if (typeof v === 'function') return v;
+                    } catch (e) {}
+                    return null;
+                  }
                   var params = \(paramsJSON);
+                  var link = (params && typeof params.link === 'string' && params.link)
+                    ? params.link
+                    : (params && params.id !== undefined && params.id !== null
+                        ? String(params.id)
+                        : (params && params.itemId !== undefined && params.itemId !== null
+                            ? String(params.itemId) : ''));
+                  var chosen = null, fn = null;
+                  for (var i = 0; i < __candidates.length; i++) {
+                    var cand = __candidates[i];
+                    var f = lookup(cand);
+                    if (!f) continue;
+                    // loadDetail 无 link 且有 detail 候选时让 detail 接
+                    if (cand === 'loadDetail' && !link
+                        && __candidates.indexOf('detail') >= 0
+                        && lookup('detail')) continue;
+                    chosen = cand; fn = f; break;
+                  }
+                  if (!fn) throw new Error('模块没有 ' + __candidates.join('/') + ' 入口');
                   globalThis.__merlinForceRefresh = \(forceRefresh ? "true" : "false");
-                  var context = {config:__config, instanceId:'default', requestId:'\(UUID().uuidString)', forceRefresh:\(forceRefresh ? "true" : "false")};
-                  var r = await h[__entry](params, context);
+                  var context = {config:__config, params:params, instanceId:'default', requestId:'\(UUID().uuidString)', forceRefresh:\(forceRefresh ? "true" : "false")};
+                  var r;
+                  if (chosen === 'loadDetail') {
+                    // Rex 定死：loadDetail 只收 link 字符串，不收参数对象
+                    if (!link) throw new Error('loadDetail 缺 link（条目须 type:url + link）');
+                    r = await fn(link);
+                    if (r === null || r === undefined) throw new Error('loadDetail 返回空（找不到应抛错或返回 []，不返 null）');
+                  } else {
+                    r = await fn(params, context);
+                  }
+                  if (\(isActionEntry ? "true" : "false")) {
+                    if (r === null || r === undefined) r = {};
+                    else if (typeof r === 'string') r = {message: r};
+                  }
                   return JSON.stringify(r === undefined ? null : r);
                 })()
                 """
@@ -409,32 +2688,466 @@ final class JSModuleHost {
         }
     }
 
+    /// meta 探针脚本：双形态合并读声明（WidgetMetadata 优先、
+    /// hawk 兜底，门禁字段候选全带回 Swift 取严），present 探
+    /// Rex 固定名 + 全部声明 functionName 真实存在性（F5）。
+    static let metaScript = #"""
+    (function(){
+      function J(v){ try { return v===undefined?null:JSON.parse(JSON.stringify(v)); } catch(e){ return null; } }
+      var h = globalThis.hawk;
+      var wm = globalThis.WidgetMetadata;
+      var isHawk = !!(h && h.apiVersion === 3 && h.type === 'source');
+      var isRex = !!(wm && typeof wm === 'object');
+      if (!isHawk && !isRex) throw new Error('不是 apiVersion 3 source 模块，也不是 Rex WidgetMetadata 模块');
+      var hmeta = isHawk ? (h.meta || {}) : {};
+      // 双形态逐字段合并取严非空（监工二轮片②-6）：一形态
+      // null/空串/空数组不遮蔽另一形态真声明；畸形（非数组
+      // 声明、循环引用）不被另一形态合法值盖掉，Swift 可读抛错
+      function forms(key){
+        return [isRex ? wm[key] : undefined,
+                isHawk ? h[key] : undefined,
+                hmeta[key]];
+      }
+      function nonEmpty(v){
+        return v !== undefined && v !== null
+          && !(Array.isArray(v) && v.length === 0)
+          && !(typeof v === 'string' && !v)
+          && !(typeof v === 'object' && !Array.isArray(v)
+               && Object.keys(v).length === 0);
+      }
+      function pick(key){
+        var vs = forms(key);
+        for (var i = 0; i < vs.length; i++) {
+          if (nonEmpty(vs[i])) return vs[i];
+        }
+        return undefined;
+      }
+      // 数组声明字段合并（监工片②三轮 F4）：任一身份键
+      // 交叉匹配（Rex {id,functionName} 与 hawk 只写
+      // functionName、或反之，是同一声明不拆两条）；
+      // 嵌套 params 按 name、editActions 按 id/functionName
+      // 交叉合并（不只补空丢另一形态的嵌套声明）；任一
+      // 形态字段非数组、嵌套 params/editActions 非数组、
+      // 身份键在场但非非空字符串 → __malformed 取严，
+      // 不被另一形态合法值盖掉洗白
+      function cloneDecl(el){
+        if (!el || typeof el !== 'object') return el;
+        var copy = Object.assign({}, el);
+        ['params', 'editActions'].forEach(function(k){
+          if (Array.isArray(copy[k])) {
+            copy[k] = copy[k].map(function(e){
+              return (e && typeof e === 'object')
+                ? Object.assign({}, e) : e;
+            });
+          }
+        });
+        return copy;
+      }
+      function mergeElements(out, els, idKeys){
+        for (var n = 0; n < els.length; n++) {
+          var el = els[n];
+          if (!el || typeof el !== 'object'
+              || Array.isArray(el)) { out.push(el); continue; }
+          for (var j = 0; j < idKeys.length; j++) {
+            var iv = el[idKeys[j]];
+            if (iv !== undefined && iv !== null
+                && (typeof iv !== 'string' || !iv)) {
+              return false;
+            }
+          }
+          var dst = null;
+          for (var a = 0; a < out.length && !dst; a++) {
+            var cand = out[a];
+            if (!cand || typeof cand !== 'object') continue;
+            for (var b = 0; b < idKeys.length; b++) {
+              var key = idKeys[b];
+              if (typeof el[key] === 'string' && el[key]
+                  && cand[key] === el[key]) {
+                dst = cand; break;
+              }
+            }
+          }
+          if (dst) {
+            if (!mergeDecl(dst, el)) return false;
+          } else {
+            out.push(cloneDecl(el));
+          }
+        }
+        return true;
+      }
+      function mergeDecl(dst, src){
+        var keys = Object.keys(src);
+        for (var i = 0; i < keys.length; i++) {
+          var k = keys[i], dv = dst[k], sv = src[k];
+          if (k === 'params' || k === 'editActions') {
+            var badD = dv !== undefined && dv !== null
+              && !Array.isArray(dv);
+            var badS = sv !== undefined && sv !== null
+              && !Array.isArray(sv);
+            if (badD || badS) {
+              dst[k] = {__malformed: true};
+              continue;
+            }
+            if (Array.isArray(dv) && Array.isArray(sv)) {
+              var merged = [];
+              var idKeys = k === 'params'
+                ? ['name'] : ['id', 'functionName'];
+              if (!mergeElements(merged, dv, idKeys)
+                  || !mergeElements(merged, sv, idKeys)) {
+                dst[k] = {__malformed: true};
+              } else {
+                dst[k] = merged;
+              }
+              continue;
+            }
+            if (!nonEmpty(dv) && nonEmpty(sv)) {
+              dst[k] = Array.isArray(sv)
+                ? sv.map(cloneDecl) : sv;
+            }
+            continue;
+          }
+          if (dv && sv && typeof dv === 'object'
+              && typeof sv === 'object'
+              && !Array.isArray(dv) && !Array.isArray(sv)) {
+            if (!mergeDecl(dv, sv)) return false;
+            continue;
+          }
+          if (!nonEmpty(dv) && nonEmpty(sv)) dst[k] = sv;
+        }
+        return true;
+      }
+      function mergeArrayField(key, idKeys){
+        var out = [], saw = false;
+        var vs = forms(key);
+        for (var i = 0; i < vs.length; i++) {
+          var v = vs[i];
+          if (v === undefined || v === null) continue;
+          saw = true;
+          if (!Array.isArray(v)) return {__malformed: true};
+          if (!mergeElements(out, v, idKeys)) {
+            return {__malformed: true};
+          }
+        }
+        if (!saw) return null;
+        var j = J(out);
+        return j === null ? {__malformed: true} : j;
+      }
+      function lookup(name){
+        if (isHawk && typeof h[name] === 'function') return true;
+        if (typeof globalThis[name] === 'function') return true;
+        if (isRex && typeof wm[name] === 'function') return true;
+        if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name)) return false;
+        try { return typeof (0, eval)(name) === 'function'; }
+        catch (e) { return false; }
+      }
+      var rexMissing = [];
+      if (isRex) {
+        // 必填须非空字符串，数字 id/version 不算声明齐全
+        if (typeof wm.id !== 'string' || !wm.id) rexMissing.push('id');
+        if (typeof wm.title !== 'string' || !wm.title) rexMissing.push('title');
+        if (typeof wm.version !== 'string' || !wm.version) rexMissing.push('version');
+        if (typeof wm.requiredVersion !== 'string' || !wm.requiredVersion) rexMissing.push('requiredVersion');
+        if (!Array.isArray(wm.modules) || wm.modules.length === 0) {
+          rexMissing.push('modules');
+        }
+      }
+      var names = ['home','category','search','detail','resolve','lyrics',
+        'lazyImage','person','personCredits','subtitle','loadDetail',
+        'loadResource','loadSubtitle','searchDanmu','getDetail',
+        'getComments','getCommentsWithSegmentTime'];
+      var modulesMerged = mergeArrayField('modules', ['id', 'functionName']);
+      var globalActionsMerged = mergeArrayField('globalActions', ['id', 'functionName']);
+      var globalParamsMerged = mergeArrayField('globalParams', ['name']);
+      var modules = Array.isArray(modulesMerged) ? modulesMerged : null;
+      var globalActions = Array.isArray(globalActionsMerged)
+        ? globalActionsMerged : null;
+      // search 双形态合并（F4）：任一形态在场畸形（非
+      // 字符串/对象、functionName 非非空字符串、params
+      // 非数组）→ __malformed，不被另一形态合法声明
+      // 盖掉；双形态同 functionName 时 params 按 name
+      // 合并，functionName 冲突亦畸形不静默取一
+      var searchDecl = null, searchSaw = false;
+      var searchBad = false, searchObj = null, searchFn = null;
+      forms('search').forEach(function(v){
+        if (v === undefined || v === null) return;
+        searchSaw = true;
+        var fn = null, obj = null;
+        if (typeof v === 'string' && v) {
+          fn = v;
+        } else if (v && typeof v === 'object'
+                   && !Array.isArray(v)
+                   && typeof v.functionName === 'string'
+                   && v.functionName) {
+          fn = v.functionName;
+          obj = v;
+          if (v.params !== undefined && v.params !== null
+              && !Array.isArray(v.params)) searchBad = true;
+        } else {
+          searchBad = true;
+          return;
+        }
+        if (searchFn && searchFn !== fn) searchBad = true;
+        searchFn = searchFn || fn;
+        if (obj) {
+          if (!searchObj) searchObj = cloneDecl(obj);
+          else mergeDecl(searchObj, obj);
+        }
+      });
+      if (searchBad) {
+        searchDecl = {__malformed: true};
+      } else if (searchObj) {
+        if (searchObj.params
+            && searchObj.params.__malformed) {
+          searchDecl = {__malformed: true};
+        } else {
+          searchDecl = J(searchObj) || {__malformed: true};
+        }
+      } else if (searchFn) {
+        searchDecl = searchFn;
+      } else if (searchSaw) {
+        searchDecl = {__malformed: true};
+      }
+      var searchRaw = searchDecl;
+      function collectFn(list){
+        if (!Array.isArray(list)) return;
+        list.forEach(function(o){
+          if (o && typeof o.functionName === 'string') names.push(o.functionName);
+          if (o && Array.isArray(o.editActions)) collectFn(o.editActions);
+        });
+      }
+      collectFn(modules);
+      collectFn(globalActions);
+      if (searchRaw && typeof searchRaw === 'object'
+          && typeof searchRaw.functionName === 'string') {
+        names.push(searchRaw.functionName);
+      } else if (typeof searchRaw === 'string') {
+        names.push(searchRaw);
+      }
+      var seen = {}, present = [];
+      names.forEach(function(n){
+        if (seen[n]) return;
+        seen[n] = 1;
+        if (lookup(n)) present.push(n);
+      });
+      // 字段在场但 JSON 化失败（循环引用等）回 __malformed，
+      // 不回 null 静默当未声明（片②二轮）
+      function field(v){
+        if (v === undefined || v === null) return null;
+        var j = J(v);
+        return j === null ? {__malformed: true} : j;
+      }
+      function firstString(){
+        for (var i = 0; i < arguments.length; i++) {
+          if (typeof arguments[i] === 'string' && arguments[i]) {
+            return arguments[i];
+          }
+        }
+        return null;
+      }
+      // id/version 严版（F4）：扫全部候选，任一形态在场
+      // 非字符串（数字/对象等）→ __malformed，不被另一
+      // 形态合法字符串洗白；全合法才按优先序取首个
+      function strictFirstString(){
+        var first = null;
+        for (var i = 0; i < arguments.length; i++) {
+          var v = arguments[i];
+          if (v === undefined || v === null || v === '') {
+            continue;
+          }
+          if (typeof v !== 'string') {
+            return {__malformed: true};
+          }
+          if (!first) first = v;
+        }
+        return first;
+      }
+      // 门禁候选：畸形（循环引用/函数等 JSON 化失败）回
+      // __malformed 标记，Swift 抛错，不回 null 被跳过绕门禁
+      function candidates(key){
+        var out = [];
+        forms(key).forEach(function(v){
+          if (v === undefined || v === null) return;
+          var j = J(v);
+          out.push(j === null ? {__malformed: true} : j);
+        });
+        return out;
+      }
+      // detailCacheDuration 取严=较小者（缓存更短更新鲜）；
+      // 任一形态非数字在场原样带回 Swift 抛错不遮蔽
+      function strictCache(){
+        var vals = forms('detailCacheDuration').filter(function(v){
+          return v !== undefined && v !== null;
+        });
+        if (!vals.length) return null;
+        for (var i = 0; i < vals.length; i++) {
+          // NaN/Infinity 也是 number：JSON 化变 null 会
+          // 静默走默认 60（F4），非有限一律畸形带回抛错
+          if (typeof vals[i] !== 'number'
+              || !isFinite(vals[i])) {
+            return {__malformed: true};
+          }
+        }
+        return Math.min.apply(null, vals);
+      }
+      // continuousPlay 任一形态 true 即 true；非布尔在场带回抛错
+      function strictContinuous(){
+        var vals = forms('continuousPlay').filter(function(v){
+          return v !== undefined && v !== null;
+        });
+        if (!vals.length) return null;
+        for (var i = 0; i < vals.length; i++) {
+          if (typeof vals[i] !== 'boolean') return J(vals[i]) ?? {__malformed: true};
+        }
+        return vals.indexOf(true) >= 0;
+      }
+      // i18n 逐形态验对象（片②-6）：任一形态 i18n 非对象、
+      // locale 表非对象、译文非字符串 → __malformed，不被
+      // 另一形态合法词典盖掉；合法多形态按 locale 逐键合并
+      // （Rex 优先，hawk 补缺）
+      function mergedI18n(){
+        var out = null;
+        var vs = forms('i18n');
+        for (var i = vs.length - 1; i >= 0; i--) {
+          var v = vs[i];
+          if (v === undefined || v === null) continue;
+          if (typeof v !== 'object' || Array.isArray(v)) {
+            return {__malformed: true};
+          }
+          var locales = Object.keys(v);
+          for (var a = 0; a < locales.length; a++) {
+            var table = v[locales[a]];
+            if (!table || typeof table !== 'object'
+                || Array.isArray(table)) return {__malformed: true};
+            var keys = Object.keys(table);
+            for (var b = 0; b < keys.length; b++) {
+              if (typeof table[keys[b]] !== 'string') {
+                return {__malformed: true};
+              }
+            }
+          }
+          if (!out) out = {};
+          locales.forEach(function(loc){
+            var normLoc = String(loc).toLowerCase()
+              .replace(/_/g, '-');
+            out[normLoc] = Object.assign(
+              {}, out[normLoc] || {}, v[loc]);
+          });
+        }
+        if (!out) return null;
+        var j = J(out);
+        return j === null ? {__malformed: true} : j;
+      }
+      return JSON.stringify({
+        isHawk: isHawk,
+        isRex: isRex,
+        rexMissing: rexMissing,
+        // 双形态字符串优先：一形态数字 id/version 不遮蔽
+        // 另一形态合法字符串声明（片②二轮）
+        id: strictFirstString(hmeta.id,
+                              isRex ? wm.id : null,
+                              isHawk ? h.id : null),
+        rexId: strictFirstString(isRex ? wm.id : null),
+        hawkId: strictFirstString(hmeta.id,
+                                  isHawk ? h.id : null),
+        name: firstString(hmeta.name, hmeta.title,
+                          isRex ? wm.title : null),
+        version: strictFirstString(hmeta.version,
+                                   isRex ? wm.version : null,
+                                   isHawk ? h.version : null),
+        icon: firstString(hmeta.icon, hmeta.iconurl, hmeta.iconUrl,
+                          hmeta.iconURL,
+                          isRex ? wm.iconurl : null,
+                          isRex ? wm.iconUrl : null,
+                          isRex ? wm.iconURL : null),
+        configSchema: field(isHawk ? h.configSchema : null),
+        capabilities: field(isHawk ? h.capabilities : null),
+        env: field(isHawk ? h.env : null),
+        readme: firstString(hmeta.readme, pick('readme'),
+                            pick('description')),
+        present: present,
+        requiredVersions: candidates('requiredVersion'),
+        contentTypes: candidates('contentType'),
+        detailCacheDuration: strictCache(),
+        continuousPlay: strictContinuous(),
+        globalParams: globalParamsMerged,
+        modules: modulesMerged,
+        globalActions: globalActionsMerged,
+        searchDecl: searchDecl,
+        i18n: mergedI18n(),
+        // 图片基址声明（集成收口片①）：metadata 顶层
+        // baseUrl 优先、imageBaseUrl 兜底，pick 认双形态
+        // （WidgetMetadata/hawk/hmeta）；非字符串原样带回
+        // Swift 抛错，不静默当未声明
+        baseUrl: field(pick('baseUrl') ?? pick('imageBaseUrl'))
+      });
+    })()
+    """#
+
     // MARK: - 原生桥
-    private func installBridges(ctx: JSContext, queue: DispatchQueue, token: JSCallToken, allowNetwork: Bool) {
+    private func installBridges(ctx: JSContext, queue: DispatchQueue, token: JSCallToken, allowNetwork: Bool, actionContext: Bool = false, globalActionNames: Set<String> = []) {
         let moduleId = module.id
         let moduleVersion = module.version
         // __native(name, payloadJSON, callback) callback(errString, resultJSON)
         let native: @convention(block) (String, String, JSValue) -> Void = { name, payload, cb in
-            let obj = (try? JSONSerialization.jsonObject(with: Data(payload.utf8))) as? [String: Any] ?? [:]
+            // payload 解析失败回桥错误不拿空对象静默跑（片②-8）：
+            // 空对象会把 http/storage 等误判缺参或写空键
+            let parsedPayload: [String: Any]?
+            do {
+                parsedPayload = try JSONSerialization.jsonObject(
+                    with: Data(payload.utf8)) as? [String: Any]
+            } catch {
+                parsedPayload = nil
+                Self.recordDiagError(
+                    moduleId: moduleId,
+                    message: "桥 \(name) payload 解析失败: \(error.localizedDescription)")
+            }
+            let obj = parsedPayload ?? [:]
             func done(_ err: String?, _ result: Any?, sync: Bool = false) {
                 let deliver = {
                     // P0-9：超时/结束后异步回调直接丢弃，不再唤醒 JS；
                     // 同步桥（JS 正等返回值）回取消错误让其抛错收尾
                     if token.isCancelled && !sync { return }
                     var args: [Any] = []
-                    if token.isCancelled { args.append("执行已取消（超时）") }
-                    else if let err { args.append(err) }
-                    else { args.append(NSNull()) }
-                    if let result,
-                       let data = try? JSONSerialization.data(withJSONObject: result),
-                       let s = String(data: data, encoding: .utf8) {
-                        args.append(s)
+                    let cancelled = token.isCancelled
+                    if cancelled {
+                        args.append("执行已取消（超时）")
+                        args.append(NSNull())
+                    } else if let err {
+                        args.append(err)
+                        args.append(NSNull())
+                    } else if let result {
+                        // result 序列化失败回桥错误（监工片②
+                        // 三轮 F7）：旧版回 NSNull 冒充成功，
+                        // JS 拿到 null 当正常空结果静默错位
+                        do {
+                            let data = try JSONSerialization
+                                .data(withJSONObject: result)
+                            guard let s = String(
+                                data: data, encoding: .utf8)
+                            else {
+                                throw JSError.message(
+                                    "桥 \(name) result 序列化非 UTF-8")
+                            }
+                            args.append(NSNull())
+                            args.append(s)
+                        } catch {
+                            let msg = "桥 \(name) result 序列化失败: \(error.localizedDescription)"
+                            Self.recordDiagError(
+                                moduleId: moduleId, message: msg)
+                            args.append(msg)
+                            args.append(NSNull())
+                        }
                     } else {
+                        args.append(NSNull())
                         args.append(NSNull())
                     }
                     cb.call(withArguments: args)
                 }
                 if sync { deliver() } else { queue.async(execute: deliver) }
+            }
+            if parsedPayload == nil {
+                done("桥 payload 不是合法 JSON 对象", nil, sync: true)
+                return
             }
             // P0-9 桥入口查取消令牌：超时后 storage/toast/openURL/http 等副作用全拦
             if token.isCancelled {
@@ -451,7 +3164,20 @@ final class JSModuleHost {
             case "http":
                 // P0-1：__meta 探针阶段 $http 直接拒绝，顶层代码无法借探针外发任何数据
                 guard allowNetwork else { done("__meta 阶段禁止 $http 网络访问", nil); break }
-                Self.http(obj, moduleId: moduleId) { err, res in done(err, res) }
+                Self.http(obj, moduleId: moduleId) { err, res in
+                    // 诊断请求日志只记方法+host+状态（不记 query/token）
+                    let host = URL(string: obj["url"] as? String ?? "")?.host ?? "?"
+                    let method = (obj["method"] as? String ?? "GET").uppercased()
+                    if let err {
+                        Self.recordDiagRequest(moduleId: moduleId,
+                            line: "\(method) \(host) 失败 \(Self.sanitizeError(err))")
+                    } else {
+                        let status = (res as? [String: Any])?["status"] as? NSNumber
+                        Self.recordDiagRequest(moduleId: moduleId,
+                            line: "\(method) \(host) HTTP \(status?.intValue ?? 0)")
+                    }
+                    done(err, res)
+                }
             case "sleep":
                 let ms = min(max((obj["ms"] as? NSNumber)?.doubleValue ?? 0, 0), 60000)
                 queue.asyncAfter(deadline: .now() + ms / 1000) { done(nil, ["ok": true]) }
@@ -490,8 +3216,12 @@ final class JSModuleHost {
                 let msg = String((obj["msg"] as? String ?? "").prefix(256))
                 let allowed = Self.toastAllowed(moduleId: moduleId)
                 if allowed {
+                    // 投递竞态（监工FAIL）：入口已查 token 且同步
+                    // 回 ok，内层再查 token 会在动作刚结束/超时
+                    // 取消与主队列投递竞态时静默吞 toast（回了
+                    // ok 却没显）；已受理即投递，不再内层守卫。
+                    // openURL/alert 是交互呈现、未受理，保留守卫
                     DispatchQueue.main.async {
-                        guard !token.isCancelled else { return }
                         NotificationCenter.default.post(name: Notification.Name("MerlinToast"), object: msg)
                     }
                 }
@@ -507,7 +3237,8 @@ final class JSModuleHost {
                 // P1-宿7：无手势跳浏览器须用户确认域名，取消抛错（协议：打开失败抛错）
                 DispatchQueue.main.async {
                     guard !token.isCancelled else { return }
-                    guard let vc = Self.topViewController() else {
+                    guard let vc = Self.topViewController(),
+                          vc.view.window != nil else {
                         done("当前无法打开链接（无前台界面）", nil); return
                     }
                     let alert = UIAlertController(
@@ -584,8 +3315,162 @@ final class JSModuleHost {
                                 ext: obj["ext"] as? String ?? "mp4")
                 done(nil, ["ok": true], sync: true)
             case "log":
-                NSLog("[JS %@] %@", moduleId, String(describing: obj["msg"] ?? ""))
+                // console.log 进诊断台（F7）；__meta 探针不落诊断
+                // （probe 占位 id 会污染），NSLog 脱敏截断
+                let logMsg = String(describing: obj["msg"] ?? "")
+                NSLog("[JS %@] %@", moduleId,
+                      String(Self.sanitizeError(logMsg).prefix(500)))
+                if allowNetwork {
+                    Self.recordDiagConsole(moduleId: moduleId,
+                                           message: logMsg)
+                }
                 done(nil, ["ok": true], sync: true)
+            case "storageKeys":
+                done(nil, ["keys": KVStore.shared.storageKeys(moduleId)], sync: true)
+            case "sharedCacheGet", "sharedCacheSet", "sharedCacheRemove",
+                 "sharedCacheKeys", "sharedCacheClear":
+                // Widget.sharedCache 跨模块命名空间、无自动过期；
+                // 命名空间放宽（F6）：中文/冒号/斜杠等可读名都认，
+                // 只拒空、超长与控制字符；落键时 %/. 转义防串键
+                let ns = obj["ns"] as? String ?? ""
+                let nsOK = !ns.isEmpty && ns.count <= 256
+                    && ns.unicodeScalars.allSatisfy {
+                        !CharacterSet.controlCharacters.contains($0)
+                    }
+                guard nsOK else {
+                    done("sharedCache 命名空间不合法（须非空、≤256 字、无控制字符）", nil, sync: true)
+                    break
+                }
+                let skey = obj["key"] as? String ?? ""
+                if name != "sharedCacheKeys" && name != "sharedCacheClear",
+                   skey.isEmpty {
+                    done("sharedCache key 不能为空", nil, sync: true)
+                    break
+                }
+                switch name {
+                case "sharedCacheGet":
+                    done(nil, ["value": KVStore.shared.sharedCacheGet(ns, skey) ?? NSNull()], sync: true)
+                case "sharedCacheSet":
+                    if KVStore.shared.sharedCacheSet(ns, skey, obj["value"]) {
+                        done(nil, ["ok": true], sync: true)
+                    } else {
+                        done("sharedCache 写入失败：值不可 JSON 序列化", nil, sync: true)
+                    }
+                case "sharedCacheRemove":
+                    KVStore.shared.sharedCacheRemove(ns, skey)
+                    done(nil, ["ok": true], sync: true)
+                case "sharedCacheKeys":
+                    done(nil, ["keys": KVStore.shared.sharedCacheKeys(ns)], sync: true)
+                default:
+                    KVStore.shared.sharedCacheClear(ns)
+                    done(nil, ["ok": true], sync: true)
+                }
+            case "tmdbGet":
+                guard allowNetwork else { done("__meta 阶段禁止 Widget.tmdb 网络访问", nil); break }
+                Self.tmdb(obj, moduleId: moduleId) { err, res in done(err, res) }
+            case "openWebView":
+                // 仅全局动作/网页回调上下文可用；呈现归 UI 片
+                // （MerlinOpenWebView 通知），运行时负责上下文门禁、
+                // URL 校验与 callback URL 生成附挂。不读 Cookie/DOM。
+                guard actionContext else {
+                    done("Widget.openWebView 仅全局设置动作/网页回调中可用，后台加载/搜索/播放不可用", nil, sync: true)
+                    break
+                }
+                guard var comps = URLComponents(string: obj["url"] as? String ?? ""),
+                      let scheme = comps.scheme?.lowercased(),
+                      scheme == "http" || scheme == "https",
+                      let host = comps.host, !host.isEmpty,
+                      comps.user == nil, comps.password == nil else {
+                    done("openWebView URL 不支持（只许带 host、无账密的 http/https）", nil, sync: true)
+                    break
+                }
+                let callbackAction = obj["callbackAction"] as? String
+                // callbackAction 必须是已声明全局动作（F6）
+                if let callbackAction, !callbackAction.isEmpty,
+                   !globalActionNames.contains(callbackAction) {
+                    done("openWebView callbackAction 未声明为 globalActions: \(callbackAction)", nil, sync: true)
+                    break
+                }
+                let callback = RexContract.callbackURL(
+                    moduleId: moduleId, action: callbackAction)
+                // App 生成的 callback 覆盖 URL 已有 callback 参数
+                // （模块/网页预置 callback 不许冒充宿主回调，F6）
+                var items = (comps.queryItems ?? [])
+                    .filter { $0.name != "callback" }
+                items.append(URLQueryItem(name: "callback", value: callback))
+                comps.queryItems = items
+                let finalURL = comps.string ?? (obj["url"] as? String ?? "")
+                // 投递竞态同 toast：入口已查 token+上下文/URL
+                // 校验且同步回 ok，内层 token 守卫会在动作结束
+                // 取消与主队列投递竞态时静默吞 openWebView；
+                // 已受理即投递（openURL/alert 交互呈现保留守卫）
+                DispatchQueue.main.async {
+                    NotificationCenter.default.post(
+                        name: Notification.Name("MerlinOpenWebView"),
+                        object: nil,
+                        userInfo: ["moduleId": moduleId,
+                                   "url": finalURL,
+                                   "title": obj["title"] as? String ?? "",
+                                   "callbackAction": callbackAction ?? "",
+                                   "callbackUrl": callback,
+                                   "authSession": (obj["authSession"] as? NSNumber)?.boolValue ?? false,
+                                   "ephemeral": (obj["ephemeral"] as? NSNumber)?.boolValue ?? false])
+                }
+                done(nil, ["ok": true, "callbackUrl": callback], sync: true)
+            case "alert":
+                guard actionContext else {
+                    done("Widget.alert 仅全局设置动作/网页回调中可用，后台加载/搜索/播放不可用", nil, sync: true)
+                    break
+                }
+                let title = String((obj["title"] as? String ?? "").prefix(200))
+                let message = String((obj["message"] as? String ?? "").prefix(1000))
+                let confirmTitle = obj["confirmTitle"] as? String ?? "确定"
+                let cancelTitle = obj["cancelTitle"] as? String
+                // 无前台 VC/window 立即抛错，不挂到入口 90 秒超时
+                // （监工 F6）；呈现后看门狗查 alert 真上屏，未上屏
+                // 同样快速失败。只回一次。
+                let answerLock = NSLock()
+                var answered = false
+                func answer(_ err: String?, _ result: Any?) {
+                    answerLock.lock()
+                    if answered { answerLock.unlock(); return }
+                    answered = true
+                    answerLock.unlock()
+                    done(err, result)
+                }
+                DispatchQueue.main.async {
+                    if token.isCancelled {
+                        answer("执行已取消（超时）", nil)
+                        return
+                    }
+                    guard let vc = Self.topViewController(),
+                          vc.view.window != nil else {
+                        answer("当前无法弹窗（无前台界面）", nil)
+                        return
+                    }
+                    let alert = UIAlertController(
+                        title: title.isEmpty ? nil : title,
+                        message: message.isEmpty ? nil : message,
+                        preferredStyle: .alert)
+                    if let cancelTitle {
+                        alert.addAction(UIAlertAction(title: cancelTitle, style: .cancel) { _ in
+                            answer(nil, ["confirmed": false, "cancelled": true])
+                        })
+                    }
+                    alert.addAction(UIAlertAction(title: confirmTitle, style: .default) { _ in
+                        answer(nil, ["confirmed": true, "cancelled": false])
+                    })
+                    vc.present(alert, animated: true)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                        answerLock.lock()
+                        let pending = !answered
+                        answerLock.unlock()
+                        if pending, alert.view.window == nil {
+                            alert.dismiss(animated: false)
+                            answer("当前无法弹窗（界面未就绪）", nil)
+                        }
+                    }
+                }
             default:
                 done("未知桥: \(name)", nil)
             }
@@ -663,22 +3548,84 @@ final class JSModuleHost {
         req.setValue(merged, forHTTPHeaderField: "Cookie")
     }
 
+    /// 表单/查询标量字符串化定死（监工二轮片②-7）：null 跳过
+    /// （不发 "<null>"/"null"）、数组逐元素重复键、bool 发
+    /// true/false、嵌套对象 JSON 串、其余 NSNumber stringValue。
+    private static func formScalar(_ v: Any) -> String? {
+        if v is NSNull { return nil }
+        if let s = v as? String { return s }
+        if let n = v as? NSNumber {
+            if String(cString: n.objCType) == "c" {
+                return n.boolValue ? "true" : "false"
+            }
+            return n.stringValue
+        }
+        if v is [String: Any] || v is [Any] {
+            guard let d = try? JSONSerialization.data(
+                withJSONObject: v),
+                  let s = String(data: d, encoding: .utf8)
+            else { return nil }
+            return s
+        }
+        return "\(v)"
+    }
+    /// dict/pairs 展开为有序键值对：数组重复键、null 元素跳过；
+    /// dict 按键排序保确定性（旧版字典序随机），pairs 保原序
+    /// （URLSearchParams/FormData/serializeArray 顺序语义）。
+    private static func formPairs(dict: [String: Any]?,
+                                  pairs: [[Any]]?) -> [(String, String)] {
+        var out: [(String, String)] = []
+        func add(_ k: String, _ v: Any) {
+            if let arr = v as? [Any] {
+                for e in arr {
+                    if let s = formScalar(e) { out.append((k, s)) }
+                }
+            } else if let s = formScalar(v) {
+                out.append((k, s))
+            }
+        }
+        if let pairs {
+            for pair in pairs where pair.count >= 2 {
+                if let k = formScalar(pair[0]) { add(k, pair[1]) }
+            }
+        }
+        if let dict {
+            for k in dict.keys.sorted() { add(k, dict[k]!) }
+        }
+        return out
+    }
+    /// application/x-www-form-urlencoded 编码：空格 +、
+    /// 非保留字符 %XX（旧版 alphanumerics 集把 -_.~ 也编码）
+    private static func formEncode(_ pairs: [(String, String)]) -> String {
+        func enc(_ s: String) -> String {
+            var out = ""
+            for byte in s.utf8 {
+                switch byte {
+                case 0x41...0x5A, 0x61...0x7A, 0x30...0x39,
+                     0x2D, 0x5F, 0x2E, 0x7E:
+                    out.append(Character(UnicodeScalar(byte)))
+                case 0x20:
+                    out.append("+")
+                default:
+                    out += String(format: "%%%02X", byte)
+                }
+            }
+            return out
+        }
+        return pairs.map { "\(enc($0.0))=\(enc($0.1))" }
+            .joined(separator: "&")
+    }
     private static func http(_ o: [String: Any], moduleId: String, completion: @escaping (String?, Any?) -> Void) {
         guard let urlStr = o["url"] as? String, var comps = URLComponents(string: urlStr) else {
             completion("URL 无效", nil); return
         }
-        if let params = o["params"] as? [String: Any], !params.isEmpty {
+        // params dict + paramsPairs（URLSearchParams 重复键保序）
+        let queryPairs = formPairs(dict: o["params"] as? [String: Any],
+                                   pairs: o["paramsPairs"] as? [[Any]])
+        if !queryPairs.isEmpty {
             var items = comps.queryItems ?? []
-            for (k, v) in params {
-                if let arr = v as? [Any] {
-                    for e in arr { items.append(URLQueryItem(name: k, value: "\(e)")) }
-                } else if v is [String: Any],
-                          let d = try? JSONSerialization.data(withJSONObject: v),
-                          let s = String(data: d, encoding: .utf8) {
-                    items.append(URLQueryItem(name: k, value: s))
-                } else if !(v is NSNull) {
-                    items.append(URLQueryItem(name: k, value: "\(v)"))
-                }
+            for (k, v) in queryPairs {
+                items.append(URLQueryItem(name: k, value: v))
             }
             comps.queryItems = items
         }
@@ -690,23 +3637,46 @@ final class JSModuleHost {
         req.httpMethod = (o["method"] as? String ?? "GET").uppercased()
         req.timeoutInterval = min(max(((o["timeout"] as? NSNumber)?.doubleValue ?? 30000) / 1000, 1), 60)
         if let headers = o["headers"] as? [String: Any] {
-            for (k, v) in headers { req.setValue("\(v)", forHTTPHeaderField: k) }
+            for (k, v) in headers {
+                if let s = formScalar(v) {
+                    req.setValue(s, forHTTPHeaderField: k)
+                }
+            }
         }
-        if let data = o["data"] {
+        // dataPairs：URLSearchParams/FormData 转表单（shim 展开，
+        // 重复键保序）；data dict + form CT 同走 formPairs
+        if let dataPairs = o["dataPairs"] as? [[Any]] {
+            let pairs = formPairs(dict: nil, pairs: dataPairs)
+            req.httpBody = formEncode(pairs).data(using: .utf8)
+            if req.value(forHTTPHeaderField: "Content-Type") == nil {
+                req.setValue("application/x-www-form-urlencoded",
+                             forHTTPHeaderField: "Content-Type")
+            }
+        } else if let data = o["data"] {
             if let s = data as? String {
                 if (o["dataEncoding"] as? String) == "base64" {
-                    req.httpBody = Data(base64Encoded: s)
+                    guard let body = Data(base64Encoded: s) else {
+                        completion("请求体 base64 无效", nil); return
+                    }
+                    req.httpBody = body
                 } else {
                     req.httpBody = s.data(using: .utf8)
                 }
             } else if (req.value(forHTTPHeaderField: "Content-Type") ?? "").contains("application/x-www-form-urlencoded"),
                       let dict = data as? [String: Any] {
-                let body = dict.map { k, v in
-                    "\(k.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? k)=\("\(v)".addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "\(v)")"
-                }.joined(separator: "&")
-                req.httpBody = body.data(using: .utf8)
-            } else if let d = try? JSONSerialization.data(withJSONObject: data) {
-                req.httpBody = d
+                req.httpBody = formEncode(
+                    formPairs(dict: dict, pairs: nil)).data(using: .utf8)
+            } else {
+                // JSON 体序列化失败回错误不静默空体（片②-8/2796）
+                do {
+                    req.httpBody = try JSONSerialization.data(
+                        withJSONObject: data)
+                } catch {
+                    completion(
+                        "请求体 JSON 序列化失败: \(error.localizedDescription)",
+                        nil)
+                    return
+                }
                 if req.value(forHTTPHeaderField: "Content-Type") == nil {
                     req.setValue("application/json", forHTTPHeaderField: "Content-Type")
                 }
@@ -734,7 +3704,8 @@ final class JSModuleHost {
         let start = {
             let delegate = HTTPStreamDelegate(limit: limit, limitError: limitError,
                                               timeout: req.timeoutInterval,
-                                              moduleId: moduleId, useCookies: useCookies) { err, http, body in
+                                              moduleId: moduleId, useCookies: useCookies,
+                                              followRedirects: (o["allowRedirects"] as? Bool) != false) { err, http, body in
                 if let err { completion(err, nil); return }
                 let status = http?.statusCode ?? 0
                 var headers: [String: Any] = [:]
@@ -795,6 +3766,50 @@ final class JSModuleHost {
             }
         } else {
             start()
+        }
+    }
+
+    /// Widget.tmdb.get(path, {params})：key 只在宿主（设置里的
+    /// TMDB API Key），直返响应体不带 key；无 key 可读错误不编造；
+    /// 非 2xx 抛 HTTP <code>（与 Widget.http 同口径）。
+    private static func tmdb(_ o: [String: Any], moduleId: String,
+                             completion: @escaping (String?, Any?) -> Void) {
+        let key = CredentialStore.get(SettingsKey.tmdbKey) ?? ""
+        guard !key.isEmpty else {
+            completion("Widget.tmdb 需要先在设置里填 TMDB API Key（模块不放 key）", nil)
+            return
+        }
+        var path = (o["path"] as? String ?? "")
+            .trimmingCharacters(in: .whitespaces)
+        while path.hasPrefix("/") { path.removeFirst() }
+        guard !path.isEmpty, !path.contains("://"), !path.contains(".."),
+              !path.contains("?"), !path.contains("#") else {
+            completion("Widget.tmdb 路径不合法: \(path.prefix(80))（只许相对路径，如 movie/popular）", nil)
+            return
+        }
+        var params = (o["params"] as? [String: Any]) ?? [:]
+        params["api_key"] = key
+        let req: [String: Any] = [
+            "url": "https://api.themoviedb.org/3/" + path,
+            "method": "GET",
+            "params": params,
+            "timeout": 20000,
+            "cookies": false,
+        ]
+        http(req, moduleId: moduleId) { err, res in
+            if let err {
+                recordDiagRequest(moduleId: moduleId,
+                    line: "tmdb \(path) 失败 \(sanitizeError(err))")
+                completion(err, nil); return
+            }
+            let r = res as? [String: Any] ?? [:]
+            let status = (r["status"] as? NSNumber)?.intValue ?? 0
+            recordDiagRequest(moduleId: moduleId,
+                              line: "tmdb \(path) HTTP \(status)")
+            guard (200...299).contains(status) else {
+                completion("HTTP \(status): tmdb \(path)", nil); return
+            }
+            completion(nil, r["data"] ?? NSNull())
         }
     }
 
@@ -1001,14 +4016,17 @@ final class JSModuleHost {
 
         private let moduleId: String
         private let useCookies: Bool
+        private let followRedirects: Bool
         init(limit: Int, limitError: String, timeout: TimeInterval,
              moduleId: String = "", useCookies: Bool = false,
+             followRedirects: Bool = true,
              completion: @escaping (String?, HTTPURLResponse?, Data) -> Void) {
             self.limit = limit
             self.limitError = limitError
             self.timeout = timeout
             self.moduleId = moduleId
             self.useCookies = useCookies
+            self.followRedirects = followRedirects
             self.completion = completion
             super.init()
         }
@@ -1031,6 +4049,16 @@ final class JSModuleHost {
                         willPerformHTTPRedirection response: HTTPURLResponse,
                         newRequest request: URLRequest,
                         completionHandler: @escaping (URLRequest?) -> Void) {
+            // Widget.http allow_redirects:false：3xx 原样作最终响应
+            // 返回（JS 侧非 2xx 抛异常），不跟随、不当错误吞掉
+            if !followRedirects {
+                if useCookies {
+                    JSModuleHost.captureCookies(moduleId: moduleId,
+                                                response: response, store: true)
+                }
+                completionHandler(nil)
+                return
+            }
             lock.lock()
             redirectCount += 1
             let count = redirectCount
@@ -1155,49 +4183,304 @@ final class JSModuleHost {
           try { return decodeURIComponent(escape(bin)); } catch (e) { return bin; }
         };
       }
+      // URLSearchParams/FormData 按 WHATWG（监工片②三轮
+      // F6）：序列/记录/字符串三构造、set 原位替换、迭代器
+      // entries/keys/values、toString 表单编码（空格 +、
+      // 只保留字母数字与 * - . _）、has/delete 带 value
+      // 形参、size/sort。JSCore 无 URL 时才装 polyfill，
+      // URL 与 URLSearchParams 分开判缺不互相绑死。
+      function usvString(v){
+        if (typeof v === 'symbol') {
+          throw new TypeError('Symbol 不能转字符串参数');
+        }
+        return String(v);
+      }
+      function utf8BytesOf(str){
+        var bytes = [];
+        for (var i = 0; i < str.length; i++) {
+          var cp = str.charCodeAt(i);
+          if (cp >= 0xD800 && cp <= 0xDBFF) {
+            var lo = str.charCodeAt(i + 1);
+            if (lo >= 0xDC00 && lo <= 0xDFFF) {
+              cp = 0x10000 + ((cp - 0xD800) << 10)
+                + (lo - 0xDC00);
+              i++;
+            } else cp = 0xFFFD;
+          } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+            cp = 0xFFFD;
+          }
+          if (cp < 0x80) bytes.push(cp);
+          else if (cp < 0x800) {
+            bytes.push(0xC0 | (cp >> 6), 0x80 | (cp & 0x3F));
+          } else if (cp < 0x10000) {
+            bytes.push(0xE0 | (cp >> 12),
+                       0x80 | ((cp >> 6) & 0x3F),
+                       0x80 | (cp & 0x3F));
+          } else {
+            bytes.push(0xF0 | (cp >> 18),
+                       0x80 | ((cp >> 12) & 0x3F),
+                       0x80 | ((cp >> 6) & 0x3F),
+                       0x80 | (cp & 0x3F));
+          }
+        }
+        return bytes;
+      }
+      function utf8DecodeLossy(bytes){
+        var out = '', i = 0;
+        while (i < bytes.length) {
+          var b = bytes[i];
+          if (b < 0x80) { out += String.fromCharCode(b); i++; continue; }
+          var need = b >= 0xF0 ? 3 : (b >= 0xE0 ? 2
+                     : (b >= 0xC2 ? 1 : 0));
+          var cp = need === 3 ? (b & 0x07) : need === 2
+            ? (b & 0x0F) : need === 1 ? (b & 0x1F) : -1;
+          var ok = need > 0 && i + need < bytes.length;
+          if (ok) {
+            for (var j = 1; j <= need; j++) {
+              var cb = bytes[i + j];
+              if ((cb & 0xC0) !== 0x80) { ok = false; break; }
+              cp = (cp << 6) | (cb & 0x3F);
+            }
+          }
+          if (ok && ((need === 1 && cp < 0x80)
+              || (need === 2 && cp < 0x800)
+              || (need === 3 && cp < 0x10000)
+              || cp > 0x10FFFF
+              || (cp >= 0xD800 && cp <= 0xDFFF))) ok = false;
+          if (!ok) { out += '\uFFFD'; i++; continue; }
+          if (cp < 0x10000) out += String.fromCharCode(cp);
+          else {
+            cp -= 0x10000;
+            out += String.fromCharCode(
+              0xD800 + (cp >> 10), 0xDC00 + (cp & 0x3FF));
+          }
+          i += need + 1;
+        }
+        return out;
+      }
+      function formComponentEncode(s){
+        var bytes = utf8BytesOf(String(s)), out = '';
+        bytes.forEach(function(b){
+          if ((b >= 0x41 && b <= 0x5A)
+              || (b >= 0x61 && b <= 0x7A)
+              || (b >= 0x30 && b <= 0x39)
+              || b === 0x2A || b === 0x2D
+              || b === 0x2E || b === 0x5F) {
+            out += String.fromCharCode(b);
+          } else if (b === 0x20) out += '+';
+          else {
+            out += '%' + (b < 16 ? '0' : '')
+              + b.toString(16).toUpperCase();
+          }
+        });
+        return out;
+      }
+      function formComponentDecode(s){
+        var bytes = [];
+        for (var i = 0; i < s.length; i++) {
+          var ch = s[i];
+          if (ch === '+') { bytes.push(0x20); continue; }
+          if (ch === '%'
+              && /^[0-9A-Fa-f]{2}$/.test(s.slice(i + 1, i + 3))) {
+            bytes.push(parseInt(s.slice(i + 1, i + 3), 16));
+            i += 2;
+            continue;
+          }
+          var cp = s.charCodeAt(i);
+          if (cp >= 0xD800 && cp <= 0xDBFF
+              && i + 1 < s.length) {
+            utf8BytesOf(s.slice(i, i + 2))
+              .forEach(function(b){ bytes.push(b); });
+            i++;
+          } else {
+            utf8BytesOf(ch)
+              .forEach(function(b){ bytes.push(b); });
+          }
+        }
+        return utf8DecodeLossy(bytes);
+      }
+      function pairsIterator(pairs, kind){
+        var i = 0;
+        var it = {next: function(){
+          if (i >= pairs.length) {
+            return {value: undefined, done: true};
+          }
+          var p = pairs[i++];
+          return {value: kind === 'keys' ? p[0]
+                   : kind === 'values' ? p[1]
+                   : [p[0], p[1]], done: false};
+        }};
+        if (typeof Symbol !== 'undefined'
+            && Symbol.iterator) {
+          it[Symbol.iterator] = function(){ return it; };
+        }
+        return it;
+      }
+      function setPairInPlace(pairs, k, v){
+        // WHATWG set：原位替换首个、删其余同名，不移位
+        var found = false;
+        for (var i = 0; i < pairs.length; i++) {
+          if (pairs[i][0] !== k) continue;
+          if (!found) { pairs[i] = [k, v]; found = true; }
+          else { pairs.splice(i, 1); i--; }
+        }
+        if (!found) pairs.push([k, v]);
+      }
+      if (typeof globalThis.URLSearchParams !== 'function') {
+        globalThis.URLSearchParams = function(init) {
+          this._pairs = [];
+          if (init === undefined) return;
+          var self = this;
+          if (typeof init === 'string') {
+            init.replace(/^\?/, '').split('&')
+              .forEach(function(p) {
+                if (!p) return;
+                var i = p.indexOf('=');
+                self._pairs.push([
+                  formComponentDecode(
+                    i < 0 ? p : p.slice(0, i)),
+                  formComponentDecode(
+                    i < 0 ? '' : p.slice(i + 1))]);
+              });
+            return;
+          }
+          if (init && typeof init === 'object'
+              && typeof Symbol !== 'undefined'
+              && typeof init[Symbol.iterator] === 'function') {
+            var seq = [];
+            var iter = init[Symbol.iterator]();
+            var step;
+            while (!(step = iter.next()).done) {
+              seq.push(step.value);
+            }
+            seq.forEach(function(entry) {
+              if (!entry || typeof entry !== 'object'
+                  || typeof entry[Symbol.iterator]
+                     !== 'function') {
+                throw new TypeError(
+                  'URLSearchParams 序列项必须是 [name, value] 对');
+              }
+              var pair = [];
+              var it2 = entry[Symbol.iterator]();
+              var s2;
+              while (!(s2 = it2.next()).done) {
+                pair.push(s2.value);
+              }
+              if (pair.length !== 2) {
+                throw new TypeError(
+                  'URLSearchParams 序列项必须是 [name, value] 对');
+              }
+              self._pairs.push([usvString(pair[0]),
+                                usvString(pair[1])]);
+            });
+            return;
+          }
+          if (init && typeof init === 'object') {
+            Object.keys(init).forEach(function(k) {
+              self._pairs.push([k, usvString(init[k])]);
+            });
+            return;
+          }
+          // null/数字/布尔按 USVString 解析（WHATWG）
+          var asStr = usvString(init);
+          asStr.split('&').forEach(function(p) {
+            if (!p) return;
+            var i = p.indexOf('=');
+            self._pairs.push([
+              formComponentDecode(i < 0 ? p : p.slice(0, i)),
+              formComponentDecode(i < 0 ? '' : p.slice(i + 1))]);
+          });
+        };
+        URLSearchParams.prototype.get = function(k) {
+          k = usvString(k);
+          for (var i = 0; i < this._pairs.length; i++) {
+            if (this._pairs[i][0] === k) {
+              return this._pairs[i][1];
+            }
+          }
+          return null;
+        };
+        URLSearchParams.prototype.getAll = function(k) {
+          k = usvString(k);
+          return this._pairs
+            .filter(function(p) { return p[0] === k; })
+            .map(function(p) { return p[1]; });
+        };
+        URLSearchParams.prototype.has = function(k, v) {
+          k = usvString(k);
+          var checkValue = arguments.length > 1;
+          if (checkValue) v = usvString(v);
+          return this._pairs.some(function(p) {
+            return p[0] === k
+              && (!checkValue || p[1] === v);
+          });
+        };
+        URLSearchParams.prototype.set = function(k, v) {
+          setPairInPlace(this._pairs, usvString(k),
+                         usvString(v));
+        };
+        URLSearchParams.prototype.append = function(k, v) {
+          this._pairs.push([usvString(k), usvString(v)]);
+        };
+        URLSearchParams.prototype.delete = function(k, v) {
+          k = usvString(k);
+          var checkValue = arguments.length > 1;
+          if (checkValue) v = usvString(v);
+          this._pairs = this._pairs.filter(function(p) {
+            return !(p[0] === k
+                     && (!checkValue || p[1] === v));
+          });
+        };
+        URLSearchParams.prototype.forEach = function(fn, thisArg) {
+          if (typeof fn !== 'function') {
+            throw new TypeError('forEach 需要函数');
+          }
+          var self = this;
+          this._pairs.slice().forEach(function(p) {
+            fn.call(thisArg, p[1], p[0], self);
+          });
+        };
+        URLSearchParams.prototype.entries = function() {
+          return pairsIterator(this._pairs.slice(), 'entries');
+        };
+        URLSearchParams.prototype.keys = function() {
+          return pairsIterator(this._pairs.slice(), 'keys');
+        };
+        URLSearchParams.prototype.values = function() {
+          return pairsIterator(this._pairs.slice(), 'values');
+        };
+        if (typeof Symbol !== 'undefined'
+            && Symbol.iterator) {
+          URLSearchParams.prototype[Symbol.iterator] =
+            URLSearchParams.prototype.entries;
+        }
+        URLSearchParams.prototype.sort = function() {
+          this._pairs = this._pairs
+            .map(function(p, i) { return [p, i]; })
+            .sort(function(a, b) {
+              if (a[0][0] < b[0][0]) return -1;
+              if (a[0][0] > b[0][0]) return 1;
+              return a[1] - b[1];
+            })
+            .map(function(x) { return x[0]; });
+        };
+        Object.defineProperty(URLSearchParams.prototype,
+          'size', {get: function() {
+            return this._pairs.length;
+          }});
+        URLSearchParams.prototype.toString = function() {
+          return this._pairs.map(function(p) {
+            return formComponentEncode(p[0]) + '='
+              + formComponentEncode(p[1]);
+          }).join('&');
+        };
+      }
       if (typeof globalThis.URL !== 'function') {
         function parseURL(u) {
           var m = /^([a-zA-Z][a-zA-Z0-9+.-]*:)?(\/\/[^/?#]*)?([^?#]*)(\?[^#]*)?(#.*)?$/.exec(String(u));
           return {protocol: m[1] || '', host: (m[2] || '').slice(2), pathname: m[3] || '',
                   search: m[4] || '', hash: m[5] || ''};
         }
-        globalThis.URLSearchParams = function(init) {
-          this._pairs = [];
-          var self = this;
-          if (typeof init === 'string') {
-            init.replace(/^\?/, '').split('&').forEach(function(p) {
-              if (!p) return;
-              var i = p.indexOf('=');
-              self._pairs.push([decodeURIComponent((i < 0 ? p : p.slice(0, i)).replace(/\+/g, ' ')),
-                                decodeURIComponent((i < 0 ? '' : p.slice(i + 1)).replace(/\+/g, ' '))]);
-            });
-          } else if (init && typeof init === 'object') {
-            Object.keys(init).forEach(function(k) { self._pairs.push([k, String(init[k])]); });
-          }
-        };
-        URLSearchParams.prototype.get = function(k) {
-          for (var i = 0; i < this._pairs.length; i++) if (this._pairs[i][0] === k) return this._pairs[i][1];
-          return null;
-        };
-        URLSearchParams.prototype.getAll = function(k) {
-          return this._pairs.filter(function(p) { return p[0] === k; }).map(function(p) { return p[1]; });
-        };
-        URLSearchParams.prototype.has = function(k) { return this.get(k) !== null; };
-        URLSearchParams.prototype.set = function(k, v) {
-          this.delete(k); this._pairs.push([k, String(v)]);
-        };
-        URLSearchParams.prototype.append = function(k, v) { this._pairs.push([k, String(v)]); };
-        URLSearchParams.prototype.delete = function(k) {
-          this._pairs = this._pairs.filter(function(p) { return p[0] !== k; });
-        };
-        URLSearchParams.prototype.forEach = function(fn) {
-          this._pairs.forEach(function(p) { fn(p[1], p[0]); });
-        };
-        URLSearchParams.prototype.toString = function() {
-          return this._pairs.map(function(p) {
-            return encodeURIComponent(p[0]) + '=' + encodeURIComponent(p[1]);
-          }).join('&');
-        };
         globalThis.URL = function(url, base) {
           var u = String(url);
           if (base && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(u)) {
@@ -1209,7 +4492,6 @@ final class JSModuleHost {
               var dir = b.pathname.replace(/[^/]*$/, '');
               u = b.protocol + '//' + b.host + dir + u;
             }
-            // 处理 ../ 与 ./
             var p = parseURL(u);
             var segs = [];
             p.pathname.split('/').forEach(function(seg) {
@@ -1238,6 +4520,236 @@ final class JSModuleHost {
           }});
         };
       }
+      // FormData polyfill（JSCore 无）：append/set 原位替换/
+      // get/getAll/has/delete/forEach/entries/keys/values/
+      // 迭代器；字符串值 USVString 化，Blob 形值原样留待
+      // normalizeHttp 明示抛错（无字节通道）
+      if (typeof globalThis.FormData !== 'function') {
+        globalThis.FormData = function(){
+          if (arguments[0] !== undefined) {
+            throw new TypeError(
+              'FormData 构造不支持 form 元素，请逐个 append');
+          }
+          this._pairs = [];
+        };
+        function formDataValue(v, filename){
+          var blobLike = v && typeof v === 'object'
+            && ((typeof Blob === 'function'
+                 && v instanceof Blob)
+                || typeof v.arrayBuffer === 'function'
+                || (typeof v.type === 'string'
+                    && typeof v.size === 'number'));
+          if (blobLike) return v;
+          return usvString(v);
+        }
+        FormData.prototype.append = function(k, v, filename){
+          this._pairs.push([usvString(k),
+                            formDataValue(v, filename)]);
+        };
+        FormData.prototype.set = function(k, v, filename){
+          setPairInPlace(this._pairs, usvString(k),
+                         formDataValue(v, filename));
+        };
+        FormData.prototype.get = function(k){
+          k = usvString(k);
+          for (var i = 0; i < this._pairs.length; i++) {
+            if (this._pairs[i][0] === k) {
+              return this._pairs[i][1];
+            }
+          }
+          return null;
+        };
+        FormData.prototype.getAll = function(k){
+          k = usvString(k);
+          return this._pairs.filter(function(p){
+            return p[0] === k;
+          }).map(function(p){ return p[1]; });
+        };
+        FormData.prototype.has = function(k){
+          k = usvString(k);
+          return this._pairs.some(function(p){
+            return p[0] === k;
+          });
+        };
+        FormData.prototype.delete = function(k){
+          k = usvString(k);
+          this._pairs = this._pairs.filter(function(p){
+            return p[0] !== k;
+          });
+        };
+        FormData.prototype.forEach = function(fn, thisArg){
+          if (typeof fn !== 'function') {
+            throw new TypeError('forEach 需要函数');
+          }
+          var self = this;
+          this._pairs.slice().forEach(function(p){
+            fn.call(thisArg, p[1], p[0], self);
+          });
+        };
+        FormData.prototype.entries = function(){
+          return pairsIterator(this._pairs.slice(), 'entries');
+        };
+        FormData.prototype.keys = function(){
+          return pairsIterator(this._pairs.slice(), 'keys');
+        };
+        FormData.prototype.values = function(){
+          return pairsIterator(this._pairs.slice(), 'values');
+        };
+        if (typeof Symbol !== 'undefined'
+            && Symbol.iterator) {
+          FormData.prototype[Symbol.iterator] =
+            FormData.prototype.entries;
+        }
+      }
+      function isURLSearchParams(v){
+        return typeof URLSearchParams === 'function'
+          && v instanceof URLSearchParams;
+      }
+      function pairsOf(v){
+        if (Array.isArray(v._pairs)) {
+          return v._pairs.map(function(p){
+            return [String(p[0]), p[1]];
+          });
+        }
+        var out = [];
+        if (typeof v.forEach === 'function') {
+          v.forEach(function(val, key){
+            out.push([String(key), val]);
+          });
+        }
+        return out;
+      }
+      function isFormData(v){
+        return typeof FormData === 'function'
+          && v instanceof FormData;
+      }
+      // params 标量校验单源（F6）：对象/嵌套数组/Date/
+      // 函数等不静默发 [object Object] 或 JSON 串，可读
+      // 抛错让模块先序列化；标量数组重复键、null 跳过
+      function isPlainObject(v){
+        if (!v || typeof v !== 'object' || Array.isArray(v)) {
+          return false;
+        }
+        var proto = Object.getPrototypeOf(v);
+        return proto === null || proto === Object.prototype;
+      }
+      function checkScalarParams(obj, label){
+        if (!isPlainObject(obj)) {
+          throw new Error(label
+            + ' 必须是普通对象/URLSearchParams/FormData');
+        }
+        Object.keys(obj).forEach(function(k){
+          var v = obj[k];
+          var vals = Array.isArray(v) ? v : [v];
+          vals.forEach(function(one){
+            if (one === null || one === undefined) return;
+            var t = typeof one;
+            if (t === 'number' && !isFinite(one)) {
+              throw new Error(label + '.' + k
+                + ' 数字必须是有限值，收到 ' + String(one));
+            }
+            if (t !== 'string' && t !== 'number'
+                && t !== 'boolean') {
+              throw new Error(label + '.' + k
+                + ' 必须是字符串/数字/布尔或其数组，收到'
+                + (Array.isArray(one) ? '嵌套数组' : t)
+                + '（请先自行序列化）');
+            }
+          });
+        });
+      }
+      function paramsPairsChecked(v, label){
+        return pairsOf(v).map(function(p){
+          if (p[1] && typeof p[1] === 'object') {
+            throw new Error(label + '.' + p[0]
+              + ' 是文件/对象值，不能作查询参数');
+          }
+          return [p[0], String(p[1])];
+        });
+      }
+      // URLSearchParams/FormData 转表单（监工二轮片②-7 +
+      // 三轮 F6）：params/body 单源归一，$http 与
+      // Widget.http 共用；multipart 字段名按 WHATWG
+      // 转义 CR/LF/引号防伪 header 注入，值换行归一 CRLF
+      function normalizeHttp(o){
+        o = Object.assign({}, o || {});
+        o.headers = Object.assign({}, o.headers || {});
+        function hasCT(){
+          return Object.keys(o.headers).some(function(k){
+            return k.toLowerCase() === 'content-type';
+          });
+        }
+        if (o.params !== undefined && o.params !== null) {
+          if (isURLSearchParams(o.params)
+              || isFormData(o.params)) {
+            o.paramsPairs = paramsPairsChecked(
+              o.params, 'params');
+            delete o.params;
+          } else if (isPlainObject(o.params)) {
+            checkScalarParams(o.params, 'params');
+          } else {
+            throw new Error(
+              'params 必须是对象/URLSearchParams/FormData');
+          }
+        }
+        var body = (o.body !== undefined && o.body !== null)
+          ? o.body : o.data;
+        if (isURLSearchParams(body)) {
+          o.dataPairs = pairsOf(body).map(function(p){
+            if (p[1] && typeof p[1] === 'object') {
+              throw new Error(
+                'body.' + p[0] + ' 是对象值，不能作表单参数');
+            }
+            return [p[0], String(p[1])];
+          });
+          delete o.body; delete o.data;
+          if (!hasCT()) {
+            o.headers['Content-Type'] =
+              'application/x-www-form-urlencoded;charset=UTF-8';
+          }
+        } else if (isFormData(body)) {
+          var boundary = '----MerlinFormBoundary'
+            + Math.random().toString(16).slice(2)
+            + Date.now().toString(16);
+          var parts = [];
+          pairsOf(body).forEach(function(p){
+            if (p[1] && typeof p[1] === 'object') {
+              throw new Error('FormData 文件/Blob 值暂不支持（无字节通道），请传字符串');
+            }
+            var fieldName = String(p[0])
+              .replace(/\r/g, '%0D')
+              .replace(/\n/g, '%0A')
+              .replace(/"/g, '%22');
+            var fieldValue = String(
+              p[1] === null || p[1] === undefined
+                ? '' : p[1])
+              .replace(/\r\n|\r|\n/g, '\r\n');
+            parts.push('--' + boundary + '\r\n'
+              + 'Content-Disposition: form-data; name="'
+              + fieldName + '"\r\n\r\n'
+              + fieldValue + '\r\n');
+          });
+          parts.push('--' + boundary + '--\r\n');
+          o.data = parts.join('');
+          delete o.body;
+          if (!hasCT()) {
+            o.headers['Content-Type'] =
+              'multipart/form-data; boundary=' + boundary;
+          }
+        } else if (body && typeof body === 'object'
+                   && !Array.isArray(body) && hasCT()
+                   && Object.keys(o.headers).some(function(k){
+                     return k.toLowerCase()
+                       === 'content-type'
+                       && String(o.headers[k]).indexOf(
+                         'application/x-www-form-urlencoded')
+                         >= 0;
+                   })) {
+          // 表单体 dict 同 params 口径，不静默 JSON 化嵌套值
+          checkScalarParams(body, 'data');
+        }
+        return o;
+      }
       function call(name, payload){
         return new Promise(function(resolve, reject){
           __native(name, JSON.stringify(payload || {}), function(err, res){
@@ -1247,6 +4759,7 @@ final class JSModuleHost {
         });
       }
       function httpReq(o){
+        o = normalizeHttp(o || {});
         return call('http', o).then(function(r){
           if (r && r.dataBase64 !== undefined) {
             var bin = atob(r.dataBase64);
@@ -1267,7 +4780,10 @@ final class JSModuleHost {
         post: function(url, data, o){ o = o || {}; o.url = url; o.method = 'POST'; if (data !== undefined) o.data = data; return httpReq(o); },
         put: function(url, data, o){ o = o || {}; o.url = url; o.method = 'PUT'; if (data !== undefined) o.data = data; return httpReq(o); },
         patch: function(url, data, o){ o = o || {}; o.url = url; o.method = 'PATCH'; if (data !== undefined) o.data = data; return httpReq(o); },
-        download: function(url, o){ o = o || {}; o.url = url; return call('httpDownload', o); }
+        // download 同走 normalizeHttp 单源（监工片②F6旁路）：
+        // params 校验/展开与 $http 其余入口一致，NaN/Date/Map
+        // 不再原样 JSON 过桥静默丢参，USP/FormData 转 paramsPairs
+        download: function(url, o){ o = normalizeHttp(o || {}); o.url = url; return call('httpDownload', o); }
       };
       function toB64(data){
         if (typeof data === 'string') return btoa(unescape(encodeURIComponent(data)));
@@ -1465,19 +4981,68 @@ final class JSModuleHost {
       // $html: Cheerio 子集（静态解析）
       globalThis.$html = (function(){
         var VOID = {area:1,base:1,br:1,col:1,embed:1,hr:1,img:1,input:1,link:1,meta:1,param:1,source:1,track:1,wbr:1};
+        var ENTITIES = {amp:'&',lt:'<',gt:'>',quot:'"',apos:"'",
+          nbsp:'\u00A0',copy:'©',reg:'®',trade:'™',hellip:'…',
+          mdash:'—',ndash:'–',lsquo:'‘',rsquo:'’',ldquo:'“',
+          rdquo:'”',laquo:'«',raquo:'»',middot:'·',bull:'•',
+          deg:'°',plusmn:'±',times:'×',divide:'÷',frac12:'½',
+          iexcl:'¡',iquest:'¿',cent:'¢',pound:'£',yen:'¥',
+          euro:'€',sect:'§',para:'¶',dagger:'†',permil:'‰',
+          larr:'←',uarr:'↑',rarr:'→',darr:'↓',harr:'↔',
+          alpha:'α',beta:'β',gamma:'γ',delta:'δ',pi:'π',
+          omega:'ω',infin:'∞',ne:'≠',le:'≤',ge:'≥',
+          minus:'−',lowast:'∗',radic:'√',prop:'∝',part:'∂',
+          exist:'∃',empty:'∅',nabla:'∇',isin:'∈',notin:'∉',
+          ni:'∋',prod:'∏',sum:'∑',asymp:'≈',equiv:'≡',
+          oplus:'⊕',otimes:'⊗',perp:'⊥',sdot:'⋅',
+          lceil:'⌈',rceil:'⌉',lfloor:'⌊',rfloor:'⌋',
+          lang:'〈',rang:'〉',loz:'◊',spades:'♠',clubs:'♣',
+          hearts:'♥',diams:'♦',ensp:'\u2002',emsp:'\u2003',
+          thinsp:'\u2009',zwnj:'\u200C',zwj:'\u200D',
+          lrm:'\u200E',rlm:'\u200F',shy:'\u00AD',
+          Agrave:'À',Aacute:'Á',Acirc:'Â',Atilde:'Ã',Auml:'Ä',
+          Aring:'Å',AElig:'Æ',Ccedil:'Ç',Egrave:'È',Eacute:'É',
+          Ecirc:'Ê',Euml:'Ë',Igrave:'Ì',Iacute:'Í',Icirc:'Î',
+          Iuml:'Ï',ETH:'Ð',Ntilde:'Ñ',Ograve:'Ò',Oacute:'Ó',
+          Ocirc:'Ô',Otilde:'Õ',Ouml:'Ö',Oslash:'Ø',Ugrave:'Ù',
+          Uacute:'Ú',Ucirc:'Û',Uuml:'Ü',Yacute:'Ý',THORN:'Þ',
+          szlig:'ß',agrave:'à',aacute:'á',acirc:'â',atilde:'ã',
+          auml:'ä',aring:'å',aelig:'æ',ccedil:'ç',egrave:'è',
+          eacute:'é',ecirc:'ê',euml:'ë',igrave:'ì',iacute:'í',
+          icirc:'î',iuml:'ï',eth:'ð',ntilde:'ñ',ograve:'ò',
+          oacute:'ó',ocirc:'ô',otilde:'õ',ouml:'ö',oslash:'ø',
+          ugrave:'ù',uacute:'ú',ucirc:'û',uuml:'ü',yacute:'ý',
+          thorn:'þ',yuml:'ÿ'};
         function decodeEntities(s){
-          return String(s).replace(/&(#x?[0-9a-fA-F]+|[a-zA-Z]+);/g, function(m, e){
+          return String(s).replace(/&(#x?[0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]*);/g, function(m, e){
             if (e[0] === '#') {
               var code = (e[1] === 'x' || e[1] === 'X') ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
-              return isNaN(code) ? m : String.fromCharCode(code);
+              if (isNaN(code) || code <= 0 || code > 0x10FFFF) return m;
+              return String.fromCodePoint
+                ? String.fromCodePoint(code)
+                : String.fromCharCode(code);
             }
-            return {amp:'&',lt:'<',gt:'>',quot:'"',apos:"'",nbsp:' '}[e] || m;
+            return ENTITIES[e] !== undefined ? ENTITIES[e] : m;
           });
         }
+        // 隐含闭合（htmlparser2/Cheerio 口径）：新开 li/p/td 等
+        // 先关掉同级未闭合标签，不嵌套成父子（片②二轮）
+        var IMPLIED_CLOSE = {
+          li:['li'], p:['p'], dt:['dt','dd'], dd:['dt','dd'],
+          option:['option'], optgroup:['option','optgroup'],
+          tr:['tr','td','th'], td:['td','th'], th:['td','th'],
+          thead:['tbody','tfoot'], tbody:['tbody','tfoot'],
+          rt:['rt','rp'], rp:['rt','rp']};
+        var P_CLOSERS = {address:1,article:1,aside:1,blockquote:1,
+          div:1,dl:1,fieldset:1,footer:1,form:1,h1:1,h2:1,h3:1,
+          h4:1,h5:1,h6:1,header:1,hr:1,main:1,nav:1,ol:1,p:1,
+          pre:1,section:1,table:1,ul:1};
         function parse(html){
           var root = {tag:'#root', attrs:{}, children:[], parent:null};
           var stack = [root];
-          var re = /<!--[\s\S]*?-->|<!\[CDATA\[([\s\S]*?)\]\]>|<(\/?)([a-zA-Z][\w:-]*)((?:\s+[\w:-]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*)\s*(\/?)>|([^<]+)/g;
+          var orderSeq = 0;
+          // 属性名放宽 @ : . 等（Vue/Alpine 形态），不整段吞标签
+          var re = /<!--[\s\S]*?-->|<!\[CDATA\[([\s\S]*?)\]\]>|<(\/?)([a-zA-Z][\w:-]*)((?:\s+[^\s"'=<>`\/]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*)\s*(\/?)>|([^<]+)/g;
           var m;
           while ((m = re.exec(html)) !== null) {
             var top = stack[stack.length - 1];
@@ -1491,18 +5056,39 @@ final class JSModuleHost {
               }
               continue;
             }
+            var closes = IMPLIED_CLOSE[tag]
+              || (P_CLOSERS[tag] ? ['p'] : null);
+            if (closes) {
+              while (stack.length > 1
+                     && closes.indexOf(stack[stack.length - 1].tag) >= 0) {
+                stack.pop();
+              }
+              top = stack[stack.length - 1];
+            }
             var attrs = {};
-            var attrRe = /([\w:-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+            var attrRe = /([^\s"'=<>`\/]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
             var am;
             while ((am = attrRe.exec(m[4] || '')) !== null) {
               attrs[am[1].toLowerCase()] = decodeEntities(am[2] !== undefined ? am[2] : (am[3] !== undefined ? am[3] : (am[4] !== undefined ? am[4] : '')));
             }
-            var node = {tag:tag, attrs:attrs, children:[], parent:top};
+            var node = {tag:tag, attrs:attrs, children:[],
+                        parent:top, _order:orderSeq++};
             top.children.push(node);
-            if (tag === 'script' || tag === 'style') {
+            if (tag === 'script' || tag === 'style'
+                || tag === 'title' || tag === 'textarea') {
               var close = html.toLowerCase().indexOf('</' + tag, re.lastIndex);
               if (close >= 0) {
-                node.children.push({tag:'#text', text:html.slice(re.lastIndex, close), attrs:{}, children:[], parent:node});
+                var rawText = html.slice(re.lastIndex, close);
+                // textarea 首换行浏览器解析即剥（F5）：
+                // <textarea>\nhello 的 value 是 hello，
+                // 只剥紧跟开标签的一个 CRLF/LF/CR
+                if (tag === 'textarea') {
+                  rawText = rawText.replace(/^\r\n|^\n|^\r/, '');
+                }
+                node.children.push({tag:'#text',
+                  text:(tag === 'title' || tag === 'textarea')
+                    ? decodeEntities(rawText) : rawText,
+                  attrs:{}, children:[], parent:node});
                 re.lastIndex = close;
               }
               continue;
@@ -1520,31 +5106,156 @@ final class JSModuleHost {
           });
           return out;
         }
+        function escapeText(t){
+          return String(t).replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        }
+        function escapeAttr(t){
+          return escapeText(t).replace(/"/g, '&quot;');
+        }
         function outerHtml(node){
-          if (node.tag === '#text') return node.text;
+          if (node.tag === '#text') {
+            // script/style 原文不转义，其余文本转义防破版
+            var pt = node.parent && node.parent.tag;
+            return (pt === 'script' || pt === 'style')
+              ? node.text : escapeText(node.text);
+          }
           if (node.tag === '#root') return node.children.map(outerHtml).join('');
-          var a = Object.keys(node.attrs).map(function(k){ return ' ' + k + '="' + node.attrs[k] + '"'; }).join('');
+          var a = Object.keys(node.attrs).map(function(k){
+            return ' ' + k + '="' + escapeAttr(node.attrs[k]) + '"';
+          }).join('');
+          if (VOID[node.tag]) return '<' + node.tag + a + '>';
           return '<' + node.tag + a + '>' + node.children.map(outerHtml).join('') + '</' + node.tag + '>';
+        }
+        function splitTopLevel(s, sep){
+          // 按顶层 sep 切分，括号/方括号/引号内不切
+          var out = [], depth = 0, quote = null, cur = '';
+          for (var i = 0; i < s.length; i++) {
+            var c = s[i];
+            if (quote) {
+              cur += c;
+              if (c === quote && s[i - 1] !== '\\') quote = null;
+              continue;
+            }
+            if (c === '"' || c === "'") { quote = c; cur += c; continue; }
+            if (c === '(' || c === '[') depth++;
+            if (c === ')' || c === ']') depth--;
+            if (c === sep && depth === 0) { out.push(cur); cur = ''; }
+            else cur += c;
+          }
+          out.push(cur);
+          return out;
+        }
+        function extractPseudo(sel, name){
+          // 取 :name(...) 平衡括号内容，返回 {arg, rest} 或 null
+          var idx = sel.indexOf(':' + name + '(');
+          if (idx < 0) return null;
+          var start = idx + name.length + 2, depth = 1, quote = null;
+          for (var i = start; i < sel.length; i++) {
+            var c = sel[i];
+            if (quote) { if (c === quote) quote = null; continue; }
+            if (c === '"' || c === "'") quote = c;
+            else if (c === '(') depth++;
+            else if (c === ')') {
+              depth--;
+              if (depth === 0) {
+                return {arg: sel.slice(start, i),
+                        rest: sel.slice(0, idx) + sel.slice(i + 1)};
+              }
+            }
+          }
+          return null;
+        }
+        function nthMatches(pos, expr){
+          // pos 1 起；认 odd/even/n/an+b/-n+b/整数
+          var e = String(expr).replace(/\s+/g, '').toLowerCase();
+          if (e === 'odd') return pos % 2 === 1;
+          if (e === 'even') return pos % 2 === 0;
+          var m = e.match(/^([+-]?\d*)n([+-]\d+)?$/);
+          if (m) {
+            var a = (m[1] === '' || m[1] === '+') ? 1
+              : (m[1] === '-' ? -1 : parseInt(m[1], 10));
+            var b = m[2] ? parseInt(m[2], 10) : 0;
+            if (a === 0) return pos === b;
+            var d = pos - b;
+            return d % a === 0 && d / a >= 0;
+          }
+          return pos === parseInt(e, 10);
         }
         function matchSimple(node, sel){
           if (node.tag === '#text' || node.tag === '#root') return false;
           var rest = sel;
-          var notM = rest.match(/:not\(([^)]+)\)/);
-          if (notM) { if (matchSimple(node, notM[1])) return false; rest = rest.replace(notM[0], ''); }
-          var hasM = rest.match(/:has\(([^)]+)\)/);
-          if (hasM) { if (!queryAll([node], hasM[1]).length) return false; rest = rest.replace(hasM[0], ''); }
-          var containsM = rest.match(/:contains\(([^)]+)\)/);
-          if (containsM) {
-            var needle = containsM[1].replace(/^['"]|['"]$/g, '');
-            if (textOf(node).indexOf(needle) < 0) return false;
-            rest = rest.replace(containsM[0], '');
+          var ex;
+          while ((ex = extractPseudo(rest, 'not'))) {
+            var notParts = splitTopLevel(ex.arg, ',');
+            for (var ni = 0; ni < notParts.length; ni++) {
+              if (matchSimple(node, notParts[ni].trim())) return false;
+            }
+            rest = ex.rest;
           }
-          var nthM = rest.match(/:nth-child\((\d+)\)/);
-          if (nthM) {
-            if (!node.parent) return false;
-            var sibs = node.parent.children.filter(function(c){ return c.tag !== '#text'; });
-            if (sibs.indexOf(node) !== parseInt(nthM[1], 10) - 1) return false;
-            rest = rest.replace(nthM[0], '');
+          while ((ex = extractPseudo(rest, 'has'))) {
+            if (!queryAll([node], ex.arg).length) return false;
+            rest = ex.rest;
+          }
+          while ((ex = extractPseudo(rest, 'contains'))) {
+            var needle = ex.arg.trim().replace(/^['"]|['"]$/g, '');
+            if (textOf(node).indexOf(needle) < 0) return false;
+            rest = ex.rest;
+          }
+          var childPseudos = [
+            ['nth-child', false], ['nth-last-child', true],
+            ['nth-of-type', false], ['nth-last-of-type', true]];
+          for (var ci = 0; ci < childPseudos.length; ci++) {
+            while ((ex = extractPseudo(rest, childPseudos[ci][0]))) {
+              if (!node.parent) return false;
+              var ofType = childPseudos[ci][0].indexOf('of-type') >= 0;
+              var sibs = node.parent.children.filter(function(c){
+                return c.tag !== '#text'
+                  && (!ofType || c.tag === node.tag);
+              });
+              var pos = sibs.indexOf(node) + 1;
+              if (childPseudos[ci][1]) pos = sibs.length - pos + 1;
+              if (!nthMatches(pos, ex.arg)) return false;
+              rest = ex.rest;
+            }
+          }
+          var simplePseudos = ['first-child', 'last-child',
+            'only-child', 'first-of-type', 'last-of-type',
+            'only-of-type', 'empty', 'parent', 'root',
+            'checked', 'selected', 'disabled', 'enabled'];
+          for (var pi = 0; pi < simplePseudos.length; pi++) {
+            var pname = simplePseudos[pi];
+            if (rest.indexOf(':' + pname) < 0) continue;
+            var sibs2 = node.parent ? node.parent.children.filter(
+              function(c){ return c.tag !== '#text'; }) : [node];
+            var sameTag = sibs2.filter(function(c){
+              return c.tag === node.tag; });
+            var ok = true;
+            if (pname === 'first-child') ok = sibs2[0] === node;
+            else if (pname === 'last-child') {
+              ok = sibs2[sibs2.length - 1] === node;
+            } else if (pname === 'only-child') ok = sibs2.length === 1;
+            else if (pname === 'first-of-type') ok = sameTag[0] === node;
+            else if (pname === 'last-of-type') {
+              ok = sameTag[sameTag.length - 1] === node;
+            } else if (pname === 'only-of-type') ok = sameTag.length === 1;
+            else if (pname === 'empty') ok = node.children.length === 0;
+            else if (pname === 'parent') ok = node.children.length > 0;
+            else if (pname === 'root') {
+              ok = !!node.parent && node.parent.tag === '#root';
+            } else if (pname === 'checked' || pname === 'selected') {
+              ok = node.attrs.checked !== undefined
+                || node.attrs.selected !== undefined;
+            } else if (pname === 'disabled') {
+              ok = isDisabled(node);
+            } else if (pname === 'enabled') {
+              ok = ['button','input','select','textarea',
+                    'option','optgroup','fieldset','keygen']
+                     .indexOf(node.tag) >= 0
+                && !isDisabled(node);
+            }
+            if (!ok) return false;
+            rest = rest.replace(':' + pname, '');
           }
           var tagM = rest.match(/^([a-zA-Z][\w-]*|\*)/);
           if (tagM) {
@@ -1563,12 +5274,15 @@ final class JSModuleHost {
               var v = node.attrs[t[3].toLowerCase()];
               if (v === undefined) return false;
               if (t[4]) {
-                var want = (t[5] || '').replace(/^['"]|['"]$/g, '');
+                var want = (t[5] || '').trim()
+                  .replace(/^['"]|['"]$/g, '');
                 if (t[4] === '=' && v !== want) return false;
                 if (t[4] === '*=' && v.indexOf(want) < 0) return false;
                 if (t[4] === '^=' && v.indexOf(want) !== 0) return false;
                 if (t[4] === '$=' && v.slice(-want.length) !== want) return false;
                 if (t[4] === '~=' && v.split(/\s+/).indexOf(want) < 0) return false;
+                if (t[4] === '|=' && v !== want
+                    && v.indexOf(want + '-') !== 0) return false;
               }
             }
           }
@@ -1580,32 +5294,248 @@ final class JSModuleHost {
           });
           return out;
         }
+        function elementSiblings(node){
+          if (!node.parent) return [];
+          return node.parent.children.filter(function(c){
+            return c.tag !== '#text';
+          });
+        }
         function queryAll(roots, selector){
-          var groups = selector.split(',').map(function(s){ return s.trim(); }).filter(Boolean);
+          var groups = splitTopLevel(String(selector), ',')
+            .map(function(s){ return s.trim(); }).filter(Boolean);
           var result = [];
           groups.forEach(function(group){
-            var parts = group.split(/\s*>\s*|\s+/).filter(Boolean);
-            var childFlags = [];
-            var tokens = group.match(/[^>\s]+|>/g) || [];
-            parts = []; var pendingChild = false;
-            tokens.forEach(function(tok){
-              if (tok === '>') { pendingChild = true; }
-              else { parts.push(tok); childFlags.push(pendingChild); pendingChild = false; }
-            });
+            // 切组合符：> + ~ 与后代空格，括号/引号内不切
+            var parts = [], combinators = [], cur = '';
+            var depth = 0, quote = null, pending = ' ';
+            function flush(){
+              var part = cur.trim();
+              if (part) {
+                parts.push(part);
+                combinators.push(pending);
+                pending = ' ';
+              }
+              cur = '';
+            }
+            for (var i = 0; i < group.length; i++) {
+              var c = group[i];
+              if (quote) {
+                cur += c;
+                if (c === quote && group[i - 1] !== '\\') quote = null;
+                continue;
+              }
+              if (c === '"' || c === "'") { quote = c; cur += c; continue; }
+              if (c === '(' || c === '[') depth++;
+              if (c === ')' || c === ']') depth--;
+              if (depth === 0 && (c === '>' || c === '+' || c === '~')) {
+                flush();
+                pending = c;
+                continue;
+              }
+              if (depth === 0 && /\s/.test(c)) {
+                var before = cur;
+                flush();
+                if (before.trim() && pending === ' ') pending = ' ';
+                continue;
+              }
+              cur += c;
+            }
+            flush();
             var current = roots;
             parts.forEach(function(part, idx){
+              // 集合伪类 :first/:last/:eq/:gt/:lt/:even/:odd
+              // 在本段结果集上过滤，不进 matchSimple
+              var setOps = [];
+              ['eq', 'gt', 'lt'].forEach(function(nm){
+                var ex;
+                while ((ex = extractPseudo(part, nm))) {
+                  setOps.push([nm, parseInt(ex.arg, 10)]);
+                  part = ex.rest || '*';
+                }
+              });
+              ['first', 'last', 'even', 'odd'].forEach(function(nm){
+                if (part.indexOf(':' + nm) >= 0
+                    && part.indexOf(':' + nm + '-') < 0) {
+                  setOps.push([nm, 0]);
+                  part = part.replace(':' + nm, '') || '*';
+                }
+              });
+              var comb = combinators[idx];
               var next = [];
               current.forEach(function(base){
-                var pool = (idx > 0 && childFlags[idx])
-                  ? base.children.filter(function(c){ return c.tag !== '#text'; })
-                  : descendants(base, []);
-                pool.forEach(function(n){ if (matchSimple(n, part) && next.indexOf(n) < 0) next.push(n); });
+                var pool;
+                if (comb === '>') {
+                  pool = base.children.filter(function(c){
+                    return c.tag !== '#text';
+                  });
+                } else if (comb === '+' || comb === '~') {
+                  var sibs = elementSiblings(base);
+                  var at = sibs.indexOf(base);
+                  pool = at < 0 ? []
+                    : (comb === '+' ? sibs.slice(at + 1, at + 2)
+                                    : sibs.slice(at + 1));
+                } else {
+                  pool = descendants(base, []);
+                }
+                pool.forEach(function(n){
+                  if (matchSimple(n, part) && next.indexOf(n) < 0) {
+                    next.push(n);
+                  }
+                });
+              });
+              setOps.forEach(function(op){
+                if (op[0] === 'first') next = next.slice(0, 1);
+                else if (op[0] === 'last') next = next.slice(-1);
+                else if (op[0] === 'even') {
+                  next = next.filter(function(_, i){ return i % 2 === 0; });
+                } else if (op[0] === 'odd') {
+                  next = next.filter(function(_, i){ return i % 2 === 1; });
+                } else if (op[0] === 'eq') {
+                  var at = op[1] < 0 ? next.length + op[1] : op[1];
+                  next = (at >= 0 && at < next.length) ? [next[at]] : [];
+                } else if (op[0] === 'gt') {
+                  next = next.filter(function(_, i){ return i > op[1]; });
+                } else if (op[0] === 'lt') {
+                  next = next.filter(function(_, i){ return i < op[1]; });
+                }
               });
               current = next;
             });
-            current.forEach(function(n){ if (result.indexOf(n) < 0) result.push(n); });
+            current.forEach(function(n){
+              if (result.indexOf(n) < 0) result.push(n);
+            });
+          });
+          // 逗号组结果按文档序（Cheerio 口径）
+          result.sort(function(a, b){
+            return (a._order || 0) - (b._order || 0);
           });
           return result;
+        }
+        // 表单值语义对照 cheerio（cheeriojs/cheerio
+        // src/api/attributes.ts val/prop、src/api/forms.ts
+        // serialize/serializeArray，监工二轮片②-7/9）：
+        // checkbox/radio 无 value 回 'on'、option 无 value 用
+        // 文本（空白折叠）、select multiple 回数组、serialize
+        // 只收成功控件（有名/未 disabled/非 submit 等）且
+        // 空格 +、换行 CRLF。解析层隐含闭合对照 htmlparser2
+        // （fb55/htmlparser2 openImpliesClose）。
+        function optionValue(opt){
+          if (opt.attrs.value !== undefined) return opt.attrs.value;
+          return textOf(opt).replace(/[ \t\n\f\r]+/g, ' ')
+            .replace(/^ | $/g, '');
+        }
+        function selectOptions(sel){
+          var out = [];
+          (function walk(n){
+            n.children.forEach(function(c){
+              if (c.tag === 'option') out.push(c);
+              else if (c.tag !== '#text') walk(c);
+            });
+          })(sel);
+          return out;
+        }
+        // 成功控件 disabled 祖先判定（监工片②三轮 F5，
+        // 浏览器/Cheerio 语义）：自身 disabled、option 在
+        // disabled optgroup 内、控件在 disabled fieldset
+        // 内（该 fieldset 首个 legend 子元素后代除外）
+        function isDisabled(n){
+          if (n.attrs.disabled !== undefined) return true;
+          var cur = n.parent;
+          while (cur && cur.tag !== '#root') {
+            if (cur.tag === 'optgroup' && n.tag === 'option'
+                && cur.attrs.disabled !== undefined) {
+              return true;
+            }
+            if (cur.tag === 'fieldset'
+                && cur.attrs.disabled !== undefined) {
+              var legend = null;
+              for (var i = 0; i < cur.children.length; i++) {
+                if (cur.children[i].tag === 'legend') {
+                  legend = cur.children[i];
+                  break;
+                }
+              }
+              var inLegend = false;
+              if (legend) {
+                var up = n;
+                while (up) {
+                  if (up === legend) { inLegend = true; break; }
+                  up = up.parent;
+                }
+              }
+              if (!inLegend) return true;
+            }
+            cur = cur.parent;
+          }
+          return false;
+        }
+        function controlValue(n){
+          if (n.tag === 'textarea') return textOf(n);
+          // option 本身 val()：无 value 属性用折叠文本（F5，
+          // 旧版落通用分支回空串）
+          if (n.tag === 'option') return optionValue(n);
+          if (n.tag === 'select') {
+            var opts = selectOptions(n);
+            var picked = opts.filter(function(o){
+              return o.attrs.selected !== undefined;
+            });
+            if (n.attrs.multiple !== undefined) {
+              return picked.map(optionValue);
+            }
+            // 单选 val 认选中项本身（disabled selected
+            // placeholder 的 value 照回，不跳到下一项
+            // 误报）；多个 selected 属性浏览器认最后一个
+            if (picked.length) {
+              return optionValue(picked[picked.length - 1]);
+            }
+            var first = opts.filter(function(o){
+              return !isDisabled(o);
+            })[0] || opts[0];
+            return first ? optionValue(first) : null;
+          }
+          if (n.tag === 'input') {
+            var t = String(n.attrs.type || 'text').toLowerCase();
+            if ((t === 'checkbox' || t === 'radio')
+                && n.attrs.value === undefined) return 'on';
+          }
+          return n.attrs.value !== undefined ? n.attrs.value : '';
+        }
+        function setControlValue(n, value){
+          if (n.tag === 'textarea') {
+            n.children = [{tag: '#text', text: String(value),
+                           attrs: {}, children: [], parent: n}];
+            delete n.attrs.value;
+            return;
+          }
+          if (n.tag === 'select') {
+            var wanted = (Array.isArray(value) ? value : [value])
+              .map(function(v){ return String(v); });
+            selectOptions(n).forEach(function(o){
+              if (wanted.indexOf(optionValue(o)) >= 0) {
+                o.attrs.selected = '';
+              } else {
+                delete o.attrs.selected;
+              }
+            });
+            return;
+          }
+          if (n.tag === 'input') {
+            var t = String(n.attrs.type || 'text').toLowerCase();
+            if (t === 'checkbox' || t === 'radio') {
+              // jQuery val(array) 按值勾选；val(string) 只改 value
+              if (Array.isArray(value)) {
+                var cur = n.attrs.value !== undefined
+                  ? n.attrs.value : 'on';
+                if (value.map(String).indexOf(cur) >= 0) {
+                  n.attrs.checked = '';
+                } else {
+                  delete n.attrs.checked;
+                }
+                return;
+              }
+            }
+          }
+          n.attrs.value = String(value);
         }
         function wrap(nodes, root){
           var sel = function(arg){
@@ -1615,6 +5545,18 @@ final class JSModuleHost {
             return wrap([], root);
           };
           Object.defineProperty(sel, 'length', {value: nodes.length});
+          // 索引访问与迭代（Cheerio 口径）：$('a')[0]、[...$('a')]
+          nodes.forEach(function(n, i){ sel[i] = n; });
+          if (typeof Symbol !== 'undefined' && Symbol.iterator) {
+            sel[Symbol.iterator] = function(){
+              var i = 0;
+              return {next: function(){
+                return i < nodes.length
+                  ? {value: nodes[i++], done: false}
+                  : {value: undefined, done: true};
+              }};
+            };
+          }
           sel.find = function(s){ return wrap(queryAll(nodes, s), root); };
           sel.first = function(){ return wrap(nodes.slice(0, 1), root); };
           sel.last = function(){ return wrap(nodes.slice(-1), root); };
@@ -1623,7 +5565,26 @@ final class JSModuleHost {
           sel.toArray = function(){ return nodes.slice(); };
           sel.text = function(){ return nodes.map(function(n){ return textOf(n); }).join(''); };
           sel.ownText = function(){ return nodes.map(function(n){ return textOf(n, true); }).join(''); };
-          sel.attr = function(name){ return nodes.length ? nodes[0].attrs[name.toLowerCase()] : undefined; };
+          sel.attr = function(name, value){
+            if (name && typeof name === 'object') {
+              Object.keys(name).forEach(function(k){
+                sel.attr(k, name[k]);
+              });
+              return sel;
+            }
+            if (value === undefined) {
+              return nodes.length ? nodes[0].attrs[String(name).toLowerCase()] : undefined;
+            }
+            // attr(name, null) 删属性（cheerio/jQuery 口径）
+            nodes.forEach(function(n){
+              if (value === null) {
+                delete n.attrs[String(name).toLowerCase()];
+              } else {
+                n.attrs[String(name).toLowerCase()] = String(value);
+              }
+            });
+            return sel;
+          };
           sel.html = function(){ return nodes.length ? nodes[0].children.map(outerHtml).join('') : null; };
           sel.outerHtml = function(){ return nodes.map(outerHtml).join(''); };
           sel.children = function(s){
@@ -1649,14 +5610,311 @@ final class JSModuleHost {
               var v = cb.call(n, i, n);
               if (v !== null && v !== undefined) out.push(v);
             });
-            return { get: function(){ return out; }, length: out.length };
+            return {
+              get: function(i){
+                return i === undefined ? out.slice()
+                  : out[i < 0 ? out.length + i : i];
+              },
+              toArray: function(){ return out.slice(); },
+              length: out.length
+            };
+          };
+          // Cheerio 常用补齐（F6）：仍是子集，完整 jQuery/Cheerio
+          // 语义（事件/动画/表单序列化等）不在沙箱内，缺口见报告
+          sel.filter = function(arg){
+            var kept = nodes.filter(function(n, i){
+              return typeof arg === 'function'
+                ? !!arg.call(n, i, n) : matchSimple(n, String(arg));
+            });
+            return wrap(kept, root);
+          };
+          sel.not = function(arg){
+            var kept = nodes.filter(function(n, i){
+              return typeof arg === 'function'
+                ? !arg.call(n, i, n) : !matchSimple(n, String(arg));
+            });
+            return wrap(kept, root);
+          };
+          sel.is = function(arg){
+            return nodes.some(function(n, i){
+              return typeof arg === 'function'
+                ? !!arg.call(n, i, n) : matchSimple(n, String(arg));
+            });
+          };
+          sel.hasClass = function(cls){
+            return nodes.some(function(n){
+              return (n.attrs.class || '').split(/\s+/).indexOf(cls) >= 0;
+            });
+          };
+          sel.addClass = function(cls){
+            nodes.forEach(function(n){
+              var list = (n.attrs.class || '').split(/\s+/).filter(Boolean);
+              String(cls).split(/\s+/).forEach(function(c){
+                if (c && list.indexOf(c) < 0) list.push(c);
+              });
+              n.attrs.class = list.join(' ');
+            });
+            return sel;
+          };
+          sel.removeClass = function(cls){
+            nodes.forEach(function(n){
+              if (cls === undefined) { n.attrs.class = ''; return; }
+              var drop = String(cls).split(/\s+/);
+              n.attrs.class = (n.attrs.class || '').split(/\s+/)
+                .filter(function(c){ return c && drop.indexOf(c) < 0; })
+                .join(' ');
+            });
+            return sel;
+          };
+          sel.removeAttr = function(name){
+            nodes.forEach(function(n){
+              delete n.attrs[String(name).toLowerCase()];
+            });
+            return sel;
+          };
+          sel.val = function(value){
+            if (value === undefined) {
+              if (!nodes.length) return undefined;
+              return controlValue(nodes[0]);
+            }
+            nodes.forEach(function(n){ setControlValue(n, value); });
+            return sel;
+          };
+          // serializeArray/serialize（cheerio forms.ts）：
+          // form 取后代控件、控件集合取自身；成功控件=
+          // 有 name、未 disabled、input/select/textarea/keygen，
+          // 排除 submit/button/image/reset/file，checkbox/radio
+          // 只收 checked，multiple 逐选中项重复键
+          sel.serializeArray = function(){
+            var controls = [];
+            nodes.forEach(function(n){
+              if (n.tag === 'form') {
+                (function walk(x){
+                  x.children.forEach(function(c){
+                    if (['input','select','textarea','keygen']
+                        .indexOf(c.tag) >= 0) controls.push(c);
+                    if (c.tag !== '#text') walk(c);
+                  });
+                })(n);
+              } else if (['input','select','textarea','keygen']
+                         .indexOf(n.tag) >= 0) {
+                controls.push(n);
+              }
+            });
+            var out = [];
+            controls.forEach(function(n){
+              var name = n.attrs.name;
+              // 祖先 disabled（fieldset/optgroup）同样不是
+              // 成功控件（F5），不只查自身属性
+              if (!name || isDisabled(n)) return;
+              if (n.tag === 'input') {
+                var t = String(n.attrs.type || 'text').toLowerCase();
+                if (['submit','button','image','reset','file']
+                    .indexOf(t) >= 0) return;
+                if ((t === 'checkbox' || t === 'radio')
+                    && n.attrs.checked === undefined) return;
+              }
+              var values;
+              if (n.tag === 'select') {
+                // 提交语义与 val 分开（F5）：只提交选中且
+                // 未 disabled 的 option；disabled selected
+                // placeholder 在场时整项省略，不回退提交
+                // 下一个可用项；无选中才默认首个可用项
+                var opts = selectOptions(n);
+                var picked = opts.filter(function(o){
+                  return o.attrs.selected !== undefined;
+                });
+                if (n.attrs.multiple !== undefined) {
+                  values = picked.filter(function(o){
+                    return !isDisabled(o);
+                  }).map(optionValue);
+                } else if (picked.length) {
+                  var chosen = picked[picked.length - 1];
+                  values = isDisabled(chosen)
+                    ? [] : [optionValue(chosen)];
+                } else {
+                  var firstOk = opts.filter(function(o){
+                    return !isDisabled(o);
+                  })[0];
+                  values = firstOk
+                    ? [optionValue(firstOk)] : [];
+                }
+              } else {
+                var v = controlValue(n);
+                values = Array.isArray(v) ? v : [v];
+              }
+              values.forEach(function(one){
+                out.push({name: name,
+                          value: String(one === null ? '' : one)
+                            .replace(/\r?\n/g, '\r\n')});
+              });
+            });
+            return out;
+          };
+          sel.serialize = function(){
+            return sel.serializeArray().map(function(pair){
+              // name 与 value 同编码（F5）：空格都转 +
+              return encodeURIComponent(pair.name)
+                       .replace(/%20/g, '+') + '='
+                + encodeURIComponent(pair.value)
+                    .replace(/%20/g, '+');
+            }).join('&');
+          };
+          var BOOL_PROPS = {checked: 'checked', selected: 'selected',
+            disabled: 'disabled', multiple: 'multiple',
+            readOnly: 'readonly', required: 'required',
+            hidden: 'hidden', autofocus: 'autofocus'};
+          sel.prop = function(name, value){
+            if (value === undefined) {
+              if (!nodes.length) return undefined;
+              var n0 = nodes[0];
+              if (name === 'tagName') return n0.tag.toUpperCase();
+              if (name === 'textContent') return textOf(n0);
+              if (name === 'innerHTML') {
+                return n0.children.map(outerHtml).join('');
+              }
+              if (name === 'outerHTML') return outerHtml(n0);
+              if (name === 'className') return n0.attrs.class || '';
+              if (name === 'id') return n0.attrs.id || '';
+              if (name === 'value') return controlValue(n0);
+              // 布尔 prop 回真 bool，不回属性字符串/undefined；
+              // disabled 认祖先判定（F5，fieldset/optgroup）
+              if (name === 'disabled') return isDisabled(n0);
+              if (BOOL_PROPS[name]) {
+                return n0.attrs[BOOL_PROPS[name]] !== undefined;
+              }
+              return n0.attrs[String(name).toLowerCase()];
+            }
+            nodes.forEach(function(n){
+              if (BOOL_PROPS[name]) {
+                if (value) n.attrs[BOOL_PROPS[name]] = '';
+                else delete n.attrs[BOOL_PROPS[name]];
+              } else if (name === 'value') {
+                setControlValue(n, value);
+              } else if (name === 'className') {
+                n.attrs.class = String(value);
+              } else if (value === null) {
+                delete n.attrs[String(name).toLowerCase()];
+              } else {
+                n.attrs[String(name).toLowerCase()] = String(value);
+              }
+            });
+            return sel;
+          };
+          sel.data = function(name, value){
+            function dataKey(nm){
+              return 'data-' + String(nm).replace(
+                /([A-Z])/g, function(_, c){
+                  return '-' + c.toLowerCase();
+                });
+            }
+            if (name === undefined) {
+              var all = {};
+              if (nodes.length) {
+                Object.keys(nodes[0].attrs).forEach(function(k){
+                  if (k.indexOf('data-') === 0) {
+                    var camel = k.slice(5).replace(
+                      /-([a-z])/g, function(_, c){
+                        return c.toUpperCase();
+                      });
+                    all[camel] = nodes[0].attrs[k];
+                  }
+                });
+              }
+              return all;
+            }
+            if (value === undefined) {
+              return nodes.length
+                ? nodes[0].attrs[dataKey(name)] : undefined;
+            }
+            nodes.forEach(function(n){
+              n.attrs[dataKey(name)] = String(value);
+            });
+            return sel;
+          };
+          sel.slice = function(a, b){ return wrap(nodes.slice(a, b), root); };
+          sel.next = function(s){
+            var out = [];
+            nodes.forEach(function(n){
+              if (!n.parent) return;
+              var sibs = n.parent.children
+                .filter(function(c){ return c.tag !== '#text'; });
+              var nx = sibs[sibs.indexOf(n) + 1];
+              if (nx && (!s || matchSimple(nx, s)) && out.indexOf(nx) < 0) {
+                out.push(nx);
+              }
+            });
+            return wrap(out, root);
+          };
+          sel.prev = function(s){
+            var out = [];
+            nodes.forEach(function(n){
+              if (!n.parent) return;
+              var sibs = n.parent.children
+                .filter(function(c){ return c.tag !== '#text'; });
+              var pv = sibs[sibs.indexOf(n) - 1];
+              if (pv && (!s || matchSimple(pv, s)) && out.indexOf(pv) < 0) {
+                out.push(pv);
+              }
+            });
+            return wrap(out, root);
+          };
+          sel.siblings = function(s){
+            var out = [];
+            nodes.forEach(function(n){
+              if (!n.parent) return;
+              n.parent.children.forEach(function(c){
+                if (c.tag !== '#text' && c !== n
+                    && (!s || matchSimple(c, s)) && out.indexOf(c) < 0) {
+                  out.push(c);
+                }
+              });
+            });
+            return wrap(out, root);
+          };
+          sel.closest = function(s){
+            var out = [];
+            nodes.forEach(function(n){
+              var cur = n;
+              while (cur && cur.tag !== '#root') {
+                if (matchSimple(cur, s)) {
+                  if (out.indexOf(cur) < 0) out.push(cur);
+                  break;
+                }
+                cur = cur.parent;
+              }
+            });
+            return wrap(out, root);
+          };
+          sel.parents = function(s){
+            var out = [];
+            nodes.forEach(function(n){
+              var cur = n.parent;
+              while (cur && cur.tag !== '#root') {
+                if ((!s || matchSimple(cur, s)) && out.indexOf(cur) < 0) {
+                  out.push(cur);
+                }
+                cur = cur.parent;
+              }
+            });
+            return wrap(out, root);
+          };
+          sel.contents = function(){
+            var out = [];
+            nodes.forEach(function(n){
+              n.children.forEach(function(c){ out.push(c); });
+            });
+            return wrap(out, root);
           };
           sel.root = function(){ return wrap([root], root); };
           return sel;
         }
         return {
           load: function(htmlText, opts){
-            var root = parse(String(htmlText || ''));
+            if (typeof htmlText !== 'string') {
+              throw new Error('Widget.html.load 需要 HTML 字符串');
+            }
+            var root = parse(htmlText);
             var $ = wrap([root], root);
             $.root = function(){ return wrap([root], root); };
             $.html = function(){ return outerHtml(root); };
@@ -1675,6 +5933,287 @@ final class JSModuleHost {
           }
           var roots = $.root().children().get();
           return roots.length ? convert(roots[0]) : {name:'', attributes:{}, text:'', children:[]};
+        }
+      };
+      // Widget.*（Rex 运行时契约 1.2.0）：与 $http/$storage 并存，
+      // 语义按 Rex skill 定死，不改 Hamo 桥行为。
+      function syncCall(name, payload){
+        var out = null, err = null;
+        __native(name, JSON.stringify(payload || {}), function(e, r){ err = e; out = r; });
+        if (err) throw new Error(String(err));
+        return out ? JSON.parse(out) : null;
+      }
+      var HTTP_TEXT = {400:'bad request',401:'unauthorized',403:'forbidden',
+        404:'not found',405:'method not allowed',408:'request timeout',
+        429:'too many requests',500:'internal server error',
+        502:'bad gateway',503:'service unavailable',504:'gateway timeout'};
+      function widgetHttp(o, isRequest){
+        o = normalizeHttp(o || {});
+        if (!o.url || typeof o.url !== 'string') {
+          throw new Error('Widget.http 缺 url');
+        }
+        var method = String(o.method || 'GET').toUpperCase();
+        var payload = {url: o.url, method: method,
+                       headers: o.headers || {}};
+        // timeout/decodable 只有 request 可设，快捷方法忽略；
+        // timeout 秒、默认 20、范围 3-40：timeout=0 按规格
+        // clamp 到 3（不是回落默认 20），非数字可读抛错
+        var timeoutSec = 20;
+        if (isRequest && o.timeout !== undefined && o.timeout !== null) {
+          var tnum = Number(o.timeout);
+          if (!isFinite(tnum)) {
+            throw new Error('Widget.http timeout 必须是数字（秒，范围 3-40）');
+          }
+          timeoutSec = Math.min(Math.max(tnum, 3), 40);
+        }
+        payload.timeout = timeoutSec * 1000;
+        payload.responseType = (isRequest && o.decodable === false) ? 'text' : 'auto';
+        if (o.allow_redirects === false || o.allowRedirects === false) {
+          payload.allowRedirects = false;
+        }
+        // post/put 无体 params 表单提交；有体 params 上网址、体原样
+        // （对象由原生 JSON 发送）。请求体认 body 也认 data
+        // （axios/Hamo 形态，监工 F6），body 优先
+        var reqBody = (o.body !== undefined && o.body !== null)
+          ? o.body : o.data;
+        if (o.dataPairs) {
+          // URLSearchParams body 已转表单对，params 仍上网址
+          payload.dataPairs = o.dataPairs;
+          if (o.params) payload.params = o.params;
+          if (o.paramsPairs) payload.paramsPairs = o.paramsPairs;
+        } else if (reqBody !== undefined && reqBody !== null) {
+          payload.data = reqBody;
+          if (o.params) payload.params = o.params;
+          if (o.paramsPairs) payload.paramsPairs = o.paramsPairs;
+        } else if ((method === 'POST' || method === 'PUT')
+                   && o.paramsPairs) {
+          payload.dataPairs = o.paramsPairs;
+          var hasCT2 = Object.keys(payload.headers).some(function(k){
+            return k.toLowerCase() === 'content-type'; });
+          if (!hasCT2) payload.headers['Content-Type'] =
+            'application/x-www-form-urlencoded';
+        } else if ((method === 'POST' || method === 'PUT') && o.params) {
+          payload.data = o.params;
+          var hasCT = Object.keys(payload.headers).some(function(k){
+            return k.toLowerCase() === 'content-type'; });
+          if (!hasCT) payload.headers['Content-Type'] =
+            'application/x-www-form-urlencoded';
+        } else if (o.params || o.paramsPairs) {
+          if (o.params) payload.params = o.params;
+          if (o.paramsPairs) payload.paramsPairs = o.paramsPairs;
+        }
+        return call('http', payload).then(function(r){
+          var status = r ? r.status : 0;
+          // 非 2xx 抛异常、拿不到响应体（Rex 定死语义）
+          if (status < 200 || status > 299) {
+            throw new Error('HTTP ' + status +
+              (HTTP_TEXT[status] ? ': ' + HTTP_TEXT[status] : ''));
+          }
+          return {data: r.data, statusCode: status, headers: r.headers || {}};
+        });
+      }
+      function widgetShortcut(method){
+        return function(url, a, b){
+          var o = {};
+          if (method === 'POST' || method === 'PUT') {
+            o = b || {};
+            if (a !== undefined && a !== null && typeof a === 'object'
+                && !isURLSearchParams(a) && !isFormData(a)
+                && (a.params !== undefined || a.headers !== undefined
+                    || a.body !== undefined) && b === undefined) {
+              o = a;
+            } else if (a !== undefined) {
+              o.body = a;
+            }
+          } else {
+            o = a || {};
+          }
+          o.url = url; o.method = method;
+          return widgetHttp(o, false);
+        };
+      }
+      globalThis.Widget = {
+        http: {
+          request: function(o){ return widgetHttp(o, true); },
+          get: widgetShortcut('GET'),
+          post: widgetShortcut('POST'),
+          put: widgetShortcut('PUT'),
+          delete: widgetShortcut('DELETE')
+        },
+        tmdb: {
+          // 直返响应体（body.results），key 只在宿主；
+          // params 同 normalizeHttp 单源校验（F6），
+          // URLSearchParams/FormData 展开重复键为数组
+          get: function(path, opts){
+            var raw = (opts && opts.params) || {};
+            var params;
+            if (isURLSearchParams(raw) || isFormData(raw)) {
+              params = {};
+              paramsPairsChecked(raw, 'params')
+                .forEach(function(pair){
+                  if (params[pair[0]] === undefined) {
+                    params[pair[0]] = pair[1];
+                  } else if (Array.isArray(params[pair[0]])) {
+                    params[pair[0]].push(pair[1]);
+                  } else {
+                    params[pair[0]] =
+                      [params[pair[0]], pair[1]];
+                  }
+                });
+            } else if (isPlainObject(raw)) {
+              checkScalarParams(raw, 'params');
+              params = raw;
+            } else {
+              throw new Error(
+                'params 必须是对象/URLSearchParams/FormData');
+            }
+            return call('tmdbGet', {path: String(path || ''),
+                                    params: params});
+          }
+        },
+        html: globalThis.$html,
+        // storage 同步、按模块隔离（对齐 $storage 同一存储）
+        storage: {
+          get: function(key){
+            if (key === undefined || key === null || String(key) === '') {
+              throw new Error('Widget.storage.get 缺 key');
+            }
+            var r = syncCall('storageGet', {key: String(key)});
+            return r ? r.value : null;
+          },
+          set: function(key, value){
+            if (key === undefined || key === null || String(key) === '') {
+              throw new Error('Widget.storage.set 缺 key');
+            }
+            syncCall('storageSet', {key: String(key), value: value});
+          },
+          remove: function(key){
+            if (key === undefined || key === null || String(key) === '') {
+              throw new Error('Widget.storage.remove 缺 key');
+            }
+            syncCall('storageDelete', {key: String(key)});
+          },
+          keys: function(){
+            var r = syncCall('storageKeys', {});
+            return (r && r.keys) || [];
+          },
+          clear: function(){ syncCall('storageClear', {}); }
+        },
+        // sharedCache 跨模块命名空间、无自动过期
+        sharedCache: {
+          get: function(ns, key){
+            if (!ns || key === undefined || key === null || String(key) === '') {
+              throw new Error('Widget.sharedCache.get 缺命名空间或 key');
+            }
+            var r = syncCall('sharedCacheGet',
+                             {ns: String(ns), key: String(key)});
+            return r ? r.value : null;
+          },
+          set: function(ns, key, value){
+            if (!ns || key === undefined || key === null || String(key) === '') {
+              throw new Error('Widget.sharedCache.set 缺命名空间或 key');
+            }
+            syncCall('sharedCacheSet',
+                     {ns: String(ns), key: String(key), value: value});
+          },
+          remove: function(ns, key){
+            if (!ns || key === undefined || key === null || String(key) === '') {
+              throw new Error('Widget.sharedCache.remove 缺命名空间或 key');
+            }
+            syncCall('sharedCacheRemove',
+                     {ns: String(ns), key: String(key)});
+          },
+          keys: function(ns){
+            if (!ns) throw new Error('Widget.sharedCache.keys 缺命名空间');
+            var r = syncCall('sharedCacheKeys', {ns: String(ns)});
+            return (r && r.keys) || [];
+          },
+          clear: function(ns){
+            if (!ns) throw new Error('Widget.sharedCache.clear 缺命名空间');
+            syncCall('sharedCacheClear', {ns: String(ns)});
+          }
+        },
+        // 仅全局动作/网页回调上下文可用（原生门禁），其余可读抛错
+        openWebView: function(opts){
+          return call('openWebView', opts || {});
+        },
+        alert: function(opts){
+          if (typeof opts === 'string') opts = {message: opts};
+          return call('alert', opts || {});
+        },
+        // i18n 词典查找链（F6）：完整语言代码 → 文字体系
+        // （zh-TW→zh-Hant、zh-CN→zh-Hans）→ 基础语言 → 原文；
+        // 词典认 WidgetMetadata.i18n / hawk.i18n，大小写与
+        // _/- 不敏感。无词典/无译文回原文（Rex 查找链末档）。
+        i18n: function(s){
+          // 双形态按 locale 逐键合并（监工片②三轮 F8，
+          // 同 meta mergedI18n 口径）：Rex 优先、hawk 次之、
+          // hawk.meta 补缺；旧版 Rex||hawk 整表二选一，
+          // Rex 表缺的键/locale 拿不到 hawk 译文。
+          // locale 先规范化再合并（zh_CN 与 zh-CN 同表）
+          function norm(x){ return String(x).toLowerCase().replace(/_/g, '-'); }
+          var sources = [
+            globalThis.hawk && globalThis.hawk.meta
+              && globalThis.hawk.meta.i18n,
+            globalThis.hawk && globalThis.hawk.i18n,
+            globalThis.WidgetMetadata
+              && globalThis.WidgetMetadata.i18n];
+          var byNorm = {};
+          var sawDict = false;
+          sources.forEach(function(dict){
+            if (!dict || typeof dict !== 'object'
+                || Array.isArray(dict)) return;
+            sawDict = true;
+            Object.keys(dict).forEach(function(loc){
+              var table = dict[loc];
+              if (!table || typeof table !== 'object'
+                  || Array.isArray(table)) return;
+              var merged = byNorm[norm(loc)] || {};
+              Object.keys(table).forEach(function(k){
+                if (typeof table[k] === 'string') {
+                  merged[k] = table[k];
+                }
+              });
+              byNorm[norm(loc)] = merged;
+            });
+          });
+          if (!sawDict) return s;
+          var locale = String(globalThis.__merlinLocale || 'zh-CN');
+          var full = norm(locale);
+          var parts = full.split('-');
+          var chain = [full];
+          if (parts[0] === 'zh') {
+            var script = null;
+            var region = null;
+            parts.slice(1).forEach(function(part){
+              if (part === 'hant' || part === 'hans') {
+                script = part;
+              } else if (!region && /^[a-z]{2}$/.test(part)) {
+                region = part;
+              }
+            });
+            if (!script && region) {
+              if (['tw','hk','mo'].indexOf(region) >= 0) {
+                script = 'hant';
+              } else if (['cn','sg'].indexOf(region) >= 0) {
+                script = 'hans';
+              }
+            }
+            if (script) chain.push('zh-' + script);
+            if (region && full !== 'zh-' + region) {
+              chain.push('zh-' + region);
+            }
+          }
+          if (parts.length > 1) chain.push(parts[0]);
+          chain = chain.filter(function(loc, idx){
+            return chain.indexOf(loc) === idx;
+          });
+          for (var i = 0; i < chain.length; i++) {
+            var table = byNorm[chain[i]];
+            if (table && typeof table === 'object'
+                && typeof table[s] === 'string') return table[s];
+          }
+          return s;
         }
       };
       globalThis.$app = {
@@ -1706,16 +6245,24 @@ final class KVStore {
     }
 
     func cacheGet(_ module: String, _ k: String) -> Any? {
-        guard let raw = defaults.dictionary(forKey: key(module, "cache", k))
-                ?? defaults.dictionary(forKey: legacyKey(module, "cache", k)) else { return nil }
-        guard let exp = raw["exp"] as? Double, exp > Date().timeIntervalSince1970 else {
-            cacheDelete(module, k)
-            return nil
+        // 新键过期/损坏只删新键，再试旧格式键，不连坐删旧值
+        for fullKey in [key(module, "cache", k),
+                        legacyKey(module, "cache", k)] {
+            guard let raw = defaults.dictionary(forKey: fullKey)
+            else { continue }
+            guard let exp = raw["exp"] as? Double,
+                  exp > Date().timeIntervalSince1970,
+                  let json = raw["json"] as? String,
+                  let obj = try? JSONSerialization.jsonObject(
+                    with: Data(json.utf8),
+                    options: [.fragmentsAllowed])
+            else {
+                defaults.removeObject(forKey: fullKey)
+                continue
+            }
+            return obj
         }
-        guard let json = raw["json"] as? String,
-              let obj = try? JSONSerialization.jsonObject(with: Data(json.utf8), options: [.fragmentsAllowed])
-        else { return nil }
-        return obj
+        return nil
     }
     /// 返回 false = 值不可 JSON 序列化、未写入（调用方须回错误，不静默丢写）；nil/NSNull/ttl<=0 为删除语义，算成功
     @discardableResult
@@ -1738,11 +6285,23 @@ final class KVStore {
         clearPrefix("kv.\(module).cache.")   // 旧格式过渡清理（旧键本身有歧义，见上）
     }
     func storageGet(_ module: String, _ k: String) -> Any? {
-        // storage 可能存 token：走 Keychain（get 自动迁移旧 UserDefaults 明文并删键）
-        guard let json = CredentialStore.get(key(module, "storage", k))
-                ?? CredentialStore.get(legacyKey(module, "storage", k)),
-              let obj = try? JSONSerialization.jsonObject(with: Data(json.utf8), options: [.fragmentsAllowed])
-        else { return nil }
+        // storage 可能存 token：走 Keychain（get 自动迁移旧
+        // UserDefaults 明文并删键）；新键 JSON 损坏时再试旧
+        // 格式键，不拿坏值遮蔽旧值（片②二轮）
+        var obj: Any?
+        for fullKey in [key(module, "storage", k),
+                        legacyKey(module, "storage", k)] {
+            guard let json = CredentialStore.get(fullKey) else { continue }
+            if let parsed = try? JSONSerialization.jsonObject(
+                with: Data(json.utf8), options: [.fragmentsAllowed]) {
+                obj = parsed
+                break
+            }
+        }
+        guard let obj else { return nil }
+        // 旧键命中补进索引（F6）：索引建立前写入的键 keys()/clear()
+        // 才认得到，不再成孤儿残留
+        storageIndexAdd(module, k)
         return obj
     }
     /// 返回 false = 值不可 JSON 序列化、未写入；nil/NSNull 为删除语义，算成功
@@ -1753,17 +6312,142 @@ final class KVStore {
               let data = try? JSONSerialization.data(withJSONObject: value, options: [.fragmentsAllowed]),
               let json = String(data: data, encoding: .utf8) else { return false }
         let ok = CredentialStore.set(key(module, "storage", k), json)
-        if !ok { NSLog("[KVStore] storage keychain write failed module=%@", module) }
+        if !ok {
+            NSLog("[KVStore] storage keychain write failed module=%@", module)
+            // 写失败保留旧格式值不删（删了就真丢 token），
+            // 调用方拿 false 抛错，下次写成功再清理
+            return false
+        }
+        // 旧格式同键清理：Keychain 旧键 + UD 明文旧键都删，
+        // 防 clear/get 读到旧值复活
+        CredentialStore.delete(legacyKey(module, "storage", k))
         defaults.removeObject(forKey: legacyKey(module, "storage", k))
+        storageIndexAdd(module, k)
         return ok
     }
     func storageDelete(_ module: String, _ k: String) {
         CredentialStore.delete(key(module, "storage", k))
         CredentialStore.delete(legacyKey(module, "storage", k))
+        defaults.removeObject(forKey: key(module, "storage", k))
+        defaults.removeObject(forKey: legacyKey(module, "storage", k))
+        storageIndexRemove(module, k)
     }
     func storageClear(_ module: String) {
+        // 值在 Keychain：索引 + UD 旧明文扫描出的键逐个删新旧
+        // 两格式（旧版只清 UD 前缀，Keychain/旧键残留 clear 后
+        // get 仍读得到——F6 旧键清理）
+        for k in storageKeys(module) {
+            CredentialStore.delete(key(module, "storage", k))
+            CredentialStore.delete(legacyKey(module, "storage", k))
+        }
+        defaults.removeObject(forKey: storageIndexKey(module))
+        defaults.removeObject(
+            forKey: legacyStorageIndexKey(module))
         clearPrefix("kv.\(escaped(module)).storage.")
         clearPrefix("kv.\(module).storage.")
+    }
+    // Widget.storage.keys()：Keychain 不可枚举，维护键索引
+    // （只存键名不存值，值仍走 Keychain）；keys 合并索引与 UD
+    // 旧明文键扫描（索引建立前的旧键也报，F6）。Keychain 里
+    // 无索引无 UD 痕迹的极旧键不可枚举，靠 get 命中补索引。
+    private func storageIndexKey(_ module: String) -> String {
+        "kv.\(escaped(module)).storageIndex"
+    }
+    private func legacyStorageIndexKey(_ module: String) -> String {
+        "kv.\(module).storageIndex"
+    }
+    /// 索引合并新旧两格式（监工片②三轮 F3）：旧版索引写在
+    /// 未转义键 kv.<module>.storageIndex，带点 moduleId 的
+    /// Keychain 键只登记在旧索引里；只读转义索引时
+    /// keys()/clear()/purge 枚举不到，删模块后 Keychain
+    /// 残留。枚举前合并去重（转义索引在前保序）。
+    private func storageIndexRaw(_ module: String) -> [String] {
+        var keys = defaults.stringArray(
+            forKey: storageIndexKey(module)) ?? []
+        var seen = Set(keys)
+        for k in defaults.stringArray(
+            forKey: legacyStorageIndexKey(module)) ?? []
+        where seen.insert(k).inserted {
+            keys.append(k)
+        }
+        return keys
+    }
+    func storageKeys(_ module: String) -> [String] {
+        var keys = storageIndexRaw(module)
+        var seen = Set(keys)
+        for prefix in ["kv.\(escaped(module)).storage.",
+                       "kv.\(module).storage."] {
+            for full in defaults.dictionaryRepresentation().keys
+            where full.hasPrefix(prefix) {
+                let k = String(full.dropFirst(prefix.count))
+                if !k.isEmpty, seen.insert(k).inserted { keys.append(k) }
+            }
+        }
+        return keys
+    }
+    private func storageIndexAdd(_ module: String, _ k: String) {
+        // 写合并后的全集回转义索引并删旧索引（F3 迁移）：
+        // 只追加新键会把旧索引独有的键留在旧键里继续漏枚举
+        var keys = storageIndexRaw(module)
+        if !keys.contains(k) { keys.append(k) }
+        defaults.set(keys, forKey: storageIndexKey(module))
+        defaults.removeObject(
+            forKey: legacyStorageIndexKey(module))
+    }
+    private func storageIndexRemove(_ module: String, _ k: String) {
+        var keys = storageIndexRaw(module)
+        keys.removeAll { $0 == k }
+        defaults.set(keys, forKey: storageIndexKey(module))
+        defaults.removeObject(
+            forKey: legacyStorageIndexKey(module))
+    }
+    /// 声明式结果缓存失效：只清本模块 cache 下指定前缀，
+    /// 不动模块自家 $cache 其它键
+    func clearCachePrefix(_ module: String, prefix: String) {
+        clearPrefix("kv.\(escaped(module)).cache.\(prefix)")
+        clearPrefix("kv.\(module).cache.\(prefix)")
+    }
+    /// 删模块 KV 全清（片②-5）：storage（Keychain）+ cache
+    func purgeModule(_ module: String) {
+        storageClear(module)
+        cacheClear(module)
+    }
+    // Widget.sharedCache：跨模块命名空间、无自动过期（手动清）。
+    // 值 JSON 存 UserDefaults（非凭据语义；token 类应走 storage）。
+    private func sharedKey(_ ns: String, _ k: String) -> String {
+        "sharedCache.\(escaped(ns)).\(k)"
+    }
+    func sharedCacheGet(_ ns: String, _ k: String) -> Any? {
+        guard let json = defaults.string(forKey: sharedKey(ns, k)),
+              let obj = try? JSONSerialization.jsonObject(
+                with: Data(json.utf8), options: [.fragmentsAllowed])
+        else { return nil }
+        return obj
+    }
+    @discardableResult
+    func sharedCacheSet(_ ns: String, _ k: String, _ value: Any?) -> Bool {
+        if value == nil || value is NSNull {
+            sharedCacheRemove(ns, k); return true
+        }
+        guard let value,
+              let data = try? JSONSerialization.data(
+                withJSONObject: value, options: [.fragmentsAllowed]),
+              let json = String(data: data, encoding: .utf8) else { return false }
+        defaults.set(json, forKey: sharedKey(ns, k))
+        return true
+    }
+    func sharedCacheRemove(_ ns: String, _ k: String) {
+        defaults.removeObject(forKey: sharedKey(ns, k))
+    }
+    func sharedCacheKeys(_ ns: String) -> [String] {
+        let prefix = "sharedCache.\(escaped(ns))."
+        return defaults.dictionaryRepresentation().keys
+            .filter { $0.hasPrefix(prefix) }
+            .map { String($0.dropFirst(prefix.count)) }
+            .sorted()
+    }
+    func sharedCacheClear(_ ns: String) {
+        clearPrefix("sharedCache.\(escaped(ns)).")
     }
     private func clearPrefix(_ prefix: String) {
         for k in defaults.dictionaryRepresentation().keys where k.hasPrefix(prefix) {

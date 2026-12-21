@@ -13,7 +13,7 @@ struct EmbyItem: Codable, Identifiable, Hashable {
     var Id: String
     var Name: String
     var type: String?
-    enum CodingKeys: String, CodingKey { case Id, Name, type = "Type", ProductionYear, Overview, ImageTags, BackdropImageTags, SeriesName, IndexNumber, ParentIndexNumber, SeriesId, CommunityRating, UserData, RunTimeTicks }
+    enum CodingKeys: String, CodingKey { case Id, Name, type = "Type", ProductionYear, Overview, ImageTags, BackdropImageTags, SeriesName, IndexNumber, ParentIndexNumber, SeriesId, CommunityRating, UserData, RunTimeTicks, PremiereDate, Genres }
     var ProductionYear: Int?
     var Overview: String?
     var ImageTags: [String: String]?
@@ -26,6 +26,17 @@ struct EmbyItem: Codable, Identifiable, Hashable {
     var CommunityRating: Double?
     var UserData: EmbyUserData?
     var RunTimeTicks: Int64?
+    // 首播日期（选集剧照卡日期行）与类型（详情元信息胶囊）：
+    // 服务端 Fields 带了才有，无则详情不显不编造（1.2.0 片C 补解码，
+    // 旧版集卡只有时长、日期行恒缺）
+    var PremiereDate: String?
+    var Genres: [String]?
+    /// PremiereDate 只取日期段（服务端回 ISO 时间戳），无则 nil
+    var premiereDay: String? {
+        guard let d = PremiereDate?.trimmingCharacters(in: .whitespaces),
+              d.count >= 10 else { return nil }
+        return String(d.prefix(10))
+    }
     var id: String { Id }
     /// 服务端续播位置（秒）；已播完不续播
     var serverResumeSeconds: Double {
@@ -51,6 +62,24 @@ struct EmbyUserData: Codable, Hashable {
 struct EmbyItemsResponse: Codable {
     var Items: [EmbyItem]
     var TotalRecordCount: Int?
+}
+
+/// Emby 演职人员（详情 People 字段一项）：演员横滚用，
+/// 无 PrimaryImageTag 只显占位圆不编造头像
+struct EmbyPerson: Codable, Identifiable, Hashable {
+    var Id: String
+    var Name: String
+    var Role: String?
+    var type: String?
+    var PrimaryImageTag: String?
+    var id: String { Id }
+    enum CodingKeys: String, CodingKey {
+        case Id, Name, Role, PrimaryImageTag
+        case type = "Type"
+    }
+}
+struct EmbyPeopleResponse: Codable {
+    var People: [EmbyPerson]?
 }
 
 /// Emby 多版本（MediaSources 一项）：同集多清晰度版本全列择优用
@@ -273,7 +302,7 @@ final class EmbyClient {
 
     func items(parentId: String, startIndex: Int = 0, limit: Int = 60) async throws -> [EmbyItem] {
         let path = "/Users/\(enc(server.userId))/Items?ParentId=\(enc(parentId))&StartIndex=\(startIndex)&Limit=\(limit)"
-            + "&Recursive=true&IncludeItemTypes=Movie,Series,Video&Fields=Overview,ProductionYear,CommunityRating"
+            + "&Recursive=true&IncludeItemTypes=Movie,Series,Video&Fields=Overview,ProductionYear,CommunityRating,Genres,PremiereDate"
             + "&SortBy=DateCreated&SortOrder=Descending"
         let data = try await request(path)
         return try JSONDecoder().decode(EmbyItemsResponse.self, from: data).Items
@@ -285,7 +314,7 @@ final class EmbyClient {
     }
 
     func episodes(seriesId: String, seasonId: String) async throws -> [EmbyItem] {
-        let data = try await request("/Shows/\(enc(seriesId))/Episodes?userId=\(enc(server.userId))&seasonId=\(enc(seasonId))&Fields=Overview,UserData,SeriesId,ParentIndexNumber,IndexNumber,RunTimeTicks")
+        let data = try await request("/Shows/\(enc(seriesId))/Episodes?userId=\(enc(server.userId))&seasonId=\(enc(seasonId))&Fields=Overview,UserData,SeriesId,ParentIndexNumber,IndexNumber,RunTimeTicks,PremiereDate")
         return try JSONDecoder().decode(EmbyItemsResponse.self, from: data).Items
     }
 
@@ -299,22 +328,22 @@ final class EmbyClient {
     }
 
     func resume(startIndex: Int = 0, limit: Int = 20) async throws -> [EmbyItem] {
-        let data = try await request("/Users/\(enc(server.userId))/Items/Resume?StartIndex=\(startIndex)&Limit=\(limit)&Fields=Overview,ProductionYear,CommunityRating,UserData,SeriesId,ParentIndexNumber,IndexNumber,RunTimeTicks")
+        let data = try await request("/Users/\(enc(server.userId))/Items/Resume?StartIndex=\(startIndex)&Limit=\(limit)&Fields=Overview,ProductionYear,CommunityRating,UserData,SeriesId,ParentIndexNumber,IndexNumber,RunTimeTicks,PremiereDate,Genres")
         return try JSONDecoder().decode(EmbyItemsResponse.self, from: data).Items
     }
     func latest(limit: Int = 20) async throws -> [EmbyItem] {
         // Latest 接口无 StartIndex，续拉靠加大 Limit 取全量前缀再去重
-        let data = try await request("/Users/\(enc(server.userId))/Items/Latest?Limit=\(limit)&Fields=Overview,ProductionYear,CommunityRating")
+        let data = try await request("/Users/\(enc(server.userId))/Items/Latest?Limit=\(limit)&Fields=Overview,ProductionYear,CommunityRating,Genres,PremiereDate")
         return try JSONDecoder().decode([EmbyItem].self, from: data)
     }
     func byTmdbId(_ tmdbId: Int) async throws -> [EmbyItem] {
-        let data = try await request("/Users/\(enc(server.userId))/Items?AnyProviderIdEquals=tmdb.\(tmdbId)&Recursive=true&IncludeItemTypes=Movie,Series&Limit=20&Fields=Overview,ProductionYear,CommunityRating,ProviderIds")
+        let data = try await request("/Users/\(enc(server.userId))/Items?AnyProviderIdEquals=tmdb.\(tmdbId)&Recursive=true&IncludeItemTypes=Movie,Series&Limit=20&Fields=Overview,ProductionYear,CommunityRating,ProviderIds,Genres,PremiereDate")
         return try JSONDecoder().decode(EmbyItemsResponse.self, from: data).Items
     }
     func search(_ keyword: String) async throws -> [EmbyItem] {
         // urlQueryAllowed 不编码 & = +，关键词带 & 会把 SearchTerm 截断拆参
         let q = enc(keyword)
-        let data = try await request("/Users/\(enc(server.userId))/Items?SearchTerm=\(q)&Recursive=true&IncludeItemTypes=Movie,Series&Limit=60&Fields=Overview,ProductionYear,CommunityRating")
+        let data = try await request("/Users/\(enc(server.userId))/Items?SearchTerm=\(q)&Recursive=true&IncludeItemTypes=Movie,Series&Limit=60&Fields=Overview,ProductionYear,CommunityRating,Genres,PremiereDate")
         return try JSONDecoder().decode(EmbyItemsResponse.self, from: data).Items
     }
     /// 服务端收藏开关：POST 加入 / DELETE 移除（Emby FavoriteItems 接口），
@@ -324,13 +353,60 @@ final class EmbyClient {
                               method: favorite ? "POST" : "DELETE")
     }
     func favorites(startIndex: Int = 0, limit: Int = 60) async throws -> [EmbyItem] {
-        let data = try await request("/Users/\(enc(server.userId))/Items?Filters=IsFavorite&Recursive=true&IncludeItemTypes=Movie,Series&StartIndex=\(startIndex)&Limit=\(limit)&Fields=Overview,ProductionYear,CommunityRating")
+        let data = try await request("/Users/\(enc(server.userId))/Items?Filters=IsFavorite&Recursive=true&IncludeItemTypes=Movie,Series&StartIndex=\(startIndex)&Limit=\(limit)&Fields=Overview,ProductionYear,CommunityRating,Genres,PremiereDate")
         return try JSONDecoder().decode(EmbyItemsResponse.self, from: data).Items
     }
-    /// 播放请求头：api_key 已在 URL，头再带 X-Emby-Token 双保险（重定向/反代丢 query 时仍鉴权）
+    /// 详情演员（People 字段）：服务端未刮削演职员时回空数组，
+    /// 调用方整段隐藏并在诊断行明示，不编造。失败抛错不静默。
+    func people(itemId: String) async throws -> [EmbyPerson] {
+        let data = try await request(
+            "/Users/\(enc(server.userId))/Items/\(enc(itemId))?Fields=People")
+        let resp = try JSONDecoder().decode(EmbyPeopleResponse.self, from: data)
+        return (resp.People ?? []).filter {
+            $0.type == "Actor" || $0.type == "Director" || $0.type == nil
+        }
+    }
+    /// 相似作品（Similar 接口）：无相似/服务端不支持回空，失败抛错。
+    func similar(itemId: String, limit: Int = 20) async throws -> [EmbyItem] {
+        let data = try await request(
+            "/Items/\(enc(itemId))/Similar?userId=\(enc(server.userId))&Limit=\(limit)"
+            + "&Fields=Overview,ProductionYear,CommunityRating,Genres,PremiereDate")
+        return try JSONDecoder().decode(EmbyItemsResponse.self, from: data).Items
+            .filter { $0.Id != itemId }
+    }
+    /// 演职员头像地址（有 tag 才有图）
+    func personImageURL(_ person: EmbyPerson) -> String? {
+        guard let tag = person.PrimaryImageTag, !tag.isEmpty else { return nil }
+        return "\(normalizedBase)/Items/\(enc(person.Id))/Images/Primary"
+            + "?maxWidth=200&tag=\(enc(tag))"
+    }
+    static let userAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+    /// 播放请求头：api_key 已在 URL，头再带 X-Emby-Token 双保险（重定向/反代丢 query 时仍鉴权）。
+    /// 只许同源 URL 用（见 headers(for:)），异源带 token 是泄漏。
     var playbackHeaders: [String: String] {
         ["X-Emby-Token": server.token,
-         "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"]
+         "X-Emby-Authorization": "MediaBrowser Client=\"MerlinPlayer\", Device=\"iPhone\", DeviceId=\"\(Self.deviceId)\"",
+         "User-Agent": Self.userAgent]
+    }
+    /// origin 比较（scheme+host+有效端口全等）：不用字符串前缀，
+    /// https://host.evil.com / https://host@evil.com 都能骗过
+    /// hasPrefix；scheme 须一致，https 基址 token 不降级到 http。
+    static func isSameOrigin(_ a: String, _ b: String) -> Bool {
+        guard let ca = URLComponents(string: a), let cb = URLComponents(string: b),
+              let ha = ca.host?.lowercased(), let hb = cb.host?.lowercased(),
+              !ha.isEmpty else { return false }
+        func port(_ c: URLComponents) -> Int {
+            c.port ?? ((c.scheme?.lowercased() == "https") ? 443 : 80)
+        }
+        return ha == hb && port(ca) == port(cb)
+            && ca.scheme?.lowercased() == cb.scheme?.lowercased()
+    }
+    /// 按目标 URL 同源判定下发请求头：同源全头，异源只 UA
+    /// （服务端原样 URL/Path 可指向第三方签名链，探活/播放带
+    /// X-Emby-Token 既泄漏 token 也可能破签）。
+    func headers(for urlString: String) -> [String: String] {
+        Self.isSameOrigin(urlString, normalizedBase)
+            ? playbackHeaders : ["User-Agent": Self.userAgent]
     }
     /// 路径段/查询值编码：Id、token 含特殊字符时不编码会拼出坏 URL（源站 404）
     private func enc(_ s: String) -> String {
@@ -351,7 +427,7 @@ final class EmbyClient {
     ///    旧版直拼成 /emby/emby/Videos/... 必 404——已带前缀只补 origin；
     /// ② DirectStreamUrl/TranscodingUrl 未带 api_key 时补上，已带不重复拼；
     /// ③ 协议相对 //host、相对无前导斜杠、空格未编码。
-    private func absolutize(_ raw: String) -> String {
+    private func absolutize(_ raw: String, addApiKey: Bool = true) -> String {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: " ", with: "%20")
         let base = normalizedBase
@@ -374,22 +450,14 @@ final class EmbyClient {
                 s = base + rel
             }
         }
-        // api_key 只给同 origin 追加：DirectStreamUrl 若是第三方签名 URL，
-        // 无条件追加参数可能破签（未证实嫌疑，堵法无害）
-        let sameOrigin: Bool = {
-            guard let a = URLComponents(string: s), let b = URLComponents(string: base),
-                  let ah = a.host?.lowercased(), let bh = b.host?.lowercased() else { return false }
-            func port(_ c: URLComponents) -> Int {
-                c.port ?? ((c.scheme?.lowercased() == "https") ? 443 : 80)
-            }
-            // scheme 也须一致：https 基址的 token 不许降级拼到同 host 的 http 链
-            return ah == bh && port(a) == port(b)
-                && a.scheme?.lowercased() == b.scheme?.lowercased()
-        }()
+        // api_key 只给同 origin 追加，且认服务端 AddApiKeyToDirectStreamUrl
+        // 显式 false 时不追加（字段缺失的聚合服务端维持追加，旧行为）；
+        // DirectStreamUrl 若是第三方签名 URL，无条件追加可能破签
+        let sameOrigin = Self.isSameOrigin(s, base)
         // api_key 须拼在 #fragment 之前（拼到 fragment 里不随请求发出，
         // 鉴权形同没带）；是否已带也只看 fragment 之前的部分
         let head = s.split(separator: "#", maxSplits: 1).first.map(String.init) ?? s
-        if sameOrigin, !server.token.isEmpty, !head.lowercased().contains("api_key=") {
+        if sameOrigin, addApiKey, !server.token.isEmpty, !head.lowercased().contains("api_key=") {
             let pair = "api_key=" + enc(server.token)
             if let hash = s.firstIndex(of: "#") {
                 s = String(s[..<hash]) + (head.contains("?") ? "&" : "?") + pair + String(s[hash...])
@@ -407,7 +475,7 @@ final class EmbyClient {
         var req = URLRequest(url: url)
         req.timeoutInterval = 8
         if useRange { req.setValue("bytes=0-0", forHTTPHeaderField: "Range") }
-        for (k, v) in playbackHeaders { req.setValue(v, forHTTPHeaderField: k) }
+        for (k, v) in headers(for: urlString) { req.setValue(v, forHTTPHeaderField: k) }
         let delegate = EmbyProbeDelegate()
         let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
         defer { session.invalidateAndCancel() }
@@ -426,34 +494,60 @@ final class EmbyClient {
         }
     }
 
-    /// 兜底直链（PlaybackInfo 失败时）：官方文档 stream 必带 MediaSourceId+PlaySessionId，
-    /// 不走 MediaSource API 时 PlaySessionId 随机生成、MediaSourceId 常用 itemId（dev.emby.media 实锤）。
+    /// 兜底直链（PlaybackInfo 失败时）：官方 Video Streaming 页要求
+    /// MediaSourceId+PlaySessionId，不走 MediaSource API 时
+    /// PlaySessionId 随机生成（出处映射见 Emby-GitHub方案对照404）；
+    /// MediaSourceId 填 itemId 是本机兜底形态，未证实服务端必认。
     /// 旧版两参全缺、无容器后缀，双内核都播不了（1.1.18 真机）。
     func streamURL(itemId: String) -> String {
         let ps = UUID().uuidString.replacingOccurrences(of: "-", with: "")
         return "\(normalizedBase)/Videos/\(enc(itemId))/stream?static=true&MediaSourceId=\(enc(itemId))&PlaySessionId=\(ps)&api_key=\(enc(server.token))"
     }
-    /// 正规取流：POST PlaybackInfo 拿 MediaSources，组候选链逐个探活取首个可用：
-    /// DirectStreamUrl → stream.{Container} → stream（无后缀）→ TranscodingUrl。
+    /// 正规取流：POST PlaybackInfo 拿 MediaSources，候选链分两层探活：
+    /// 第一层服务端下发原样 URL（DirectStreamUrl → TranscodingUrl → Path，
+    /// 只补 origin 与 api_key、不改路径），全失败才探第二层自拼兜底
+    /// （stream.{Container} → stream → 变体 → Download）。聚合兼容服务端
+    /// （itm_/ms_ Id）自拼 /Videos/…/stream 全 404（真机记录），原样优先为待真机验证推断，
+    /// 自拼排前/并行探只会白打 404 还可能抢占会话。
     /// 真机曾单候选源站 404 已供 0 字节（1.1.19），单点形态错就全灭，故探活择优；
     /// 全 404 抛诊断（路径形态+状态码，不带 token）供截图定点。
-    private func playbackInfo(itemId: String) async throws -> (sources: [[String: Any]], playSession: String) {
-        let profile: [String: Any] = ["Name": "MerlinPlayer", "MaxStreamingBitrate": 120_000_000,
-            "DirectPlayProfiles": [["Container": "mp4,mkv,mov,ts,m2ts,avi,wmv,flv,webm", "Type": "Video"]],
-            "TranscodingProfiles": [["Container": "ts", "Type": "Video", "Protocol": "hls",
-                                     "VideoCodec": "h264,hevc", "AudioCodec": "aac,ac3,eac3,mp3"]]]
-        let body: [String: Any] = ["UserId": server.userId, "DeviceProfile": profile,
+    /// DeviceProfile 单源构造：PlaybackInfo 与 LiveStreams/Open 共用
+    /// 一份（旧版 Open 不带 profile，服务端按无能力声明判转码/直放，
+    /// 与 PlaybackInfo 结论分叉）。字段名按官方参考 DeviceProfile/
+    /// DirectPlayProfile/TranscodingProfile 定义；本机现行形态为单对象
+    /// （官方 beta 参考标 DeviceProfile[]；所引社区帖只有 query 日志、
+    /// 无 DeviceProfile body，官方客户端实际发送形态未证，聚合服务端
+    /// 认哪种亦未证实，维持现行单对象不冒进，待真机验）。
+    private var deviceProfile: [String: Any] {
+        ["Name": "MerlinPlayer", "MaxStreamingBitrate": 120_000_000,
+         "DirectPlayProfiles": [["Container": "mp4,mkv,mov,ts,m2ts,avi,wmv,flv,webm", "Type": "Video"]],
+         "TranscodingProfiles": [["Container": "ts", "Type": "Video", "Protocol": "hls",
+                                  "VideoCodec": "h264,hevc", "AudioCodec": "aac,ac3,eac3,mp3",
+                                  "Context": "Streaming"]]]
+    }
+    /// isPlayback：真播放取流 true（IsPlayback/AutoOpenLiveStream 同开，
+    /// 官方客户端播放时两参同带）；详情版本列表 false 系本机设计
+    /// （意图不开会话不开流，官方形态未证）。
+    private func playbackInfo(itemId: String, mediaSourceId: String? = nil,
+                              isPlayback: Bool = false) async throws -> (sources: [[String: Any]], playSession: String, sessionFromServer: Bool) {
+        var body: [String: Any] = ["UserId": server.userId, "DeviceProfile": deviceProfile,
+                                   "MaxStreamingBitrate": 120_000_000,
+                                   "StartTimeTicks": 0,
                                    "EnableDirectPlay": true, "EnableDirectStream": true,
                                    "EnableTranscoding": true, "AllowVideoStreamCopy": true,
-                                   "AllowAudioStreamCopy": true]
+                                   "AllowAudioStreamCopy": true,
+                                   "IsPlayback": isPlayback,
+                                   "AutoOpenLiveStream": isPlayback]
+        if let mediaSourceId, !mediaSourceId.isEmpty { body["MediaSourceId"] = mediaSourceId }
         let data = try await request("/Items/\(enc(itemId))/PlaybackInfo?UserId=\(enc(server.userId))",
                                      method: "POST", body: body)
         guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let sources = obj["MediaSources"] as? [[String: Any]], !sources.isEmpty else {
             throw JSError.message("Emby PlaybackInfo 无 MediaSources")
         }
-        let playSession = (obj["PlaySessionId"] as? String) ?? UUID().uuidString.replacingOccurrences(of: "-", with: "")
-        return (sources, playSession)
+        let serverSession = obj["PlaySessionId"] as? String
+        let playSession = serverSession ?? UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        return (sources, playSession, serverSession != nil)
     }
     /// 版本变体单一构造（自审P0）：主视频轨按IsDefault->最大面积选
     /// （首流可能是封面图轨/杜比EL轨在后，宽高与标记全漏）；HDR标记
@@ -486,7 +580,7 @@ final class EmbyClient {
     }
     /// 同集多版本全列（详情资源区择优三用）：去重只去同 Id 完全相同版本
     func mediaSources(itemId: String) async throws -> [EmbyMediaSource] {
-        let (sources, _) = try await playbackInfo(itemId: itemId)
+        let (sources, _, _) = try await playbackInfo(itemId: itemId)
         var seen = Set<String>()
         return sources.compactMap { src -> EmbyMediaSource? in
             let id = (src["Id"] as? String) ?? itemId
@@ -500,7 +594,7 @@ final class EmbyClient {
     /// （旧版首集 4K、切集丢版本掉档）。
     func playbackURL(itemId: String, mediaSourceId: String? = nil,
                      preferredRank: Int? = nil) async throws -> EmbyPlayback {
-        let (sources, playSession) = try await playbackInfo(itemId: itemId)
+        let (sources, playSession, sessionFromServer) = try await playbackInfo(itemId: itemId, mediaSourceId: mediaSourceId, isPlayback: true)
         func sourceVariant(_ s: [String: Any]) -> EmbyMediaSource {
             mediaSourceVariant(s, itemId: itemId)
         }
@@ -530,106 +624,189 @@ final class EmbyClient {
             if directA != directB { return directA }
             return a.offset < b.offset
         }.map(\.element)
-        // 指定版本（详情资源卡点选）优先；否则同档/最高画质择优
-        // 指定版本匹配：源 Id 缺失时 mediaSources 以 itemId 兜底作 id，
-        // 此处须同口径认首个无 Id 源，否则点选版本被静默换成 ranked[0]
-        let src = sources.first { ($0["Id"] as? String) == mediaSourceId }
+        // 指定版本优先，其余按 ranked 轮换：旧版只试单源，
+        // 该源失效即全灭（真机 itm_/ms_ 兼容服务端全 404）
+        var ordered = ranked
+        if let hit = sources.first(where: { ($0["Id"] as? String) == mediaSourceId })
             ?? (mediaSourceId == itemId
-                ? sources.first { ($0["Id"] as? String) == nil } : nil)
-            ?? ranked[0]
-        let srcVariant = sourceVariant(src)
-        let msId = (src["Id"] as? String) ?? itemId
-        // Container 可能是逗号列表（如 "mkv,mp4"）/大写/带点，拼 stream.mkv,mp4 必坏：
-        // 取首段、小写、只留字母数字；strm 是指针文件不是媒体容器，后缀必 404，按无后缀处理
-        var container = (((src["Container"] as? String) ?? "")
-            .split(whereSeparator: { ",;| ".contains($0) }).first.map(String.init) ?? "")
-            .lowercased().filter { $0.isLetter || $0.isNumber }
-        container = ["mpegts": "ts", "matroska": "mkv", "quicktime": "mov", "strm": ""][container] ?? container
-        let supportsDirect = (src["SupportsDirectStream"] as? Bool) == true
-            || (src["SupportsDirectPlay"] as? Bool) == true
-        func constructed(ext: String) -> String {
-            "\(normalizedBase)/Videos/\(enc(itemId))/stream\(ext)?static=true&MediaSourceId=\(enc(msId))&PlaySessionId=\(enc(playSession))&api_key=\(enc(server.token))"
+                ? sources.first(where: { ($0["Id"] as? String) == nil }) : nil) {
+            ordered.removeAll { ($0["Id"] as? String) == (hit["Id"] as? String)
+                && ($0["Path"] as? String) == (hit["Path"] as? String) }
+            ordered.insert(hit, at: 0)
         }
-        var candidates: [(label: String, url: String)] = []
-        if let direct = src["DirectStreamUrl"] as? String, !direct.isEmpty {
-            candidates.append(("DirectStreamUrl", absolutize(direct)))
+        // 跨源 tier：tier 循环提源循环外，先全源 tier0（服务端原样）
+        // 再全源 tier1（自拼兜底）——旧版源内 tier，首源自拼 404
+        // 打完才轮到次源原样 URL，聚合服务端白吃 404 还可能抢会话。
+        // Open 惰性缓存：只在 tier0 轮到该源时才 Open 并缓存，
+        // 前源 tier0 成功则后源永不 Open（不抢会话）；tier1 不 Open。
+        final class SourcePlan {
+            let src: [String: Any]
+            let variant: EmbyMediaSource
+            let msId: String
+            let container: String
+            var openAttempted = false
+            var openDiag = "未需Open"
+            var openDirect: String?
+            var openTrans: String?
+            var openPath: String?
+            var openLiveStreamId: String?
+            var openAddApiKey: Bool?
+            init(src: [String: Any], variant: EmbyMediaSource,
+                 msId: String, container: String) {
+                self.src = src; self.variant = variant
+                self.msId = msId; self.container = container
+            }
         }
-        if supportsDirect {
-            if !container.isEmpty { candidates.append(("stream.\(container)", constructed(ext: ".\(container)"))) }
-            candidates.append(("stream", constructed(ext: "")))
+        let plans: [SourcePlan] = ordered.map { src in
+            var container = (((src["Container"] as? String) ?? "")
+                .split(whereSeparator: { ",;| ".contains($0) }).first.map(String.init) ?? "")
+                .lowercased().filter { $0.isLetter || $0.isNumber }
+            container = ["mpegts": "ts", "matroska": "mkv", "quicktime": "mov", "strm": ""][container] ?? container
+            return SourcePlan(src: src, variant: sourceVariant(src),
+                              msId: (src["Id"] as? String) ?? itemId,
+                              container: container)
         }
-        if let trans = src["TranscodingUrl"] as? String, !trans.isEmpty {
-            candidates.append(("TranscodingUrl", absolutize(trans)))
-        }
-        if !supportsDirect {
-            if !container.isEmpty { candidates.append(("stream.\(container)", constructed(ext: ".\(container)"))) }
-            candidates.append(("stream", constructed(ext: "")))
-        }
-        // 兜底形态：MediaSourceId 作 Videos id / 无 static / Download
-        candidates.append(("stream-msId", "\(normalizedBase)/Videos/\(enc(msId))/stream?static=true&MediaSourceId=\(enc(msId))&PlaySessionId=\(enc(playSession))&api_key=\(enc(server.token))"))
-        candidates.append(("stream-nostatic", "\(normalizedBase)/Videos/\(enc(itemId))/stream?MediaSourceId=\(enc(msId))&PlaySessionId=\(enc(playSession))&api_key=\(enc(server.token))"))
-        // 去重保序
-        var seen = Set<String>()
-        candidates = candidates.filter { seen.insert($0.url).inserted }
-        guard !candidates.isEmpty else {
-            throw JSError.message("Emby 无可播 MediaSource（容器 \(container.isEmpty ? "未知" : container)）")
-        }
-        // R4：候选并行探活（旧串行最坏 6 候选×2 探×8s≈96s，加载页 15s
-        // 提示不截断干等）。并行后最坏≈16s；择优仍按候选优先级序取首个
-        // 200/206，不因谁先回谁赢改变画质/形态优先级
-        let probed: [(Int, Int)] = await withTaskGroup(of: (Int, Int).self) { group in
-            for (i, cand) in candidates.enumerated() {
-                group.addTask {
-                    var status = await self.probeStatus(cand.url)
-                    // 部分 Emby/反代对 Range bytes=0-0 回 404/416，地址本身可播：无 Range 复探一次
-                    if status == 404 || status == 405 || status == 416 {
-                        let plain = await self.probeStatus(cand.url, useRange: false)
-                        if plain == 200 || plain == 206 { status = plain }
+        func candidates(for plan: SourcePlan, tier: Int) async -> [(label: String, url: String, tier: Int)] {
+            let src = plan.src
+            let msId = plan.msId
+            if tier == 0 {
+                // RequiresOpening：惰性 POST /LiveStreams/Open 换可播源，
+                // 结果缓存进 plan，成败进诊断（旧版 try? 静默吞）
+                if (src["RequiresOpening"] as? Bool) == true, !plan.openAttempted {
+                    plan.openAttempted = true
+                    if let openToken = src["OpenToken"] as? String, !openToken.isEmpty {
+                        do {
+                            let opened = try await openLiveStream(openToken: openToken, playSession: playSession)
+                            plan.openDiag = "Open成功"
+                            if let d = opened["DirectStreamUrl"] as? String, !d.isEmpty { plan.openDirect = d }
+                            if let t = opened["TranscodingUrl"] as? String, !t.isEmpty { plan.openTrans = t }
+                            if let path = opened["Path"] as? String, path.hasPrefix("http") { plan.openPath = path }
+                            if let liveId = opened["LiveStreamId"] as? String, !liveId.isEmpty { plan.openLiveStreamId = liveId }
+                            plan.openAddApiKey = opened["AddApiKeyToDirectStreamUrl"] as? Bool
+                        } catch {
+                            plan.openDiag = "Open失败"
+                        }
+                    } else {
+                        plan.openDiag = "需Open无OpenToken"
                     }
-                    return (i, status)
+                }
+                var out: [(label: String, url: String, tier: Int)] = []
+                if let openDirect = plan.openDirect {
+                    out.append(("OpenDirectStreamUrl", absolutize(openDirect, addApiKey: plan.openAddApiKey ?? true), 0))
+                }
+                if let direct = src["DirectStreamUrl"] as? String, !direct.isEmpty {
+                    out.append(("DirectStreamUrl", absolutize(direct, addApiKey: (src["AddApiKeyToDirectStreamUrl"] as? Bool) ?? true), 0))
+                }
+                if let openTrans = plan.openTrans { out.append(("OpenTranscodingUrl", absolutize(openTrans), 0)) }
+                if let trans = src["TranscodingUrl"] as? String, !trans.isEmpty {
+                    out.append(("TranscodingUrl", absolutize(trans), 0))
+                }
+                // Path 直链（远程/网盘源 Protocol=Http 时 Path 即 URL）
+                if let openPath = plan.openPath { out.append(("OpenPath", absolutize(openPath), 0)) }
+                if let path = src["Path"] as? String, path.hasPrefix("http") {
+                    out.append(("Path", absolutize(path), 0))
+                }
+                return out
+            }
+            func constructed(ext: String, sourceId: String) -> String {
+                "\(normalizedBase)/Videos/\(enc(itemId))/stream\(ext)?static=true&MediaSourceId=\(enc(sourceId))&PlaySessionId=\(enc(playSession))&DeviceId=\(enc(Self.deviceId))&api_key=\(enc(server.token))"
+            }
+            // 自拼兜底：全源 tier0 全失败才探（见上跨源两层口径）
+            var out: [(label: String, url: String, tier: Int)] = []
+            if !plan.container.isEmpty { out.append(("stream.\(plan.container)", constructed(ext: ".\(plan.container)", sourceId: msId), 1)) }
+            out.append(("stream", constructed(ext: "", sourceId: msId), 1))
+            out.append(("stream-itemId", constructed(ext: "", sourceId: itemId), 1))
+            out.append(("stream-msId", "\(normalizedBase)/Videos/\(enc(msId))/stream?static=true&MediaSourceId=\(enc(msId))&PlaySessionId=\(enc(playSession))&DeviceId=\(enc(Self.deviceId))&api_key=\(enc(server.token))", 1))
+            out.append(("stream-nostatic", "\(normalizedBase)/Videos/\(enc(itemId))/stream?MediaSourceId=\(enc(msId))&PlaySessionId=\(enc(playSession))&DeviceId=\(enc(Self.deviceId))&api_key=\(enc(server.token))", 1))
+            out.append(("Download", "\(normalizedBase)/Items/\(enc(itemId))/Download?api_key=\(enc(server.token))", 1))
+            return out
+        }
+        var allResults: [(label: String, url: String, status: Int, msId: String, variant: EmbyMediaSource)] = []
+        var seenURLs = Set<String>()
+        for tier in [0, 1] {
+            for plan in plans {
+                // 全局去重：Download 等同 URL 跨源只探一次
+                let tierCands = await candidates(for: plan, tier: tier)
+                    .filter { seenURLs.insert($0.url).inserted }
+                if tierCands.isEmpty { continue }
+                let probed: [(Int, Int)] = await withTaskGroup(of: (Int, Int).self) { group in
+                    for (i, cand) in tierCands.enumerated() {
+                        group.addTask {
+                            var status = await self.probeStatus(cand.url)
+                            if status == 404 || status == 405 || status == 416 {
+                                let plain = await self.probeStatus(cand.url, useRange: false)
+                                if plain == 200 || plain == 206 { status = plain }
+                            }
+                            return (i, status)
+                        }
+                    }
+                    var out: [(Int, Int)] = []
+                    for await r in group { out.append(r) }
+                    return out.sorted { $0.0 < $1.0 }
+                }
+                for (i, status) in probed {
+                    let cand = tierCands[i]
+                    if status == 200 || status == 206 {
+                        return EmbyPlayback(url: cand.url, playSessionId: playSession,
+                                            mediaSourceId: plan.msId, candidateLabel: cand.label,
+                                            probeStatus: status,
+                                            isDolbyVision: plan.variant.isDolbyVision,
+                                            isHDR10: plan.variant.isHDR10)
+                    }
+                    allResults.append((cand.label, cand.url, status, plan.msId, plan.variant))
                 }
             }
-            var out: [(Int, Int)] = []
-            for await r in group { out.append(r) }
-            return out.sorted { $0.0 < $1.0 }
         }
-        var results: [(label: String, url: String, status: Int)] = []
-        for (i, status) in probed {
-            let cand = candidates[i]
-            if status == 200 || status == 206 {
-                return EmbyPlayback(url: cand.url, playSessionId: playSession,
-                                    mediaSourceId: msId, candidateLabel: cand.label,
-                                    probeStatus: status,
-                                    isDolbyVision: srcVariant.isDolbyVision,
-                                    isHDR10: srcVariant.isHDR10)
-            }
-            results.append((cand.label, cand.url, status))
+        // 诊断回读服务端判定字段（Supports 三分开报，不再合并成
+        // SupportsDirect 一个布尔，截图能分辨直放/直流/转码哪路被拒；
+        // RequiredHttpHeaders 只报键名不报值，防诊断截图泄头）
+        let diagFields: [String] = plans.map { plan in
+            let src = plan.src
+            let headerKeys = ((src["RequiredHttpHeaders"] as? [String: Any])?
+                .keys.sorted().joined(separator: ",")) ?? ""
+            return "src=\(plan.msId) Container=\(plan.container.isEmpty ? "无" : plan.container) \(plan.openDiag) DirectStreamUrl=\((src["DirectStreamUrl"] as? String)?.isEmpty == false ? "有" : "无") TranscodingUrl=\((src["TranscodingUrl"] as? String)?.isEmpty == false ? "有" : "无") Path=\((src["Path"] as? String).map { $0.hasPrefix("http") ? "http" : ($0.isEmpty ? "空" : "本地路径") } ?? "无") RequiresOpening=\((src["RequiresOpening"] as? Bool) == true) SupportsDirectPlay=\((src["SupportsDirectPlay"] as? Bool) == true) SupportsDirectStream=\((src["SupportsDirectStream"] as? Bool) == true) SupportsTranscoding=\((src["SupportsTranscoding"] as? Bool) == true) AddApiKeyToDirectStreamUrl=\((src["AddApiKeyToDirectStreamUrl"] as? Bool).map { "\($0)" } ?? "未下发") LiveStreamId=\(plan.openLiveStreamId != nil || src["LiveStreamId"] != nil ? "有" : "无") RequiredHttpHeaders=\(headerKeys.isEmpty ? "无" : headerKeys) Protocol=\(src["Protocol"] as? String ?? "-")"
         }
-        let diag = results.map { "\($0.label) HTTP\($0.status) \(Self.diagnosticForm($0.url))" }
+        let diag = allResults.map { "\($0.label) HTTP\($0.status) \(Self.diagnosticForm($0.url))" }
             .joined(separator: "；")
-        // 全 404/410：形态全错，抛诊断不兜底（兜底直链同形态只会再 404 一遍）
-        if results.allSatisfy({ $0.status == 404 || $0.status == 410 }) {
+            + " | sources=\(ordered.count) PlaySessionId=\(sessionFromServer ? "服务端" : "本地随机") "
+            + diagFields.joined(separator: " | ")
+        if allResults.allSatisfy({ $0.status == 404 || $0.status == 410 }) {
             throw JSError.message("Emby 取流全 404：\(diag)")
         }
-        // 401/403 是鉴权实锤失败，不拿去播放器再失败一遍无诊断
-        if results.allSatisfy({ $0.status == 401 || $0.status == 403
+        if allResults.allSatisfy({ $0.status == 401 || $0.status == 403
             || $0.status == 404 || $0.status == 410 }) {
             throw JSError.message("Emby 取流鉴权失败：\(diag)")
         }
-        // 探活 inconclusive（网络错/405 等）：优先首个非 404 候选，探活不误杀
-        // 可播地址；选中 label+状态随结果回传，播放器再失败可对照诊断
-        if let first = results.first(where: { $0.status != 404 && $0.status != 410 }) {
+        if let first = allResults.first(where: { $0.status != 404 && $0.status != 410 }) {
             return EmbyPlayback(url: first.url, playSessionId: playSession,
-                                mediaSourceId: msId, candidateLabel: first.label,
+                                mediaSourceId: first.msId, candidateLabel: first.label,
                                 probeStatus: first.status,
-                                isDolbyVision: srcVariant.isDolbyVision,
-                                isHDR10: srcVariant.isHDR10)
+                                isDolbyVision: first.variant.isDolbyVision,
+                                isHDR10: first.variant.isHDR10)
         }
-        return EmbyPlayback(url: candidates[0].url, playSessionId: playSession,
-                            mediaSourceId: msId, candidateLabel: candidates[0].label,
-                            probeStatus: results.first?.status ?? -1,
-                            isDolbyVision: srcVariant.isDolbyVision,
-                            isHDR10: srcVariant.isHDR10)
+        throw JSError.message("Emby 取流全 404：\(diag)")
+    }
+    /// LiveStreams/Open：RequiresOpening 源换可播 MediaSource
+    private func openLiveStream(openToken: String, playSession: String) async throws -> [String: Any] {
+        // LiveStreamRequest 字段按官方参考：与 PlaybackInfo 共用同一
+        // DeviceProfile 单源（旧版不带，Open 后源的 Supports 判定
+        // 与 PlaybackInfo 分叉）；此请求无 IsPlayback/AutoOpen 字段
+        let body: [String: Any] = ["OpenToken": openToken, "UserId": server.userId,
+                                   "PlaySessionId": playSession,
+                                   "DeviceProfile": deviceProfile,
+                                   "MaxStreamingBitrate": 120_000_000,
+                                   "EnableDirectPlay": true, "EnableDirectStream": true,
+                                   "EnableTranscoding": true,
+                                   "AllowVideoStreamCopy": true,
+                                   "AllowAudioStreamCopy": true]
+        let data = try await request("/LiveStreams/Open", method: "POST", body: body)
+        guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw JSError.message("Emby LiveStreams/Open 回包无效")
+        }
+        if let src = obj["MediaSource"] as? [String: Any] { return src }
+        // 官方参考 LiveStreamResponse.MediaSource 为数组形态，兼容取首个
+        if let list = obj["MediaSource"] as? [[String: Any]], let src = list.first { return src }
+        return obj
     }
 }
 

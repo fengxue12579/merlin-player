@@ -314,7 +314,7 @@ struct PlayerLockOverlay: View {
                         .accessibilityLabel(locked ? "解锁" : "锁定")
                         Spacer()
                     }
-                    .padding(.leading, 14)
+                    .padding(.leading, max(14, (UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap { $0.windows }.first { $0.isKeyWindow }?.safeAreaInsets.left ?? 0) + 14))
                     Spacer()
                 }
             }
@@ -706,7 +706,7 @@ struct DeepSettingsView: View {
                     .font(.footnote).foregroundStyle(.secondary)
             }
             Section("底栏按钮") {
-                Toggle("清晰度", isOn: $showQuality)
+                Toggle("线路", isOn: $showQuality)
                 Toggle("选集", isOn: $showEpisodes)
                 Toggle("倍速", isOn: $showSpeedBtn)
                 Toggle("下一集", isOn: $showNext)

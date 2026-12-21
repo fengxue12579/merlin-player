@@ -364,6 +364,7 @@ struct LibraryEntryIcon: View {
                     .font(.system(size: size * 0.42))
                     .foregroundStyle(.white)
                 PosterImage(urlString: icon, module: entry.module,
+                            baseURL: entry.module?.imageBaseURL,
                             transparentPlaceholder: true)
                 .frame(width: size, height: size)
                 .clipShape(RoundedRectangle(cornerRadius: size * 0.22))
@@ -444,8 +445,11 @@ struct LibraryCell<Icon: View>: View {
     let iconSize: CGFloat
     var editing: Bool = false
     var jiggleAngle: Double = 0
+    var jiggleDelay: Double = 0
     var highlighted: Bool = false
     @ViewBuilder var icon: Icon
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var jiggleOn = false
 
     var body: some View {
         VStack(spacing: 6) {
@@ -482,7 +486,21 @@ struct LibraryCell<Icon: View>: View {
         }
         .scaleEffect(highlighted ? 1.04 : 1)
         .animation(Theme.Motion.base, value: highlighted)
-        .rotationEffect(.degrees(editing ? jiggleAngle : 0))
+        // 抖动自驱动 repeatForever：旧版 TimelineView 30fps
+        // 整网格重渲染、每格 entriesById 重建字典 O(n²)；
+        // 现每格只转自己，减动效/非编辑不转
+        .rotationEffect(.degrees(
+            editing && !reduceMotion
+                ? (jiggleOn ? jiggleAngle : -jiggleAngle) : 0))
+        .animation(
+            editing && !reduceMotion && jiggleAngle != 0
+                ? Animation.easeInOut(duration: 0.14)
+                    .repeatForever(autoreverses: true)
+                    .delay(jiggleDelay)
+                : Theme.Motion.fast,
+            value: jiggleOn)
+        .onAppear { if editing { jiggleOn = true } }
+        .onChange(of: editing) { on in jiggleOn = on }
         .contentShape(Rectangle())
     }
 }
@@ -757,6 +775,7 @@ struct LibraryView: View {
                     GeometryReader { geo in
                         ScrollView {
                             VStack(alignment: .leading, spacing: 16) {
+                                if !store.availableUpdates.isEmpty { moduleUpdateBanner }
                                 if editing { editBar }
                                 if searchQuery.isEmpty {
                                     mainGrid(width: geo.size.width - 32)
@@ -766,6 +785,8 @@ struct LibraryView: View {
                             }
                             .padding(16)
                         }
+                        // Rex 式下拉刷新：查模块新版（只查不装，结果弹报）
+                        .refreshable { await checkModuleUpdates() }
                     }
                 }
             }
@@ -792,6 +813,21 @@ struct LibraryView: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {
                         Button { showImport = true } label: { Label("添加模块", systemImage: "puzzlepiece.extension") }
+                        Button {
+                            Task { await checkModuleUpdates() }
+                        } label: {
+                            Label(store.checkingUpdates ? "检查更新中…" : "检查模块更新",
+                                  systemImage: "arrow.triangle.2.circlepath")
+                        }
+                        .disabled(store.checkingUpdates)
+                        if !store.availableUpdates.isEmpty {
+                            Button {
+                                Task { await updateAllModules() }
+                            } label: {
+                                Label("一键更新全部（\(store.availableUpdates.count)）",
+                                      systemImage: "arrow.down.circle.fill")
+                            }
+                        }
                         Button { showAddEmby = true } label: { Label("添加 Emby", systemImage: "server.rack") }
                         Button { showAddCat = true } label: { Label("添加猫源", systemImage: "cat") }
                         Button { showGlobalSearch = true } label: { Label("全局搜索", systemImage: "magnifyingglass") }
@@ -815,7 +851,7 @@ struct LibraryView: View {
             .sheet(isPresented: $showCreateFolder) { createFolderSheet }
     ) }
     private var libraryStage3: AnyView { AnyView(libraryStage2
-            .alert("订阅更新", isPresented: Binding(get: { alertMessage != nil },
+            .alert("模块更新", isPresented: Binding(get: { alertMessage != nil },
                                                     set: { if !$0 { alertMessage = nil } })) {
                 Button("好", role: .cancel) { alertMessage = nil }
             } message: {
@@ -884,6 +920,36 @@ struct LibraryView: View {
             }
     ) }
 
+    /// Rex 式更新横幅：查到新版常驻提示，一键更新全部
+    private var moduleUpdateBanner: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "arrow.down.circle.fill")
+                .foregroundStyle(Theme.accent)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("\(store.availableUpdates.count) 个模块有新版")
+                    .font(.subheadline.bold())
+                Text(store.availableUpdates.prefix(3).map { $0.line }.joined(separator: "；"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+            Spacer(minLength: 8)
+            Button("一键更新") { Task { await updateAllModules() } }
+                .font(.subheadline.bold())
+                .buttonStyle(.borderedProminent)
+        }
+        .padding(12)
+        .background(Theme.accentSoft, in: RoundedRectangle(cornerRadius: Theme.Radius.m))
+    }
+
+    private func checkModuleUpdates() async {
+        alertMessage = await store.checkForUpdates().summary
+    }
+
+    private func updateAllModules() async {
+        alertMessage = await store.updateAllModules().summary
+    }
+
     private var editBar: some View {
         HStack(spacing: 12) {
             Text("拖动排序 · 拖到条目上合并成文件夹 · 拖到文件夹上移入")
@@ -932,36 +998,34 @@ struct LibraryView: View {
         return cellWidth * 0.78
     }
 
-    private func jiggleAngle(index: Int, phase: Double) -> Double {
+    private func jiggleAngle(index: Int) -> Double {
         if !editing || reduceMotion { return 0 }
-        return sin(phase + Double(index) * 1.7) * 1.1
+        // 相邻格反相、幅度微差，靠 cell 自驱动动画摆动
+        return (index % 2 == 0 ? 1.1 : -1.1)
+    }
+    private func jiggleDelay(index: Int) -> Double {
+        Double(index % 5) * 0.03
     }
 
     @ViewBuilder
     private func mainGrid(width: CGFloat) -> some View {
-        if editing && !reduceMotion {
-            TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
-                gridContent(width: width,
-                            phase: timeline.date.timeIntervalSinceReferenceDate * 14)
-            }
-        } else {
-            gridContent(width: width, phase: 0)
-        }
+        gridContent(width: width)
     }
 
     // 靠齐5 主区按来源分组：模块/猫源/Emby/网盘分区标题+各自网格。
     // 组内保持 layout.order 原序，格子点击/菜单/拖放逻辑全走原
     // tokenCell 不变；文件夹按首个成员来源归组（无成员归模块区）；
     // 空分区不显标题。搜索网格不分组（原样）。
-    private func sourceGroup(ofToken token: String) -> Int? {
+    private func sourceGroup(ofToken token: String,
+                             byId: [String: LibraryEntry]) -> Int? {
         if let folderId = LibraryLayoutStore.folderId(fromToken: token),
            let folder = layout.folder(id: folderId) {
             for memberId in folder.memberIds {
-                if let entry = entriesById[memberId] { return sourceGroup(of: entry) }
+                if let entry = byId[memberId] { return sourceGroup(of: entry) }
             }
             return 0
         }
-        guard let entry = entriesById[token] else { return nil }
+        guard let entry = byId[token] else { return nil }
         return sourceGroup(of: entry)
     }
     private func sourceGroup(of entry: LibraryEntry) -> Int {
@@ -972,13 +1036,24 @@ struct LibraryView: View {
         case .netdisk: return 3
         }
     }
-    private func gridContent(width: CGFloat, phase: Double) -> some View {
-        let groups: [(String, [(offset: Int, element: String)])] =
-            ["模块", "猫源", "Emby", "网盘"].enumerated().compactMap { group, title in
-                let tokens = Array(layout.order.enumerated())
-                    .filter { sourceGroup(ofToken: $0.element) == group }
-                return tokens.isEmpty ? nil : (title, tokens)
+    private func gridContent(width: CGFloat) -> some View {
+        // entriesById 只建一次、单遍分桶：旧版每 token 调
+        // sourceGroup 重建整字典、4 组各扫一遍，O(n²)
+        let byId = entriesById
+        var buckets: [[(offset: Int, element: String)]] =
+            [[], [], [], []]
+        for pair in layout.order.enumerated() {
+            if let group = sourceGroup(ofToken: pair.element,
+                                       byId: byId) {
+                buckets[group].append(pair)
             }
+        }
+        let groups: [(String, [(offset: Int, element: String)])] =
+            ["模块", "猫源", "Emby", "网盘"].enumerated()
+                .compactMap { group, title in
+                    buckets[group].isEmpty
+                        ? nil : (title, buckets[group])
+                }
         return VStack(alignment: .leading, spacing: 22) {
             ForEach(groups, id: \.0) { group in
                 VStack(alignment: .leading, spacing: 12) {
@@ -990,7 +1065,7 @@ struct LibraryView: View {
                     LazyVGrid(columns: gridColumns(width: width), spacing: 16) {
                         ForEach(group.1, id: \.element) { pair in
                             tokenCell(token: pair.element, index: pair.offset,
-                                      width: width, phase: phase)
+                                      width: width, byId: byId)
                         }
                     }
                 }
@@ -999,12 +1074,15 @@ struct LibraryView: View {
     }
 
     @ViewBuilder
-    private func tokenCell(token: String, index: Int, width: CGFloat, phase: Double) -> some View {
+    private func tokenCell(token: String, index: Int, width: CGFloat,
+                           byId: [String: LibraryEntry]) -> some View {
         if let folderId = LibraryLayoutStore.folderId(fromToken: token),
            let folder = layout.folder(id: folderId) {
-            folderCell(folder, index: index, width: width, phase: phase, context: .main)
-        } else if let entry = entriesById[token] {
-            entryCell(entry, index: index, width: width, phase: phase, context: .main)
+            folderCell(folder, index: index, width: width,
+                       byId: byId, context: .main)
+        } else if let entry = byId[token] {
+            entryCell(entry, index: index, width: width,
+                      byId: byId, context: .main)
         } else {
             Color.clear.frame(height: 1)
         }
@@ -1012,6 +1090,7 @@ struct LibraryView: View {
 
     @ViewBuilder
     private func searchGrid(width: CGFloat) -> some View {
+        let byId = entriesById
         let query = searchQuery
         let matchedFolders = layout.folders.filter {
             $0.name.localizedCaseInsensitiveContains(query)
@@ -1030,11 +1109,11 @@ struct LibraryView: View {
             LazyVGrid(columns: gridColumns(width: width), spacing: 16) {
                 ForEach(Array(matchedFolders.enumerated()), id: \.element.id) { pair in
                     folderCell(pair.element, index: pair.offset,
-                               width: width, phase: 0, context: .search)
+                               width: width, byId: byId, context: .search)
                 }
                 ForEach(Array(matchedEntries.enumerated()), id: \.element.id) { pair in
                     entryCell(pair.element, index: pair.offset,
-                              width: width, phase: 0, context: .search)
+                              width: width, byId: byId, context: .search)
                 }
             }
         }
@@ -1051,7 +1130,8 @@ struct LibraryView: View {
 
     @ViewBuilder
     private func entryCell(_ entry: LibraryEntry, index: Int, width: CGFloat,
-                           phase: Double, context: CellContext) -> some View {
+                           byId: [String: LibraryEntry],
+                           context: CellContext) -> some View {
         let highlighted = editing && hoverToken == entry.id &&
             hoverZone == .center && draggingToken != entry.id
         let cellColumns: Int? = { if case .folder = context { return 3 }; return nil }()
@@ -1059,7 +1139,8 @@ struct LibraryView: View {
                                badge: searchBadge(entry, context: context),
                                iconSize: iconSize(width: width, columns: cellColumns),
                                editing: editing,
-                               jiggleAngle: jiggleAngle(index: index, phase: phase),
+                               jiggleAngle: jiggleAngle(index: index),
+                               jiggleDelay: jiggleDelay(index: index),
                                highlighted: highlighted) {
             LibraryEntryIcon(entry: entry, size: iconSize(width: width, columns: cellColumns))
         }
@@ -1080,6 +1161,7 @@ struct LibraryView: View {
             if editing && !entry.isFixed {
                 deleteBadge(label: entry.deleteLabel) { pendingDeleteEntry = entry }
             }
+            dropEdgeIndicator(token: entry.id)
         }
         Group {
             if context == .search {
@@ -1103,21 +1185,23 @@ struct LibraryView: View {
 
     @ViewBuilder
     private func folderCell(_ folder: LibraryFolder, index: Int, width: CGFloat,
-                            phase: Double, context: CellContext) -> some View {
+                            byId: [String: LibraryEntry],
+                            context: CellContext) -> some View {
         let token = LibraryLayoutStore.folderToken(folder.id)
         let highlighted = editing && hoverToken == token &&
             hoverZone == .center && draggingToken != token &&
             !(draggingToken.map { LibraryLayoutStore.isFolderToken($0) } ?? false)
         // 打开中冻结本格抖动：源格在浮层下继续转会让缩回落点错位
         let cellJiggle = openFolderId == folder.id
-            ? 0 : jiggleAngle(index: index, phase: phase)
+            ? 0 : jiggleAngle(index: index)
         let cell = LibraryCell(title: folder.name,
                                subtitle: "\(folder.memberIds.count) 个条目",
                                iconSize: iconSize(width: width),
                                editing: editing,
                                jiggleAngle: cellJiggle,
+                               jiggleDelay: jiggleDelay(index: index),
                                highlighted: highlighted) {
-            LibraryFolderIcon(folder: folder, entriesById: entriesById,
+            LibraryFolderIcon(folder: folder, entriesById: byId,
                               size: iconSize(width: width))
                 // 上报图标 frame 作展开层缩回落点（锚点不触发状态更新）
                 .anchorPreference(key: FolderCellAnchorKey.self, value: .bounds) {
@@ -1131,7 +1215,7 @@ struct LibraryView: View {
                                       editing: editing,
                                       jiggleAngle: 0,
                                       highlighted: highlighted) {
-            LibraryFolderIcon(folder: folder, entriesById: entriesById,
+            LibraryFolderIcon(folder: folder, entriesById: byId,
                               size: iconSize(width: width))
         }
         let content = ZStack(alignment: .topLeading) {
@@ -1151,6 +1235,7 @@ struct LibraryView: View {
             if editing {
                 deleteBadge(label: "删除文件夹") { pendingDeleteFolder = folder }
             }
+            dropEdgeIndicator(token: token)
         }
         Group {
             if context == .search {
@@ -1173,11 +1258,30 @@ struct LibraryView: View {
         // 源格位置并淡出时源格才延迟淡回，不与成员图标双份重叠。
         // 挂载首帧 folderExpanded=false 源格仍显，展开触发才隐藏。
         .opacity(openFolderId == folder.id && folderExpanded ? 0 : 1)
-        .animation(folderExpanded ? .easeOut(duration: 0.08)
-                                  : .easeIn(duration: 0.14).delay(0.22),
+        .animation(folderExpanded ? Theme.Motion.fade
+                                  : Theme.Motion.fade.delay(0.22),
                    value: folderExpanded)
         .contextMenu { folderMenu(folder) }
         .accessibilityLabel("文件夹 \(folder.name)，\(folder.memberIds.count) 个条目")
+    }
+
+    /// 排序落点指示：hover before/after 区显 accent 竖条
+    /// （旧版只有中心合并高亮，排序落点无反馈像拖不动）
+    @ViewBuilder
+    private func dropEdgeIndicator(token: String) -> some View {
+        if editing, hoverToken == token,
+           hoverZone == .before || hoverZone == .after {
+            HStack {
+                if hoverZone == .after { Spacer() }
+                Capsule().fill(Theme.accent)
+                    .frame(width: 3)
+                    .padding(.vertical, 6)
+                if hoverZone == .before { Spacer() }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .allowsHitTesting(false)
+            .transition(.opacity)
+        }
     }
 
     private func deleteBadge(label: String, action: @escaping () -> Void) -> some View {
@@ -1258,7 +1362,38 @@ struct LibraryView: View {
                     renameFolderId = folder.id
                 }
             } else {
-                layout.moveToken(dragged, target: target, after: zone == .after)
+                // 分组拖拽：分组按来源固定，跨组 before/after
+                // 旧版改全局 order 但视觉纹丝不动（像拖不动/
+                // 乱跳）。跨组落点改为移到本组朝向目标组的
+                // 边缘并明说；组内排序原样。
+                let byId = entriesById
+                let draggedGroup = sourceGroup(ofToken: dragged,
+                                               byId: byId)
+                let targetGroup = sourceGroup(ofToken: target,
+                                              byId: byId)
+                if let draggedGroup, let targetGroup,
+                   draggedGroup != targetGroup {
+                    let own = layout.order.filter {
+                        sourceGroup(ofToken: $0, byId: byId)
+                            == draggedGroup
+                    }
+                    let toEnd = targetGroup > draggedGroup
+                    let edge = toEnd ? own.last : own.first
+                    if let edge, edge != dragged {
+                        layout.moveToken(dragged, target: edge,
+                                         after: toEnd)
+                        NotificationCenter.default.post(
+                            name: Notification.Name("MerlinToast"),
+                            object: "分组按来源固定，已移到本组边缘")
+                    } else {
+                        NotificationCenter.default.post(
+                            name: Notification.Name("MerlinToast"),
+                            object: "分组按来源固定，只能在本组内排序")
+                    }
+                } else {
+                    layout.moveToken(dragged, target: target,
+                                     after: zone == .after)
+                }
             }
         }
     }
@@ -1267,25 +1402,30 @@ struct LibraryView: View {
 
     @ViewBuilder
     private func entryMenu(_ entry: LibraryEntry, context: CellContext) -> some View {
-        if let m = entry.module, m.configSchemaJSON != nil {
+        // Rex-only 模块（params/actions 声明、无
+        // configSchemaJSON）也要配置入口；无任何声明不挂
+        if let m = entry.module, RexDeclParser.hasConfigUI(module: m) {
             Button {
 configModule = m
             } label: {
                 Label("模块配置", systemImage: "slider.horizontal.3")
             }
         }
-        if let m = entry.module, let subURL = m.subscriptionURL {
+        if let m = entry.module, m.subscriptionURL != nil || m.sourceURL != nil {
             Button {
                 Task {
                     do {
-                        let summary = try await store.importURL(subURL).summary
-alertMessage = summary
+                        alertMessage = try await store.updateModule(m).summary
                     } catch {
-alertMessage = error.localizedDescription
+                        alertMessage = error.localizedDescription
                     }
                 }
             } label: {
-                Label("更新订阅", systemImage: "arrow.triangle.2.circlepath")
+                Label(m.subscriptionURL != nil ? "更新订阅" : "更新模块",
+                      systemImage: "arrow.triangle.2.circlepath")
+            }
+            if store.availableUpdates.contains(where: { $0.moduleId == m.id }) {
+                Label("有新版可更新", systemImage: "arrow.down.circle.fill")
             }
         }
         Menu {
@@ -1452,7 +1592,7 @@ alertMessage = error.localizedDescription
                     .onTapGesture { closeFolder() }
                     .accessibilityLabel("关闭文件夹")
                     .opacity(folderExpanded ? 1 : 0)
-                    .animation(.easeOut(duration: 0.25), value: folderExpanded)
+                    .animation(Theme.Motion.fade, value: folderExpanded)
                 VStack(spacing: 14) {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Button {
@@ -1509,8 +1649,8 @@ alertMessage = error.localizedDescription
                 // 内容淡入快、收回末段才淡出（缩到源格附近与源格
                 // 交叉淡化）；opacity 动画只挂内层，不抢外层形变曲线
                 .opacity(folderExpanded ? 1 : 0)
-                .animation(folderExpanded ? .easeOut(duration: 0.12)
-                                          : .easeIn(duration: 0.16).delay(0.2),
+                .animation(folderExpanded ? Theme.Motion.fade
+                                          : Theme.Motion.fade.delay(0.2),
                            value: folderExpanded)
                 .padding(.horizontal, 22)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
@@ -1531,24 +1671,17 @@ alertMessage = error.localizedDescription
 
     @ViewBuilder
     private func folderGrid(_ folder: LibraryFolder, width: CGFloat) -> some View {
-        if editing && !reduceMotion {
-            TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
-                folderGridContent(folder, width: width,
-                                  phase: timeline.date.timeIntervalSinceReferenceDate * 14)
-            }
-        } else {
-            folderGridContent(folder, width: width, phase: 0)
-        }
+        folderGridContent(folder, width: width)
     }
 
-    private func folderGridContent(_ folder: LibraryFolder, width: CGFloat,
-                                   phase: Double) -> some View {
-        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 3),
+    private func folderGridContent(_ folder: LibraryFolder, width: CGFloat) -> some View {
+        let byId = entriesById
+        return LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 3),
                   spacing: 16) {
             ForEach(Array(folder.memberIds.enumerated()), id: \.element) { pair in
-                if let entry = entriesById[pair.element] {
+                if let entry = byId[pair.element] {
                     entryCell(entry, index: pair.offset, width: width,
-                              phase: phase, context: .folder(folder.id))
+                              byId: byId, context: .folder(folder.id))
                 }
             }
         }

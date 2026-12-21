@@ -83,8 +83,106 @@ final class DanmakuLoaderParseTests: XCTestCase {
         XCTAssertEqual(items.first?.mode, 4)
     }
 
+    func testParseRexStandardCommentsPM() {
+        // Rex 三段标准形态 {comments:[{p:"time,mode,size,color",m:"文本"}]}
+        let json = #"{"comments":[{"p":"2.5,5,25,16711680","m":"顶部"},{"p":"1.0,1,25,16777215","m":"滚动"}]}"#
+        let items = DanmakuLoader.parse(Data(json.utf8))
+        XCTAssertEqual(items.map(\.text), ["滚动", "顶部"])
+        XCTAssertEqual(items.last?.mode, 5)
+        XCTAssertEqual(items.last?.time, 2.5)
+    }
+
     func testParseGarbageReturnsEmpty() {
         XCTAssertTrue(DanmakuLoader.parse(Data("not danmaku".utf8)).isEmpty)
         XCTAssertTrue(DanmakuLoader.parse(Data()).isEmpty)
+    }
+    // 监工 F7 崩溃钳制边界：1e30/NaN/负数不 trap、钳到合法域
+    func testParseCrashClampBoundaries() {
+        let json = ##"{"danmuku":[[1e30,1e30,1e30,"uid","甲"],[-5,-3,-1,"uid","乙"],["nan","inf","nan","uid","丙"]]}"##
+        let items = DanmakuLoader.parse(Data(json.utf8))
+        XCTAssertEqual(items.count, 2) // nan time 条目丢弃不崩
+        XCTAssertEqual(items.first?.time, 0) // 负数钳 0 且排序靠前
+        XCTAssertEqual(items.first?.mode, 1)
+        XCTAssertEqual(items.last?.time, 604_800)
+        XCTAssertEqual(items.last?.mode, 6)
+        XCTAssertEqual(items.last?.colorValue, 0xFF_FFFF)
+        let obj = #"{"comments":[{"p":"1e30,99,1e30,99999999999","m":"丁","mode":1e30}]}"#
+        let objItems = DanmakuLoader.parse(Data(obj.utf8))
+        XCTAssertEqual(objItems.first?.time, 604_800)
+        XCTAssertEqual(objItems.first?.mode, 6)
+        XCTAssertEqual(objItems.first?.size, 200)
+        XCTAssertEqual(objItems.first?.colorValue, 0xFF_FFFF)
+        XCTAssertEqual(DanmakuLoader.clampedMode(.nan), 1)
+        XCTAssertEqual(DanmakuLoader.clampedColor(nil), 16777215)
+        XCTAssertNil(DanmakuSearch.safeInt(NSNumber(value: 1e30)))
+        XCTAssertEqual(DanmakuSearch.safeInt(NSNumber(value: 42)), 42)
+    }
+
+    // 监工 F2：bangumiId 另存不顶替 animeId
+    func testDanmakuAnimeBangumiIdSeparate() {
+        let anime = DanmakuAnime(animeId: 11, title: "番", base: "https://x",
+                                 bangumiId: 99)
+        XCTAssertEqual(anime.animeId, 11) // 取集恒用 animeId
+        XCTAssertEqual(anime.bangumiId, 99)
+        // 复合 identity：跨源同 animeId 不撞
+        let other = DanmakuAnime(animeId: 11, title: "番", base: "https://y")
+        XCTAssertNotEqual(anime.id, other.id)
+        XCTAssertEqual(anime.id, "https://x|11")
+    }
+
+    // 审计退修：空 danmuku 不遮蔽 comments、explicit 字段、十进制颜色
+    func testParseEmptyDanmukuExplicitFieldsDecimalColor() {
+        let json = ##"{"danmuku":[],"comments":[{"time":1.0,"text":"甲","mode":5,"color":"16711680","size":30},{"time":2.0,"text":"","m":"乙","color":"#00FF00"}]}"##
+        let items = DanmakuLoader.parse(Data(json.utf8))
+        XCTAssertEqual(items.map(\.text), ["甲", "乙"])
+        XCTAssertEqual(items.first?.mode, 5)
+        XCTAssertEqual(items.first?.size, 30)
+        XCTAssertEqual(items.first?.colorValue, 16711680) // 十进制红
+        XCTAssertEqual(items.last?.colorValue, 0x00FF00) // #hex 绿
+        XCTAssertEqual(DanmakuLoader.colorValue("16711680"), 16711680)
+        XCTAssertEqual(DanmakuLoader.colorValue("#123456"), 0x123456)
+        XCTAssertEqual(DanmakuLoader.colorValue("FF0000"), 0xFF0000)
+    }
+
+    // 审计退修：模糊匹配长度门槛 + 双轨
+    func testFuzzyMatchLengthGateAndDualTrack() {
+        let targets = DanmakuTitle.normalizedTargets("斗破苍穹")
+        XCTAssertTrue(DanmakuTitle.isExactMatch(
+            candidateTitle: "斗破苍穹", targets: targets))
+        // 1~2 字短名包含不自动选
+        XCTAssertFalse(DanmakuTitle.isContainsMatch(
+            candidateTitle: "斗", targets: targets))
+        XCTAssertFalse(DanmakuTitle.isContainsMatch(
+            candidateTitle: "斗破", targets: targets))
+        XCTAssertEqual(DanmakuTitle.fuzzyScore(
+            candidateTitle: "斗破", targets: targets), 0)
+        // 双轨：候选全名轨（冒号副标题）与目标全名轨对上
+        let fullTargets = DanmakuTitle.normalizedTargets("某剧：最终章")
+        XCTAssertTrue(DanmakuTitle.isExactMatch(
+            candidateTitle: "某剧：最终章", targets: fullTargets))
+    }
+
+    // 审计退修：标题清洗首段空/括号内整名不丢
+    func testTitleCleanEmptyFirstSegmentAndBracketTitle() {
+        XCTAssertEqual(DanmakuTitle.searchKeyword("·斗破苍穹"), "斗破苍穹")
+        XCTAssertEqual(DanmakuTitle.searchKeyword("【斗破苍穹】"), "斗破苍穹")
+        XCTAssertEqual(DanmakuTitle.searchKeyword("：斗破苍穹"), "斗破苍穹")
+    }
+
+    // 审计退修：bases 缓存有效期 + init 钳制
+    func testBasesCacheAndSettingClamp() {
+        let cache = DanmakuSearch.BasesCache(
+            bases: ["https://x"], expiresAt: Date().addingTimeInterval(60))
+        XCTAssertTrue(cache.valid(now: Date()))
+        XCTAssertFalse(cache.valid(now: Date().addingTimeInterval(120)))
+        XCTAssertFalse(DanmakuSearch.BasesCache().valid(now: Date()))
+        XCTAssertEqual(DanmakuController.clampedSetting(
+            Double.infinity, range: 10...24, fallback: 15.5), 15.5)
+        XCTAssertEqual(DanmakuController.clampedSetting(
+            1e30, range: 10...24, fallback: 15.5), 24)
+        XCTAssertEqual(DanmakuController.clampedSetting(
+            -5 as Int, range: 0...3, fallback: 1), 0)
+        XCTAssertEqual(DanmakuController.clampedSetting(
+            nil as Int?, range: 0...3, fallback: 1), 1)
     }
 }

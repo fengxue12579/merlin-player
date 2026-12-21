@@ -4,6 +4,25 @@ import FSKit
 import WebKit
 import MediaPlayer
 import AVFoundation
+import AuthenticationServices
+
+// MARK: - 动效令牌表（P3 单源，1.2.0 片C）
+// Theme.Motion 本体在 App.swift（fast/base/drawer 三档），本片不改
+// 该文件，故语义令牌以 extension 收口在此：新代码只认语义名
+// （fade/panel/control/toast；scroll/detailEnter/hero/shimmer
+// 令牌本体在 App.swift Theme.Motion，此处不重复定义），不再散写
+// withAnimation{} 裸默认动画或自创时长。令牌值全部复用现行三档
+// （Merlin 自有口径），Rex 动效时长/曲线无公开证据，不编造对齐。
+extension Theme.Motion {
+    /// 淡入淡出：toast、取色背景、骨架→内容替换
+    static var fade: Animation { fast }
+    /// 面板侧滑：播放面板/抽屉/筛选展开
+    static var panel: Animation { drawer }
+    /// 控制层显隐（播放页顶/底栏）
+    static var control: Animation { base }
+    /// 轻提示进出
+    static var toast: Animation { base }
+}
 
 // 详情页右滑返回兜底：系统边缘手势会被 ScrollView 吃掉时，左边缘右滑手动 dismiss
 struct EdgeSwipeBack: ViewModifier {
@@ -47,6 +66,8 @@ enum SettingsKey {
 
 // MARK: - 根标签栏
 struct RootView: View {
+    @EnvironmentObject var store: ModuleStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var toast: String?
     @State private var toastToken = UUID()
     @State private var toastWork: DispatchWorkItem?
@@ -76,10 +97,12 @@ struct RootView: View {
                     .background(.black.opacity(0.8), in: Capsule())
                     .foregroundStyle(.white)
                     .padding(.top, 60)
-                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .transition(reduceMotion ? .opacity
+                        : .move(edge: .top).combined(with: .opacity))
             }
         }
-        .animation(Theme.Motion.base, value: toast)
+        .animation(reduceMotion ? Theme.Motion.fade : Theme.Motion.base,
+                   value: toast)
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("MerlinToast"))) { note in
             // token + 取消旧 timer 双保险：连续 toast 旧计时器不误清新 toast
             let token = UUID(); toastToken = token
@@ -90,6 +113,499 @@ struct RootView: View {
             }
             toastWork = work
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: work)
+        }
+        // Rex openWebView 呈现：运行时只发通知，宿主在此开网页；
+        // 不走 SwiftUI .sheet（设置页等 sheet 已在前台时叠 sheet
+        // 不呈现），改 topViewController 呈现（见 ModuleWebPresenter），
+        // 回调内再 openWebView 也能叠在当前最上层。网页跳 merlin://
+        // 回调在 webview 导航拦截与 onOpenURL 两路同处理。
+        .onReceive(NotificationCenter.default.publisher(
+            for: Notification.Name("MerlinOpenWebView"))) { note in
+            guard let info = note.userInfo,
+                  let url = info["url"] as? String,
+                  let moduleId = info["moduleId"] as? String else { return }
+            // authSession/ephemeral 宿主已下发（JSModuleHost 通知
+            // userInfo），旧版 UI 丢弃恒 nonPersistent WKWebView：
+            // authSession 须走 ASWebAuthenticationSession（系统
+            // 授权会话），ephemeral 决定会话/数据仓是否持久。
+            let sheet = ModuleWebSheet(
+                moduleId: moduleId, url: url,
+                title: info["title"] as? String ?? "",
+                callbackUrl: info["callbackUrl"] as? String,
+                callbackAction: info["callbackAction"] as? String,
+                authSession: info["authSession"] as? Bool ?? false,
+                ephemeral: info["ephemeral"] as? Bool ?? false)
+            ModuleWebPresenter.present(sheet: sheet) { callback in
+                handleModuleCallback(callback)
+            }
+        }
+        .onOpenURL { url in
+            if url.scheme?.lowercased() == "merlin" {
+                handleModuleCallback(url)
+            }
+        }
+    }
+    private func handleModuleCallback(_ url: URL) {
+        do {
+            let outcome = try RexContract.handleCallbackURL(url)
+            guard let fn = outcome.actionFunctionName,
+                  let module = store.modules.first(where: {
+                      $0.id == outcome.moduleId }) else {
+                if !outcome.writtenGlobalParams.isEmpty
+                    || !outcome.writtenStorageKeys.isEmpty {
+                    // KV 回写（token 等）后清结果缓存+分区新鲜表失效
+                    // +通知分区重拉，不留旧数据冒充已刷新
+                    JSModuleHost.clearResultCache(
+                        moduleId: outcome.moduleId)
+                    ModuleHomeSectionView.invalidateFreshness(
+                        moduleId: outcome.moduleId)
+                    NotificationCenter.default.post(
+                        name: RexActionRunner.refreshNotification,
+                        object: nil,
+                        userInfo: ["moduleId": outcome.moduleId])
+                    NotificationCenter.default.post(
+                        name: Notification.Name("MerlinToast"),
+                        object: "模块参数已保存")
+                }
+                return
+            }
+            // 回调与三档按钮同 runner：params 补 moduleId/
+            // callbackUrl/query 包装（query 键同时平铺兼容旧读法），
+            // 返回的 message/openUrl/refresh/globalParams 同口径处理；
+            // 回调内再 openWebView 由宿主门禁放行、呈现走
+            // topViewController 叠最上层（本片呈现与 params）。
+            Task {
+                await RexActionRunner.runCallback(
+                    module: module, functionName: fn,
+                    query: outcome.query,
+                    callbackUrl: RexContract.callbackURL(
+                        moduleId: module.id, action: fn))
+            }
+        } catch {
+            NotificationCenter.default.post(
+                name: Notification.Name("MerlinToast"),
+                object: "模块回调无效：\(error.localizedDescription)")
+        }
+    }
+}
+
+struct ModuleWebSheet: Identifiable {
+    let id = UUID()
+    let moduleId: String
+    let url: String
+    let title: String
+    var callbackUrl: String? = nil
+    var callbackAction: String? = nil
+    /// Rex openWebView 标志：authSession 走系统授权会话
+    /// （ASWebAuthenticationSession，merlin:// 回调由系统截获）；
+    /// ephemeral=true 不留 Cookie/网站数据（授权会话
+    /// prefersEphemeral / WK 非持久仓），false 才用持久仓
+    /// 让网页登录态跨次保留。
+    var authSession: Bool = false
+    var ephemeral: Bool = false
+}
+
+/// openWebView 呈现器：从当前最上层 VC 呈现网页壳，设置页等
+/// sheet 已在前台、或回调内再 openWebView 时都能叠上（SwiftUI
+/// .sheet 挂根视图在已有 sheet 时不呈现，是假接线）。呈现目标
+/// 正在 dismiss/present 动画中则短重试，超时 toast 明说不静默。
+enum ModuleWebPresenter {
+    private final class WeakBox { weak var vc: UIViewController? }
+    static func present(sheet: ModuleWebSheet,
+                        onCallback: @escaping (URL) -> Void) {
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                presentOnMain(sheet: sheet, onCallback: onCallback,
+                              attempt: 0)
+            }
+        }
+    }
+    @MainActor
+    private static func presentOnMain(sheet: ModuleWebSheet,
+                                      onCallback: @escaping (URL) -> Void,
+                                      attempt: Int) {
+        guard let top = JSModuleHost.topViewController(),
+              !top.isBeingDismissed, !top.isBeingPresented else {
+            if attempt < 10 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                    MainActor.assumeIsolated {
+                        presentOnMain(sheet: sheet,
+                                      onCallback: onCallback,
+                                      attempt: attempt + 1)
+                    }
+                }
+            } else {
+                RexActionRunner.toast("模块网页打开失败：当前界面忙，请重试")
+            }
+            return
+        }
+        if sheet.authSession {
+            presentAuthSession(sheet: sheet, top: top,
+                               onCallback: onCallback)
+            return
+        }
+        let box = WeakBox()
+        let hosting = UIHostingController(rootView: ModuleWebView(
+            sheet: sheet, onCallback: { url in
+                // 先关网页壳再跑回调：回调内 openWebView 呈现时
+                // 旧壳已在 dismiss，呈现器重试等动画结束再叠新壳
+                box.vc?.dismiss(animated: true)
+                onCallback(url)
+            }))
+        box.vc = hosting
+        hosting.modalPresentationStyle = .pageSheet
+        top.present(hosting, animated: true)
+    }
+
+    /// authSession：系统授权会话呈现，网页跳 merlin:// 由系统
+    /// 截获回 callbackURL（不读 Cookie/DOM）；ephemeral 透传
+    /// prefersEphemeralWebBrowserSession。用户取消不报错，
+    /// 其余失败 toast 明说不静默。会话对象须强引用到回调。
+    /// 队列按 moduleId（监工二轮片②-7）：同模块已有会话在跑
+    /// 时后到请求排队、当前结束再起，不互相覆盖静态引用致
+    /// 先到会话回调丢失/后到被先到完成清掉；不同模块互不堵。
+    private struct PendingAuth {
+        var sheet: ModuleWebSheet
+        var window: UIWindow?
+        var onCallback: (URL) -> Void
+    }
+    private static var authSessions:
+        [String: ASWebAuthenticationSession] = [:]
+    private static var authAnchors: [String: AuthAnchor] = [:]
+    private static var authQueues: [String: [PendingAuth]] = [:]
+    @MainActor
+    private static func presentAuthSession(
+            sheet: ModuleWebSheet, top: UIViewController,
+            onCallback: @escaping (URL) -> Void) {
+        if authSessions[sheet.moduleId] != nil {
+            authQueues[sheet.moduleId, default: []].append(
+                PendingAuth(sheet: sheet, window: top.view.window,
+                            onCallback: onCallback))
+            return
+        }
+        startAuthSession(sheet: sheet, window: top.view.window,
+                         onCallback: onCallback)
+    }
+    @MainActor
+    private static func finishAuthSession(moduleId: String) {
+        authSessions[moduleId] = nil
+        authAnchors[moduleId] = nil
+        guard var queue = authQueues[moduleId], !queue.isEmpty
+        else {
+            authQueues[moduleId] = nil
+            return
+        }
+        let next = queue.removeFirst()
+        authQueues[moduleId] = queue.isEmpty ? nil : queue
+        startAuthSession(sheet: next.sheet, window: next.window,
+                         onCallback: next.onCallback)
+    }
+    @MainActor
+    private static func startAuthSession(
+            sheet: ModuleWebSheet, window: UIWindow?,
+            onCallback: @escaping (URL) -> Void) {
+        guard let url = URL(string: sheet.url),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host, !host.isEmpty,
+              url.user == nil, url.password == nil else {
+            RexActionRunner.toast("模块网页打开失败：地址不支持")
+            finishAuthSession(moduleId: sheet.moduleId)
+            return
+        }
+        let session = ASWebAuthenticationSession(
+            url: url, callbackURLScheme: "merlin") { callback, error in
+          DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                // 先摘本会话再起队列下一个，回调处理不被新会话覆盖
+                finishAuthSession(moduleId: sheet.moduleId)
+                if let callback {
+                    // 与 WK 路同口径校验：只认本模块/本动作回调，
+                    // 网页伪造他模块 callback 不放行
+                    if ModuleWebRepresentable.isExpectedCallback(
+                            callback, sheet: sheet) {
+                        onCallback(callback)
+                    } else {
+                        RexActionRunner.toast(
+                            "模块网页回调与请求不匹配，已拒绝")
+                    }
+                    return
+                }
+                if let error = error as? ASWebAuthenticationSessionError,
+                   error.code == .canceledLogin {
+                    return // 用户主动取消，不报错
+                }
+                if let error {
+                    RexActionRunner.toast(
+                        "模块网页授权失败：\(error.localizedDescription)")
+                }
+            }
+          }
+        }
+        session.prefersEphemeralWebBrowserSession = sheet.ephemeral
+        let anchor = AuthAnchor(window: window)
+        authAnchors[sheet.moduleId] = anchor
+        session.presentationContextProvider = anchor
+        authSessions[sheet.moduleId] = session
+        if !session.start() {
+            RexActionRunner.toast("模块网页打开失败：授权会话启动失败")
+            finishAuthSession(moduleId: sheet.moduleId)
+        }
+    }
+    private final class AuthAnchor: NSObject,
+            ASWebAuthenticationPresentationContextProviding {
+        weak var window: UIWindow?
+        init(window: UIWindow?) { self.window = window }
+        func presentationAnchor(
+                for session: ASWebAuthenticationSession)
+                -> ASPresentationAnchor {
+            window ?? ASPresentationAnchor()
+        }
+    }
+}
+
+/// Rex openWebView 网页壳：ephemeral 决定数据仓持久性，不读
+/// Cookie/DOM；merlin:// 回调只认主框架且与本请求
+/// moduleId/action 匹配（子框架伪造/他模块回调拒绝），
+/// target=_blank 在本壳内打开，加载失败显错误+重试不白屏。
+struct ModuleWebView: View {
+    let sheet: ModuleWebSheet
+    var onCallback: (URL) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var loadError: String?
+    @State private var isLoading = true
+    @State private var reloadToken = 0
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                ModuleWebRepresentable(
+                    sheet: sheet, onCallback: onCallback,
+                    loadError: $loadError, isLoading: $isLoading,
+                    reloadToken: reloadToken)
+                if isLoading, loadError == nil {
+                    ProgressView("加载中…")
+                        .padding(16)
+                        .background(.regularMaterial,
+                                    in: RoundedRectangle(
+                                        cornerRadius: Theme.Radius.m))
+                        .transition(.opacity)
+                }
+                if let loadError {
+                    VStack(spacing: 12) {
+                        Image(systemName: "wifi.exclamationmark")
+                            .font(.largeTitle)
+                            .foregroundStyle(.secondary)
+                        Text("网页加载失败").font(.headline)
+                        Text(loadError).font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                        Button("重试") {
+                            self.loadError = nil
+                            isLoading = true
+                            reloadToken += 1
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                    .padding(24)
+                    .transition(.opacity)
+                }
+            }
+            .animation(Theme.Motion.fade, value: isLoading)
+            .animation(Theme.Motion.fade, value: loadError)
+            .navigationTitle(sheet.title.isEmpty ? "模块网页" : sheet.title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+        }
+    }
+}
+
+struct ModuleWebRepresentable: UIViewRepresentable {
+    let sheet: ModuleWebSheet
+    var onCallback: (URL) -> Void
+    @Binding var loadError: String?
+    @Binding var isLoading: Bool
+    var reloadToken: Int
+
+    /// 回调须与本请求匹配：moduleId 同本模块；声明
+    /// callbackAction 时 host=module-callback 且 action 同值，
+    /// 未声明时 host=module-kv。网页/子框架伪造他模块或
+    /// 未声明动作的 merlin:// 一律拒绝。
+    static func isExpectedCallback(_ url: URL,
+                                   sheet: ModuleWebSheet) -> Bool {
+        guard url.scheme?.lowercased() == "merlin",
+              let host = url.host?.lowercased() else { return false }
+        let items = URLComponents(url: url,
+                                  resolvingAgainstBaseURL: false)?
+            .queryItems ?? []
+        let query = Dictionary(items.map { ($0.name, $0.value ?? "") },
+                               uniquingKeysWith: { first, _ in first })
+        guard query["moduleId"] == sheet.moduleId else { return false }
+        if let action = sheet.callbackAction, !action.isEmpty {
+            return host == "module-callback" && query["action"] == action
+        }
+        return host == "module-kv"
+    }
+
+    func makeUIView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        // ephemeral 才非持久；非 ephemeral 用默认持久仓，
+        // 网页登录态跨次保留（旧版恒 nonPersistent，
+        // ephemeral=false 形同虚设）
+        config.websiteDataStore = sheet.ephemeral
+            ? .nonPersistent() : .default()
+        let webView = WKWebView(frame: .zero, configuration: config)
+        webView.navigationDelegate = context.coordinator
+        webView.uiDelegate = context.coordinator
+        webView.allowsBackForwardNavigationGestures = true
+        context.coordinator.load(sheet.url, in: webView)
+        return webView
+    }
+    func updateUIView(_ uiView: WKWebView, context: Context) {
+        context.coordinator.onCallback = onCallback
+        context.coordinator.sheet = sheet
+        if context.coordinator.reloadToken != reloadToken {
+            context.coordinator.reloadToken = reloadToken
+            context.coordinator.load(sheet.url, in: uiView)
+        }
+    }
+    func makeCoordinator() -> Coordinator {
+        Coordinator(sheet: sheet, onCallback: onCallback,
+                    loadError: $loadError, isLoading: $isLoading)
+    }
+    final class Coordinator: NSObject, WKNavigationDelegate,
+            WKUIDelegate {
+        var sheet: ModuleWebSheet
+        var onCallback: (URL) -> Void
+        @Binding var loadError: String?
+        @Binding var isLoading: Bool
+        var reloadToken = 0
+        init(sheet: ModuleWebSheet,
+             onCallback: @escaping (URL) -> Void,
+             loadError: Binding<String?>,
+             isLoading: Binding<Bool>) {
+            self.sheet = sheet
+            self.onCallback = onCallback
+            self._loadError = loadError
+            self._isLoading = isLoading
+        }
+        func load(_ urlString: String, in webView: WKWebView) {
+            guard let url = URL(string: urlString),
+                  let scheme = url.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https",
+                  let host = url.host, !host.isEmpty else {
+                // makeUIView/updateUIView 期间改 @State 会
+                // 触发 SwiftUI 更新期警告，投递下一轮
+                DispatchQueue.main.async { [self] in
+                    loadError = "地址不支持（只许带 host 的 http/https）"
+                    isLoading = false
+                }
+                return
+            }
+            DispatchQueue.main.async { [self] in
+                loadError = nil
+                isLoading = true
+            }
+            webView.load(URLRequest(url: url))
+        }
+        private func handleCallback(_ url: URL) {
+            if ModuleWebRepresentable.isExpectedCallback(url,
+                                                         sheet: sheet) {
+                onCallback(url)
+            } else {
+                RexActionRunner.toast("模块网页回调与请求不匹配，已拒绝")
+            }
+        }
+        func webView(_ webView: WKWebView,
+                     decidePolicyFor navigationAction: WKNavigationAction,
+                     decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+            guard let url = navigationAction.request.url else {
+                decisionHandler(.cancel)
+                return
+            }
+            let scheme = url.scheme?.lowercased() ?? ""
+            if scheme == "merlin" {
+                decisionHandler(.cancel)
+                // 子框架伪造：iframe 内 merlin:// 不许触发回调，
+                // 只认主框架顶层跳转（targetFrame nil 为新窗，
+                // 由 createWebViewWith 同口径处理，此处亦认主）
+                let isMain = navigationAction.targetFrame?.isMainFrame
+                    ?? true
+                guard isMain else {
+                    RexActionRunner.toast(
+                        "已拦截子框架的模块回调跳转")
+                    return
+                }
+                handleCallback(url)
+                return
+            }
+            if scheme == "http" || scheme == "https"
+                || scheme == "about" || scheme == "data"
+                || scheme == "blob" {
+                decisionHandler(.allow)
+                return
+            }
+            // tel/mailto/第三方 scheme 不静默吞：明说不支持
+            decisionHandler(.cancel)
+            RexActionRunner.toast("模块网页不支持打开 \(scheme):// 链接")
+        }
+        /// target=_blank / window.open：WKWebView 默认不建新窗
+        /// 直接丢弃（点链接无反应/白屏）；http(s) 在本壳内
+        /// 加载，merlin:// 走回调校验，其余明说。
+        func webView(_ webView: WKWebView,
+                     createWebViewWith configuration: WKWebViewConfiguration,
+                     for navigationAction: WKNavigationAction,
+                     windowFeatures: WKWindowFeatures) -> WKWebView? {
+            guard let url = navigationAction.request.url else {
+                return nil
+            }
+            let scheme = url.scheme?.lowercased() ?? ""
+            if scheme == "merlin" {
+                handleCallback(url)
+            } else if scheme == "http" || scheme == "https" {
+                loadError = nil
+                isLoading = true
+                webView.load(URLRequest(url: url))
+            } else {
+                RexActionRunner.toast(
+                    "模块网页不支持打开 \(scheme):// 链接")
+            }
+            return nil
+        }
+        func webView(_ webView: WKWebView,
+                     didStartProvisionalNavigation navigation: WKNavigation!) {
+            isLoading = true
+        }
+        func webView(_ webView: WKWebView,
+                     didFinish navigation: WKNavigation!) {
+            isLoading = false
+            loadError = nil
+        }
+        func webView(_ webView: WKWebView,
+                     didFailProvisionalNavigation navigation: WKNavigation!,
+                     withError error: Error) {
+            reportFailure(error)
+        }
+        func webView(_ webView: WKWebView,
+                     didFail navigation: WKNavigation!,
+                     withError error: Error) {
+            reportFailure(error)
+        }
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            isLoading = false
+            loadError = "网页进程已终止，可重试加载"
+        }
+        private func reportFailure(_ error: Error) {
+            // 主动取消（回调拦截/重试打断）不是失败，不显错误页
+            if (error as NSError).code == NSURLErrorCancelled {
+                isLoading = false
+                return
+            }
+            isLoading = false
+            loadError = error.localizedDescription
         }
     }
 }
@@ -129,27 +645,97 @@ struct TMDBItem: Codable, Identifiable, Hashable {
         }
         return copy
     }
-    var displayTitle: String { title ?? name ?? "" }
+    // 空串/纯空白不算有值：title=" " 旧版 ?? 不回落 name，详情头图
+    // 标题空白；poster_path="" 拼出无路径 CDN 地址落破图占位
+    var displayTitle: String {
+        LiveClassifier.firstNonEmpty([title, name]) ?? ""
+    }
     var year: String { String((release_date ?? first_air_date ?? "").prefix(4)) }
-    var posterURL: String? { poster_path.map { "https://image.tmdb.org/t/p/w500" + $0 } }
+    var posterURL: String? { Self.imageURL(poster_path, size: "w500") }
+    func backdropURL(_ size: String = "w780") -> String? {
+        Self.imageURL(backdrop_path, size: size)
+    }
+    private static func imageURL(_ path: String?, size: String) -> String? {
+        let t = path?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !t.isEmpty else { return nil }
+        if t.hasPrefix("http://") || t.hasPrefix("https://") { return t }
+        return "https://image.tmdb.org/t/p/\(size)" + (t.hasPrefix("/") ? t : "/" + t)
+    }
 }
 struct TMDBResponse: Codable { var results: [TMDBItem]; var total_pages: Int? }
 
+// 分区样式（2026-12-21 用户令）：每分区可选海报墙/横版卡/榜单/大图，
+// 按分区 id 持久化 home.sectionStyles，编辑页逐行选、首页即时生效。
+enum HomeSectionStyle: String, CaseIterable {
+    case poster, landscape, ranking, large
+    var label: String {
+        switch self {
+        case .poster: return "海报墙"
+        case .landscape: return "横版卡"
+        case .ranking: return "榜单"
+        case .large: return "大图"
+        }
+    }
+    static func load() -> [String: String] {
+        UserDefaults.standard.dictionary(forKey: "home.sectionStyles") as? [String: String] ?? [:]
+    }
+    static func save(_ styles: [String: String]) {
+        UserDefaults.standard.set(styles, forKey: "home.sectionStyles")
+    }
+}
+
+// 首页分区单源目录:TMDB 分区 id 只认 sectionDefs,首页与编辑页共用
+// all/ordered/defaultHidden;旧编辑页自带 18 区表漏平台/趋势 6 区,
+// 首页 allBlockIds 又只认已加载 sections,排序/显隐两边对不上。
+enum HomeBlockCatalog {
+    static var tmdbIds: [String] { TMDBHomeView.sectionDefs().map(\.0) }
+    static func all(modules: [JSModule]) -> [String] {
+        ["continue"] + tmdbIds + modules.map { "module:" + $0.id }
+    }
+    static func defaultHidden(modules: [JSModule]) -> Set<String> {
+        Set(modules.dropFirst(6).map { "module:" + $0.id })
+    }
+    static func ordered(modules: [JSModule], order: [String],
+                        hidden: Set<String>, edited: Bool) -> [String] {
+        let visible = all(modules: modules).filter {
+            !hidden.contains($0) && (edited || !defaultHidden(modules: modules).contains($0))
+        }
+        guard !order.isEmpty else { return visible }
+        return visible.sorted {
+            (order.firstIndex(of: $0) ?? 999) < (order.firstIndex(of: $1) ?? 999)
+        }
+    }
+}
+
 struct TMDBHomeView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @EnvironmentObject var store: ModuleStore
     @EnvironmentObject var embyStore: EmbyStore
     @ObservedObject private var historyStore = HistoryStore.shared
     @State private var tmdbKey = CredentialStore.get(SettingsKey.tmdbKey) ?? ""
     @AppStorage("catBase") private var catBase = ""
     @State private var sections: [(String, [TMDBItem])] = []
+    // Rex 分区模块化（2026-12-21 用户令）：首页=分区墙，继续观看/
+    // TMDB 分区/每个模块入口各一分区，统一排序显隐；旧版只有 TMDB
+    // 分区写死、编辑藏设置且读 UD 不刷新。模块分区默认开前 6 个
+    // （懒加载滚到才拉 home），编辑过后以用户显隐为准。
+    @State private var layoutOrder: [String] = UserDefaults.standard.stringArray(forKey: "home.sectionOrder") ?? []
+    @State private var layoutHidden: Set<String> = Set(UserDefaults.standard.stringArray(forKey: "home.hiddenSections") ?? [])
+    @State private var layoutEdited = UserDefaults.standard.bool(forKey: "home.layoutEdited")
+    @State private var showLayout = false
+    @State private var sectionStyles: [String: String] = HomeSectionStyle.load()
+    private func reloadLayout() {
+        layoutOrder = UserDefaults.standard.stringArray(forKey: "home.sectionOrder") ?? []
+        layoutHidden = Set(UserDefaults.standard.stringArray(forKey: "home.hiddenSections") ?? [])
+        layoutEdited = UserDefaults.standard.bool(forKey: "home.layoutEdited")
+        sectionStyles = HomeSectionStyle.load()
+    }
+    private var orderedBlocks: [String] {
+        HomeBlockCatalog.ordered(modules: store.modules, order: layoutOrder,
+                                 hidden: layoutHidden, edited: layoutEdited)
+    }
     private var orderedSections: [(String, [TMDBItem])] {
-        let order = UserDefaults.standard.stringArray(forKey: "home.sectionOrder") ?? []
-        let hidden = Set(UserDefaults.standard.stringArray(forKey: "home.hiddenSections") ?? [])
-        let visible = sections.filter { !hidden.contains($0.0) }
-        guard !order.isEmpty else { return visible }
-        return visible.sorted {
-            (order.firstIndex(of: $0.0) ?? 999) < (order.firstIndex(of: $1.0) ?? 999)
-        }
+        sections.filter { orderedBlocks.contains($0.0) }
     }
     @State private var loading = false
     @State private var error: String?
@@ -248,8 +834,11 @@ struct TMDBHomeView: View {
     @State private var heroIndex = 0
     private var heroItems: [TMDBItem] {
         var seen = Set<String>()
+        // 空串/纯空白 backdrop 不算有图（旧版 != nil 放行，
+        // 头图拼 w780+"" 落空白页）；统一走 backdropURL() 判空
         return (orderedSections.first?.1 ?? [])
-            .filter { $0.backdrop_path != nil && seen.insert($0.id).inserted }
+            .filter { $0.backdropURL() != nil
+                && seen.insert($0.id).inserted }
             .prefix(8).map { $0 }
     }
     @ViewBuilder private var homeHero: some View {
@@ -261,7 +850,7 @@ struct TMDBHomeView: View {
                         NavigationLink(value: item) {
                             ZStack(alignment: .bottomLeading) {
                                 Color.clear.frame(height: 220)
-                                    .overlay { PosterImage(urlString: "https://image.tmdb.org/t/p/w780" + (item.backdrop_path ?? "")) }
+                                    .overlay { PosterImage(urlString: item.backdropURL()) }
                                     .clipped()
                                 LinearGradient(stops: [.init(color: .clear, location: 0.35),
                                                        .init(color: .black.opacity(0.75), location: 1)],
@@ -295,9 +884,138 @@ struct TMDBHomeView: View {
                 }
             }
             .padding(.horizontal, 16)
-            .onChange(of: items.count) { count in
-                if heroIndex >= count { heroIndex = 0 }
+            .onChange(of: items.map(\.id)) { _ in
+                if heroIndex >= items.count { heroIndex = 0 }
             }
+            // task 身份认条目 id 集（旧版只认 count，同数换批
+            // 轮播不停/索引指旧批）；减动效不自动轮播
+            .task(id: items.map(\.id).joined(separator: ",")) {
+                guard items.count > 1, !reduceMotion else { return }
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 5_000_000_000)
+                    if Task.isCancelled { break }
+                    withAnimation(Theme.Motion.base) { heroIndex = (heroIndex + 1) % items.count }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func homeBlock(_ block: String) -> some View {
+        if block == "continue" {
+            continueWatchingSection
+        } else if block.hasPrefix("module:"),
+                  let m = store.modules.first(where: { "module:" + $0.id == block }) {
+            ModuleHomeSectionView(module: m, style: HomeSectionStyle(rawValue: sectionStyles[block] ?? "") ?? .poster)
+        } else if let section = sections.first(where: { $0.0 == block }) {
+            tmdbSection(section)
+        }
+    }
+    @ViewBuilder private func tmdbSection(_ section: (String, [TMDBItem])) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            NavigationLink {
+                TMDBGridView(title: section.0, initial: section.1, path: sectionPath(section.0))
+            } label: {
+                HStack {
+                    Text(section.0).font(.title3.bold())
+                    Image(systemName: "chevron.right").font(.subheadline.bold())
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }.padding(.horizontal, 16)
+            }.buttonStyle(.plain)
+            tmdbSectionBody(section)
+        }
+    }
+
+    @ViewBuilder private func tmdbSectionBody(_ section: (String, [TMDBItem])) -> some View {
+        let style = HomeSectionStyle(rawValue: sectionStyles[section.0] ?? "") ?? .poster
+        switch style {
+        case .ranking:
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(Array(section.1.prefix(10).enumerated()), id: \.element.id) { idx, item in
+                    NavigationLink(value: item) {
+                        HStack(spacing: 12) {
+                            Text("\(idx + 1)").font(.title3.bold())
+                                .foregroundStyle(idx < 3 ? Theme.accent : .secondary)
+                                .frame(width: 28)
+                            Color.clear.frame(width: 44, height: 62)
+                                .overlay { PosterImage(urlString: item.posterURL) }
+                                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.s))
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(item.displayTitle).font(.subheadline.weight(.medium)).lineLimit(1)
+                                if let v = item.vote_average, v > 0 {
+                                    Text(String(format: "★ %.1f  %@", v, item.year))
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                            Spacer()
+                        }.padding(.horizontal, 16)
+                    }.buttonStyle(.plain)
+                }
+            }
+        case .poster, .landscape, .large:
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .top, spacing: 12) {
+                    ForEach(section.1) { item in
+                        NavigationLink(value: item) {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Color.clear
+                                    .frame(width: style == .poster ? 118 : (style == .large ? 320 : 200),
+                                           height: style == .poster ? 164 : (style == .large ? 180 : 112))
+                                    .overlay { PosterImage(urlString: style == .poster ? item.posterURL : (item.backdropURL() ?? item.posterURL)) }
+                                    .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.m))
+                                Text(item.displayTitle).font(.footnote.weight(.medium))
+                                    .lineLimit(2)
+                                    .frame(width: style == .poster ? 118 : (style == .large ? 320 : 200), alignment: .leading)
+                                if let v = item.vote_average, v > 0 {
+                                    Text(String(format: "★ %.1f  %@", v, item.year))
+                                        .font(.caption2).foregroundStyle(.secondary)
+                                }
+                            }
+                        }.buttonStyle(.plain)
+                    }
+                }
+                .horizontalScrollSnapLayout()
+            }
+            .horizontalScrollSnap(inset: 16)
+        }
+    }
+
+    // TMDB 状态只占内联一行:无 Key/加载/报错不许整页堵死
+    // 继续观看与模块分区(半糖等贴首页照常出卡)。
+    @ViewBuilder private var tmdbStatusRow: some View {
+        if tmdbKey.isEmpty {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("快捷入口").font(.title3.bold())
+                NavigationLink { LibraryView() } label: {
+                    Label("媒体库（模块 / Emby / 猫源）", systemImage: "externaldrive.fill")
+                }
+                NavigationLink { WatchlistView() } label: {
+                    Label("待看", systemImage: "bookmark.fill")
+                }
+                Button { showSearch = true } label: {
+                    Label("全局搜索（模块 / Emby / 猫源）", systemImage: "magnifyingglass")
+                }
+                Text("填入 TMDB API Key 后，首页还会按电影 / 剧集 / 动漫分区展示热门（设置 → TMDB）。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }.padding(.horizontal, 16)
+        } else if loading && sections.isEmpty {
+            HStack(spacing: 10) {
+                ProgressView()
+                Text("TMDB 分区加载中…").font(.footnote).foregroundStyle(.secondary)
+            }.padding(.horizontal, 16)
+        } else if let error, sections.isEmpty {
+            HStack(spacing: 10) {
+                Text(error).font(.footnote).foregroundStyle(.secondary)
+                Button("重试") { Task { await load(force: true) } }
+                    .font(.footnote.bold())
+            }.padding(.horizontal, 16)
+        } else if !failedSections.isEmpty {
+            HStack(spacing: 10) {
+                Text("分区加载失败：\(failedSections.joined(separator: "、"))")
+                    .font(.footnote).foregroundStyle(.secondary)
+                Button("重试") { Task { await load(force: true) } }
+                    .font(.footnote.bold())
+            }.padding(.horizontal, 16)
         }
     }
 
@@ -305,109 +1023,68 @@ struct TMDBHomeView: View {
         NavigationStack {
             ZStack {
                 Theme.bg.ignoresSafeArea()
-                if tmdbKey.isEmpty {
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 22) {
-                            continueWatchingSection
-                            VStack(alignment: .leading, spacing: 12) {
-                                Text("快捷入口").font(.title3.bold())
-                                NavigationLink { LibraryView() } label: {
-                                    Label("媒体库（模块 / Emby / 猫源）", systemImage: "externaldrive.fill")
-                                }
-                                NavigationLink { WatchlistView() } label: {
-                                    Label("待看", systemImage: "bookmark.fill")
-                                }
-                                Button { showSearch = true } label: {
-                                    Label("全局搜索（模块 / Emby / 猫源）", systemImage: "magnifyingglass")
-                                }
-                                Text("填入 TMDB API Key 后，首页还会按电影 / 剧集 / 动漫分区展示热门（设置 → TMDB）。")
-                                    .font(.footnote).foregroundStyle(.secondary)
-                            }.padding(.horizontal, 16)
-                        }.padding(.vertical, 16)
-                    }
-                } else if loading && sections.isEmpty {
-                    ProgressView().controlSize(.large)
-                        .overlay(alignment: .bottom) { SlowLoadingOverlay(onRetry: { Task { await load(force: true) } }) }
-                } else if let error, sections.isEmpty {
-                    VStack(spacing: 12) {
-                        Text(error).font(.footnote).foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center).padding(.horizontal)
-                        Button("重试") { Task { await load(force: true) } }
-                    }
-                } else {
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 22) {
-                            homeHero
-                            continueWatchingSection
-                            ForEach(orderedSections, id: \.0) { section in
-                                VStack(alignment: .leading, spacing: 10) {
-                                    NavigationLink {
-                                        TMDBGridView(title: section.0, initial: section.1, path: sectionPath(section.0))
-                                    } label: {
-                                        HStack {
-                                            Text(section.0).font(.title3.bold())
-                                            Image(systemName: "chevron.right").font(.subheadline.bold())
-                                                .foregroundStyle(.secondary)
-                                            Spacer()
-                                        }.padding(.horizontal, 16)
-                                    }.buttonStyle(.plain)
-                                    ScrollView(.horizontal, showsIndicators: false) {
-                                        LazyHStack(alignment: .top, spacing: 12) {
-                                            ForEach(section.1) { item in
-                                                NavigationLink(value: item) {
-                                                    VStack(alignment: .leading, spacing: 6) {
-                                                        Color.clear
-                                                            .aspectRatio(0.72, contentMode: .fit)
-                                                            .frame(width: 118)
-                                                            .overlay { PosterImage(urlString: item.posterURL) }
-                                                            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.m))
-                                                        Text(item.displayTitle).font(.footnote.weight(.medium))
-                                                            .lineLimit(2).frame(width: 118, alignment: .leading)
-                                                        if let v = item.vote_average, v > 0 {
-                                                            Text(String(format: "★ %.1f  %@", v, item.year))
-                                                                .font(.caption2).foregroundStyle(.secondary)
-                                                        }
-                                                    }
-                                                }
-                                                .buttonStyle(.plain)
-                                            }
-                                        }
-                                        .horizontalScrollSnapLayout()
-                                    }
-                                    .horizontalScrollSnap(inset: 16)
-                                }
-                            }
-                            if !failedSections.isEmpty {
-                                HStack(spacing: 10) {
-                                    Text("分区加载失败：\(failedSections.joined(separator: "、"))")
-                                        .font(.footnote).foregroundStyle(.secondary)
-                                    Button("重试") { Task { await load(force: true) } }
-                                        .font(.footnote.bold())
-                                }.padding(.horizontal, 16)
-                            }
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 22) {
+                        homeHero
+                        ForEach(orderedBlocks, id: \.self) { block in
+                            homeBlock(block)
                         }
-                        .padding(.vertical, 16)
+                        tmdbStatusRow
                     }
-                    .refreshable { await load(force: true) }
+                    .padding(.vertical, 16)
                 }
+                // 下拉刷新全首页：TMDB 分区 + 全部模块分区 +
+                // 编排/Key 重读（旧版只刷 TMDB，模块分区下拉
+                // 纹丝不动是假刷新）
+                .refreshable { await refreshHome() }
             }
             .navigationTitle("Merlin 播放器")
             .toolbar {
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     NavigationLink { RankingView() } label: { Image(systemName: "chart.bar.fill") }
                     NavigationLink { WidgetsView() } label: { Image(systemName: "square.grid.2x2.fill") }
+                    Button { showLayout = true } label: { Image(systemName: "slider.horizontal.3") }
                     Button { showSearch = true } label: { Image(systemName: "magnifyingglass") }
                 }
             }
             .sheet(isPresented: $showSearch) { GlobalSearchView() }
+            .sheet(isPresented: $showLayout, onDismiss: reloadLayout) {
+                NavigationStack { HomeLayoutView(modules: store.modules) }
+            }
+            .onAppear {
+                reloadLayout()
+                // TMDB Key 回首页重读：设置页改 Key 后 Tab 切回
+                // 须生效（旧版 @State 初值定死，改 Key 要杀 App）；
+                // task(id: tmdbKey) 随值变自动重拉/清分区
+                let key = (CredentialStore.get(SettingsKey.tmdbKey) ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if key != tmdbKey { tmdbKey = key }
+            }
             .navigationDestination(for: TMDBItem.self) { item in
                 TMDBDetailView(item: item)
             }
             .task(id: tmdbKey) {
-                if tmdbKey.isEmpty { loadGen += 1; loading = false }
-                else { await load() }
+                if tmdbKey.isEmpty {
+                    // Key 清空：旧分区一并清，不留无 Key 旧数据
+                    loadGen += 1; loading = false
+                    sections = []; error = nil; failedSections = []
+                } else { await load() }
             }
         }
+    }
+
+    /// 下拉刷新：编排与 TMDB Key 重读、模块分区全量 force
+    /// 重拉（通知 all 标志，在屏分区同口径）、TMDB 分区
+    /// force 重拉并等其完成（refreshable 菊花与真拉同寿命）。
+    private func refreshHome() async {
+        reloadLayout()
+        let key = (CredentialStore.get(SettingsKey.tmdbKey) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if key != tmdbKey { tmdbKey = key }
+        NotificationCenter.default.post(
+            name: RexActionRunner.refreshNotification, object: nil,
+            userInfo: ["all": true])
+        if !tmdbKey.isEmpty { await load(force: true) }
     }
 
     // 分区单份配置表（P1-1）：首页加载与网格翻页共用，日期动态生成不写死年份。
@@ -456,7 +1133,11 @@ struct TMDBHomeView: View {
         if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
             throw JSError.message("TMDB 请求失败 HTTP \(http.statusCode)，检查 Key")
         }
-        return try JSONDecoder().decode(TMDBResponse.self, from: data).results
+        // 重复 id 去重保首条：API 回包同 id 两条会让 ForEach
+        // 身份冲突（卡片串位/警告），入列前统一去重
+        var seen = Set<String>()
+        return try JSONDecoder().decode(TMDBResponse.self, from: data)
+            .results.filter { seen.insert($0.id).inserted }
     }
 
     private struct CachedSection: Codable { var name: String; var items: [TMDBItem] }
@@ -940,14 +1621,59 @@ enum DriveGroup {
     // 组头去重判据：单子组且子组名与大组名相同/互为前缀（百度/百度精选、
     // 专享/专享4K）只留大组一行；多子组保留子组头区分档位池
     static func isRedundantSub(major: String, sub: String, subCount: Int) -> Bool {
-        subCount == 1 && (sub == major || sub.hasPrefix(major) || major.hasPrefix(sub))
+        sub == major || (subCount == 1 && (sub.hasPrefix(major) || major.hasPrefix(sub)))
+    }
+    // 同卡去重键归一：集名剥大小/画质词、去标点空白、集号去前导零，
+    // 「第01集 4K 656MB」与「第1集 2160P 656MB」同键；画质桶与
+    // 大小由调用方另拼（同名不同档/不同大小变体保留，G55 口径）
+    static func dedupeKey(name: String, bucket: String) -> String {
+        var s = name.lowercased()
+        s = s.replacingOccurrences(
+            of: #"(?<![0-9a-z])[0-9]+(?:\.[0-9]+)?\s*(tb|gb|mb|kb)(?![a-z])"#,
+            with: " ", options: .regularExpression)
+        for token in ["2160p", "2160", "1080p", "1080", "720p", "720",
+                      "4k", "uhd", "原盘", "蓝光", "超高清", "超清", "高清"] {
+            s = s.replacingOccurrences(of: token, with: " ")
+        }
+        var out = "", digits = ""
+        func flush() {
+            guard !digits.isEmpty else { return }
+            let t = digits.drop(while: { $0 == "0" })
+            out += t.isEmpty ? "0" : String(t)
+            digits = ""
+        }
+        for ch in s {
+            if ch.isNumber { digits.append(ch) }
+            else { flush(); if ch.isLetter { out.append(ch) } }
+        }
+        flush()
+        return out + "|" + bucket
+    }
+    // 条目层大组内去重（无限池优先认领，幸存者保原序）：必须在
+    // 计数/tab/将播目标/选中计算之前做。旧版只在 groupTwoLevel
+    // 分组时去重，计数与将播目标认去重前条目——tab 数字对不上
+    // 卡数、目标卡被去重掉时选中勾不在屏、播放键播隐藏副本
+    static func dedupeWithinMajor<T>(_ items: [T], line: (T) -> String,
+                                     key: (T) -> String) -> [T] {
+        let claimOrder = items.indices.sorted { a, b in
+            let ia = sub(line(items[a])).contains("无限") ? 0 : 1
+            let ib = sub(line(items[b])).contains("无限") ? 0 : 1
+            return ia != ib ? ia < ib : a < b
+        }
+        var claimed = Set<String>(), keep = Set<Int>()
+        for i in claimOrder
+        where claimed.insert(major(line(items[i])) + "|" + key(items[i])).inserted {
+            keep.insert(i)
+        }
+        return items.indices.filter { keep.contains($0) }.map { items[$0] }
     }
     // 两层全量分组（同壳不同策的分组底座）：大组（首现顺序，无测速不编造
     // 速度）→ 档位子组（首现顺序）→ 组内全量，画质优先、同画质比大小、
     // 其余原序。模块精选与猫源全量共用此分组，只差展示策略
     static func groupTwoLevel<T>(_ items: [T], line: (T) -> String,
                                  bucket: (T) -> String, size: (T) -> Double,
-                                 formatRank: (T) -> Int = { _ in 3 })
+                                 formatRank: (T) -> Int = { _ in 3 },
+                                 dedupeKey: ((T) -> String)? = nil)
         -> [(major: String, subs: [(sub: String, entries: [T])])] {
         var majorOrder: [String] = []
         var subOrder: [String: [String]] = [:]
@@ -958,6 +1684,23 @@ enum DriveGroup {
             if grouped[m] == nil { majorOrder.append(m) }
             if grouped[m]?[s] == nil { subOrder[m, default: []].append(s) }
             grouped[m, default: [:]][s, default: []].append(item)
+        }
+        // 大组内跨子组同卡去重：夸克/夸克无限同文件只留一张，
+        // 无限池优先认领，被合并线路仍在详情其他入口不丢；
+        // 旧版三层组头同卡重复（真机夸克×3）
+        if let dedupeKey {
+            for m in majorOrder {
+                var claimed = Set<String>()
+                let claimOrder = (subOrder[m] ?? []).sorted {
+                    ($0.contains("无限") ? 0 : 1) < ($1.contains("无限") ? 0 : 1)
+                }
+                for s in claimOrder {
+                    grouped[m]?[s] = (grouped[m]?[s] ?? []).filter {
+                        claimed.insert(dedupeKey($0)).inserted
+                    }
+                }
+                subOrder[m] = (subOrder[m] ?? []).filter { !(grouped[m]?[$0] ?? []).isEmpty }
+            }
         }
         return majorOrder.map { m in
             (major: m, subs: (subOrder[m] ?? []).map { s in
@@ -1091,13 +1834,20 @@ struct DetailRatingRow: View {
     var primarySuffix: String = ""
     var doubanValue: Double? = nil
     var body: some View {
-        // 双空不占位：直播/无评分详情旧版显两张「暂无」空卡撑高下半页
-        if (primaryValue ?? 0) > 0 || (doubanValue ?? 0) > 0 {
+        // 只显有分卡：双空不占位；单有分只显一张占满行。旧版
+        // TMDB/Emby 无豆瓣数据源恒挂半行「暂无数据源」空卡
+        let hasPrimary = (primaryValue ?? 0) > 0
+        let hasDouban = (doubanValue ?? 0) > 0
+        if hasPrimary || hasDouban {
         HStack(spacing: 12) {
-            ratingCard(label: primaryLabel, value: primaryValue,
-                       suffix: primarySuffix, emptyText: "暂无评分")
-            ratingCard(label: "豆瓣", value: doubanValue,
-                       suffix: "", emptyText: "暂无数据源")
+            if hasPrimary {
+                ratingCard(label: primaryLabel, value: primaryValue,
+                           suffix: primarySuffix, emptyText: "暂无评分")
+            }
+            if hasDouban {
+                ratingCard(label: "豆瓣", value: doubanValue,
+                           suffix: "", emptyText: "暂无数据源")
+            }
         }
         }
     }
@@ -1113,7 +1863,8 @@ struct DetailRatingRow: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(14)
-        .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.Radius.l))
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: Theme.Radius.l))
+        .overlay(RoundedRectangle(cornerRadius: Theme.Radius.l).stroke(Theme.separator, lineWidth: 1))
     }
 }
 
@@ -1221,27 +1972,35 @@ struct DetailBackdrop: View {
     @State private var tintURL: String? = nil // 取色与图绑定，旧图晚到不串色（监工04:19 backdrop）
     @State private var latestURL: String? = nil // 当前图代次：慢A取色晚到不覆盖快B
     var body: some View {
+        // 纯空白地址等同无图：旧版 !isEmpty 放行，PosterImage
+        // 占位灰层整屏模糊洗灰正文
+        let effectiveURL = LiveClassifier.firstNonEmpty([urlString])
         ZStack {
             Theme.bg
-            if let tint, tintURL == urlString {
-                LinearGradient(colors: [tint.opacity(0.55), tint.opacity(0.18), Theme.bg],
+            if let tint, tintURL == effectiveURL {
+                // 背景随海报取色长渐变：顶部主色浓、向下逐级溶入
+                // Theme.bg，与头图底部同终点色，整页无分界线
+                LinearGradient(stops: [.init(color: tint.opacity(0.62), location: 0),
+                                       .init(color: tint.opacity(0.34), location: 0.38),
+                                       .init(color: tint.opacity(0.14), location: 0.72),
+                                       .init(color: Theme.bg, location: 1)],
                                startPoint: .top, endPoint: .bottom)
                     .transition(.opacity)
             }
             // 无图不渲染占位层：榜单/人物未加载/猫源骨架期 backdrop
             // 为 nil，旧版整屏 surfaceMuted 占位+图标模糊透底，
             // 非沉浸页底色被洗灰；无图只留 Theme.bg+渐变
-            if let urlString, !urlString.isEmpty {
-            PosterImage(urlString: urlString, module: module, baseURL: baseURL,
-                        onLoaded: { [urlString] ui in
+            if let effectiveURL {
+            PosterImage(urlString: effectiveURL, module: module, baseURL: baseURL,
+                        onLoaded: { [effectiveURL] ui in
                             // 事件驱动取色：海报落位即算主色（后台采样），
                             // 不再轮询等缓存（慢网晚到同样命中）
                             Task.detached(priority: .utility) {
                                 let hit = PosterImage.averageColor(of: ui)
                                 await MainActor.run {
-                                    if let hit, latestURL == urlString {
+                                    if let hit, latestURL == effectiveURL {
                                         withAnimation(Theme.Motion.base) {
-                                            tint = Color(uiColor: hit); tintURL = urlString
+                                            tint = Color(uiColor: hit); tintURL = effectiveURL
                                         }
                                     }
                                 }
@@ -1250,26 +2009,35 @@ struct DetailBackdrop: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .clipped()
                 .blur(radius: 60)
-                .opacity(tint == nil || tintURL != urlString ? 0.35 : 0.18)
+                .opacity(tint == nil || tintURL != effectiveURL ? 0.30 : 0.16)
                 .scaleEffect(1.4)
+                // 模糊海报层下半程淡出，只留取色渐变承接正文，
+                // 不在正文区留一层糊图与头图抢边界
+                .mask(LinearGradient(stops: [.init(color: .white, location: 0),
+                                             .init(color: .white, location: 0.45),
+                                             .init(color: .clear, location: 0.85)],
+                                     startPoint: .top, endPoint: .bottom))
             }
-            LinearGradient(colors: [.clear, Theme.bg.opacity(0.72), Theme.bg],
+            LinearGradient(stops: [.init(color: .clear, location: 0),
+                                   .init(color: Theme.bg.opacity(0.28), location: 0.55),
+                                   .init(color: Theme.bg.opacity(0.72), location: 0.82),
+                                   .init(color: Theme.bg, location: 1)],
                            startPoint: .top, endPoint: .bottom)
         }
         .clipped()
         .ignoresSafeArea()
         .allowsHitTesting(false)
         .accessibilityHidden(true)
-        .task(id: (module?.id ?? baseURL ?? "") + "|" + (urlString ?? "")) {
-            tint = nil; tintURL = nil; latestURL = urlString
+        .task(id: (module?.id ?? baseURL ?? "") + "|" + (effectiveURL ?? "")) {
+            tint = nil; tintURL = nil; latestURL = effectiveURL
             // 首查缓存命中即上色；未命中等 PosterImage onLoaded 事件，
             // 不轮询、不为背景色单独发请求。换图 task 重启旧结果不串。
             let hit = await Task.detached(priority: .utility) {
-                PosterImage.cachedTint(urlString: urlString, module: module,
+                PosterImage.cachedTint(urlString: effectiveURL, module: module,
                                        baseURL: baseURL)
             }.value
             if let hit, !Task.isCancelled {
-                withAnimation(Theme.Motion.base) { tint = Color(uiColor: hit); tintURL = urlString }
+                withAnimation(Theme.Motion.base) { tint = Color(uiColor: hit); tintURL = effectiveURL }
             }
         }
     }
@@ -1333,7 +2101,7 @@ struct DetailHost<Content: View>: View {
         .onAppear {
             guard !entered else { return }
             if reduceMotion { entered = true }
-            else { withAnimation(Theme.Motion.base) { entered = true } }
+            else { withAnimation(Theme.Motion.detailEnter) { entered = true } }
         }
     }
 }
@@ -1343,49 +2111,117 @@ struct DetailHost<Content: View>: View {
 struct DetailHeroHeader<ImageContent: View>: View {
     let title: String
     let meta: String
+    // Rex 同款：海报小图+标题+元信息压头图底左对齐；poster 缺失
+    // 整块不占位，标题仍在（模块 detail 不回 poster 时退 item 海报，
+    // 调用方已兜底）。module/baseURL 透传保相对图解析不丢。
+    var posterURL: String? = nil
+    var posterModule: JSModule? = nil
+    var posterBaseURL: String? = nil
+    // 无头图（四详情 backdrop/poster 皆空）：不渲染 PosterImage
+    // 灰占位大框，头图收高只留海报/标题/元信息压取色背景，
+    // 旧版 0.46 屏高整块「暂无封面」空白
+    var hasImage: Bool = true
     @ViewBuilder var image: () -> ImageContent
+    // 头图入场形变（P3）：部署 17.4 无 navigationTransition(.zoom)，
+    // 源卡片遍布多文件（App/LibraryGrid 不在本片）做不到全卡
+    // matchedGeometry 卡→头图；退而做详情头图入场形变——头图在
+    // 定高框内由 1.06 微缩落位、标题/海报上移淡入，形变全程
+    // clipped 在头图框内，不缩放整页（整页缩放是放大裁切嫌疑源，
+    // 不回退）。reduceMotion 直接落位。
+    @Environment(\.accessibilityReduceMotion) private var heroReduceMotion
+    @State private var heroEntered = false
     var body: some View {
+        // 空串/纯空白标题、元信息、海报一律不占位：旧版空白
+        // 标题占一行、海报位挂灰占位框、元信息空胶囊
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanMeta = meta.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanPoster = LiveClassifier.firstNonEmpty([posterURL])
         GeometryReader { geo in
             let minY = geo.frame(in: .global).minY
-            ZStack(alignment: .bottom) {
+            ZStack(alignment: .bottomLeading) {
+                if hasImage {
                 image()
                     .frame(width: geo.size.width, height: geo.size.height)
                     // 静止不放大：旧版恒1.05过扫描，竖图/主播封面进16:9头图
                     // 本就 scaledToFill 大裁，再放大更切脸。只下拉放大；
                     // 上滚视差位移与过扫描同量配平（位移≤1.5%高、放大3%），
                     // scale/offset 后再 clipped，溢出不进下半页。
-                    .scaleEffect(minY > 0 ? 1 + minY / 300 : (minY < 0 ? 1.03 : 1))
+                    .scaleEffect((minY > 0 ? 1 + minY / 300 : (minY < 0 ? 1.03 : 1))
+                                 * (heroEntered || heroReduceMotion ? 1 : 1.06))
                     .offset(y: minY < 0 ? min(-minY * 0.2, geo.size.height * 0.015) : 0)
                     .clipped()
-                // BUG-44 渐变止于黑：旧版末端洗白至 Theme.bg，
-                // 浅色 bg 把图底+白标题一起洗掉；止于黑 0.88
-                // 保标题可读，与下半页 bg 以硬边分界（Rex 头图口径）
-                LinearGradient(stops: [.init(color: .clear, location: 0),
-                                       .init(color: .black.opacity(0.45), location: 0.62),
-                                       .init(color: .black.opacity(0.88), location: 1)],
-                               startPoint: .top, endPoint: .bottom)
-                VStack(spacing: 8) {
-                    Text(title).font(.title2.bold()).foregroundStyle(.white)
-                        .shadow(color: .black.opacity(0.6), radius: 6, y: 2)
-                        .multilineTextAlignment(.center).lineLimit(3)
-                        .frame(maxWidth: .infinity)
-                        .padding(.horizontal, 28)
-                    if !meta.isEmpty {
-                        // Emby meta 含服务器名，长名只截断胶囊内文本，
-                        // 不把胶囊撑出页宽（整页裁切同族）
-                        Text(meta).font(.subheadline).foregroundStyle(.secondary)
-                            .lineLimit(1).truncationMode(.tail)
-                            .padding(.horizontal, 12).padding(.vertical, 5)
-                            .background(.ultraThinMaterial, in: Capsule())
-                            .padding(.horizontal, 20)
-                    }
                 }
-                .padding(.bottom, 8)
+                // 头图→正文渐变融入（用户真机圈图：旧版止于黑0.88与
+                // 下方浅色取色背景硬边分界、上下两截突兀）：顶部压暗
+                // 保导航可读，中段透明露图，底部长程溶入 Theme.bg。
+                // 末端只到 bg 0.90 不封死：头图底边在屏高 0.46 处，
+                // 下方正文背景是 DetailBackdrop 取色渐变中段（仍带
+                // tint），末端不透明 bg 会在头图底边留一条 bg 色带
+                // 与下方 tint 阶跃；留 10% 透出 tint 两边同色承接。
+                // 标题 primary 压底段，深浅模式都可读。
+                LinearGradient(stops: [.init(color: .black.opacity(0.38), location: 0),
+                                       .init(color: .clear, location: 0.30),
+                                       .init(color: .clear, location: 0.52),
+                                       .init(color: Theme.bg.opacity(0.55), location: 0.78),
+                                       .init(color: Theme.bg.opacity(0.80), location: 0.93),
+                                       .init(color: Theme.bg.opacity(0.90), location: 1)],
+                               startPoint: .top, endPoint: .bottom)
+                HStack(alignment: .bottom, spacing: 14) {
+                    if let cleanPoster {
+                        PosterImage(urlString: cleanPoster, module: posterModule,
+                                    baseURL: posterBaseURL)
+                            .frame(width: 78, height: 112)
+                            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.m))
+                            .overlay(RoundedRectangle(cornerRadius: Theme.Radius.m)
+                                .stroke(.white.opacity(0.25), lineWidth: 1))
+                            .shadow(color: .black.opacity(0.35), radius: 10, y: 4)
+                    }
+                    VStack(alignment: .leading, spacing: 8) {
+                        if !cleanTitle.isEmpty {
+                            Text(cleanTitle).font(.title2.bold()).foregroundStyle(.primary)
+                                .multilineTextAlignment(.leading).lineLimit(3)
+                        }
+                        if !cleanMeta.isEmpty {
+                            // 元信息毛玻璃胶囊；长名只截断胶囊内文本，
+                            // 不把胶囊撑出页宽（整页裁切同族）
+                            Text(cleanMeta).font(.subheadline).foregroundStyle(.secondary)
+                                .lineLimit(1).truncationMode(.tail)
+                                .padding(.horizontal, 12).padding(.vertical, 5)
+                                .background(.ultraThinMaterial, in: Capsule())
+                                .overlay(Capsule().stroke(Theme.separator, lineWidth: 1))
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(.horizontal, 20)
+                .padding(.bottom, 14)
+                .opacity(heroEntered || heroReduceMotion ? 1 : 0)
+                .offset(y: heroEntered || heroReduceMotion ? 0 : 14)
             }
             .frame(width: geo.size.width, height: geo.size.height)
             .clipped()
         }
-        .frame(height: UIScreen.main.bounds.height * 0.42)
+        .frame(height: hasImage ? UIScreen.main.bounds.height * 0.46
+                                : max(240, UIScreen.main.bounds.height * 0.30))
+        .onAppear {
+            guard !heroEntered else { return }
+            if heroReduceMotion { heroEntered = true }
+            else { withAnimation(Theme.Motion.hero) { heroEntered = true } }
+        }
+    }
+}
+
+// Rex 毛玻璃胶囊操作区（四详情播放行同壳）：播放键+收藏钮收进
+// 一条 ultraThinMaterial 胶囊，描边 separator；内层播放键仍白胶囊
+// 黑字（主操作），收藏钮透明圆不再自带一层材质叠材质。
+struct DetailGlassActionBar<Content: View>: View {
+    @ViewBuilder var content: () -> Content
+    var body: some View {
+        HStack(spacing: 10) { content() }
+            .padding(6)
+            .background(.ultraThinMaterial, in: Capsule())
+            .overlay(Capsule().stroke(Theme.separator, lineWidth: 1))
+            .shadow(color: .black.opacity(0.10), radius: 12, y: 4)
     }
 }
 
@@ -1473,9 +2309,6 @@ struct ResourceLineCard: View {
                 Text(option.title).font(.footnote.bold())
                     .lineLimit(1).truncationMode(.tail)
                 Spacer(minLength: 0)
-                Image(systemName: "chevron.up.chevron.down")
-                    .font(.caption.bold()).foregroundStyle(.secondary)
-                    .fixedSize().layoutPriority(1)
             }
             // 卡面内容靠齐Rex（监工04:19）：徽标(杜比/HDR/编码)+大小
             // 从badgeText认字上卡，旧版badgeText只进sheet、卡面只有
@@ -1492,20 +2325,27 @@ struct ResourceLineCard: View {
                 + (cardSize > 0 ? [ByteCountFormatter.string(
                     fromByteCount: Int64(cardSize), countStyle: .file)] : [])
             let cardMeta = cardParts.joined(separator: " · ")
-            Text(cardMeta.isEmpty
-                 ? (option.desc.isEmpty ? option.path : option.desc)
-                 : cardMeta)
-                .font(.caption2).foregroundStyle(.secondary)
-                .lineLimit(1).truncationMode(.tail)
-            HStack(spacing: 6) {
-                Image(systemName: icon)
-                    .font(.caption2).foregroundStyle(Theme.accent)
-                Text(option.source).font(.caption2).foregroundStyle(.secondary)
+            // meta 全空不留空白行：desc/path/title 依次兜底，
+            // 纯空白等同空（旧版 Text("") 在定高卡里占一行空）
+            let cardMetaText = LiveClassifier.firstNonEmpty(
+                [cardMeta, option.desc, option.path, option.title]) ?? ""
+            if !cardMetaText.isEmpty {
+                Text(cardMetaText)
+                    .font(.caption2).foregroundStyle(.secondary)
                     .lineLimit(1).truncationMode(.tail)
+            }
+            HStack(spacing: 6) {
+                if let sourceText = LiveClassifier.firstNonEmpty([option.source]) {
+                    Image(systemName: icon)
+                        .font(.caption2).foregroundStyle(Theme.accent)
+                    Text(sourceText).font(.caption2).foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.tail)
+                }
                 Spacer(minLength: 0)
                 // 绿勾保不被长来源挤压/截断
+                // 选中态与选集卡同 accent（旧绿勾 vs 紫框两色打架）
                 Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                    .foregroundStyle(selected ? Color.green : Color.secondary.opacity(0.5))
+                    .foregroundStyle(selected ? Theme.accent : Color.secondary.opacity(0.5))
                     .fixedSize().layoutPriority(1)
             }
         }
@@ -1513,9 +2353,10 @@ struct ResourceLineCard: View {
         // 大白卡多行与 Rex 小卡差距实锤。计数在组头，卡内不重复
         .frame(width: 134, height: 54, alignment: .leading)
         .padding(8) // 含内边距总尺寸 150×70
-        .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.Radius.l))
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: Theme.Radius.l))
         .overlay(RoundedRectangle(cornerRadius: Theme.Radius.l)
-            .stroke(selected ? Color.green.opacity(0.6) : .clear, lineWidth: 1.5))
+            .stroke(selected ? Theme.accent : Theme.separator,
+                    lineWidth: selected ? 1.5 : 1))
         .accessibilityElement(children: .combine)
         .accessibilityLabel([option.title, option.path, option.source,
                              selected ? "已选" : ""].filter { !$0.isEmpty }
@@ -1620,11 +2461,13 @@ struct ResourceLineListSheet: View {
                 }
             }
             Spacer(minLength: 0)
+            // 选中态与资源卡/选集卡同 accent，未选空圆（旧版
+            // sheet 绿勾+未选也带勾，与卡面两色打架残留）
             Image(systemName: selectedId == option.id
-                  ? "checkmark.circle.fill" : "checkmark.circle")
+                  ? "checkmark.circle.fill" : "circle")
                 .font(.title3)
                 .foregroundStyle(selectedId == option.id
-                                 ? Color.green : Color.secondary.opacity(0.6))
+                                 ? Theme.accent : Color.secondary.opacity(0.6))
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(16)
@@ -1683,10 +2526,10 @@ extension View {
 }
 
 // MARK: - 选集剧照卡（共用组件）
-// TMDB/Emby 两详情选集横滚同壳抽共用：196x110 剧照（旧 168x94
-// 真机报卡小）+集号角标+选中描边+集名两行+元信息行（日期/时长）
-// +简介两行+观看进度条；标题/元信息/简介一律预留满行高，缺字段
-// 的卡与齐全的卡等高不参差（旧版可选行缺了整卡变矮）。四详情
+// 四详情选集横滚同壳：168x94 剧照+集号角标+选中描边+集名
+// （一行起、两行封顶）+元信息行（日期/时长）+简介两行+观看
+// 进度条；meta/overview 有哪行显哪行，缺行不预留空白（旧版
+// 单缺一行仍挂 " " 占位行撑高整行卡）。四详情
 // （TMDB/Emby/模块/猫源）共用本组件；模块传 module、猫源传
 // baseURL 保相对图/image:// 解析与身份键不丢（旧手写卡同传）。
 struct EpisodeStillCard: View {
@@ -1711,7 +2554,7 @@ struct EpisodeStillCard: View {
                         fallbackURLStrings: fallbackURLStrings,
                         fallbackEpisode: fallbackEpisode,
                         primaryReason: primaryReason)
-                .frame(width: 196, height: 110)
+                .frame(width: 168, height: 94)
                 .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.l))
                 .overlay(alignment: .bottomLeading) {
                     Text(badge)
@@ -1735,49 +2578,69 @@ struct EpisodeStillCard: View {
                     }
                 }
                 .overlay(RoundedRectangle(cornerRadius: Theme.Radius.l)
-                    .stroke(selected ? Theme.accent : .clear, lineWidth: 3))
-            Text(title)
+                    .stroke(selected ? Theme.accent : Theme.separator,
+                            lineWidth: selected ? 3 : 1))
+            // 集名空/纯空白退角标集号，不留 40pt 空标题区；
+            // 单行集名只占一行高，两行才长到两行（旧版恒 40，
+            // 模块/猫源「第1集」单行卡下半截空白）
+            let displayTitle = LiveClassifier.firstNonEmpty([title]) ?? badge
+            Text(displayTitle)
                 .font(.subheadline.weight(.medium)).lineLimit(titleLineLimit)
                 .multilineTextAlignment(.leading)
                 .foregroundStyle(selected ? Theme.accent : .primary)
-                .frame(height: 40, alignment: .topLeading)
-            Text(meta?.isEmpty == false ? meta! : " ")
-                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                .frame(height: 16, alignment: .topLeading)
-            Text(overview?.isEmpty == false ? overview! : " ")
-                .font(.caption2).foregroundStyle(.secondary)
-                .lineLimit(2).multilineTextAlignment(.leading)
-                .frame(height: 30, alignment: .topLeading)
+                .frame(minHeight: 20, alignment: .topLeading)
+            // meta/overview 有哪行显哪行：旧版单缺一行仍以 " "
+            // 预留 16/30 空行（TMDB 有简介无日期、Emby 有时长
+            // 无简介时整行卡被空白撑高）；皆空（模块/猫源）全收起
+            if let cleanMeta = LiveClassifier.firstNonEmpty([meta]) {
+                Text(cleanMeta)
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    .frame(height: 16, alignment: .topLeading)
+            }
+            if let cleanOverview = LiveClassifier.firstNonEmpty([overview]) {
+                Text(cleanOverview)
+                    .font(.caption2).foregroundStyle(.secondary)
+                    .lineLimit(2).multilineTextAlignment(.leading)
+                    .frame(height: 30, alignment: .topLeading)
+            }
         }
-        .frame(width: 196, alignment: .leading)
+        .frame(width: 168, alignment: .leading)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel([badge, title, meta].compactMap { $0 }
-            .filter { !$0.isEmpty }.joined(separator: "，"))
+        .accessibilityLabel([badge,
+                             LiveClassifier.firstNonEmpty([title]) ?? badge,
+                             LiveClassifier.firstNonEmpty([meta])]
+            .compactMap { $0 }.joined(separator: "，"))
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 
-/// 选集骨架（与 EpisodeStillCard 同形同尺寸）：196x110 剧照位+
-/// 集名 40+元信息 16+简介 30，间距 8，整卡高 110+8*3+40+16+30=220，
-/// 与真卡逐行等高，骨架→内容原位替换不跳版。旧 EpisodeGridSkeleton
-/// （168x94+单行）与 196 卡异形，已全量换本组件并删除旧骨架。
+/// 选集骨架（与 EpisodeStillCard 同形同尺寸）：168x94 剧照位+
+/// 集名 40；detailed（TMDB/Emby 有 meta/overview）再加 16+30，
+/// 模块/猫源真卡收起空行，骨架同收起，骨架→内容不跳版。
+/// 旧版恒预留三行，模块/猫源到齐整段上跳 62pt。
 struct EpisodeStillCardSkeleton: View {
     var count: Int = 8
+    var detailed: Bool = false
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             LazyHStack(alignment: .top, spacing: 12) {
                 ForEach(0..<count, id: \.self) { _ in
                     VStack(alignment: .leading, spacing: 8) {
-                        SkeletonBlock(height: 110, radius: Theme.Radius.l)
-                            .frame(width: 196)
-                        SkeletonBlock(height: 40, radius: Theme.Radius.s)
+                        SkeletonBlock(height: 94, radius: Theme.Radius.l)
+                            .frame(width: 168)
+                        // 标题块高同真卡：detailed（TMDB/Emby 集名
+                        // 常两行）40，模块/猫源单行集名 20
+                        SkeletonBlock(height: detailed ? 40 : 20,
+                                      radius: Theme.Radius.s)
                             .frame(width: 150)
-                        SkeletonBlock(height: 16, radius: Theme.Radius.s)
-                            .frame(width: 96)
-                        SkeletonBlock(height: 30, radius: Theme.Radius.s)
-                            .frame(width: 170)
+                        if detailed {
+                            SkeletonBlock(height: 16, radius: Theme.Radius.s)
+                                .frame(width: 96)
+                            SkeletonBlock(height: 30, radius: Theme.Radius.s)
+                                .frame(width: 170)
+                        }
                     }
-                    .frame(width: 196, alignment: .leading)
+                    .frame(width: 168, alignment: .leading)
                 }
             }
             .padding(.trailing, 4)
@@ -1791,7 +2654,7 @@ struct EpisodeStillCardSkeleton: View {
 }
 
 /// 资源卡骨架（与 ResourceLineCard 同形同尺寸 150x70、行距 10）：
-/// 资源匹配/切季加载期用，旧版误用选集骨架（196x220）与到齐的
+/// 资源匹配/切季加载期用，旧版误用选集骨架与到齐的
 /// 资源小卡异形、整段跳版（片②骨架同形残留）。
 struct ResourceLineCardSkeleton: View {
     var count: Int = 4
@@ -1840,27 +2703,31 @@ struct TMDBDetailView: View {
     @State private var cast: [TMDBCastMember] = []
     @State private var stills: [String] = []
     @State private var similar: [TMDBItem] = []
+    @State private var tmdbGenres: [String] = []
     @State private var tmdbKey = CredentialStore.get(SettingsKey.tmdbKey) ?? ""
     // 切季/首载集数加载期：selectedEpisode 已清、episodes 未到，
     // 资源区只显骨架，不按未选集展开全部集数刷屏
     private var episodesLoading: Bool { item.isTV && !episodesLoaded }
 
     var body: some View {
-        DetailHost(backdropURL: item.backdrop_path.map { "https://image.tmdb.org/t/p/w780" + $0 } ?? item.posterURL) {
+        DetailHost(backdropURL: item.backdropURL() ?? item.posterURL) {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
-                DetailHeroHeader(title: item.displayTitle, meta: metaLine) {
-                    PosterImage(urlString: item.backdrop_path.map { "https://image.tmdb.org/t/p/w1280" + $0 } ?? item.posterURL)
+                DetailHeroHeader(title: item.displayTitle, meta: metaLine,
+                                 posterURL: item.posterURL,
+                                 hasImage: item.backdropURL() != nil
+                                     || item.posterURL != nil) {
+                    PosterImage(urlString: item.backdropURL("w1280") ?? item.posterURL)
                 }
                 VStack(alignment: .leading, spacing: 20) {
-                    HStack(spacing: 12) {
+                    DetailGlassActionBar {
                         if let target = playTargetEntry {
                             NavigationLink {
                                 PlayerPage(module: target.module, detail: target.detail, source: target.source, episode: target.episode, sourceItem: target.item)
                             } label: {
                                 Label(selectedEpisode.map { "播放第\($0.episode_number)集" } ?? "播放", systemImage: "play.fill")
                                     .font(.headline).lineLimit(1)
-                                    .frame(maxWidth: .infinity).padding(.vertical, 16)
+                                    .frame(maxWidth: .infinity).padding(.vertical, 13)
                                     .background(Color.white, in: Capsule())
                                     .foregroundStyle(.black)
                             }
@@ -1871,7 +2738,7 @@ struct TMDBDetailView: View {
                             } label: {
                                 Label("播放（Emby）", systemImage: "play.fill")
                                     .font(.headline).lineLimit(1)
-                                    .frame(maxWidth: .infinity).padding(.vertical, 16)
+                                    .frame(maxWidth: .infinity).padding(.vertical, 13)
                                     .background(Color.white, in: Capsule())
                                     .foregroundStyle(.black)
                             }
@@ -1879,15 +2746,14 @@ struct TMDBDetailView: View {
                         } else {
                             Label(episodesLoading ? "加载集数中…" : (matching ? "匹配资源中…" : (selectedEpisode != nil && !matches.isEmpty ? "该集暂无资源" : "暂无资源")), systemImage: "play.fill")
                                 .font(.headline).lineLimit(1)
-                                .frame(maxWidth: .infinity).padding(.vertical, 16)
+                                .frame(maxWidth: .infinity).padding(.vertical, 13)
                                 .background(Color.gray.opacity(0.35), in: RoundedRectangle(cornerRadius: Theme.Radius.xl))
                                 .foregroundStyle(.white)
                         }
                         Button { watchlist.toggleItem(item) } label: {
                             Image(systemName: watchlist.containsItem(item) ? "bookmark.fill" : "bookmark")
                                 .font(.title3)
-                                .frame(width: 54, height: 54)
-                                .background(.ultraThinMaterial, in: Circle())
+                                .frame(width: 48, height: 48)
                         }
                         .buttonStyle(PressableButtonStyle())
                     }
@@ -1934,8 +2800,8 @@ struct TMDBDetailView: View {
                                 Text("暂无集数").font(.subheadline).foregroundStyle(.secondary)
                             } else {
                                 // 集数骨架与 EpisodeStillCard 同形同尺寸
-                                // （196x110+三行预留高），内容到齐原位替换
-                                EpisodeStillCardSkeleton(count: 4)
+                                // （168x94+detailed 行），内容到齐原位替换
+                                EpisodeStillCardSkeleton(count: 4, detailed: true)
                             }
                         }
                         if !episodes.isEmpty {
@@ -1946,9 +2812,8 @@ struct TMDBDetailView: View {
                                         Button { selectEpisode(ep) } label: {
                                             EpisodeStillCard(
                                                 imageURL: ep.stillURL,
-                                                fallbackURLStrings: [item.backdrop_path.map {
-                                                    "https://image.tmdb.org/t/p/w300" + ($0.hasPrefix("/") ? $0 : "/" + $0)
-                                                }, item.posterURL].compactMap { $0 },
+                                                fallbackURLStrings: [item.backdropURL("w300"),
+                                                                     item.posterURL].compactMap { $0 },
                                                 fallbackEpisode: ep.episode_number,
                                                 primaryReason: ep.stillURL == nil ? "无单集剧照" : nil,
                                                 badge: "\(ep.episode_number)",
@@ -1992,7 +2857,7 @@ struct TMDBDetailView: View {
                                 guard let newId,
                                       let idx = episodes.firstIndex(where: { $0.id == newId }),
                                       idx >= 2 else { return }
-                                withAnimation { proxy.scrollTo(newId, anchor: .leading) }
+                                withAnimation(Theme.Motion.scroll) { proxy.scrollTo(newId, anchor: .leading) }
                             }
                             }
                         }
@@ -2163,9 +3028,14 @@ struct TMDBDetailView: View {
                 }
             }
         }
-        // 全量变体收集，分组择优在 resourceSection 按档位组内做；
-        // 电视剧未选集时 out 是全部集数，section 不分组截断
-        return out
+        // 大组内同卡去重在条目层先行：tab 计数/将播目标/选中
+        // 勾与分组卡同认去重后条目（旧版只分组时去重，目标卡
+        // 可被去重掉、计数对不上）。全量变体收集，分组择优在
+        // resourceSection 按档位组内做
+        return DriveGroup.dedupeWithinMajor(out,
+            line: { $0.source.name },
+            key: { DriveGroup.dedupeKey(name: $0.episode.name, bucket: $0.bucket)
+                + "|\(QualityBucket.parseSize($0.episode.name))" })
     }
     private var resourceSection: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -2227,7 +3097,9 @@ struct TMDBDetailView: View {
                       line: { $0.source.name },
                       bucket: { $0.bucket },
                       size: { QualityBucket.parseSize($0.episode.name) },
-                      formatRank: { QualityBucket.formatRank($0.source.name + " " + $0.episode.name) })
+                      formatRank: { QualityBucket.formatRank($0.source.name + " " + $0.episode.name) },
+                      dedupeKey: { DriveGroup.dedupeKey(name: $0.episode.name, bucket: $0.bucket)
+                          + "|\(QualityBucket.parseSize($0.episode.name))" })
                 : [(major: "全部", subs: [(sub: "全部", entries: tabEntries)])]
             ForEach(driveGroups, id: \.major) { drive in
                 let driveTotal = drive.subs.reduce(0) { $0 + $1.entries.count }
@@ -2454,6 +3326,13 @@ struct TMDBDetailView: View {
         async let credits: TMDBCreditsResponse? = tmdbGet("\(kind)/\(item.tmdbId)/credits")
         async let images: TMDBImagesResponse? = tmdbGet("\(kind)/\(item.tmdbId)/images")
         async let similarResp: TMDBResponse? = tmdbGet("\(kind)/\(item.tmdbId)/similar")
+        // 类型名走详情接口 genres（列表条目只有 genre_ids 无名字，
+        // 不硬编码 id→名映射表冒充数据）；无 Key/空整段不显
+        struct TMDBGenreDetail: Decodable {
+            struct Genre: Decodable { var name: String? }
+            var genres: [Genre]?
+        }
+        async let genreResp: TMDBGenreDetail? = tmdbGet("\(kind)/\(item.tmdbId)")
         let c = await credits
         cast = (c?.cast ?? []).sorted { ($0.order ?? 999) < ($1.order ?? 999) }
         let im = await images
@@ -2465,6 +3344,8 @@ struct TMDBDetailView: View {
         similar = (await similarResp)?.results
             .map { var it = $0; if it.media_type == nil { it.media_type = kind }; return it }
             .filter { $0.id != selfId } ?? []
+        tmdbGenres = ((await genreResp)?.genres ?? [])
+            .compactMap { LiveClassifier.firstNonEmpty([$0.name]) }
     }
 
     private func tmdbGet<T: Decodable>(_ path: String) async -> T? {
@@ -2487,7 +3368,9 @@ struct TMDBDetailView: View {
         episodesLoaded = false
         let d: TMDBSeasonDetail? = await tmdbGet("tv/\(item.tmdbId)/season/\(selectedSeason)")
         guard gen == seasonGen else { return }
-        episodes = d?.episodes ?? []
+        // 集 id 去重保序：重复集 id 进 ForEach 身份冲突、选集重复卡
+        var seenEpIds = Set<Int>()
+        episodes = (d?.episodes ?? []).filter { seenEpIds.insert($0.id).inserted }
         episodesLoaded = true
         // 默认选中续播/上次集，无则第 1 集：未选集时资源只显该集，不展开全部集数刷屏
         if selectedEpisode == nil || !episodes.contains(where: { $0.id == selectedEpisode?.id }) {
@@ -2529,6 +3412,9 @@ struct TMDBDetailView: View {
     private var metaLine: String {
         var parts: [String] = []
         if !item.year.isEmpty { parts.append(item.year) }
+        if !tmdbGenres.isEmpty {
+            parts.append(tmdbGenres.prefix(3).joined(separator: "/"))
+        }
         if let v = item.vote_average, v > 0 { parts.append(String(format: "★ %.1f", v)) }
         return parts.joined(separator: " · ")
     }
@@ -2789,7 +3675,9 @@ struct WatchlistView: View {
                             } else if let module = store.modules.first(where: { $0.id == entry.moduleId }) {
                                 NavigationLink { DetailView(module: module, item: entry.item) } label: {
                                     HStack(spacing: 12) {
-                                        PosterImage(urlString: entry.item.poster, module: module)
+                                        PosterImage(urlString: entry.item.poster, module: module,
+                                                    baseURL: PosterURLResolver.moduleBase(
+                                                        module, itemTypes: [entry.item.type]))
                                             .frame(width: 44, height: 62)
                                             .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.s))
                                         VStack(alignment: .leading, spacing: 4) {
@@ -2851,13 +3739,45 @@ struct WatchlistView: View {
 struct EnvValueRow: View {
     let envKey: String
     @State private var value = ""
+    @State private var loaded = false
+    @State private var saveTask: Task<Void, Never>?
     var body: some View {
         HStack {
             Text(envKey).font(.subheadline)
             SecureField("值（遮罩）", text: $value)
                 .multilineTextAlignment(.trailing)
-                .onAppear { value = CredentialStore.get("env.custom.\(envKey)") ?? "" }
-                .onChange(of: value) { CredentialStore.set("env.custom.\(envKey)", $0) }
+                .onAppear {
+                    // 每次出现重读 Keychain（别处改过不显旧值）；
+                    // loaded 门防 onChange 把重读值回写一遍
+                    loaded = false
+                    value = CredentialStore.get(
+                        "env.custom.\(envKey)") ?? ""
+                    loaded = true
+                }
+                .onChange(of: value) { newValue in
+                    guard loaded else { return }
+                    // Keychain 写防抖：逐字写钥匙串既重又把
+                    // 半截值落盘，停笔 0.6 秒才写、离页补写
+                    saveTask?.cancel()
+                    saveTask = Task {
+                        try? await Task.sleep(
+                            nanoseconds: 600_000_000)
+                        guard !Task.isCancelled else { return }
+                        CredentialStore.set(
+                            "env.custom.\(envKey)", newValue)
+                        saveTask = nil
+                    }
+                }
+                .onDisappear {
+                    if saveTask != nil {
+                        saveTask?.cancel()
+                        saveTask = nil
+                        if loaded {
+                            CredentialStore.set(
+                                "env.custom.\(envKey)", value)
+                        }
+                    }
+                }
         }
     }
 }
@@ -2921,8 +3841,8 @@ struct SettingsView: View {
     }
     @AppStorage("danmakuOn") private var danmakuOn = true
     @AppStorage(SettingsKey.danmakuBase) private var danmakuBase = ""
-    @AppStorage("danmakuSize") private var danmakuSize = 18.0
-    @AppStorage("danmakuOpacity") private var danmakuOpacity = 0.6 // 与 DanmakuController.defaultOpacity 一致（靠齐 Rex）
+    @AppStorage("danmakuSize") private var danmakuSize = 15.5
+    @AppStorage("danmakuOpacity") private var danmakuOpacity = 0.35 // 与 DanmakuController.defaultOpacity 一致（Rex两行低不透明）
     @State private var danmakuProbeResult: String?
     @State private var danmakuProbing = false
     @AppStorage("showShortcuts") private var showShortcuts = false
@@ -2934,9 +3854,37 @@ struct SettingsView: View {
     @AppStorage("controlHide") private var controlHide = 5
 
     @State private var settingsQuery = ""
+    @State private var tmdbSaveTask: Task<Void, Never>?
+    /// 设置搜索：查询 trim 后按空白分词、全词命中才显
+    /// （旧版整串 contains，多词/带空格查询整段落空）；
+    /// 关键词表含 Keychain/密钥等同义入口（TMDB Key 与
+    /// env 值都在钥匙串，搜 Keychain 须找得到）。
     private func matchSection(_ keywords: String) -> Bool {
-        settingsQuery.isEmpty || keywords.localizedCaseInsensitiveContains(settingsQuery)
+        let tokens = settingsQuery
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(whereSeparator: { $0.isWhitespace })
+        if tokens.isEmpty { return true }
+        return tokens.allSatisfy {
+            keywords.localizedCaseInsensitiveContains(String($0))
+        }
     }
+    private var anySectionMatches: Bool {
+        Self.sectionKeywords.contains { matchSection($0) }
+    }
+    private static let sectionKeywords = [
+        "播放 倍速 内核 缓冲 旋转 进度 画质 HDR",
+        "播放控制 快进 快退 手势 锁定 音量 亮度",
+        "弹幕 字号 透明度 密度 基址",
+        "缓存 清理 图片 预加载 存储 空间",
+        "首页编排 分区 排序",
+        "字体库 小组件 榜单 画面 HDR 预缓冲 手势 锁定",
+        "环境变量 env Keychain 密钥 凭据 钥匙串",
+        "自动匹配 弹幕匹配",
+        "TMDB key 刮削 Keychain 密钥 API 钥匙串",
+        "网盘 百度 夸克 115 登录",
+        "备份 恢复 导出 导入 数据",
+        "关于 版本", "鸣谢 开源",
+    ]
     var body: some View {
         NavigationStack {
             Form {
@@ -3048,12 +3996,12 @@ struct SettingsView: View {
                         Spacer()
                         Text("\(Int(danmakuOpacity * 100))%").foregroundStyle(.secondary)
                     }
-                    Slider(value: $danmakuOpacity, in: 0.3...1.0, step: 0.05)
+                    Slider(value: $danmakuOpacity, in: 0.15...1.0, step: 0.05)
                     Text("填了基址只用手填的（不装猫源也能自动匹配，可填多个逗号分隔）；留空走猫源弹幕设置。更多显示设置（密度/速度/区域/描边）在播放页弹幕面板。")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 }
-                if matchSection("缓存 清理 图片 预加载") {
+                if matchSection("缓存 清理 图片 预加载 存储 空间") {
                 Section("缓存") {
                     // 分项显示/清理（P1-7）：数字可核，不再一键名不副实
                     HStack {
@@ -3118,7 +4066,7 @@ struct SettingsView: View {
                 }
                 if matchSection("首页编排 分区 排序") {
                 Section("首页编排") {
-                    NavigationLink("分区排序与显隐") { HomeLayoutView() }
+                    NavigationLink("分区排序与显隐") { HomeLayoutView(modules: store.modules) }
                 }
                 }
                 if matchSection("字体库 小组件 榜单 画面 HDR 预缓冲 手势 锁定") {
@@ -3129,7 +4077,7 @@ struct SettingsView: View {
                     NavigationLink("榜单") { RankingView() }
                 }
                 }
-                if matchSection("环境变量 env") {
+                if matchSection("环境变量 env Keychain 密钥 凭据 钥匙串") {
                 Section("环境变量") {
                     ForEach(customEnvKeys, id: \.self) { k in
                         EnvValueRow(envKey: k)
@@ -3147,20 +4095,21 @@ struct SettingsView: View {
                     }
                 }
                 }
-                if matchSection("TMDB key 刮削") {
-                Section("TMDB") {
-                    SecureField("TMDB API Key", text: $tmdbKey)
-                        .onChange(of: tmdbKey) { CredentialStore.set(SettingsKey.tmdbKey, $0) }
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                }
-                }
+                tmdbSection
                 if matchSection("网盘 百度 夸克 115 登录") {
                 Section("网盘") {
                     NavigationLink("网盘账号（UC/迅雷/夸克/百度/阿里/115/123/天翼）") { NetdiskView() }
                 }
                 }
+                if matchSection("备份 恢复 导出 导入 数据") {
                 BackupSettingsSection(modules: store.modules)
+                }
+                if !settingsQuery.trimmingCharacters(
+                        in: .whitespacesAndNewlines).isEmpty,
+                   !anySectionMatches {
+                    Text("没有匹配「\(settingsQuery)」的设置")
+                        .foregroundStyle(.secondary)
+                }
                 if matchSection("关于 版本") {
                 Section("关于") {
                     HStack { Text("版本"); Spacer(); Text(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "").foregroundStyle(.secondary) }
@@ -3183,7 +4132,75 @@ struct SettingsView: View {
             .background(Theme.bg.ignoresSafeArea())
             .navigationTitle("设置")
             .searchable(text: $settingsQuery, prompt: "搜索设置")
-            .onAppear { refreshCacheSizes() }
+            .onAppear { settingsOnAppear() }
+            .onDisappear { flushTMDBKey() }
+        }
+    }
+}
+
+extension SettingsView {
+    @ViewBuilder private var tmdbSection: some View {
+        if matchSection("TMDB key 刮削 Keychain 密钥 API 钥匙串") {
+            Section("TMDB") {
+                SecureField("TMDB API Key", text: $tmdbKey)
+                    .onChange(of: tmdbKey) { scheduleTMDBSave($0) }
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+            }
+        }
+    }
+    /// Keychain 防抖+trim 落盘：逐字写钥匙串且带空格
+    /// Key 回首页用不了，停笔 0.6 秒才写
+    private func scheduleTMDBSave(_ newValue: String) {
+        tmdbSaveTask?.cancel()
+        tmdbSaveTask = Task {
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            guard !Task.isCancelled else { return }
+            CredentialStore.set(
+                SettingsKey.tmdbKey,
+                newValue.trimmingCharacters(
+                    in: .whitespacesAndNewlines))
+            tmdbSaveTask = nil
+        }
+    }
+    private func flushTMDBKey() {
+        // 离页补写防抖中的 TMDB Key，不丢最后输入
+        guard tmdbSaveTask != nil else { return }
+        tmdbSaveTask?.cancel()
+        tmdbSaveTask = nil
+        CredentialStore.set(
+            SettingsKey.tmdbKey,
+            tmdbKey.trimmingCharacters(
+                in: .whitespacesAndNewlines))
+    }
+    private func clampStored(_ value: Binding<Int>,
+                             _ range: ClosedRange<Int>) {
+        value.wrappedValue = min(max(value.wrappedValue,
+                                     range.lowerBound),
+                                 range.upperBound)
+    }
+    private func clampStored(_ value: Binding<Double>,
+                             _ range: ClosedRange<Double>) {
+        value.wrappedValue = min(max(value.wrappedValue,
+                                     range.lowerBound),
+                                 range.upperBound)
+    }
+    private func settingsOnAppear() {
+        refreshCacheSizes()
+        // TMDB Key 重读 Keychain（备份恢复/别处改过不显
+        // 旧值）；防抖在飞时不冲正在编辑的值
+        if tmdbSaveTask == nil {
+            tmdbKey = CredentialStore.get(SettingsKey.tmdbKey) ?? ""
+        }
+        // 存量值钳回控件 range：旧版/备份导入的越界值喂
+        // Stepper/Slider 会断言崩/跳变，进页先钳
+        clampStored($seekSeconds, 5...60)
+        clampStored($controlHide, 2...15)
+        clampStored($bufferSeconds, 5...120)
+        clampStored($danmakuSize, 10...24)
+        clampStored($danmakuOpacity, 0.15...1.0)
+        if ![0.5, 0.75, 1.0, 1.25, 1.5, 2.0].contains(defaultRate) {
+            defaultRate = 1.0
         }
     }
 }
@@ -3586,8 +4603,11 @@ struct EmbyDetailView: View {
     @State private var qualityTab = "全部"
     // 演员/相似（Emby People/Similar 接口，本地解码；Emby.swift
     // 模型未含 People 字段，本片不改该文件故在此补最小结构）
-    @State private var embyPeople: [EmbyPersonEntry] = []
+    @State private var embyPeople: [EmbyPerson] = []
     @State private var embySimilar: [EmbyItem] = []
+    // 演员/相似拉取诊断：空/失败明示一行（服务端未刮削≠壳没渲染），
+    // 有数据整行不显；剧照只有头图一张时同行说明
+    @State private var embyExtrasDiag: String? = nil
     @ObservedObject private var watchlist = WatchlistStore.shared
     private var client: EmbyClient { EmbyClient(server: server) }
     // 真实分辨率分档：有宽高字段按宽高判（裁切片高不足但宽达标仍算该档），
@@ -3685,19 +4705,22 @@ struct EmbyDetailView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 // 段1 头图+标题+元信息；演员/剧照无数据整段隐藏不占位
-                DetailHeroHeader(title: item.Name, meta: embyMetaLine) {
+                DetailHeroHeader(title: item.Name, meta: embyMetaLine,
+                                 posterURL: client.imageURL(item: item),
+                                 hasImage: client.imageURL(item: item, type: "Backdrop") != nil
+                                     || client.imageURL(item: item) != nil) {
                     PosterImage(urlString: client.imageURL(item: item, type: "Backdrop") ?? client.imageURL(item: item))
                 }
                 VStack(alignment: .leading, spacing: 20) {
                     // 段2 播放行 + 收藏钮（四详情同壳）
-                    HStack(spacing: 12) {
+                    DetailGlassActionBar {
                         Group {
                             if isSeries {
                                 if let ep = selectedEpisode {
                                     playLink(ep: ep, label: "播放\(episodeLabel(ep))")
                                 } else {
                                     Label(loading ? "加载集数中…" : "暂无集数", systemImage: "play.fill")
-                                        .font(.headline).lineLimit(1).frame(maxWidth: .infinity).padding(.vertical, 16)
+                                        .font(.headline).lineLimit(1).frame(maxWidth: .infinity).padding(.vertical, 13)
                                         .background(Color.gray.opacity(0.35), in: RoundedRectangle(cornerRadius: Theme.Radius.xl))
                                         .foregroundStyle(.white)
                                 }
@@ -3708,8 +4731,7 @@ struct EmbyDetailView: View {
                         Button { toggleFavorite() } label: {
                             Image(systemName: isFavorite ? "bookmark.fill" : "bookmark")
                                 .font(.title3)
-                                .frame(width: 54, height: 54)
-                                .background(.ultraThinMaterial, in: Circle())
+                                .frame(width: 48, height: 48)
                         }
                         .buttonStyle(PressableButtonStyle())
                         .accessibilityLabel("收藏")
@@ -3754,7 +4776,7 @@ struct EmbyDetailView: View {
                         }
                         // 段6 集数横滚，选中滚入视野
                         if loading && episodes.isEmpty {
-                            EpisodeStillCardSkeleton()
+                            EpisodeStillCardSkeleton(detailed: true)
                         } else if seasonEpisodes.isEmpty {
                             Text("暂无集数").font(.subheadline).foregroundStyle(.secondary)
                         } else {
@@ -3803,7 +4825,7 @@ struct EmbyDetailView: View {
                                     guard let newId,
                                           let idx = seasonEpisodes.firstIndex(where: { $0.Id == newId }),
                                           idx >= 2 else { return }
-                                    withAnimation { proxy.scrollTo(newId, anchor: .leading) }
+                                    withAnimation(Theme.Motion.scroll) { proxy.scrollTo(newId, anchor: .leading) }
                                 }
                                 // 切季复位:旧季offset保留新季从中段开始
                                 .onChange(of: selectedSeason) { _, _ in
@@ -3868,6 +4890,10 @@ struct EmbyDetailView: View {
                     embyCastSection
                     embyStillsSection
                     embySimilarSection
+                    if let embyExtrasDiag {
+                        Text(embyExtrasDiag)
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                 }
                 .padding(.horizontal, 20)
                 .padding(.bottom, 32)
@@ -3881,36 +4907,6 @@ struct EmbyDetailView: View {
 
     // MARK: Emby 演员/剧照/相似（数据面：People/Similar/BackdropImageTags）
 
-    private struct EmbyPersonEntry: Decodable, Identifiable {
-        var Id: String
-        var Name: String
-        var Role: String?
-        var type: String?
-        var PrimaryImageTag: String?
-        var id: String { Id }
-        enum CodingKeys: String, CodingKey {
-            case Id, Name, Role, PrimaryImageTag
-            case type = "Type"
-        }
-    }
-    private struct EmbyPeopleResponse: Decodable {
-        var People: [EmbyPersonEntry]?
-    }
-
-    /// EmbyClient.request 为 private 且 Emby.swift 不在本片范围：
-    /// 用其公开 normalizedBase + playbackHeaders（含 X-Emby-Token）
-    /// 组同鉴权 GET，不另存 token。失败静默整段隐藏（非主链）。
-    private func embyGet<T: Decodable>(_ path: String) async -> T? {
-        guard let url = URL(string: client.normalizedBase + path) else { return nil }
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 20
-        for (k, v) in client.playbackHeaders { req.setValue(v, forHTTPHeaderField: k) }
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
-              (resp as? HTTPURLResponse).map({ $0.statusCode < 400 }) ?? true
-        else { return nil }
-        return try? JSONDecoder().decode(T.self, from: data)
-    }
-
     private func embyEnc(_ raw: String) -> String {
         var allowed = CharacterSet.alphanumerics
         allowed.insert(charactersIn: "-._~")
@@ -3918,19 +4914,25 @@ struct EmbyDetailView: View {
     }
 
     private func loadEmbyExtras() async {
-        let uid = embyEnc(server.userId)
-        let iid = embyEnc(item.Id)
-        async let people: EmbyPeopleResponse? =
-            embyGet("/Users/\(uid)/Items/\(iid)?Fields=People")
-        async let similar: EmbyItemsResponse? =
-            embyGet("/Items/\(iid)/Similar?userId=\(uid)&Limit=20"
-                    + "&Fields=Overview,ProductionYear,CommunityRating")
-        let p = await people
-        embyPeople = (p?.People ?? []).filter {
-            $0.type == "Actor" || $0.type == "Director" || $0.type == nil
+        // 演员/相似走 EmbyClient 正规接口（Emby.swift people/similar）；
+        // 失败与空分开记诊断，不静默整段消失让用户以为壳没做
+        var notes: [String] = []
+        do {
+            embyPeople = try await client.people(itemId: item.Id)
+            if embyPeople.isEmpty { notes.append("演员：服务端未返回（未刮削演职员）") }
+        } catch {
+            notes.append("演员拉取失败：\(JSModuleHost.sanitizeError(error.localizedDescription))")
         }
-        let selfId = item.Id
-        embySimilar = (await similar)?.Items.filter { $0.Id != selfId } ?? []
+        do {
+            embySimilar = try await client.similar(itemId: item.Id)
+            if embySimilar.isEmpty { notes.append("相似作品：服务端未返回") }
+        } catch {
+            notes.append("相似作品拉取失败：\(JSModuleHost.sanitizeError(error.localizedDescription))")
+        }
+        if (item.BackdropImageTags ?? []).count < 2 {
+            notes.append("剧照：服务端只有头图一张，不重复展示")
+        }
+        embyExtrasDiag = notes.isEmpty ? nil : notes.joined(separator: "；")
     }
 
     private var embyCastSection: some View {
@@ -3946,10 +4948,8 @@ struct EmbyDetailView: View {
                                         ZStack {
                                             Circle().fill(Color.gray.opacity(0.15))
                                                 .frame(width: 76, height: 76)
-                                            if let tag = person.PrimaryImageTag {
-                                                PosterImage(urlString: client.normalizedBase
-                                                    + "/Items/\(embyEnc(person.Id))/Images/Primary"
-                                                    + "?maxWidth=200&tag=\(embyEnc(tag))")
+                                            if let avatar = client.personImageURL(person) {
+                                                PosterImage(urlString: avatar)
                                                     .frame(width: 76, height: 76)
                                                     .clipShape(Circle())
                                             } else {
@@ -4050,6 +5050,13 @@ struct EmbyDetailView: View {
     private var embyMetaLine: String {
         var parts: [String] = []
         if let y = item.ProductionYear { parts.append(String(y)) }
+        // 类型/时长有才显（Genres/RunTimeTicks 服务端字段），无不占位
+        if let g = item.Genres?.filter({ !$0.isEmpty }), !g.isEmpty {
+            parts.append(g.prefix(3).joined(separator: "/"))
+        }
+        if !isSeries, item.runtimeSeconds > 0 {
+            parts.append("\(max(1, Int(item.runtimeSeconds / 60))) 分钟")
+        }
         if isSeries, !episodes.isEmpty { parts.append("共\(episodes.count)集") }
         if let r = item.CommunityRating, r > 0 { parts.append(String(format: "★ %.1f", r)) }
         parts.append(server.name)
@@ -4063,7 +5070,7 @@ struct EmbyDetailView: View {
             playerPage(ep: ep, mediaSourceId: variantsForId == ep.Id ? chosenVariant?.id : nil)
         } label: {
             Label(label, systemImage: "play.fill")
-                .font(.headline).lineLimit(1).frame(maxWidth: .infinity).padding(.vertical, 16)
+                .font(.headline).lineLimit(1).frame(maxWidth: .infinity).padding(.vertical, 13)
                 .background(Color.white, in: Capsule())
                 .foregroundStyle(.black)
         }
@@ -4117,9 +5124,14 @@ struct EmbyDetailView: View {
     private func loadVariants(epId: String, force: Bool = false) async {
         if !force, variantsForId == epId, !variants.isEmpty { return }
         do {
-            let list = try await client.mediaSources(itemId: epId)
+            let rawList = try await client.mediaSources(itemId: epId)
             // 切集竞态：回来时选中集已变不串版本
             guard (isSeries ? selectedEpisode : item)?.Id == epId else { return }
+            // 版本 id 去重保序：聚合服务端同 MediaSource 重复
+            // 下发时资源卡重复、ForEach 身份冲突（不同 id 的
+            // 同规格版本是真变体，保留）
+            var seenVariantIds = Set<String>()
+            let list = rawList.filter { seenVariantIds.insert($0.id).inserted }
             variants = list
             variantsForId = epId
             variantsError = nil
@@ -4200,11 +5212,12 @@ struct EmbyDetailView: View {
         }
     }
 
-    // 选集卡元信息：时长（RunTimeTicks）+ 续播/已看完。Emby 集
-    // 日期（PremiereDate）现行 EmbyItem 未解码、episodes 请求 Fields
-    // 未带，属 Emby.swift 分区残留，本片不编造日期。
+    // 选集卡元信息：日期（PremiereDate）+ 时长（RunTimeTicks）+
+    // 续播/已看完，与 TMDB 集卡同口径（日期 · 时长）；字段缺哪项
+    // 少哪项，不编造。
     private func embyEpisodeMeta(_ ep: EmbyItem) -> String? {
         var parts: [String] = []
+        if let day = ep.premiereDay { parts.append(day) }
         if let ticks = ep.RunTimeTicks, ticks > 0 {
             parts.append("\(max(1, Int(ticks / 600_000_000))) 分钟")
         }
@@ -4242,7 +5255,10 @@ struct EmbyDetailView: View {
             for season in seasons {
                 all += (try? await client.episodes(seriesId: seriesId, seasonId: season.Id)) ?? []
             }
-            episodes = all
+            // 集 Id 去重保序：季列表重叠时同集重复进选集横滚、
+            // ForEach 身份冲突
+            var seenEpIds = Set<String>()
+            episodes = all.filter { seenEpIds.insert($0.Id).inserted }
         }
         // SeriesId 缺失/季集拉取失败但手里这集可播（服务端继续观看直达集）：
         // 不显暂无集数，退单集列表
@@ -4369,7 +5385,19 @@ struct DirectPlayerPage: View {
     @State private var resolvedVariantURLs: [String] = []
     // 切集后新集 headers 覆盖宿主初始 headers（猫源每集 play 可回不同防盗链头）
     @State private var resolvedHeaders: [String: String]? = nil
-    private var activeHeaders: [String: String] { resolvedHeaders ?? headers }
+    // Emby token 异源过滤：activeURL 与 Emby 基址不同源时剥
+    // X-Emby-Token/X-Emby-Authorization（服务端原样 URL/Path 可
+    // 指向第三方签名链，带 token 泄漏且可能破签）；只剥 Emby
+    // 两头，猫源自带防盗链头原样保留。探活/四内核全认此单源。
+    private var activeHeaders: [String: String] {
+        let raw = resolvedHeaders ?? headers
+        guard let embyServer,
+              !EmbyClient.isSameOrigin(activeURL, EmbyClient(server: embyServer).normalizedBase)
+        else { return raw }
+        return raw.filter {
+            !["x-emby-token", "x-emby-authorization"].contains($0.key.lowercased())
+        }
+    }
     @State private var preloadedAt: Date? = nil
     @State private var preloadTask: Task<Void, Never>? = nil
     @State private var preloadAttemptEp: Int? = nil
@@ -4381,7 +5409,7 @@ struct DirectPlayerPage: View {
     @State private var epIndex: Int? = nil
     @State private var variantIndex: Int? = nil
     @State private var currentURL: String? = nil
-    // 弹幕时钟：Aether onTime / Native·Remux onTime 回调共用，宿主 overlay 一份
+    // 弹幕时钟：Aether onTime / Native·Remux onTime 回调共用，宿主构造注入各内核一份
     @State private var aetherTime: Double = 0
     @State private var danmakuPlaying = true
     @State private var playbackRate: Double = UserDefaults.standard.object(forKey: "settings.defaultRate") as? Double ?? 1
@@ -4392,11 +5420,12 @@ struct DirectPlayerPage: View {
     private func closeDirect() {
         guard !exitingPlayer else { return }
         withAnimation(Theme.Motion.base) { exitingPlayer = true }
-        // 方向等缩回淡出完成、与退页同帧再转：动画起点就 exitPlayer
-        // 会在淡出中途整屏旋转＝方向乱转（Rex 退出方向不乱转）
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-            OrientationResolver.exitPlayer()
-            dismiss()
+        // 先转竖（播放页黑底盖住旋转）再退页：旧版 exit+dismiss
+        // 同帧，旋转动画落在详情页整页斜转（真机 54-56s）
+        OrientationResolver.exitPlayer()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) {
+            var tx = Transaction(); tx.disablesAnimations = true
+            withTransaction(tx) { dismiss() }
         }
     }
     @State private var currentTitle: String? = nil
@@ -4606,12 +5635,14 @@ struct DirectPlayerPage: View {
             : (variantsStale ? [] : variantURLs)
     }
     // resolve 回的新集档位落位：标签/地址等长非空才认，选中下标对齐当前 url
-    private func applyResolvedVariants(labels: [String], urls: [String], url: String) {
+    private func applyResolvedVariants(labels: [String], urls: [String], url: String,
+                                       selectedIndex: Int? = nil) {
         guard !labels.isEmpty, labels.count == urls.count else { return }
         resolvedVariantLabels = labels
         resolvedVariantURLs = urls
         variantsStale = false
-        variantIndex = urls.firstIndex(of: url)
+        // HLS master 当前 URL 不在档位表内，认预探选定档下标
+        variantIndex = urls.firstIndex(of: url) ?? selectedIndex
     }
     // 只认 http/https 绝对地址，垃圾串不进播放器黑屏
     private var validURL: URL? {
@@ -4648,6 +5679,14 @@ struct DirectPlayerPage: View {
     }
     private var danmakuInfoText: String {
         danmaku.isOn ? "开（\(danmaku.items.count) 条）" : "关"
+    }
+    // 弹幕层单源构造，注入四内核分支内部（画面上、控制下）；
+    // 旧宿主 ZStack 后兄弟挂法把弹幕压在控制/等待/面板之上。
+    // 切内核重挂走历史重建 epoch，controller 数据不重下。
+    private var danmakuLayer: AnyView {
+        AnyView(DanmakuOverlay(controller: danmaku, currentTime: aetherTime,
+                               isPlaying: danmakuPlaying, playbackRate: playbackRate)
+            .ignoresSafeArea())
     }
     // Aether 续播起点：直播不续播；点播取 max(记住进度, 本剧片头标记)
     private var aetherStartAt: Double {
@@ -4718,11 +5757,8 @@ struct DirectPlayerPage: View {
             } else {
                 invalidURLOverlay
             }
-            // 弹幕宿主层：三内核共用一份渲染+面板，切内核不丢不重下
-            if validURL != nil, resolveError == nil, initialResolved || resolveInitialURL == nil {
-                DanmakuOverlay(controller: danmaku, currentTime: aetherTime, isPlaying: danmakuPlaying, playbackRate: playbackRate)
-                    .ignoresSafeArea()
-            }
+            // 弹幕已注入各内核分支内部（画面上、控制/等待下），
+            // 宿主只留面板（压弹幕）与锁钮（压面板、面板开时撤）
             if showDanmakuPanel {
                 DanmakuPanel(controller: danmaku) { showDanmakuPanel = false }
             }
@@ -4730,6 +5766,9 @@ struct DirectPlayerPage: View {
             if validURL != nil, resolveError == nil, !probePending, !resolvingEpisode,
                initialResolved || resolveInitialURL == nil { PlayerLockOverlay() }
         }
+        // 白边根治：宿主根层全屏+黑底，内核/弹幕不再被安全区收窄
+        .background(Color.black.ignoresSafeArea())
+        .ignoresSafeArea()
         .scaleEffect(exitingPlayer ? 0.96 : 1)
         .opacity(exitingPlayer ? 0 : 1)
         .clipShape(RoundedRectangle(cornerRadius: exitingPlayer ? 16 : 0))
@@ -4817,6 +5856,12 @@ struct DirectPlayerPage: View {
                   gen == probeGeneration, activeHeaders == hdrs else { return }
             if let size = r.videoSize {
                 OrientationResolver.autoRotateIfEnabled(videoSize: size, isLive: isLive)
+            }
+            // HLS master 真档位喂清晰度面板：已有 resolve 档位不覆盖；
+            // 切档后 currentURL 变 media 清单、预探无档位，resolved 保留不丢
+            if r.variantLabels.count > 1, activeVariantLabels.count <= 1 {
+                applyResolvedVariants(labels: r.variantLabels, urls: r.variantURLs,
+                                      url: target, selectedIndex: r.currentVariantIndex)
             }
             NSLog("[HDR] probe basis=%@ conclusive=%@ hdr=%@ dolby=%@ nameHDR=%@",
                   r.hdrBasis, r.hdrConclusive ? "yes" : "no",
@@ -4936,6 +5981,7 @@ struct DirectPlayerPage: View {
                     RemuxPlayerView(url: url, headers: activeHeaders, title: activeTitle,
                                     danmakuInfoText: danmakuInfoText,
                                     onOpenDanmakuPanel: { showDanmakuPanel = true },
+                                    danmakuLayer: danmakuLayer,
                                     onTime: { handlePlayerTime($0) }, onPlayingChange: { handlePlayingChange($0) },
                                     onRateChange: { playbackRate = $0 },
                                     autoRouted: fsFailedURL == activeURL, isLive: isLive,
@@ -4947,6 +5993,7 @@ struct DirectPlayerPage: View {
                                         manualKernelChosen(k)
                                     },
                                     onFallback: {
+                                        guard aetherTime <= 2 else { NSLog("[Kernel] auto-switch blocked pos=%.1f", aetherTime); return }
                                         remuxFailedURL = activeURL
                                         StallMemory.record(line: stallLine, badKernel: "remux")
                                         KernelStickiness.recordBad(line: stickinessLine, kernel: "remux")
@@ -4976,7 +6023,8 @@ struct DirectPlayerPage: View {
                                         probeDoneURL = nil; probeGeneration += 1; autoFSURL = nil; probeDolbyURL = nil; probeHDRURL = nil; hdrNameRefutedURL = nil; embyDolbyURL = nil; embyHDRURL = nil; serverIdentityURL = nil
                                         if activeVariantURLs.indices.contains(idx) { currentURL = activeVariantURLs[idx] }
                                     } : nil,
-                                    onNext: branchOnNext)
+                                    onNext: branchOnNext,
+                                    skipOutro: isLive ? 0 : Double(UserDefaults.standard.integer(forKey: "skipOutro." + showName)))
                         .id(activeURL + "|remux|\(curEp)")
                         .ignoresSafeArea()
     }
@@ -5002,6 +6050,7 @@ struct DirectPlayerPage: View {
                         danmakuOn: danmaku.isOn, danmakuCount: danmaku.items.count,
                         onToggleDanmaku: { danmaku.isOn = $0 },
                         onOpenDanmakuPanel: { showDanmakuPanel = true },
+                        danmakuLayer: danmakuLayer,
                         externalSubtitles: externalSubtitles.map {
                             FSExternalSubtitle(url: $0.url, label: $0.label, headers: $0.headers)
                         },
@@ -5030,6 +6079,7 @@ struct DirectPlayerPage: View {
                         },
                         skipOutro: isLive ? 0 : Double(UserDefaults.standard.integer(forKey: "skipOutro." + showName)),
                         onFailure: fsFailedURL == activeURL ? nil : { reason in
+                            guard aetherTime <= 2 else { NSLog("[Kernel] auto-switch blocked pos=%.1f", aetherTime); return }
                             // 先捕获身份再写失败位（写完 hdrRoutedFS 恒 false）；
                             // FS 内检出杜比（reason 前缀）补记身份，落 AV 杜比路
                             if reason.hasPrefix("dolby-vision-in-fs") {
@@ -5079,6 +6129,7 @@ struct DirectPlayerPage: View {
                         danmakuOn: danmaku.isOn, danmakuCount: danmaku.items.count,
                         onToggleDanmaku: { danmaku.isOn = $0 },
                         onOpenDanmakuPanel: { showDanmakuPanel = true },
+                        danmakuLayer: danmakuLayer,
                         externalSubtitles: externalSubtitles,
                         onKernel: { k in
                             if k == "remux" || k == "fsplayer" {
@@ -5089,6 +6140,7 @@ struct DirectPlayerPage: View {
                             manualKernelChosen(k)
                         },
                         onAutoFailure: {
+                                        guard aetherTime <= 2 else { NSLog("[Kernel] auto-switch blocked pos=%.1f", aetherTime); return }
                             // Aether 黑屏/失败自动切 FS；FS 已失败过的 URL 改降重封装防环，
                             // 重封装也失败过则落 AV，不回已失败内核互踢
                             StallMemory.record(line: stallLine, badKernel: "aether")
@@ -5130,6 +6182,7 @@ struct DirectPlayerPage: View {
                                  title: activeTitle,
                                  danmakuInfoText: danmakuInfoText,
                                  onOpenDanmakuPanel: { showDanmakuPanel = true },
+                                 danmakuLayer: danmakuLayer,
                                  onTime: { handlePlayerTime($0) }, onPlayingChange: { handlePlayingChange($0) },
                                  onRateChange: { playbackRate = $0 },
                                  kernel: Binding(get: { kernel ?? effectiveStartKernel }, set: { k in
@@ -5140,6 +6193,7 @@ struct DirectPlayerPage: View {
                                  }),
                                  progressKey: (progressKey.isEmpty ? "direct|\(title)|\(urlString)" : progressKey) + "|\(curEp)",
                                  onPlaybackFailure: {
+                                        guard aetherTime <= 2 else { NSLog("[Kernel] auto-switch blocked pos=%.1f", aetherTime); return }
                                      // AV 直连失败自动降 Aether 一次，不只剩错误文字困死
                                      guard nativeFallbackURL != activeURL else { return }
                                      nativeFallbackURL = activeURL
@@ -5179,7 +6233,8 @@ struct DirectPlayerPage: View {
                                      KernelStickiness.recordGood(line: stickinessLine, kernel: "aether", manual: true)
                                      kernel = "aether"
                                  },
-                                 onCloseHost: { closeDirect() })
+                                 onCloseHost: { closeDirect() }, resumeAt: aetherTime,
+                                 skipOutro: isLive ? 0 : Double(UserDefaults.standard.integer(forKey: "skipOutro." + showName)))
                     .id(activeURL + (kernel ?? effectiveStartKernel) + "|\(curEp)")
                     .ignoresSafeArea()
     }
@@ -5634,6 +6689,9 @@ struct MerlinPlayerView: View {
     // 弹幕状态/面板在宿主 DanmakuController，本页只剩入口回调+信息快照+时钟上报
     var danmakuInfoText: String = "关"
     var onOpenDanmakuPanel: (() -> Void)? = nil
+    // 弹幕层宿主注入：挂画面层之上、错误/提示/RexOverlay
+    // (控制+等待)/面板/手势提示之下，层序见 playerContent
+    var danmakuLayer: AnyView = AnyView(EmptyView())
     var onTime: ((Double) -> Void)? = nil
     var onPlayingChange: ((Bool) -> Void)? = nil
     var onRateChange: ((Double) -> Void)? = nil
@@ -5667,6 +6725,10 @@ struct MerlinPlayerView: View {
     var onCloseHost: (() -> Void)? = nil
     // 重封装重建/干扰恢复时宿主下传的续播位置（>5 优先于进度记录，BUG-21）
     var resumeAt: Double = 0
+    // 跳片尾标记（片尾前秒数）：宿主下传并按 continuousPlay 声明
+    // 门控（声明 false 传 0），本页认参数不直读 UD（旧版直读绕过
+    // 门控，AV/重封装在 continuousPlay=false 时仍自动跳片尾切集）
+    var skipOutro: Double = 0
     @Environment(\.scenePhase) private var scenePhase
     @State private var skippedIntro = false
     @AppStorage("settings.autoSkip") private var autoSkip = true
@@ -5782,24 +6844,10 @@ struct MerlinPlayerView: View {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { seekHint = nil }
                     }
             )
-            // 首帧前加载提示：knownDuration 使 totalTime 起播前就非 0，
-            // 旧条件 totalTime==0 致提示消失、黑屏无反馈；改看首帧信号
-            // 与 RexOverlay.loadingLayer 去重：控制层显时 Rex 层出
-            // 文案+出口钮，本层只在控制层隐藏时兜底文案（旧版两层
-            // 菊花/文案同屏叠双份）
-            // 兜底放宽:续播pos>0未出首帧/中途缓冲冻结+控制层隐藏
-            // 旧条件(currentTime==0)全漏,纯黑无反馈(f7)
-            if coordinator.errorText == nil && showControls == false
-                && (coordinator.naturalSize == .zero || coordinator.isWaiting) {
-                // 加载态与 Aether 同文案：直播「直播加载中」、点播菊花
-                VStack(spacing: 10) {
-                    ProgressView().tint(.white)
-                    Text(isLive ? "直播加载中" : "连接源站 · 缓冲中…")
-                        .font(.footnote).foregroundStyle(.white.opacity(0.9))
-                }
-                .allowsHitTesting(false)
-                .transition(.opacity)
-            }
+            // 弹幕层序：画面 < 弹幕 < 错误/提示 < RexOverlay
+            // (控制+等待) < 面板 < 手势提示；宿主锁钮更在其上
+            danmakuLayer
+            // 等待层只 RexOverlay 一份常驻（chromeVisible 控制顶/底栏）
             if let err = coordinator.errorText {
                 // 错误页必须压过控制层：旧版在控制层下层，中央播放键/底栏 pill
                 // 压住错误页按钮，点了没反应像 UI 全死。控制层同时隐藏（见下）。
@@ -5844,8 +6892,8 @@ struct MerlinPlayerView: View {
                 .padding(.top, 64)
                 .allowsHitTesting(false)
             }
-            if showControls && coordinator.errorText == nil {
-                RexOverlay(coordinator: coordinator,
+            if coordinator.errorText == nil {
+                RexOverlay(coordinator: coordinator.chromeState,
                            title: title, kernel: $kernel,
                            onClose: { closePlayer() },
                            onFullscreen: { toggleOrientation() },
@@ -5857,13 +6905,13 @@ struct MerlinPlayerView: View {
                                else { withAnimation(Theme.Motion.drawer) { panel = kind } }
                            },
                            hasEpisodes: !isLive && !episodeNames.isEmpty,
-                           hasVariants: variantLabels.count > 1,
+                           hasVariants: variantLabels.count > 1 && onSelectVariant != nil,
                            variantLabel: variantLabels.indices.contains(currentVariant)
-                               ? variantLabels[currentVariant] : "清晰度",
+                               ? variantLabels[currentVariant] : "线路",
                            onNext: isLive ? nil : onNext,
                            isLive: isLive,
-                           onSpeedChange: { speedOpen = $0; if !$0 { scheduleHide() } })
-                    .buttonStyle(PressableButtonStyle())
+                           onSpeedChange: { speedOpen = $0; if !$0 { scheduleHide() } },
+                           chromeVisible: showControls)
             }
             if let panel {
                 panelView(panel)
@@ -5966,7 +7014,7 @@ struct MerlinPlayerView: View {
                     // 只按本剧标记自动跳，不用全局默认秒数（用户定版）
                     let showKey = title.components(separatedBy: "·").first?.trimmingCharacters(in: .whitespaces) ?? title
                     let skipIntro = UserDefaults.standard.integer(forKey: "skipIntro." + showKey)
-                    let skipOutro = UserDefaults.standard.integer(forKey: "skipOutro." + showKey)
+                    let outroMark = Int(skipOutro)
                     // 跳片头目标未产出时不消费标记：等产出追上再跳，
                     // 旧版 seek 钳边缘+标记已清，片头永远跳不过去
                     if !isLive && autoSkip && skipIntro > 0 && !skippedIntro && cur > 0 && cur < skipIntro
@@ -5974,8 +7022,8 @@ struct MerlinPlayerView: View {
                         skippedIntro = true
                         coordinator.seek(time: TimeInterval(skipIntro))
                     }
-                    if !isLive && autoSkip && skipOutro > 0 && !skippedOutro && effectiveTotal > 0
-                        && !remuxUnfinished && cur >= effectiveTotal - skipOutro {
+                    if !isLive && autoSkip && outroMark > 0 && !skippedOutro && effectiveTotal > 0
+                        && !remuxUnfinished && cur >= effectiveTotal - outroMark {
                         skippedOutro = true
                         coordinator.seek(time: TimeInterval(effectiveTotal))
                     }
@@ -6029,7 +7077,18 @@ struct MerlinPlayerView: View {
                 break
             }
         }
+        .onChange(of: coordinator.aspectFill) { _ in
+            NotificationCenter.default.post(
+                name: Notification.Name("MerlinPlayerVideoRect"), object: nil,
+                userInfo: ["w": Double(coordinator.naturalSize.width),
+                           "h": Double(coordinator.naturalSize.height),
+                           "fill": coordinator.aspectFill])
+        }
         .onChange(of: coordinator.naturalSize) { size in
+            NotificationCenter.default.post(
+                name: Notification.Name("MerlinPlayerVideoRect"), object: nil,
+                userInfo: ["w": Double(size.width), "h": Double(size.height),
+                           "fill": coordinator.aspectFill])
             if !manualOrientationOverride {
                 OrientationResolver.autoRotateIfEnabled(videoSize: size, isLive: isLive)
             }
@@ -6081,9 +7140,10 @@ struct MerlinPlayerView: View {
         // 再等 0.4 秒关页＝退出旁路，监工 FAIL）
         guard !nativeExiting else { return }
         withAnimation(Theme.Motion.base) { nativeExiting = true }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-            OrientationResolver.exitPlayer()
-            dismiss()
+        OrientationResolver.exitPlayer()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) {
+            var tx = Transaction(); tx.disablesAnimations = true
+            withTransaction(tx) { dismiss() }
         }
     }
 
@@ -6122,6 +7182,9 @@ struct MerlinPlayerView: View {
                                 Toggle(isOn: $preloadNext) { Label("下一集预加载", systemImage: "arrow.down.circle") }
                                     .foregroundStyle(.white).padding(12)
                                     .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: Theme.Radius.m))
+                            }
+                            if variantLabels.count > 1 && onSelectVariant != nil {
+                                moreRow("线路", icon: "4k.tv") { panel = "variants" }
                             }
                             moreRow("全屏 / 旋转", icon: "arrow.up.left.and.arrow.down.right") { closePanel(); toggleOrientation() }
                             moreRow("旋转画面", icon: "rotate.right") { videoRotation = (videoRotation + 90) % 360 }
@@ -6248,7 +7311,7 @@ struct MerlinPlayerView: View {
             infoRow("标题", title)
             infoRow("内核", kernel == "auto" ? "自动" : kernel == "aether" ? "Aether" : kernel == "fsplayer" ? "FSPlayer" : kernel == "remux" ? "重封装" : kernel == "avplayer" ? "AVPlayer" : (kernel.isEmpty ? "内核" : kernel))
             if variantLabels.count > 1 {
-                infoRow("清晰度", variantLabels.indices.contains(currentVariant) ? variantLabels[currentVariant] : "-")
+                infoRow("播放档位", variantLabels.indices.contains(currentVariant) ? variantLabels[currentVariant] : "-")
             }
             if !isLive, !episodeNames.isEmpty {
                 infoRow("选集", "\(currentEpisode + 1) / \(episodeNames.count)")
@@ -6287,7 +7350,7 @@ struct MerlinPlayerView: View {
         switch kind {
         case "more": return "更多"
         case "episodes": return "选集"
-        case "variants": return "清晰度"
+        case "variants": return "线路"
         case "danmaku": return "弹幕"
         case "info": return "播放信息"
         case "kernel": return "内核"
@@ -6668,6 +7731,9 @@ struct GlobalSearchView: View {
     @State private var embyResults: [(EmbyServer, [EmbyItem])] = []
     @State private var catResults: [(CatSite, [CatItem])] = []
     @State private var results: [(JSModule, [Item])] = []
+    // 模块结果条目 actions 长按 running（监工FAIL覆盖面），
+    // 跨模块共用串行；refresh 重跑 startSearch 全源重搜
+    @State private var runningItemActionId: String? = nil
     private var hasAnyResult: Bool {
         !tmdbResults.isEmpty || !embyResults.isEmpty || !catResults.isEmpty || !results.isEmpty
     }
@@ -6760,8 +7826,12 @@ struct GlobalSearchView: View {
                                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 12)], spacing: 14) {
                                     ForEach(pair.1) { item in
                                         NavigationLink { DetailView(module: pair.0, item: item) } label: {
-                                            ItemCard(item: item, module: pair.0)
+                                            ItemCard(item: item, module: pair.0,
+                                                     baseURL: pair.0.imageBaseURL)
                                         }.buttonStyle(.plain)
+                                        .modifier(ItemActionsMenu(module: pair.0, item: item,
+                                                                  runningId: $runningItemActionId,
+                                                                  onRefresh: { startSearch() }))
                                     }
                                 }
                             }
@@ -6924,12 +7994,707 @@ struct GlobalSearchView: View {
     }
 }
 
+// MARK: - Rex 参数/动作声明（P2 声明即设置 UI，1.2.0 片C）
+// 声明来源容错解析（运行时片 paramsJSON/actionsJSON 形态未定版前
+// UI 侧多形态认）：①JSModule.paramsJSON（数组 / {globalParams,
+// modules[].params}）；②JSModule.actionsJSON（{globalActions,
+// editActions, modules[].editActions} / 数组作 globalActions）；
+// ③configSchemaJSON 里 Rex 形态条目（name+type 属 Rex 类型表或
+// 带 enumOptions/belongTo）与旧 configSchema（key+string/boolean/
+// select/secret/number/json/url）并存，同名 Rex 声明优先不双显。
+// 参数值一律字符串（Rex 口径），存 moduleConfig.<id> 与旧配置同表。
+struct RexParamDecl: Identifiable {
+    var name: String
+    var title: String
+    var type: String
+    var value: String?
+    var description: String?
+    var enumOptions: [(value: String, title: String)] = []
+    var placeholders: [(value: String, title: String)] = []
+    var belongTo: [(paramName: String, values: [String])] = []
+    var startPage: Int? = nil
+    var id: String { name }
+    /// App 注入型：设置页只读展示，不落盘（注入归运行时）
+    var isInjected: Bool {
+        ["language", "timezone", "userId", "configId"].contains(type)
+    }
+    /// 注入型当前值（belongTo 判定/只读展示共用）与运行时
+    /// compose 注入同源（监工二轮片②-4）：language 取
+    /// preferredLanguages 首项、userId/configId 读同一
+    /// stableId 落盘键，不再回 nil 视为满足/永久隐藏分叉。
+    func injectedValue(moduleId: String) -> String? {
+        switch type {
+        case "language":
+            return Locale.preferredLanguages.first ?? "zh-CN"
+        case "timezone": return TimeZone.current.identifier
+        case "userId", "configId":
+            return RexContract.injectedStableId(
+                moduleId: moduleId, type: type)
+        default: return nil
+        }
+    }
+    /// Rex 默认值口径：value > 首个 placeholders/enumOptions >
+    /// 类型默认（count/offset "0"、page startPage ?? 1、folder "-1"）
+    var defaultValue: String {
+        if let value { return value }
+        switch type {
+        case "input": return placeholders.first?.value ?? ""
+        case "enumeration": return enumOptions.first?.value ?? ""
+        case "count", "offset": return "0"
+        case "page": return String(startPage ?? 1)
+        case "folder": return "-1"
+        default: return ""
+        }
+    }
+}
+struct RexActionDecl: Identifiable {
+    var id: String
+    var title: String
+    var functionName: String
+    var entryId: String? = nil
+}
+enum RexDeclParser {
+    static let rexTypes: Set<String> = [
+        "input", "enumeration", "password", "language", "page",
+        "count", "offset", "folder", "constant", "timezone",
+        "userId", "configId",
+    ]
+    static func stringify(_ v: Any?) -> String? {
+        guard let v, !(v is NSNull) else { return nil }
+        if let s = v as? String { return s }
+        if let n = v as? NSNumber {
+            // JSON bool 桥成 NSNumber 后 stringValue 是 "1"/"0"，
+            // 与表单/已存 "true"/"false" 对不上（belongTo
+            // value:[true] 永不命中）；bool 型归一真值串
+            if CFGetTypeID(n) == CFBooleanGetTypeID() {
+                return n.boolValue ? "true" : "false"
+            }
+            return n.stringValue
+        }
+        return nil
+    }
+    /// 空/纯空白标题回落：声明 title="" 时 Section/按钮空白
+    /// 无从点选，回落 name/id/functionName
+    static func nonEmptyTitle(_ raw: String?, fallback: String) -> String {
+        let t = (raw ?? "").trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        return t.isEmpty ? fallback : t
+    }
+    private static func json(_ raw: String?) -> Any? {
+        guard let raw, !raw.isEmpty,
+              let data = raw.data(using: .utf8) else { return nil }
+        return try? JSONSerialization.jsonObject(with: data)
+    }
+    private static func options(_ raw: Any?) -> [(value: String, title: String)] {
+        guard let arr = raw as? [Any] else { return [] }
+        // 同 value 重复选项去重保首条：Picker tag 重复身份冲突
+        var seen = Set<String>()
+        return arr.compactMap { el in
+            if let s = el as? String {
+                return (s, s.isEmpty ? "（空）" : s)
+            }
+            guard let o = el as? [String: Any],
+                  let v = stringify(o["value"]) ?? stringify(o["v"])
+            else { return nil }
+            let t = nonEmptyTitle(
+                stringify(o["title"]) ?? stringify(o["name"])
+                    ?? stringify(o["n"]), fallback: v)
+            return (v, t)
+        }.filter { seen.insert($0.value).inserted }
+    }
+    private static func param(_ o: [String: Any]) -> RexParamDecl? {
+        // name trim 后判空：纯空白 name 旧版放行成 id=" " 的
+        // 幽灵字段，落盘键也带空格运行时读不到
+        guard let rawName = stringify(o["name"]) ?? stringify(o["key"]),
+              let type = stringify(o["type"]), rexTypes.contains(type)
+        else { return nil }
+        let name = rawName.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return nil }
+        var belong: [(paramName: String, values: [String])] = []
+        let rawBelong = o["belongTo"]
+        let belongList: [[String: Any]]
+        if let d = rawBelong as? [String: Any] { belongList = [d] }
+        else if let a = rawBelong as? [[String: Any]] { belongList = a }
+        else { belongList = [] }
+        for b in belongList {
+            guard let rawPn = stringify(b["paramName"])
+                    ?? stringify(b["name"])
+            else { continue }
+            let pn = rawPn.trimmingCharacters(
+                in: .whitespacesAndNewlines)
+            // 自引用条件恒真/恒假都无意义，丢弃不堵死字段
+            guard !pn.isEmpty, pn != name else { continue }
+            let vals: [String]
+            if let arr = b["value"] as? [Any] {
+                vals = arr.compactMap { stringify($0) }
+            } else if let one = stringify(b["value"]) {
+                vals = [one]
+            } else { vals = [] }
+            if !vals.isEmpty { belong.append((pn, vals)) }
+        }
+        return RexParamDecl(
+            name: name,
+            title: nonEmptyTitle(stringify(o["title"]), fallback: name),
+            type: type,
+            value: stringify(o["value"]),
+            description: stringify(o["description"]),
+            enumOptions: options(o["enumOptions"] ?? o["options"]),
+            placeholders: options(o["placeholders"]),
+            belongTo: belong,
+            // startPage 钳 0...100000：非法大值喂 Stepper
+            // range lo...100000 直接崩（lo>hi）
+            startPage: (o["startPage"] as? NSNumber).map {
+                min(max($0.intValue, 0), 100000)
+            })
+    }
+    private static func params(from raw: Any?) -> [RexParamDecl] {
+        if let arr = raw as? [[String: Any]] {
+            return arr.compactMap { param($0) }
+        }
+        guard let dict = raw as? [String: Any] else { return [] }
+        var out = params(from: dict["globalParams"])
+        if let mods = dict["modules"] as? [[String: Any]] {
+            for m in mods { out += params(from: m["params"]) }
+        }
+        out += params(from: dict["params"])
+        return out
+    }
+    // 声明解析缓存：params/actions 被 body 反复读（配置页
+    // rexVisible 逐字段、诊断台、菜单），旧版每次全量
+    // JSONSerialization 重解析，字段多时 O(n²) 卡顿。键=
+    // 模块 id+版本+三份声明串长度/哈希，声明变版自动失效；
+    // 上限 96 条整表清，防长跑膨胀。
+    private static let cacheLock = NSLock()
+    private static var paramsCache: [String: [RexParamDecl]] = [:]
+    private static var actionsCache: [String: [RexActionDecl]] = [:]
+    private static var configUICache: [String: Bool] = [:]
+    private static func cacheKey(module: JSModule) -> String {
+        func sig(_ raw: String?) -> String {
+            guard let raw else { return "-" }
+            return "\(raw.count).\(raw.hashValue)"
+        }
+        return [module.id, module.version, sig(module.paramsJSON),
+                sig(module.actionsJSON),
+                sig(module.configSchemaJSON)].joined(separator: "|")
+    }
+    static func params(module: JSModule) -> [RexParamDecl] {
+        let key = cacheKey(module: module)
+        cacheLock.lock()
+        if let hit = paramsCache[key] {
+            cacheLock.unlock()
+            return hit
+        }
+        cacheLock.unlock()
+        var out = params(from: json(module.paramsJSON))
+        out += params(from: json(module.actionsJSON))
+        // configSchemaJSON 里 Rex 形态条目（旧 configSchema 条目
+        // type 不在 Rex 表内，param() 自动滤掉，两套并存）
+        out += params(from: json(module.configSchemaJSON))
+        var seen = Set<String>()
+        let result = out.filter { seen.insert($0.name).inserted }
+        cacheLock.lock()
+        if paramsCache.count >= 96 { paramsCache.removeAll() }
+        paramsCache[key] = result
+        cacheLock.unlock()
+        return result
+    }
+    /// 配置入口门控单源：Rex-only 模块（只有 paramsJSON/
+    /// actionsJSON 声明、无 configSchemaJSON）也要有入口；
+    /// 三处皆空的模块不挂空配置页。
+    static func hasConfigUI(module: JSModule) -> Bool {
+        let key = cacheKey(module: module)
+        cacheLock.lock()
+        if let hit = configUICache[key] {
+            cacheLock.unlock()
+            return hit
+        }
+        cacheLock.unlock()
+        var result = !params(module: module).isEmpty
+            || !actions(module: module,
+                        kind: "globalActions").isEmpty
+        if !result, let raw = module.configSchemaJSON,
+           let arr = json(raw) as? [[String: Any]] {
+            result = arr.contains {
+                !(stringify($0["key"]) ?? "")
+                    .trimmingCharacters(
+                        in: .whitespacesAndNewlines).isEmpty
+            }
+        }
+        cacheLock.lock()
+        if configUICache.count >= 96 { configUICache.removeAll() }
+        configUICache[key] = result
+        cacheLock.unlock()
+        return result
+    }
+    private static func action(_ o: [String: Any],
+                               entryId: String? = nil) -> RexActionDecl? {
+        guard let rawFn = stringify(o["functionName"]) else {
+            return nil
+        }
+        let fn = rawFn.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        guard !fn.isEmpty else { return nil }
+        let rawId = (stringify(o["id"]) ?? "").trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        let aid = rawId.isEmpty ? fn : rawId
+        return RexActionDecl(
+            id: aid,
+            title: nonEmptyTitle(stringify(o["title"]), fallback: aid),
+            functionName: fn, entryId: entryId)
+    }
+    private static func actions(from raw: Any?, kind: String) -> [RexActionDecl] {
+        if let arr = raw as? [[String: Any]] {
+            // 裸数组只认作 globalActions（editActions 须带入口归属）
+            return kind == "globalActions" ? arr.compactMap { action($0) } : []
+        }
+        guard let dict = raw as? [String: Any] else { return [] }
+        var out: [RexActionDecl] = []
+        if let arr = dict[kind] as? [[String: Any]] {
+            out += arr.compactMap { action($0) }
+        }
+        if kind == "editActions",
+           let mods = dict["modules"] as? [[String: Any]] {
+            for m in mods {
+                let eid = stringify(m["id"])
+                if let arr = m["editActions"] as? [[String: Any]] {
+                    out += arr.compactMap { action($0, entryId: eid) }
+                }
+            }
+        }
+        return out
+    }
+    static func actions(module: JSModule, kind: String) -> [RexActionDecl] {
+        let key = cacheKey(module: module) + "|" + kind
+        cacheLock.lock()
+        if let hit = actionsCache[key] {
+            cacheLock.unlock()
+            return hit
+        }
+        cacheLock.unlock()
+        var out = actions(from: json(module.actionsJSON), kind: kind)
+        out += actions(from: json(module.paramsJSON), kind: kind)
+        out += actions(from: json(module.configSchemaJSON), kind: kind)
+        // 按 id 去重保首条：同 id 异 functionName 旧版双留，
+        // ForEach 身份（id）重复致按钮串位；actionId 本就
+        // 须唯一，重复声明以首条为准
+        var seen = Set<String>()
+        let result = out.filter { seen.insert($0.id).inserted }
+        cacheLock.lock()
+        if actionsCache.count >= 96 { actionsCache.removeAll() }
+        actionsCache[key] = result
+        cacheLock.unlock()
+        return result
+    }
+    /// 条目 actions（长按菜单，R-65）：优先读 Item 顶层 actions
+    /// （Models 片 ItemAction 落点，id/title/functionName），顶层
+    /// 缺失/全无 functionName 才兜底旧 ref 对象内 actions 数组，
+    /// 两路同 RexActionDecl 口径。
+    static func itemActions(item: Item) -> [RexActionDecl] {
+        var seen = Set<String>()
+        let top = (item.actions ?? [])
+            .compactMap { a -> RexActionDecl? in
+                let fn = a.functionName.trimmingCharacters(
+                    in: .whitespacesAndNewlines)
+                guard !fn.isEmpty else { return nil }
+                let rawId = a.id.trimmingCharacters(
+                    in: .whitespacesAndNewlines)
+                let aid = rawId.isEmpty ? fn : rawId
+                return RexActionDecl(
+                    id: aid,
+                    title: nonEmptyTitle(a.title, fallback: aid),
+                    functionName: fn)
+            }
+            .filter { seen.insert($0.id).inserted }
+        if !top.isEmpty { return top }
+        guard let ref = item.ref,
+              let dict = ref.foundation as? [String: Any],
+              let arr = dict["actions"] as? [[String: Any]]
+        else { return [] }
+        var seenRef = Set<String>()
+        return arr.compactMap { action($0) }
+            .filter { seenRef.insert($0.id).inserted }
+    }
+    /// 已保存全局参数（字符串化）：动作回调与 belongTo 判定共用
+    static func savedParams(module: JSModule) -> [String: String] {
+        let saved = UserDefaults.standard
+            .dictionary(forKey: "moduleConfig.\(module.id)") ?? [:]
+        var out: [String: String] = [:]
+        for (k, v) in saved { if let s = stringify(v) { out[k] = s } }
+        return out
+    }
+}
+
+// MARK: - 模块诊断记录（最近错误/请求日志，UI 侧落盘）
+// 数据来自本机真实调用（动作运行/首页分区拉取失败）；运行时片
+// 若提供请求日志通道，写入同一键即可在诊断台展示。无记录明说无。
+enum ModuleDiagStore {
+    private static func stamp() -> String {
+        let f = DateFormatter()
+        f.dateFormat = "MM-dd HH:mm:ss"
+        return f.string(from: Date())
+    }
+    static func recordError(moduleId: String, message: String) {
+        UserDefaults.standard.set(
+            "\(stamp()) \(JSModuleHost.sanitizeError(message))",
+            forKey: "moduleDiag.lastError.\(moduleId)")
+    }
+    static func recordRequest(moduleId: String, line: String) {
+        let key = "moduleDiag.requestLog.\(moduleId)"
+        var log = UserDefaults.standard.stringArray(forKey: key) ?? []
+        log.insert("\(stamp()) \(line)", at: 0)
+        UserDefaults.standard.set(Array(log.prefix(20)), forKey: key)
+    }
+    static func lastError(moduleId: String) -> String? {
+        UserDefaults.standard.string(forKey: "moduleDiag.lastError.\(moduleId)")
+    }
+    static func requestLog(moduleId: String) -> [String] {
+        UserDefaults.standard.stringArray(
+            forKey: "moduleDiag.requestLog.\(moduleId)") ?? []
+    }
+    // 运行时 console.log 专用键（片② F7 写、片⑤集成读）：
+    // requestLog 里亦有 console 前缀行，此处整表直读不截断
+    static func consoleLog(moduleId: String) -> [String] {
+        UserDefaults.standard.stringArray(
+            forKey: "moduleDiag.consoleLog.\(moduleId)") ?? []
+    }
+    // 导入 Validator 诊断（ModuleStore.commitContract 落键）；
+    // 无键回 nil，诊断台回退现算 contractDiagnostics
+    static func contractDiagnostics(moduleId: String) -> [String]? {
+        UserDefaults.standard.stringArray(
+            forKey: "moduleDiag.contract.\(moduleId)")
+    }
+}
+
+// MARK: - Rex 三档按钮运行器（global/edit/条目 actions/网页回调共用）
+// 回调走 JSModuleHost.callAction canonical 入口：参数=已保存全局
+// 参数（全字符串）+ moduleId/actionId（+条目 itemId/分区 entryId；
+// 网页回调另补 callbackUrl 与 query 包装、query 键平铺兼容）。
+// 返回 {message, refresh, globalParams, openUrl, callbackAction}：
+// globalParams 回写与 refresh/globalParams 清结果缓存归 callAction
+// 内部（旧版走 host.call 裸通道两样都不做，refresh 是假刷新）；
+// 本片处理 message toast、openUrl 只开 http(s)（带 callbackAction
+// 时附 callback 回调参数）、refresh 失效首页分区新鲜表+发
+// MerlinModuleRefresh 通知分区真重拉+交调用方 onRefresh。
+// 函数不存在/抛错进 toast+诊断记录，不静默。
+enum RexActionRunner {
+    /// refresh 通知：userInfo["moduleId"] 指定模块，首页分区收到
+    /// 同模块即 force 重拉（设置/编排页 behind 的分区也真刷新，
+    /// 不只靠调用方 onRefresh 一条路）
+    static let refreshNotification =
+        Notification.Name("MerlinModuleRefresh")
+    @MainActor
+    static func run(module: JSModule, action: RexActionDecl,
+                    extra: [String: String] = [:],
+                    onRefresh: (() -> Void)? = nil) async {
+        var params: [String: Any] = [:]
+        for (k, v) in RexDeclParser.savedParams(module: module) {
+            params[k] = v
+        }
+        params["moduleId"] = module.id
+        params["actionId"] = action.id
+        if let entryId = action.entryId { params["entryId"] = entryId }
+        for (k, v) in extra { params[k] = v }
+        await execute(module: module, functionName: action.functionName,
+                      actionId: action.id, title: action.title,
+                      params: params, onRefresh: onRefresh)
+    }
+    /// 网页回调（merlin://module-callback）同 runner：params 补
+    /// moduleId/actionId/callbackUrl/query 包装，返回的
+    /// message/openUrl/refresh 与三档按钮同口径；回调内再
+    /// openWebView 的宿主门禁在 JSModuleHost，呈现走
+    /// ModuleWebPresenter 叠最上层。
+    @MainActor
+    static func runCallback(module: JSModule, functionName: String,
+                            query: [String: String],
+                            callbackUrl: String) async {
+        // 保留键剔除（监工片②三轮 F2）：网页 query 是外部
+        // 输入，只覆盖 moduleId/actionId 不够——itemId/
+        // entryId 注入会让运行时误判条目/edit 动作、夺
+        // 全局上下文或冒用入口参数。savedParams 与 query
+        // 先剔除全部保留键，宿主再写自己的值；params
+        // ["query"] 同样只带清洗后的 query。entryId/
+        // itemId 回调宿主不写，保持缺席。
+        let reservedKeys: Set<String> = [
+            "moduleId", "actionId", "entryId", "itemId",
+            "callbackUrl", "query",
+        ]
+        let cleanQuery = query.filter {
+            !reservedKeys.contains($0.key)
+        }
+        var params: [String: Any] = [:]
+        for (k, v) in RexDeclParser.savedParams(module: module)
+        where !reservedKeys.contains(k) {
+            params[k] = v
+        }
+        for (k, v) in cleanQuery { params[k] = v }
+        params["moduleId"] = module.id
+        // actionId 传已声明 globalActions 的精确 id（监工二轮
+        // 片②-3）：运行时仅精确 id 认全局上下文，传
+        // functionName 会被同名冒用防线拒开 openWebView/alert；
+        // 查不到声明时传 functionName，运行时按非全局执行
+        let actionId = RexDeclParser.actions(
+            module: module, kind: "globalActions")
+            .first { $0.functionName == functionName }?.id
+            ?? functionName
+        params["actionId"] = actionId
+        params["callbackUrl"] = callbackUrl
+        params["query"] = cleanQuery
+        await execute(module: module, functionName: functionName,
+                      actionId: actionId, title: "模块回调",
+                      params: params, onRefresh: nil)
+    }
+    @MainActor
+    private static func execute(module: JSModule, functionName: String,
+                                actionId: String, title: String,
+                                params: [String: Any],
+                                onRefresh: (() -> Void)?) async {
+        ModuleDiagStore.recordRequest(
+            moduleId: module.id,
+            line: "action \(functionName) (\(actionId))")
+        do {
+            let outcome = try await JSModuleHost(module: module)
+                .callAction(functionName: functionName, params: params)
+            // openUrl 失败不静默：地址不支持/系统打不开都记
+            // 诊断并并入最终 toast（旧版 if-let 失败整段跳过，
+            // 还被 message toast 盖掉，用户以为已打开）
+            var openFailure: String?
+            if let raw = outcome.openUrl,
+               !raw.trimmingCharacters(
+                   in: .whitespacesAndNewlines).isEmpty {
+                if let url = Self.openURL(
+                        raw: raw, moduleId: module.id,
+                        callbackAction: outcome.callbackAction) {
+                    if await !UIApplication.shared.open(url) {
+                        openFailure = "链接打开失败（系统无可打开的应用）"
+                    }
+                } else {
+                    openFailure = "openUrl 不支持（只许带 host、"
+                        + "无账密的 http/https）"
+                }
+                if let openFailure {
+                    ModuleDiagStore.recordError(
+                        moduleId: module.id, message: openFailure)
+                }
+            }
+            if outcome.refresh {
+                // callAction 已清声明式结果缓存；此处再失效首页
+                // 分区新鲜表并通知在屏分区 force 重拉（force 拉
+                // 传 forceRefresh:true 且空结果也替换），调用方
+                // onRefresh 同步触发，三路有一路活即真刷新
+                ModuleHomeSectionView.invalidateFreshness(
+                    moduleId: module.id)
+                NotificationCenter.default.post(
+                    name: refreshNotification, object: nil,
+                    userInfo: ["moduleId": module.id])
+                onRefresh?()
+            }
+            if let openFailure {
+                toast(outcome.message.map { "\($0)；\(openFailure)" }
+                    ?? "「\(title)」\(openFailure)")
+            } else {
+                toast(outcome.message ?? "「\(title)」已执行")
+            }
+        } catch {
+            let msg = JSModuleHost.sanitizeError(error.localizedDescription)
+            ModuleDiagStore.recordError(moduleId: module.id, message: msg)
+            toast("「\(title)」失败：\(msg)")
+        }
+    }
+    /// openUrl 只开带 host、无账密的 http(s)；带 callbackAction
+    /// 时附 callback=merlin:// 回调参数（与 openWebView 同口径），
+    /// 网页跳回后走 handleModuleCallback 同 runner。
+    private static func openURL(raw: String, moduleId: String,
+                                callbackAction: String?) -> URL? {
+        guard var comps = URLComponents(string: raw),
+              let scheme = comps.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = comps.host, !host.isEmpty,
+              comps.user == nil, comps.password == nil else { return nil }
+        if let callbackAction, !callbackAction.isEmpty {
+            // App 生成 callback 覆盖模块预置 callback 参数
+            // （与 openWebView 宿主同口径，预置值不许冒充）
+            var items = (comps.queryItems ?? [])
+                .filter { $0.name != "callback" }
+            items.append(URLQueryItem(
+                name: "callback",
+                value: RexContract.callbackURL(
+                    moduleId: moduleId, action: callbackAction)))
+            comps.queryItems = items
+        }
+        return comps.url
+    }
+    @MainActor
+    static func toast(_ text: String) {
+        NotificationCenter.default.post(
+            name: Notification.Name("MerlinToast"), object: text)
+    }
+}
+
+// MARK: - 模块诊断台（字段存在性/最近错误/请求日志）
+// 只展示本机已有状态：声明字段有无、已保存配置键名（值不展示，
+// 防密钥上屏）、最近错误与请求日志（无记录明说无数据不编造）。
+struct ModuleDiagnosticsView: View {
+    let module: JSModule
+    private var rexParams: [RexParamDecl] { RexDeclParser.params(module: module) }
+    private var globalActions: [RexActionDecl] {
+        RexDeclParser.actions(module: module, kind: "globalActions")
+    }
+    private var editActions: [RexActionDecl] {
+        RexDeclParser.actions(module: module, kind: "editActions")
+    }
+    private var legacyFieldCount: Int {
+        guard let json = module.configSchemaJSON,
+              let arr = (try? JSONSerialization.jsonObject(
+                with: Data(json.utf8))) as? [[String: Any]]
+        else { return 0 }
+        let rexNames = Set(rexParams.map { $0.name })
+        return arr.filter {
+            RexDeclParser.stringify($0["key"]).map { !rexNames.contains($0) }
+                ?? true
+        }.count
+    }
+    var body: some View {
+        List {
+            Section("模块") {
+                diagRow("名称", module.displayName(
+                    language: Locale.current.identifier))
+                diagRow("id", module.id)
+                diagRow("版本", module.version)
+                diagRow("requiredVersion", module.requiredVersion ?? "未声明")
+                diagRow("contentType", module.contentType ?? "未声明")
+                diagRow("来源", module.sourceURL
+                    .flatMap { URL(string: $0)?.host } ?? "本地导入")
+                diagRow("capabilities",
+                        module.capabilities?.joined(separator: ", ") ?? "未声明")
+                diagRow("env", module.envPaths?.joined(separator: ", ") ?? "未声明")
+                diagRow("readme", (module.readme?.isEmpty == false) ? "有" : "无")
+            }
+            Section("声明字段") {
+                diagRow("Rex 参数声明", rexParams.isEmpty
+                    ? "无" : rexParams.map { "\($0.name)(\($0.type))" }
+                        .joined(separator: ", "))
+                diagRow("旧 configSchema 字段",
+                        legacyFieldCount > 0 ? "\(legacyFieldCount) 个" : "无")
+                diagRow("globalActions", globalActions.isEmpty
+                    ? "无" : globalActions.map { $0.title }.joined(separator: ", "))
+                diagRow("editActions", editActions.isEmpty
+                    ? "无" : editActions.map { $0.title }.joined(separator: ", "))
+                let savedKeys = (UserDefaults.standard
+                    .dictionary(forKey: "moduleConfig.\(module.id)") ?? [:])
+                    .keys.sorted()
+                diagRow("已保存配置键", savedKeys.isEmpty
+                    ? "无" : savedKeys.joined(separator: ", "))
+            }
+            Section("契约诊断") {
+                // 导入落键优先（Validator 结果），无键现算；
+                // 旧 Hamo 无 Rex 声明两路皆空明说无
+                let stored = ModuleDiagStore.contractDiagnostics(
+                    moduleId: module.id)
+                let lines = stored ?? module.contractDiagnostics
+                    .map { "\($0.field)：\($0.issue)" }
+                if lines.isEmpty {
+                    Text("无（声明校验通过或旧形态模块）")
+                        .font(.footnote).foregroundStyle(.secondary)
+                } else {
+                    ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                        Text(line).font(.footnote).foregroundStyle(.orange)
+                    }
+                }
+            }
+            Section("最近错误") {
+                if let err = ModuleDiagStore.lastError(moduleId: module.id) {
+                    Text(err).font(.footnote).foregroundStyle(.orange)
+                } else {
+                    Text("无记录（本机尚未捕获该模块错误）")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+            Section("console 日志") {
+                let log = ModuleDiagStore.consoleLog(moduleId: module.id)
+                if log.isEmpty {
+                    Text("无数据（模块尚未 console.log 或未运行）")
+                        .font(.footnote).foregroundStyle(.secondary)
+                } else {
+                    ForEach(Array(log.enumerated()), id: \.offset) { _, line in
+                        Text(line).font(.footnote.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            Section("请求日志") {
+                let log = ModuleDiagStore.requestLog(moduleId: module.id)
+                if log.isEmpty {
+                    Text("无数据（运行时未提供请求日志，本机仅记录动作调用）")
+                        .font(.footnote).foregroundStyle(.secondary)
+                } else {
+                    ForEach(Array(log.enumerated()), id: \.offset) { _, line in
+                        Text(line).font(.footnote.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+        .navigationTitle("\(module.name) 诊断")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+    private func diagRow(_ label: String, _ value: String) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Text(label).font(.subheadline).foregroundStyle(.secondary)
+                .frame(width: 110, alignment: .leading)
+            Text(value).font(.subheadline)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
 // MARK: - 模块配置（configSchema 表单）
 struct ModuleConfigView: View {
     let module: JSModule
     @Environment(\.dismiss) var dismiss
     @State private var values: [String: String] = [:]
     @State private var bools: [String: Bool] = [:]
+    // Rex 参数声明表单态：值全字符串；只落盘用户改过/已保存过的，
+    // 未动过的默认值不 pin 死（声明改版默认值还能跟随）
+    @State private var rexValues: [String: String] = [:]
+    @State private var rexEdited: Set<String> = []
+    @State private var editedFieldKeys: Set<String> = []
+    @State private var didLoad = false
+    @State private var runningActionId: String? = nil
+    private var rexParams: [RexParamDecl] { RexDeclParser.params(module: module) }
+    private var globalActions: [RexActionDecl] {
+        RexDeclParser.actions(module: module, kind: "globalActions")
+    }
+    /// belongTo 条件显隐：全部条件满足才显示。当前值解析：
+    /// 注入型取与运行时同源注入值（language/timezone 本机、
+    /// userId/configId 读 stableId，片②-4）；未声明参数条件
+    /// 无从判定不堵死字段（视为满足）；其余表单值/默认，
+    /// trim 后与条件值比（input 带空格不误判）。
+    private func rexVisible(_ p: RexParamDecl) -> Bool {
+        let decls = rexParams
+        return p.belongTo.allSatisfy { cond in
+            guard let decl = decls.first(where: {
+                $0.name == cond.paramName }) else { return true }
+            let cur: String
+            if decl.isInjected {
+                guard let injected = decl.injectedValue(
+                    moduleId: module.id) else {
+                    return true
+                }
+                cur = injected
+            } else {
+                cur = rexValues[cond.paramName] ?? decl.defaultValue
+            }
+            let trimmed = cur.trimmingCharacters(
+                in: .whitespacesAndNewlines)
+            return cond.values.contains(cur)
+                || cond.values.contains(trimmed)
+        }
+    }
+    private func rexBinding(_ p: RexParamDecl) -> Binding<String> {
+        Binding(get: { rexValues[p.name] ?? p.defaultValue },
+                set: { rexValues[p.name] = $0; rexEdited.insert(p.name) })
+    }
     private struct Field: Identifiable {
         var key: String; var title: String; var type: String
         var placeholder: String?; var options: [String]
@@ -6940,10 +8705,23 @@ struct ModuleConfigView: View {
         guard let json = module.configSchemaJSON,
               let arr = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [[String: Any]]
         else { return [] }
+        let rexNames = Set(rexParams.map { $0.name })
+        var seenKeys = Set<String>()
         return arr.compactMap { o in
-            guard let key = o["key"] as? String else { return nil }
-            let opts = (o["options"] as? [Any])?.map { "\($0)" } ?? []
-            return Field(key: key, title: (o["title"] as? String) ?? key,
+            // key trim+去重：重复 key 旧版 ForEach 身份冲突
+            // 双行串值，纯空白 key 成幽灵字段
+            guard let rawKey = o["key"] as? String else { return nil }
+            let key = rawKey.trimmingCharacters(
+                in: .whitespacesAndNewlines)
+            guard !key.isEmpty, !rexNames.contains(key),
+                  seenKeys.insert(key).inserted else { return nil }
+            var seenOpts = Set<String>()
+            let opts = ((o["options"] as? [Any]) ?? [])
+                .compactMap { RexDeclParser.stringify($0) }
+                .filter { seenOpts.insert($0).inserted }
+            return Field(key: key,
+                         title: RexDeclParser.nonEmptyTitle(
+                             o["title"] as? String, fallback: key),
                          type: (o["type"] as? String) ?? "string",
                          placeholder: o["placeholder"] as? String, options: opts,
                          defaultValue: o["default"].flatMap { v -> String? in
@@ -6959,7 +8737,13 @@ struct ModuleConfigView: View {
     /// 逐字段格式校验（P1-11）：旧版 number/json 解析失败静默丢弃、
     /// 保存无条件关闭，用户以为存上了。空值=不写（必填另判）。
     private func fieldError(_ f: Field) -> String? {
-        let raw = (values[f.key] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        // select 有效值=表单值/首选项（Picker 显示首选项但
+        // values 未落时旧版按空判必填，保存钮永久禁用堵死）
+        let effective = f.type == "select"
+            ? (values[f.key] ?? f.options.first ?? "")
+            : (values[f.key] ?? "")
+        let raw = effective.trimmingCharacters(
+            in: .whitespacesAndNewlines)
         if f.required, f.type != "boolean", raw.isEmpty {
             return "「\(f.title)」为必填项"
         }
@@ -6975,9 +8759,10 @@ struct ModuleConfigView: View {
                 return "「\(f.title)」不是合法 JSON"
             }
         case "select":
-            if !f.options.isEmpty, !f.options.contains(raw) {
-                return "「\(f.title)」须从选项中选（当前：\(raw)）"
-            }
+            // 不再以选项表成员资格堵保存：已存旧值不在新选项
+            // 表时 Picker 保留该值一行供改选，保存保留原值
+            // 不堵死（旧版必填+旧值双堵无路可走）
+            break
         case "url":
             guard let u = URL(string: raw), ["http", "https"].contains(u.scheme ?? ""),
                   u.host != nil else {
@@ -6992,8 +8777,19 @@ struct ModuleConfigView: View {
     var body: some View {
         NavigationStack {
             Form {
-                if fields.isEmpty {
+                if fields.isEmpty && rexParams.isEmpty && globalActions.isEmpty {
                     Text("该模块没有可配置项").foregroundStyle(.secondary)
+                }
+                // Rex 参数声明即设置 UI（R-30…R-38）：类型表全量、
+                // belongTo 显隐、enumOptions/placeholders、description
+                ForEach(rexParams.filter { rexVisible($0) }) { p in
+                    Section(p.title) {
+                        rexField(p)
+                        if let desc = p.description, !desc.isEmpty {
+                            Text(desc).font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 }
                 ForEach(fields) { f in
                     Section(f.title) {
@@ -7001,21 +8797,44 @@ struct ModuleConfigView: View {
                         case "boolean":
                             Toggle(f.title, isOn: Binding(
                                 get: { bools[f.key] ?? false },
-                                set: { bools[f.key] = $0 }))
-                        case "select":
+                                set: {
+                                    bools[f.key] = $0
+                                    editedFieldKeys.insert(f.key)
+                                }))
+                        case "select" where !f.options.isEmpty:
                             Picker(f.title, selection: Binding(
                                 get: { values[f.key] ?? f.options.first ?? "" },
-                                set: { values[f.key] = $0 })) {
-                                ForEach(f.options, id: \.self) { Text($0).tag($0) }
+                                set: {
+                                    values[f.key] = $0
+                                    editedFieldKeys.insert(f.key)
+                                })) {
+                                ForEach(f.options, id: \.self) {
+                                    Text($0.isEmpty ? "（空）" : $0)
+                                        .tag($0)
+                                }
+                                // 已存值不在选项表：保留一行，
+                                // 不静默改值也不堵保存
+                                if let cur = values[f.key],
+                                   !f.options.contains(cur) {
+                                    Text(cur).tag(cur)
+                                }
                             }
                         case "secret":
                             SecureField(f.placeholder ?? f.title, text: Binding(
                                 get: { values[f.key] ?? "" },
-                                set: { values[f.key] = $0 }))
+                                set: {
+                                    values[f.key] = $0
+                                    editedFieldKeys.insert(f.key)
+                                }))
                         default:
+                            // select 无选项退化文本框（旧版空
+                            // Picker 必填时保存永久堵死）
                             TextField(f.placeholder ?? f.title, text: Binding(
                                 get: { values[f.key] ?? "" },
-                                set: { values[f.key] = $0 }))
+                                set: {
+                                    values[f.key] = $0
+                                    editedFieldKeys.insert(f.key)
+                                }))
                                 .textInputAutocapitalization(.never).autocorrectionDisabled()
                         }
                         if let err = fieldError(f) {
@@ -7025,6 +8844,61 @@ struct ModuleConfigView: View {
                 }
                 if let firstError {
                     Text(firstError).font(.footnote).foregroundStyle(.red)
+                }
+                // globalActions（R-66）：模块设置页动作按钮，回调
+                // 收全局参数+moduleId+actionId，返回 message/globalParams
+                if !globalActions.isEmpty {
+                    Section("模块操作") {
+                        ForEach(globalActions) { action in
+                            Button {
+                                guard runningActionId == nil else { return }
+                                // 动作吃当前表单值：先落盘再跑
+                                // （runner 读已保存参数，旧版未保存
+                                // 编辑被动作忽略吃旧值）；校验不过
+                                // 明说不跑
+                                guard persist() else {
+                                    RexActionRunner.toast(
+                                        firstError ?? "配置校验未通过")
+                                    return
+                                }
+                                // 落盘即失效三件（与 save 共用
+                                // 单源）：动作不回 refresh 时
+                                // 分区/结果缓存也不留旧参数数据
+                                invalidateAfterConfigPersist()
+                                runningActionId = action.id
+                                Task {
+                                    await RexActionRunner.run(
+                                        module: module, action: action,
+                                        onRefresh: {
+                                            ModuleHomeSectionView
+                                                .invalidateFreshness(
+                                                    moduleId: module.id)
+                                            load(preserveEdits: true)
+                                        })
+                                    runningActionId = nil
+                                    // 回写 globalParams 后重读，
+                                    // 但不冲用户未保存编辑
+                                    load(preserveEdits: true)
+                                }
+                            } label: {
+                                HStack {
+                                    Text(action.title)
+                                    Spacer()
+                                    if runningActionId == action.id {
+                                        ProgressView().controlSize(.small)
+                                    }
+                                }
+                            }
+                            .disabled(runningActionId != nil)
+                        }
+                    }
+                }
+                Section {
+                    NavigationLink {
+                        ModuleDiagnosticsView(module: module)
+                    } label: {
+                        Label("模块诊断", systemImage: "stethoscope")
+                    }
                 }
                 Button("保存配置") { if save() { dismiss() } }
                     .disabled(firstError != nil)
@@ -7036,12 +8910,117 @@ struct ModuleConfigView: View {
                     Button("取消") { dismiss() }
                 }
             }
-            .onAppear { load() }
+            // 首次全量载入；之后 onAppear（诊断页返回等）
+            // 保编辑重读，不冲未保存输入
+            .onAppear { load(preserveEdits: didLoad) }
         }
     }
-    private func load() {
+
+    /// Rex 参数类型表渲染（R-31）：input/enumeration/password/
+    /// language/page/count/offset/folder/constant + 注入型只读。
+    /// password 文档删行客户端未证（R-39）：Merlin 自家保留密码框，
+    /// 不声称 Rex 兼容。
+    @ViewBuilder
+    private func rexField(_ p: RexParamDecl) -> some View {
+        switch p.type {
+        case "enumeration":
+            let opts = p.enumOptions
+            let cur = rexValues[p.name] ?? p.defaultValue
+            Picker(p.title, selection: rexBinding(p)) {
+                ForEach(Array(opts.enumerated()), id: \.offset) { _, opt in
+                    Text(opt.title).tag(opt.value)
+                }
+                // 已保存值不在选项表内：保留为一项，不静默改值
+                if !opts.contains(where: { $0.value == cur }), !cur.isEmpty {
+                    Text(cur).tag(cur)
+                }
+            }
+        case "password":
+            SecureField(p.placeholders.first?.title ?? p.title,
+                        text: rexBinding(p))
+        case "constant":
+            HStack {
+                Text(p.title).foregroundStyle(.secondary)
+                Spacer()
+                Text(p.value ?? "").foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.middle)
+            }
+        case "language", "timezone", "userId", "configId":
+            HStack {
+                Text(p.title).foregroundStyle(.secondary)
+                Spacer()
+                Text(p.type == "language" ? Locale.current.identifier
+                     : p.type == "timezone" ? TimeZone.current.identifier
+                     : "由 App 注入")
+                    .foregroundStyle(.secondary).font(.footnote)
+            }
+        case "page", "count", "offset":
+            // range 合法化：startPage 已钳 0...100000，此处
+            // lo/hi 再钳一遍，存量值越界/非数字钳回区间
+            // （旧版 lo>100000 时 lo...100000 直接崩）
+            let lo = min(max(p.type == "page"
+                ? (p.startPage ?? 1) : 0, 0), 100000)
+            let hi = max(lo, 100000)
+            let current = min(max(
+                Int((rexValues[p.name] ?? p.defaultValue)
+                    .trimmingCharacters(
+                        in: .whitespacesAndNewlines)) ?? lo,
+                lo), hi)
+            Stepper(value: Binding(
+                get: { current },
+                set: {
+                    rexValues[p.name] = String(min(max($0, lo), hi))
+                    rexEdited.insert(p.name)
+                }), in: lo...hi) {
+                HStack {
+                    Text(p.title)
+                    Spacer()
+                    Text(String(current))
+                        .foregroundStyle(.secondary).monospacedDigit()
+                }
+            }
+        case "folder":
+            TextField(p.placeholders.first?.title ?? "文件夹 id（-1 为根）",
+                      text: rexBinding(p))
+                .textInputAutocapitalization(.never).autocorrectionDisabled()
+                .keyboardType(.numbersAndPunctuation)
+        default: // input
+            TextField(p.placeholders.first?.title ?? p.title,
+                      text: rexBinding(p))
+                .textInputAutocapitalization(.never).autocorrectionDisabled()
+            if p.placeholders.count > 1 {
+                Menu("预设值") {
+                    ForEach(Array(p.placeholders.enumerated()),
+                            id: \.offset) { _, preset in
+                        Button(preset.title) {
+                            rexValues[p.name] = preset.value
+                            rexEdited.insert(p.name)
+                        }
+                    }
+                }
+                .font(.footnote)
+            }
+        }
+    }
+    /// 载入已保存值。preserveEdits=true 时只更新未编辑
+    /// 字段：动作回写/onAppear 重读不冲用户未保存输入
+    /// （旧版 load() 全量覆盖，编辑中途被冲且 rexEdited
+    /// 残留，保存把旧编辑标记写成重读值）。
+    private func load(preserveEdits: Bool = false) {
         let saved = UserDefaults.standard.dictionary(forKey: "moduleConfig.\(module.id)") ?? [:]
+        if !preserveEdits {
+            rexEdited = []
+            editedFieldKeys = []
+        }
+        for p in rexParams where !p.isInjected {
+            if preserveEdits, rexEdited.contains(p.name) { continue }
+            rexValues[p.name] = RexDeclParser.stringify(saved[p.name])
+                ?? p.defaultValue
+        }
         for f in fields {
+            if preserveEdits, editedFieldKeys.contains(f.key) {
+                continue
+            }
             if f.type == "boolean" {
                 bools[f.key] = (saved[f.key] as? Bool) ?? (f.defaultValue == "true" || f.defaultValue == "1")
             } else if let v = saved[f.key] {
@@ -7050,18 +9029,74 @@ struct ModuleConfigView: View {
                    let str = String(data: data, encoding: .utf8) {
                     values[f.key] = str
                 } else {
-                    values[f.key] = "\(v)"
+                    values[f.key] = RexDeclParser.stringify(v)
+                        ?? "\(v)"
                 }
+            } else if f.type == "select", !f.options.isEmpty {
+                // select 默认落表单：Picker 显示值与保存值
+                // 一致，必填不堵死；声明 default 在表内优先
+                let d = f.defaultValue?.trimmingCharacters(
+                    in: .whitespacesAndNewlines)
+                values[f.key] = (d != nil && f.options.contains(d!))
+                    ? d! : f.options.first
             } else if let d = f.defaultValue {
                 values[f.key] = d
+            } else {
+                values[f.key] = nil
             }
         }
+        didLoad = true
     }
-    /// 校验不过返回 false 不落盘不关闭（双保险，按钮已禁用）。
+    /// 配置落盘后失效三件单源（监工FAIL残余）：清结果缓存+
+    /// 失效分区新鲜表+通知首页分区 force 重拉。save 与
+    /// global 动作 persist 共用——旧版 global 只 persist
+    /// 不失效，动作不回 refresh 时分区继续显旧参数数据、
+    /// 结果缓存也留旧，改配置像没生效。
+    private func invalidateAfterConfigPersist() {
+        JSModuleHost.clearResultCache(moduleId: module.id)
+        ModuleHomeSectionView.invalidateFreshness(
+            moduleId: module.id)
+        NotificationCenter.default.post(
+            name: RexActionRunner.refreshNotification, object: nil,
+            userInfo: ["moduleId": module.id])
+    }
+    /// 保存配置：落盘后走失效三件单源（旧版只写 UD，
+    /// 首页分区继续显旧参数拉的数据，改配置不见效）。
     @discardableResult
     private func save() -> Bool {
+        guard persist() else { return false }
+        invalidateAfterConfigPersist()
+        return true
+    }
+    /// 校验不过返回 false 不落盘不关闭（双保险，按钮已禁用）。
+    /// 文本类 trim 后落盘（旧版只 trim 判空、原样带空格
+    /// 落盘，运行时拿带空格 token/url 用不了）；secret/
+    /// password 保留原样（空格可能是密码本体）。
+    @discardableResult
+    private func persist() -> Bool {
         guard firstError == nil else { return false }
-        var out: [String: Any] = [:]
+        // 以已存表为底：隐藏（belongTo）参数已显式保存的值仍保留
+        // 传入（R-34 第④步），未知键不误删；旧字段清空则删键
+        var out = UserDefaults.standard
+            .dictionary(forKey: "moduleConfig.\(module.id)") ?? [:]
+        for f in fields { out.removeValue(forKey: f.key) }
+        // Rex 参数：改过的落盘（空串也落，R-34 空串覆盖口径）；
+        // constant 恒写声明值；注入型不落盘
+        let savedBefore = RexDeclParser.savedParams(module: module)
+        for p in rexParams where !p.isInjected {
+            if p.type == "constant" {
+                out[p.name] = p.value ?? ""
+            } else if rexEdited.contains(p.name)
+                        || savedBefore[p.name] != nil {
+                let raw = rexValues[p.name] ?? p.defaultValue
+                // input/folder/数字型 trim 落盘；enumeration
+                // 选项值与 password 原样（空格可能是本体）
+                out[p.name] = ["input", "folder", "page",
+                               "count", "offset"].contains(p.type)
+                    ? raw.trimmingCharacters(
+                        in: .whitespacesAndNewlines) : raw
+            }
+        }
         for f in fields {
             let raw = (values[f.key] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             switch f.type {
@@ -7074,8 +9109,18 @@ struct ModuleConfigView: View {
                    let obj = try? JSONSerialization.jsonObject(with: data) {
                     out[f.key] = obj
                 }
+            case "secret":
+                if let v = values[f.key], !v.isEmpty {
+                    out[f.key] = v
+                }
+            case "select":
+                // 选项值原样落盘（trim 只判空）；无值取首选项
+                let current = values[f.key] ?? ""
+                let effective = current.isEmpty
+                    ? (f.options.first ?? "") : current
+                if !effective.isEmpty { out[f.key] = effective }
             default:
-                if !raw.isEmpty { out[f.key] = values[f.key] }
+                if !raw.isEmpty { out[f.key] = raw }
             }
         }
         UserDefaults.standard.set(out, forKey: "moduleConfig.\(module.id)")
@@ -7084,38 +9129,428 @@ struct ModuleConfigView: View {
 }
 
 
+// Rex 分区模块化：单个模块入口=首页一分区，滚到才懒拉 home
+// （HomeCache 先显），横滚卡点进详情、标题点进模块首页；
+// 拉不到/空分区整段不占位，不在首页留空墙。
+/// 条目 actions 长按菜单（R-65）：条目声明 actions 才挂菜单，
+/// 无声明不挂（长按无空菜单）；回调收全局参数+actionId+itemId，
+/// refresh 重拉分区。
+struct ItemActionsMenu: ViewModifier {
+    let module: JSModule
+    let item: Item
+    @Binding var runningId: String?
+    var onRefresh: () -> Void
+    func body(content: Content) -> some View {
+        let actions = RexDeclParser.itemActions(item: item)
+        if actions.isEmpty {
+            content
+        } else {
+            content.contextMenu {
+                ForEach(actions) { action in
+                    Button(action.title) {
+                        guard runningId == nil else { return }
+                        runningId = action.id
+                        Task {
+                            await RexActionRunner.run(
+                                module: module, action: action,
+                                extra: ["itemId": item.id],
+                                onRefresh: onRefresh)
+                            runningId = nil
+                        }
+                    }
+                    .disabled(runningId != nil)
+                }
+            }
+        }
+    }
+}
+struct ModuleHomeSectionView: View {
+    let module: JSModule
+    var style: HomeSectionStyle = .poster
+    @State private var items: [Item] = []
+    @State private var loaded = false
+    @State private var loadFailed = false
+    @State private var runningItemActionId: String? = nil
+    // 双拉守卫:旧版两分支各挂 .task,缓存先显切分支即重挂重拉;
+    // 现单 task 挂外层 + 进程内在飞/新鲜表,滚出滚回不重复拉 home。
+    @MainActor private static var inFlight: Set<String> = []
+    @MainActor private static var forceInFlight: Set<String> = []
+    @MainActor private static var fetchedAt: [String: Date] = [:]
+    @MainActor private static var lastForceDoneAt: [String: Date] = [:]
+    // 失效代次（监工FAIL配置保存残余）：invalidate 时递增；
+    // 在飞 load 完成时 epoch 已变说明回包是失效前旧配置
+    // 拉的，不许记 fetchedAt/lastForceDoneAt 冒充已刷新，
+    // 须丢弃重拉。只清表不够：在飞回包会把新鲜表重新盖上
+    @MainActor private static var freshnessEpoch: [String: Int] = [:]
+    /// 新鲜表失效（动作 refresh/KV 回写/配置保存后调用）：
+    /// 递增代次+清该模块全版本新鲜记录，下次分区出现/收到
+    /// 刷新通知必真拉，不吃 600 秒新鲜窗冒充已刷新；在飞
+    /// load 靠 epoch 对账丢弃旧回包重拉
+    static func invalidateFreshness(moduleId: String) {
+        // 调用点都在主线程（按钮/onReceive/runner）；非主线程
+        // 兜底投递主队列，不跨线程碰 @MainActor 新鲜表
+        let work = {
+            MainActor.assumeIsolated {
+                freshnessEpoch[moduleId, default: 0] += 1
+                for key in fetchedAt.keys
+                where key.hasPrefix(moduleId + "@") {
+                    fetchedAt.removeValue(forKey: key)
+                }
+                // 失效即新一轮刷新诉求：清 force 合并窗，
+                // 紧随的 force 不许被上一轮合并掉假刷新
+                for key in lastForceDoneAt.keys
+                where key.hasPrefix(moduleId + "@") {
+                    lastForceDoneAt.removeValue(forKey: key)
+                }
+            }
+        }
+        if Thread.isMainThread { work() }
+        else { DispatchQueue.main.async(execute: work) }
+    }
+    var body: some View {
+        Group {
+        if !items.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                NavigationLink { ModuleHomeView(module: module) } label: {
+                    HStack {
+                        Text(module.name).font(.title3.bold())
+                        Image(systemName: "chevron.right").font(.subheadline.bold())
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                    if loadFailed {
+                        Text("刷新失败，显示旧数据")
+                            .font(.caption).foregroundStyle(.orange)
+                    }
+                    }.padding(.horizontal, 16)
+                }.buttonStyle(.plain)
+                if style == .ranking {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(Array(items.prefix(10).enumerated()), id: \.element.id) { idx, item in
+                            NavigationLink { DetailView(module: module, item: item) } label: {
+                                HStack(spacing: 12) {
+                                    Text("\(idx + 1)").font(.title3.bold())
+                                        .foregroundStyle(idx < 3 ? Theme.accent : .secondary)
+                                        .frame(width: 28)
+                                    Color.clear.frame(width: 44, height: 62)
+                                        .overlay { PosterImage(urlString: item.poster, module: module,
+                                                               baseURL: PosterURLResolver.moduleBase(
+                                                                   module, itemTypes: [item.type])) }
+                                        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.s))
+                                    Text(item.title).font(.subheadline.weight(.medium)).lineLimit(1)
+                                    Spacer()
+                                }.padding(.horizontal, 16)
+                            }.buttonStyle(.plain)
+                            .modifier(ItemActionsMenu(module: module, item: item,
+                                                      runningId: $runningItemActionId,
+                                                      onRefresh: { Task { await load(force: true) } }))
+                        }
+                    }
+                } else {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        LazyHStack(alignment: .top, spacing: 12) {
+                            ForEach(items.prefix(20)) { item in
+                                NavigationLink { DetailView(module: module, item: item) } label: {
+                                    if style == .poster {
+                                        ItemCard(item: item, module: module,
+                                                 baseURL: module.imageBaseURL).frame(width: 118)
+                                    } else {
+                                        VStack(alignment: .leading, spacing: 6) {
+                                            Color.clear
+                                                .frame(width: style == .large ? 320 : 200,
+                                                       height: style == .large ? 180 : 112)
+                                                .overlay { PosterImage(urlString: LiveClassifier.firstNonEmpty([item.backdrop, item.poster]),
+                                                                       module: module,
+                                                                       baseURL: PosterURLResolver.moduleBase(
+                                                                           module, itemTypes: [item.type])) }
+                                                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.m))
+                                            Text(item.title).font(.footnote.weight(.medium)).lineLimit(2)
+                                                .frame(width: style == .large ? 320 : 200, alignment: .leading)
+                                        }
+                                    }
+                                }.buttonStyle(.plain)
+                                .modifier(ItemActionsMenu(module: module, item: item,
+                                                          runningId: $runningItemActionId,
+                                                          onRefresh: { Task { await load(force: true) } }))
+                            }
+                        }
+                        .horizontalScrollSnapLayout()
+                    }
+                    .horizontalScrollSnap(inset: 16)
+                }
+            }
+        } else if loadFailed {
+            // 拉取失败显一行可重试（旧版整段不占位，失败与
+            // 空分区无从区分、刷新失败像已刷新）
+            HStack(spacing: 10) {
+                Text("\(module.name) 加载失败")
+                    .font(.footnote).foregroundStyle(.secondary)
+                Button("重试") { Task { await load(force: true) } }
+                    .font(.footnote.bold())
+                Spacer()
+            }.padding(.horizontal, 16)
+        } else if !loaded {
+            Color.clear.frame(height: 1)
+        }
+        }
+        .task { await load() }
+        // 动作 refresh 通知（global/edit/条目/网页回调/KV 回写）：
+        // 同模块分区 force 真重拉，设置/编排 sheet 后面的分区也刷
+        .onReceive(NotificationCenter.default.publisher(
+            for: RexActionRunner.refreshNotification)) { note in
+            // 单模块刷新或首页下拉全量刷新（all 标志）
+            guard note.userInfo?["moduleId"] as? String == module.id
+                    || note.userInfo?["all"] as? Bool == true
+            else { return }
+            Task { await load(force: true) }
+        }
+    }
+    @MainActor private func load(force: Bool = false) async {
+        // epoch 对账循环：loadOnce 返回 true=期间被失效
+        // （配置保存/refresh），旧回包已丢弃且未记新鲜表，
+        // 以 force 真拉重跑一轮；代次只由 invalidate 递增，
+        // 用户连存几次就重拉几次，不自旋
+        var force = force
+        while await loadOnce(force: force) {
+            force = true
+        }
+    }
+    /// 单轮拉取；返回 true 表示本轮结果已被失效代次作废，
+    /// 调用方须重拉（不记 fetchedAt、不应用旧回包）
+    @MainActor private func loadOnce(force: Bool) async -> Bool {
+        let epochAtEntry = Self.freshnessEpoch[module.id] ?? 0
+        // force 不先显落盘缓存冒充刷新结果；非 force 冷启动先显
+        if !force, items.isEmpty, let cached = HomeCache.load(module), !cached.items.isEmpty {
+            items = cached.items
+        }
+        let key = module.id + "@" + module.version
+        if force {
+            // 同一轮 refresh 双路（onRefresh+通知）合并口径：
+            // 已有 force 拉取在飞则等它完成即满足本次（那次
+            // 是真拉）；force 刚成功完成 1 秒内不重复拉。
+            // 旧版起拉即记 lastForceAt：拉取失败/等在飞超时
+            // 后 1 秒内再刷被合并返回，假刷新。
+            if Self.forceInFlight.contains(key) {
+                var waited = 0
+                while Self.forceInFlight.contains(key), waited < 450 {
+                    try? await Task.sleep(nanoseconds: 200_000_000)
+                    waited += 1
+                }
+                loaded = true
+                // 等待期间被失效：在飞那轮是旧配置回包，
+                // 不许拿它满足本次刷新，报 stale 重拉
+                return (Self.freshnessEpoch[module.id] ?? 0)
+                    != epochAtEntry
+            }
+            if let at = Self.lastForceDoneAt[key],
+               Date().timeIntervalSince(at) < 1 {
+                loaded = true; return false
+            }
+            // 已有非 force 拉取在飞时 force 不许直接返回：
+            // 等它结束再真拉一轮（上限约 90 秒）
+            var waited = 0
+            while Self.inFlight.contains(key), waited < 450 {
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                waited += 1
+            }
+            if Self.inFlight.contains(key) {
+                // 等超时明说失败可重试，不冒充已刷新
+                loadFailed = true
+                loaded = true
+                return false
+            }
+        } else if !items.isEmpty {
+            // 已有数据且另一实例在拉：不重复拉
+            if Self.inFlight.contains(key) { loaded = true; return false }
+        } else if Self.inFlight.contains(key) {
+            // 另一实例在拉：本实例无数据时等它结束再走
+            // 新鲜判定/自拉（旧版直接返回 loaded，本实例
+            // 永久空分区）
+            var waited = 0
+            while Self.inFlight.contains(key), waited < 450 {
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                waited += 1
+            }
+        }
+        if !force, let at = Self.fetchedAt[key],
+           Date().timeIntervalSince(at) < 600,
+           !items.isEmpty || loaded {
+            // 新鲜窗内跳过仅限本实例已有结果；空实例
+            // （重建/上次空结果）不吃新鲜窗永久空。等待
+            // 期间被失效又被新一轮盖了新鲜表时，本实例
+            // 条目仍是旧配置的，报 stale 重拉不吃窗
+            loaded = true
+            return (Self.freshnessEpoch[module.id] ?? 0)
+                != epochAtEntry
+        }
+        // 起拉代次：完成时对账，期间失效即旧配置回包
+        let epochAtFetch = Self.freshnessEpoch[module.id] ?? 0
+        Self.inFlight.insert(key)
+        if force { Self.forceInFlight.insert(key) }
+        defer {
+            Self.inFlight.remove(key)
+            Self.forceInFlight.remove(key)
+        }
+        do {
+            // force 拉传 forceRefresh:true 绕声明式结果缓存，
+            // 不拿缓存回包冒充刷新
+            let r: HomeResult = try await JSModuleHost(module: module).call("home", params: ["extra": [:]], forceRefresh: force)
+            // 代次对账：拉取期间配置保存/refresh 失效过，
+            // 本回包是旧配置数据——不落缓存、不记
+            // fetchedAt/lastForceDoneAt、不应用条目，
+            // 报 stale 由 wrapper force 重拉新配置
+            guard (Self.freshnessEpoch[module.id] ?? 0)
+                    == epochAtFetch else { return true }
+            HomeCache.save(module, r)
+            Self.fetchedAt[key] = Date()
+            if force { Self.lastForceDoneAt[key] = Date() }
+            loadFailed = false
+            // 空结果也替换：刷新后分区变空须真变空（整段不占位），
+            // 旧版空结果保留旧条目是假刷新；重复 id 去重保首条
+            var seen = Set<String>()
+            items = r.items.filter { seen.insert($0.id).inserted }
+        } catch {
+            // 旧代次失败不记账：配置已变，报 stale 以新
+            // 配置重拉，不拿旧失败标 loadFailed/进诊断
+            if (Self.freshnessEpoch[module.id] ?? 0)
+                != epochAtFetch { return true }
+            // 失败不冒充刷新：保留旧条目但标 loadFailed
+            // 显「刷新失败」/空时显重试行，进诊断不静默
+            loadFailed = true
+            ModuleDiagStore.recordError(moduleId: module.id,
+                                        message: error.localizedDescription)
+        }
+        loaded = true
+        return false
+    }
+}
+
 struct HomeLayoutView: View {
-    static let all = ["电影", "剧集", "动漫", "欧美剧", "热门电影", "热门剧集", "高分电影", "高分剧集",
-                      "正在热映", "今日播出", "韩剧", "日剧", "动作电影", "喜剧电影", "爱情电影",
-                      "科幻电影", "综艺", "纪录片"]
+    var modules: [JSModule] = []
+    private var allIds: [String] { HomeBlockCatalog.all(modules: modules) }
+    private func label(_ id: String) -> String {
+        if id == "continue" { return "继续观看" }
+        if id.hasPrefix("module:") {
+            return modules.first { "module:" + $0.id == id }?.name ?? id
+        }
+        return id
+    }
+    private func persist() {
+        UserDefaults.standard.set(order, forKey: "home.sectionOrder")
+        UserDefaults.standard.set(Array(hidden), forKey: "home.hiddenSections")
+        UserDefaults.standard.set(true, forKey: "home.layoutEdited")
+    }
     @State private var order: [String] = []
     @State private var hidden: Set<String> = []
+    @State private var runningEditActionId: String? = nil
+    /// editActions（R-64）：各模块入口级按钮汇总到编辑分区
+    /// 「模块操作」区；无声明整段不显
+    private var editActionRows: [(module: JSModule, action: RexActionDecl)] {
+        modules.flatMap { m in
+            RexDeclParser.actions(module: m, kind: "editActions")
+                .map { (module: m, action: $0) }
+        }
+    }
+    @State private var styles: [String: String] = HomeSectionStyle.load()
     var body: some View {
         List {
             ForEach(order, id: \.self) { name in
                 HStack {
-                    Text(name)
+                    Text(label(name))
                     Spacer()
+                    if name != "continue" {
+                        Menu {
+                            ForEach(HomeSectionStyle.allCases, id: \.rawValue) { st in
+                                Button {
+                                    styles[name] = st.rawValue
+                                    HomeSectionStyle.save(styles)
+                                    persist()
+                                } label: {
+                                    Label(st.label, systemImage: (styles[name] ?? "poster") == st.rawValue ? "checkmark" : "rectangle")
+                                }
+                            }
+                        } label: {
+                            Text(HomeSectionStyle(rawValue: styles[name] ?? "")?.label ?? "海报墙")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
                     Toggle("", isOn: Binding(
                         get: { !hidden.contains(name) },
                         set: { on in
                             if on { hidden.remove(name) } else { hidden.insert(name) }
-                            UserDefaults.standard.set(Array(hidden), forKey: "home.hiddenSections")
+                            persist()
                         }))
                     .labelsHidden()
                 }
             }
             .onMove { from, to in
                 order.move(fromOffsets: from, toOffset: to)
-                UserDefaults.standard.set(order, forKey: "home.sectionOrder")
+                persist()
+            }
+            if !editActionRows.isEmpty {
+                Section("模块操作") {
+                    ForEach(Array(editActionRows.enumerated()),
+                            id: \.offset) { _, row in
+                        Button {
+                            let runKey = row.module.id + "|" + row.action.id
+                            guard runningEditActionId == nil else { return }
+                            runningEditActionId = runKey
+                            Task {
+                                await RexActionRunner.run(
+                                    module: row.module, action: row.action,
+                                    extra: ["sectionId": "module:" + row.module.id],
+                                    onRefresh: {
+                                        // refresh 真刷新：失效该模块
+                                        // 分区新鲜表，runner 通知
+                                        // 在屏分区 force 重拉
+                                        ModuleHomeSectionView
+                                            .invalidateFreshness(
+                                                moduleId: row.module.id)
+                                    })
+                                runningEditActionId = nil
+                            }
+                        } label: {
+                            HStack {
+                                Text(row.action.title)
+                                Text(row.module.name)
+                                    .font(.caption).foregroundStyle(.secondary)
+                                Spacer()
+                                if runningEditActionId
+                                    == row.module.id + "|" + row.action.id {
+                                    ProgressView().controlSize(.small)
+                                }
+                            }
+                        }
+                        .disabled(runningEditActionId != nil)
+                    }
+                }
             }
         }
         .environment(\.editMode, .constant(.active))
         .navigationTitle("首页编排")
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("恢复默认") {
+                    order = allIds
+                    hidden = HomeBlockCatalog.defaultHidden(modules: modules)
+                    styles = [:]
+                    HomeSectionStyle.save(styles)
+                    UserDefaults.standard.removeObject(forKey: "home.sectionOrder")
+                    UserDefaults.standard.removeObject(forKey: "home.hiddenSections")
+                    UserDefaults.standard.removeObject(forKey: "home.layoutEdited")
+                }
+            }
+        }
         .onAppear {
             let saved = UserDefaults.standard.stringArray(forKey: "home.sectionOrder") ?? []
-            order = saved + Self.all.filter { !saved.contains($0) }
+            // 存量顺序去重：重复 id 让 List ForEach 身份冲突
+            var seen = Set<String>()
+            order = (saved.filter { allIds.contains($0) }
+                + allIds.filter { !saved.contains($0) })
+                .filter { seen.insert($0).inserted }
             hidden = Set(UserDefaults.standard.stringArray(forKey: "home.hiddenSections") ?? [])
+            if !UserDefaults.standard.bool(forKey: "home.layoutEdited") {
+                hidden.formUnion(HomeBlockCatalog.defaultHidden(modules: modules))
+            }
         }
     }
 }

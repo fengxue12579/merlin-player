@@ -16,6 +16,8 @@ targets:
     platform: iOS
     sources:
       - AetherKit
+      # 1.1.27 单源控制层：与主 target 同一 RexOverlay.swift 文件
+      - path: Sources/RexOverlay.swift
     dependencies:
       - package: AetherEngine
         product: AetherEngine
@@ -31,6 +33,7 @@ targets:
     platform: iOS
     sources:
       - FSKit
+      - path: Sources/RexOverlay.swift
     dependencies:
       - package: FSPlayer
         product: FSPlayer
@@ -143,6 +146,10 @@ targets:
       path: Sources/Info.plist
       properties:
         CFBundleDisplayName: MerlinPlayer
+        CFBundleURLTypes:
+          - CFBundleURLName: com.merlin.player.module-callback
+            CFBundleURLSchemes:
+              - merlin
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         UILaunchStoryboardName: ""
@@ -161,8 +168,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.merlin.player
-        MARKETING_VERSION: "1.1.26"
-        CURRENT_PROJECT_VERSION: "39"
+        MARKETING_VERSION: "1.2.0"
+        CURRENT_PROJECT_VERSION: "41"
         SWIFT_VERSION: "5.0"
         SWIFT_OBJC_BRIDGING_HEADER: Sources/BridgingHeader.h
         ENABLE_BITCODE: NO
@@ -201,8 +208,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.merlin.player.widget
-        MARKETING_VERSION: "1.1.26"
-        CURRENT_PROJECT_VERSION: "39"
+        MARKETING_VERSION: "1.2.0"
+        CURRENT_PROJECT_VERSION: "41"
         SWIFT_VERSION: "5.0"
         IPHONEOS_DEPLOYMENT_TARGET: "17.4"
         TARGETED_DEVICE_FAMILY: "1"

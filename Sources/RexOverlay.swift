@@ -1,14 +1,81 @@
 import SwiftUI
 import AVKit
 import AVFoundation
+import UIKit
 
-// 退修2 指证：三板块播放宿主只有两个——模块 App 全屏页、Emby/猫源共用
-// DirectPlayerPage（Cat.swift:1029 / Views2 Emby 两处）；两宿主内三内核分支
-// 同构：Native/重封装走 MerlinPlayerView+RexOverlay（本文件，唯一调用点
-// Views2:4327），Aether/FS 因独立 target 隔离各有一份同规格控制层
-// （AetherKit/FSKit topBar/bottomBar 逐项对齐本文件），改一处须三处同改。
+// 1.1.27 单源收口：本文件是三内核唯一播放控制层。project.yml 把
+// 同一文件编入 MerlinPlayer/AetherKit/FSKit 三 target；Aether/FS
+// 自家 controlsOverlay/controlsLayer/topBar/bottomBar 已删，禁止
+// 复刻第二套 UI（negative-gate G56 旧符号清零断言）。
+// 状态经 RexChromeState 注入，动作经闭包回各内核，UI 只此一份。
+enum RexChromeTheme {
+    static let accent = Color(red: 0.45, green: 0.35, blue: 0.95)
+    static let accentSoft = Color(red: 0.45, green: 0.35, blue: 0.95).opacity(0.12)
+    static let live = Color(red: 1, green: 0.23, blue: 0.19)
+    enum Radius { static let m: CGFloat = 12; static let l: CGFloat = 16; static let xl: CGFloat = 20 }
+    enum Motion {
+        static let base = Animation.spring(response: 0.34, dampingFraction: 0.86)
+    }
+}
+struct RexPressableButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.96 : 1)
+            .opacity(configuration.isPressed ? 0.85 : 1)
+            .animation(RexChromeTheme.Motion.base, value: configuration.isPressed)
+            .onChange(of: configuration.isPressed) { pressed in
+                if pressed { UIImpactFeedbackGenerator(style: .light).impactOccurred() }
+            }
+    }
+}
+/// 三内核共用控制层状态：宿主/内核把播放状态同步进来，动作闭包
+/// 回内核执行。rate/aspectFill 写入即回调，UI 不直连任一引擎。
+final class RexChromeState: ObservableObject {
+    @Published var currentTime = 0
+    @Published var totalTime = 0
+    @Published var isPaused = true
+    @Published var naturalSize = CGSize.zero
+    @Published var videoBitrate: Double = 0
+    @Published var seekableEnd: Double = 0
+    @Published var hasItem = false
+    @Published var pipSupported = false
+    @Published var sawFirstFrame = false
+    @Published var rate: Float = 1 { didSet { if rate != oldValue { onRate?(rate) } } }
+    @Published var aspectFill = false { didSet { if aspectFill != oldValue { onAspectFill?(aspectFill) } } }
+    var onPlay: (() -> Void)? = nil
+    var onPause: (() -> Void)? = nil
+    var onSeek: ((Double) -> Void)? = nil
+    var onRate: ((Float) -> Void)? = nil
+    var onAspectFill: ((Bool) -> Void)? = nil
+    var onRetry: (() -> Void)? = nil
+    var onPiP: (() -> Void)? = nil
+    func play() { onPlay?() }
+    func pause() { onPause?() }
+    func seek(time: Double) { onSeek?(time) }
+    func retryPlayback() { onRetry?() }
+    func startPictureInPicture() { onPiP?() }
+    /// 内核同步状态时用：绕过 rate/aspectFill 回调防回环。
+    func sync(currentTime: Int, totalTime: Int, isPaused: Bool,
+              naturalSize: CGSize, rate: Float, aspectFill: Bool,
+              videoBitrate: Double = 0, seekableEnd: Double = 0,
+              hasItem: Bool = true, pipSupported: Bool = false,
+              sawFirstFrame: Bool = false) {
+        if self.currentTime != currentTime { self.currentTime = currentTime }
+        if self.totalTime != totalTime { self.totalTime = totalTime }
+        if self.isPaused != isPaused { self.isPaused = isPaused }
+        if self.naturalSize != naturalSize { self.naturalSize = naturalSize }
+        if self.videoBitrate != videoBitrate { self.videoBitrate = videoBitrate }
+        if self.seekableEnd != seekableEnd { self.seekableEnd = seekableEnd }
+        if self.hasItem != hasItem { self.hasItem = hasItem }
+        if self.pipSupported != pipSupported { self.pipSupported = pipSupported }
+        let ff = sawFirstFrame || naturalSize.width > 0
+        if self.sawFirstFrame != ff { self.sawFirstFrame = ff }
+        if self.rate != rate { let cb = onRate; onRate = nil; self.rate = rate; onRate = cb }
+        if self.aspectFill != aspectFill { let cb = onAspectFill; onAspectFill = nil; self.aspectFill = aspectFill; onAspectFill = cb }
+    }
+}
 struct RexOverlay: View {
-    @ObservedObject var coordinator: NativePlayerCoordinator
+    @ObservedObject var coordinator: RexChromeState
     let title: String
     @Binding var kernel: String
     var onClose: () -> Void
@@ -19,7 +86,7 @@ struct RexOverlay: View {
     var onPanel: (String) -> Void = { _ in }
     var hasEpisodes = false
     var hasVariants = false
-    var variantLabel = "清晰度"
+    var variantLabel = "线路"
     var onNext: (() -> Void)? = nil
     // isLive 宿主判定传入（LiveClassifier 显式/type + StreamProbe
     // 清单实探）。本层再按流形态兜底无自报直播（监工 FAIL：只认
@@ -34,7 +101,6 @@ struct RexOverlay: View {
     var streamURL: String? = nil // 宿主可选透传；缺省读 coordinator 当前 item 的 asset URL
     private var streamForm: (definite: Bool, flv: Bool, ambiguous: Bool) {
         let raw = streamURL
-            ?? (coordinator.player.currentItem?.asset as? AVURLAsset)?.url.absoluteString
             ?? ""
         let lower = raw.lowercased()
         if lower.hasPrefix("rtmp://") || lower.hasPrefix("rtmps://")
@@ -85,7 +151,12 @@ struct RexOverlay: View {
     @State private var waitStageSince = Date()
     @AppStorage("showShortcuts") private var showShortcuts = false
     @AppStorage("seekSeconds") private var seekSeconds = 15
-    @AppStorage("danmakuOn") private var danmakuOn = true
+    @AppStorage("danmakuOn") private var danmakuOnStored = true
+    var danmakuOnOverride: Bool? = nil
+    // 常驻挂载：控制层隐藏时只撤顶/底/中央钮，等待层同一份不换套
+    // （旧版控制层显=本层等待卡、隐藏=宿主另一套等待文案，来回切）
+    var chromeVisible = true
+    private var danmakuOn: Bool { danmakuOnOverride ?? danmakuOnStored }
     @AppStorage("settings.autoSkip") private var autoSkip = true
     @AppStorage("settings.nextEpisodePreload") private var preloadNext = true
     // 跳过针：标记按剧存 UserDefaults（与宿主同 key），无标记不画针不弹钮
@@ -120,14 +191,14 @@ struct RexOverlay: View {
     // 解析，item 在但时长/位置皆 0=连接，已有时长或位置推进仍无
     // 画面=首帧，已出画面进度冻结=缓冲。非等待/暂停返回空。
     private var currentWaitStage: String {
-        let noFrame = coordinator.naturalSize.width <= 0
+        let noFrame = !coordinator.sawFirstFrame && coordinator.naturalSize.width <= 0
         let frozen = Date().timeIntervalSince(lastAdvanceAt)
         let atEnd = !effectiveLive && coordinator.totalTime > 0
             && Double(coordinator.currentTime) >= Double(coordinator.totalTime) - 2
         if coordinator.isPaused { return "" }
         if !noFrame && frozen >= 5 && scrubTime == nil && !atEnd { return "缓冲" }
         guard noFrame else { return "" }
-        if coordinator.player.currentItem == nil { return "解析" }
+        if !coordinator.hasItem { return "解析" }
         if coordinator.totalTime <= 0 && coordinator.currentTime <= 0 { return "连接" }
         return "首帧"
     }
@@ -160,6 +231,7 @@ struct RexOverlay: View {
 
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
+            if chromeVisible {
             VStack(spacing: 0) {
                 topBar
                 // Spacer 不吃点按：中部空白落回画面层手势，不挡单击显隐/双击暂停
@@ -169,7 +241,7 @@ struct RexOverlay: View {
                 // TimelineView 秒 tick 让冻结满 5 秒的 stall 态也能
                 // 当帧撤钮（冻结期无 published 变化驱动重绘）
                 TimelineView(.periodic(from: loadStartAt, by: 1)) { ctx in
-                    let noFrame = coordinator.naturalSize.width <= 0
+                    let noFrame = !coordinator.sawFirstFrame && coordinator.naturalSize.width <= 0
                     let frozen = ctx.date.timeIntervalSince(lastAdvanceAt)
                     let waitCard = coordinator.isPaused == false
                         && (noFrame || frozen >= 5)
@@ -188,13 +260,14 @@ struct RexOverlay: View {
                                startPoint: .top, endPoint: .bottom)
                     .allowsHitTesting(false)
             )
+            }
             loadingLayer
             loadingActions
             // 补-08 AV 长按探针：本层仅控制层显时挂载、画面手势在宿主
             // Views2 表面层（不在本文件），故用窗口级 UILongPress 探针
             // （不吃触摸、与单击/双击/横滑同时识别，见文件尾探针注释）。
             RexLongPressRateProbe(
-                enabled: gestureLongPress && !effectiveLive && !showSpeed && !externalPanelOpen,
+                enabled: chromeVisible && gestureLongPress && !effectiveLive && !showSpeed && !externalPanelOpen,
                 onBegin: { beginLongPressRate() },
                 onEnd: { endLongPressRate() })
                 .frame(width: 1, height: 1).allowsHitTesting(false)
@@ -207,7 +280,7 @@ struct RexOverlay: View {
                     .padding(.top, topInset + 64)
                     .allowsHitTesting(false)
             }
-            if showSpeed && !effectiveLive {
+            if chromeVisible && showSpeed && !effectiveLive {
                 // 点外关闭层避开顶栏区：浮层开着时叉仍可点（旧版全屏层先吃掉叉的点按）
                 VStack(spacing: 0) {
                     Color.clear.frame(height: topInset + 64).allowsHitTesting(false)
@@ -221,13 +294,13 @@ struct RexOverlay: View {
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .animation(Theme.Motion.base, value: showSpeed)
+        .animation(RexChromeTheme.Motion.base, value: showSpeed)
         .onChange(of: showSpeed) { onSpeedChange($0) }
         .onChange(of: effectiveLive) { live in
             if live { endLongPressRate(); lockForLive() } else { unlockFromLive() }
         }
         .onChange(of: currentWaitStage) { noteWaitStage($0) }
-        .onReceive(NotificationCenter.default.publisher(for: PlayerPanelSignal.name)) { note in
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("MerlinPlayerPanelOpen"))) { note in
             // 宿主面板（更多/选集/弹幕等）开时禁长按，防面板上长按改速
             guard let open = note.userInfo?["open"] as? Bool else { return }
             externalPanelOpen = open
@@ -264,7 +337,7 @@ struct RexOverlay: View {
     // TimelineView 1 秒粒度只重绘本层，正常播放时内容为空。
     private var loadingLayer: some View {
         TimelineView(.periodic(from: loadStartAt, by: 1)) { ctx in
-            let noFrame = coordinator.naturalSize.width <= 0
+            let noFrame = !coordinator.sawFirstFrame && coordinator.naturalSize.width <= 0
             let elapsed = Int(ctx.date.timeIntervalSince(loadStartAt))
             let frozen = Int(ctx.date.timeIntervalSince(lastAdvanceAt))
             let atEnd = effectiveLive == false && coordinator.totalTime > 0
@@ -300,9 +373,9 @@ struct RexOverlay: View {
                 // 不再裸菊花浮在黑屏上
                 .padding(.horizontal, 22).padding(.vertical, 18)
                 .background(.regularMaterial,
-                            in: RoundedRectangle(cornerRadius: Theme.Radius.xl))
-                .overlay(RoundedRectangle(cornerRadius: Theme.Radius.xl)
-                    .stroke(Theme.accentSoft, lineWidth: 1))
+                            in: RoundedRectangle(cornerRadius: RexChromeTheme.Radius.xl))
+                .overlay(RoundedRectangle(cornerRadius: RexChromeTheme.Radius.xl)
+                    .stroke(RexChromeTheme.accentSoft, lineWidth: 1))
                 .environment(\.colorScheme, .dark)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .allowsHitTesting(false)
@@ -323,7 +396,7 @@ struct RexOverlay: View {
     // 恒深色；空帧区不吃点按，画面手势/顶栏叉不受挡。
     private var loadingActions: some View {
         TimelineView(.periodic(from: loadStartAt, by: 1)) { ctx in
-            let noFrame = coordinator.naturalSize.width <= 0
+            let noFrame = !coordinator.sawFirstFrame && coordinator.naturalSize.width <= 0
             let elapsed = Int(ctx.date.timeIntervalSince(loadStartAt))
             let frozen = Int(ctx.date.timeIntervalSince(lastAdvanceAt))
             let atEnd = effectiveLive == false && coordinator.totalTime > 0
@@ -363,29 +436,29 @@ struct RexOverlay: View {
                 Text(title).font(.headline).foregroundStyle(.white)
                     .lineLimit(1).truncationMode(.tail)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .layoutPriority(-1)
+                    .layoutPriority(1)
                 Text("LIVE").font(.caption.bold()).foregroundStyle(.white).lineLimit(1)
                     .frame(width: effectiveLive ? 44 : 0, height: 22)
-                    .background(Theme.live, in: Capsule())
+                    .background(RexChromeTheme.live, in: Capsule())
                     .opacity(effectiveLive ? 1 : 0)
                     .accessibilityHidden(effectiveLive == false)
                 if true { // 窄屏也保留档位胶囊+时钟（定版），槽位常驻不跳位
                     Text(infoText ?? " ").font(.caption2.monospacedDigit()).lineLimit(1)
                         .truncationMode(.tail)
-                        .frame(width: geo.size.width >= 700 ? 110 : 0, height: 24)
+                        .padding(.horizontal, 10).frame(height: 24)
                         .background(.ultraThinMaterial, in: Capsule())
                         .foregroundStyle(.white)
-                        .opacity(geo.size.width >= 700 && infoText != nil ? 1 : 0)
+                        .opacity(infoText != nil ? 1 : 0)
                     // 窄屏收时钟：顶栏钮多挤标题（横屏竖排拥挤同族），宽屏照显
                     Text(clockText).font(.subheadline.monospacedDigit())
                         .foregroundStyle(.white).lineLimit(1)
-                        .frame(width: geo.size.width >= 700 ? 48 : 0)
-                        .opacity(geo.size.width >= 700 ? 1 : 0)
+                        .frame(width: geo.size.width >= 900 ? 48 : 0)
+                        .opacity(geo.size.width >= 900 ? 1 : 0)
                 }
-                if geo.size.width >= 700 {
+                if geo.size.width >= 900 {
                     // Rex 顶右图标排（退修1）：高频项从更多菜单提升，窄屏收回更多不挤标题
                     Text(statusText).font(.caption2.monospacedDigit()).lineLimit(1)
-                        .frame(width: 104, height: 24)
+                        .padding(.horizontal, 10).frame(height: 24)
                         .background(.ultraThinMaterial, in: Capsule()).foregroundStyle(.white)
                     if showTracksBtn { glassButton("captions.bubble") { onInteract(); onPanel("tracks") }
                         .accessibilityLabel("字幕音轨") }
@@ -401,12 +474,12 @@ struct RexOverlay: View {
                     Text("弹").font(.headline.bold()).foregroundStyle(.white)
                         .frame(width: 44, height: 44)
                         .background(.ultraThinMaterial, in: Circle())
-                        .overlay(Circle().fill(Theme.accent.opacity(danmakuOn ? 0.85 : 0)))
-                        .overlay(Circle().stroke(danmakuOn ? Theme.accent : .white.opacity(0.25),
+                        .overlay(Circle().fill(RexChromeTheme.accent.opacity(danmakuOn ? 0.85 : 0)))
+                        .overlay(Circle().stroke(danmakuOn ? RexChromeTheme.accent : .white.opacity(0.25),
                                                  lineWidth: danmakuOn ? 1.5 : 0.5))
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(PressableButtonStyle())
+                .buttonStyle(RexPressableButtonStyle())
                 .accessibilityLabel("弹幕")
                 .accessibilityAddTraits(danmakuOn ? .isSelected : [])
                 .frame(width: showDanmakuBtn ? 44 : 0, height: 44).clipped().opacity(showDanmakuBtn ? 1 : 0).disabled(!showDanmakuBtn).accessibilityHidden(!showDanmakuBtn)
@@ -420,7 +493,7 @@ struct RexOverlay: View {
                         .overlay(Circle().stroke(.white.opacity(0.25), lineWidth: 0.5))
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(PressableButtonStyle())
+                .buttonStyle(RexPressableButtonStyle())
                 .accessibilityLabel("更多")
             }
         }
@@ -437,7 +510,7 @@ struct RexOverlay: View {
         HStack(spacing: 36) {
             glassButton("gobackward") {
                     onInteract()
-                    coordinator.seek(time: TimeInterval(max(0, coordinator.currentTime - seekSeconds)))
+                    coordinator.seek(time: Double(max(0, coordinator.currentTime - seekSeconds)))
                 }
                 .opacity(showShortcuts && effectiveLive == false ? 1 : 0)
                 .disabled(showShortcuts == false || effectiveLive)
@@ -455,10 +528,10 @@ struct RexOverlay: View {
                     .contentShape(Rectangle())
             }
             .accessibilityLabel(coordinator.isPaused ? "播放" : "暂停")
-            .buttonStyle(PressableButtonStyle())
+            .buttonStyle(RexPressableButtonStyle())
             glassButton("goforward") {
                     onInteract()
-                    coordinator.seek(time: TimeInterval(coordinator.currentTime + seekSeconds))
+                    coordinator.seek(time: Double(coordinator.currentTime + seekSeconds))
                 }
                 .opacity(showShortcuts && effectiveLive == false ? 1 : 0)
                 .disabled(showShortcuts == false || effectiveLive)
@@ -497,14 +570,14 @@ struct RexOverlay: View {
                     .overlay(Capsule().stroke(.white.opacity(0.25), lineWidth: 0.5))
                     .contentShape(Rectangle())
             }
-            .buttonStyle(PressableButtonStyle())
+            .buttonStyle(RexPressableButtonStyle())
             Button(action: dismiss) {
                 Image(systemName: "xmark").font(.caption.bold()).foregroundStyle(.white)
                     .frame(width: 32, height: 32)
                     .background(.ultraThinMaterial, in: Circle())
                     .contentShape(Rectangle())
             }
-            .buttonStyle(PressableButtonStyle())
+            .buttonStyle(RexPressableButtonStyle())
             .accessibilityLabel("本集不再提示")
         }
         .padding(.horizontal, 16).padding(.bottom, 4)
@@ -514,7 +587,7 @@ struct RexOverlay: View {
     private func textButton(_ label: String, width: CGFloat, selected: Bool = false,
                             enabled: Bool = true) -> some View {
         Text(label).font(.headline.bold())
-            .foregroundStyle(selected ? Theme.accent : .white)
+            .foregroundStyle(selected ? RexChromeTheme.accent : .white)
             .lineLimit(1).minimumScaleFactor(0.75)
             .frame(width: width, height: 36)
             .background(.ultraThinMaterial, in: Capsule()) // 底栏文字钮毛玻璃胶囊三内核统一（退修）
@@ -590,7 +663,8 @@ struct RexOverlay: View {
                 .font(.caption.monospacedDigit()).foregroundStyle(.white)
                 .lineLimit(1).frame(width: 56, alignment: .leading)
         }
-        .padding(.horizontal, 16)
+        .padding(.leading, max(16, windowSafeArea.left + 4))
+        .padding(.trailing, max(16, windowSafeArea.right + 4))
         .transition(.asymmetric(insertion: .move(edge: .bottom).combined(with: .opacity),
                                 removal: .move(edge: .bottom).combined(with: .opacity)))
     }
@@ -609,7 +683,7 @@ struct RexOverlay: View {
                     .frame(width: 44, height: 44).contentShape(Rectangle())
                     .shadow(color: .black.opacity(0.5), radius: 2, y: 1)
             }
-            .buttonStyle(PressableButtonStyle())
+            .buttonStyle(RexPressableButtonStyle())
             .accessibilityLabel(coordinator.isPaused ? "播放" : "暂停")
             if showNextBtn { Button { onInteract(); onNext?() } label: {
                 Image(systemName: "forward.end.fill").font(.title3).foregroundStyle(.white)
@@ -617,22 +691,23 @@ struct RexOverlay: View {
                     .opacity(effectiveLive ? 0 : (onNext != nil ? 1 : 0.35)) // 直播不显下一集，留槽不移位
                     .shadow(color: .black.opacity(0.5), radius: 2, y: 1)
             }
-            .buttonStyle(PressableButtonStyle())
+            .buttonStyle(RexPressableButtonStyle())
             .disabled(onNext == nil || effectiveLive)
             .accessibilityLabel("下一集")
             .accessibilityHidden(effectiveLive) // 与选集/倍速同口径，VO 不停在隐形钮
             }
             Spacer(minLength: 8)
-            if showQualityBtn { Button { onInteract(); openPanelKind = openPanelKind == "variants" ? nil : "variants"; onPanel("variants") } label: {
-                textButton(hasVariants ? variantLabel : "清晰度", width: 72, selected: openPanelKind == "variants", enabled: hasVariants)
+            // 无真档位整钮不显（用户真机:灰钮点不动像假的）；
+            // hasVariants 只认标签>1 且有切换回调（各内核传参守卫）
+            if showQualityBtn && hasVariants { Button { onInteract(); openPanelKind = openPanelKind == "variants" ? nil : "variants"; onPanel("variants") } label: {
+                textButton(variantLabel, width: 72, selected: openPanelKind == "variants", enabled: true)
             }
-            .buttonStyle(PressableButtonStyle())
-            .disabled(hasVariants == false)
+            .buttonStyle(RexPressableButtonStyle())
             }
             if showEpisodesBtn { Button { guard !effectiveLive else { return }; onInteract(); openPanelKind = openPanelKind == "episodes" ? nil : "episodes"; onPanel("episodes") } label: {
                 textButton("选集", width: 52, selected: openPanelKind == "episodes", enabled: hasEpisodes && !effectiveLive)
             }
-            .buttonStyle(PressableButtonStyle())
+            .buttonStyle(RexPressableButtonStyle())
             .disabled(hasEpisodes == false || effectiveLive)
             .opacity(effectiveLive ? 0 : 1) // 直播底栏不显选集（新视频实锤），留槽不移位
             .accessibilityHidden(effectiveLive)
@@ -641,7 +716,7 @@ struct RexOverlay: View {
                 textButton(coordinator.rate == 1 ? "倍速" : String(format: "%.2gx", coordinator.rate),
                            width: 60, selected: showSpeed || coordinator.rate != 1, enabled: !effectiveLive)
             }
-            .buttonStyle(PressableButtonStyle())
+            .buttonStyle(RexPressableButtonStyle())
             .disabled(effectiveLive)
             .opacity(effectiveLive ? 0 : 1) // 直播不显倍速死钮，留槽不移位（监工04:19）
             .accessibilityHidden(effectiveLive)
@@ -653,12 +728,13 @@ struct RexOverlay: View {
                         .frame(width: 44, height: 44).contentShape(Rectangle())
                         .shadow(color: .black.opacity(0.5), radius: 2, y: 1)
                 }
-                .buttonStyle(PressableButtonStyle())
+                .buttonStyle(RexPressableButtonStyle())
                 .accessibilityLabel("全屏")
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.bottom, 10)
+        .padding(.leading, max(12, windowSafeArea.left + 4))
+        .padding(.trailing, max(12, windowSafeArea.right + 4))
+        .padding(.bottom, max(10, windowSafeArea.bottom + 4))
         .transition(.asymmetric(insertion: .move(edge: .bottom).combined(with: .opacity),
                                 removal: .move(edge: .bottom).combined(with: .opacity)))
     }
@@ -683,20 +759,20 @@ struct RexOverlay: View {
                             Spacer(minLength: 0)
                         }
                         .font(.subheadline.bold())
-                        .foregroundStyle(coordinator.rate == r ? Theme.accent : .white)
+                        .foregroundStyle(coordinator.rate == r ? RexChromeTheme.accent : .white)
                         .padding(.horizontal, 14).frame(width: 116, height: 38)
                         .background(coordinator.rate == r ? Color.white.opacity(0.16) : .clear,
-                                    in: RoundedRectangle(cornerRadius: Theme.Radius.m))
+                                    in: RoundedRectangle(cornerRadius: RexChromeTheme.Radius.m))
                         .contentShape(Rectangle())
                     }
-                    .buttonStyle(PressableButtonStyle())
+                    .buttonStyle(RexPressableButtonStyle())
                 }
             }
             .padding(8)
         }
         .frame(width: 132)
         .frame(maxHeight: 330)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: Theme.Radius.l))
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: RexChromeTheme.Radius.l))
         .environment(\.colorScheme, .dark)
         .shadow(color: .black.opacity(0.25), radius: 16, y: 6)
     }
@@ -717,12 +793,12 @@ struct RexOverlay: View {
 
     private func setSpeed(_ open: Bool) {
         // 直播倍速菜单死控件封口：入口隐藏之外，打开动作本身也守卫
-        withAnimation(Theme.Motion.base) { showSpeed = open && !effectiveLive }
+        withAnimation(RexChromeTheme.Motion.base) { showSpeed = open && !effectiveLive }
     }
 
     private var windowSafeArea: UIEdgeInsets {
         UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }.first?.windows.first?.safeAreaInsets ?? .zero
+            .compactMap { $0 as? UIWindowScene }.flatMap { $0.windows }.first { $0.isKeyWindow }?.safeAreaInsets ?? .zero
     }
     private var topInset: CGFloat { max(12, windowSafeArea.top + 4) }
     // 状态胶囊只显真实电量：indicatedBitrate 是内容码率不是网速，不冒充 MB/s
@@ -764,7 +840,7 @@ struct RexOverlay: View {
                 .overlay(Circle().stroke(.white.opacity(0.25), lineWidth: 0.5))
                 .contentShape(Rectangle())
         }
-        .buttonStyle(PressableButtonStyle())
+        .buttonStyle(RexPressableButtonStyle())
     }
 }
 
@@ -780,8 +856,7 @@ private struct KernelAirPlayButton: UIViewRepresentable {
     func updateUIView(_ uiView: AVRoutePickerView, context: Context) {}
 }
 
-// MARK: - 等待屏小组件（补-06+13/17，主 target 一份；Aether/FS 独立
-// target 各复制一份同规格小视图，不引主 target 符号）
+// MARK: - 等待屏小组件（与 RexOverlay 同文件三 target 共用一份）
 
 /// 像素条：7 个小方块依次点亮（accent），未亮 accentSoft 底衬，
 /// TimelineView 驱动不占状态；替菊花 ProgressView。
@@ -792,12 +867,12 @@ struct PixelWaitBar: View {
             HStack(spacing: 5) {
                 ForEach(0..<7, id: \.self) { i in
                     RoundedRectangle(cornerRadius: 2)
-                        .fill(i < lit ? Theme.accent : Theme.accentSoft)
+                        .fill(i < lit ? RexChromeTheme.accent : RexChromeTheme.accentSoft)
                         .frame(width: 9, height: 9)
                 }
             }
             .padding(.horizontal, 10).padding(.vertical, 7)
-            .background(Theme.accentSoft, in: Capsule())
+            .background(RexChromeTheme.accentSoft, in: Capsule())
         }
         .accessibilityLabel("加载中")
     }

@@ -61,6 +61,12 @@ struct StreamProbeResult {
     // 清单截断探不到 = nil 不定性。宿主据此翻 isLive，不靠标题/集数猜。
     var isLiveHLS: Bool? = nil
     var liveBasis = "unknown"
+    // HLS master 真档位（清晰度面板用）：标签/地址等长、按画质降序，
+    // currentVariantIndex 对齐 pickVariant 选定档；单档/非 master 为空，
+    // 宿主无档不显按钮（旧版档位只在预探内部选最高档、面板恒灰）
+    var variantLabels: [String] = []
+    var variantURLs: [String] = []
+    var currentVariantIndex = 0
     // 探不到/超时/取头失败：结论不可靠，不进缓存（下次进页重探，不钉死黑屏）
     var inconclusive = false
 }
@@ -492,6 +498,27 @@ enum StreamProbe {
             // master：画质优先选最高码率档（与选档口径一致），记它的 CODECS
             let variants = parseMaster(text, base: url)
             guard let best = pickVariant(variants) else { return result }
+            // 真档位出预探：同 URL 去重、画质降序（码率>像素），
+            // 标签认 RESOLUTION 高度，无高度认码率 Mbps，不编造档位名
+            var seenVariantURLs = Set<String>()
+            let orderedVariants = variants
+                .filter { seenVariantURLs.insert($0.url.absoluteString).inserted }
+                .sorted {
+                    $0.bandwidth != $1.bandwidth ? $0.bandwidth > $1.bandwidth
+                        : $0.width * $0.height > $1.width * $1.height
+                }
+            if orderedVariants.count > 1 {
+                result.variantLabels = orderedVariants.map { v in
+                    if v.height > 0 { return "\(v.height)P" }
+                    if v.bandwidth > 0 {
+                        return String(format: "%.1f Mbps", Double(v.bandwidth) / 1_000_000)
+                    }
+                    return "档位"
+                }
+                result.variantURLs = orderedVariants.map { $0.url.absoluteString }
+                result.currentVariantIndex = orderedVariants
+                    .firstIndex { $0.url == best.url } ?? 0
+            }
             codecs = best.codecs.lowercased()
             playlistURL = best.url
             // HDR身份保守并集（自审P1）：只认最高码率档与内核ABR
@@ -515,6 +542,9 @@ enum StreamProbe {
             guard let media = await fetchText(url: playlistURL, headers: headers) else { result.inconclusive = true; return result }
             var probed = await probeMediaPlaylist(media, playlistURL: playlistURL, headers: headers, codecs: codecs, complete: true)
             probed.audioPlaylistURL = result.audioPlaylistURL
+            probed.variantLabels = result.variantLabels
+            probed.variantURLs = result.variantURLs
+            probed.currentVariantIndex = result.currentVariantIndex
             // master 与分片 init 身份单调合并：旧版 master conclusive
             // 整段覆盖分片，master 报 PQ 而 init 带杜比盒时杜比被吞、
             // master 报 SDR 而 init colr PQ 时 HDR 被吞
@@ -3038,12 +3068,18 @@ private final class ResumeOnce<T> {
 struct RemuxPlayerView: View {
     let url: URL
     var headers: [String: String] = [:]
+    // 四内核续播统一（退修片4二轮）：宿主下传续播位，旧版无此
+    // 参数恒从落盘进度/0 起，与 FS/Aether/AV 会话位不一致
+    var startAt: Double = 0
     var audioURL: URL? = nil
     var audioHeaders: [String: String] = [:]
     let title: String
     // 弹幕在宿主 controller，本页只透传入口/信息/时钟
     var danmakuInfoText: String = "关"
     var onOpenDanmakuPanel: (() -> Void)? = nil
+    // 弹幕层宿主注入，透传内层 MerlinPlayerView 挂画面与
+    // RexOverlay 之间；探测/错误分支不挂，等待页无弹幕压卡
+    var danmakuLayer: AnyView = AnyView(EmptyView())
     var onTime: ((Double) -> Void)? = nil
     var onPlayingChange: ((Bool) -> Void)? = nil
     var onRateChange: ((Double) -> Void)? = nil
@@ -3065,6 +3101,9 @@ struct RemuxPlayerView: View {
     var currentVariant: Int = 0
     var onSelectVariant: ((Int) -> Void)? = nil
     var onNext: (() -> Void)? = nil
+    // 跳片尾标记透传内层 MerlinPlayerView（宿主按 continuousPlay
+    // 声明门控后下传，旧版无此参数内层直读 UD 绕过门控）
+    var skipOutro: Double = 0
 
     @State private var session: RemuxSession?
     @State private var localURL: URL?
@@ -3196,6 +3235,7 @@ struct RemuxPlayerView: View {
             title: title,
             danmakuInfoText: danmakuInfoText,
             onOpenDanmakuPanel: onOpenDanmakuPanel,
+            danmakuLayer: danmakuLayer,
             onTime: { t in
                 // P1-播3：推进越过本轮基线+1s=真播起来，重建计数清零，
                 // 长播多次断网每次都能自动重建（旧版只增不减满 3 次永不再建）
@@ -3224,7 +3264,8 @@ struct RemuxPlayerView: View {
             fallbackLabel: fallbackLabel,
             onErrorFallback: errorFallback,
             onCloseHost: onClose,
-            resumeAt: isLive ? 0 : lastPlayerTime
+            resumeAt: isLive ? 0 : lastPlayerTime,
+            skipOutro: skipOutro
         )
         .ignoresSafeArea()
         .id(localURL.absoluteString)
@@ -3332,6 +3373,11 @@ struct RemuxPlayerView: View {
     }
 
     private func start() async {
+        // 首轮会话种子续播位：内层 resumeAt/重建基线/preroll
+        // 减半同认 lastPlayerTime；重建轮次保留实际播放位
+        if attempt == 0, !isLive, lastPlayerTime == 0, startAt > 0 {
+            lastPlayerTime = startAt
+        }
         session?.stop()
         session = nil
         localURL = nil

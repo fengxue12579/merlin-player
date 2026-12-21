@@ -182,6 +182,101 @@ final class ModelsTests: XCTestCase {
         XCTAssertEqual(item.status, "直播")
     }
 
+    // MARK: Rex 数据契约（1.2.0 全表归一/诊断/上下文）
+
+    func testRexItemFullTableNormalization() throws {
+        let item = try decode(Item.self, """
+        {"id": 9, "type": "tmdb", "title": "剧", "subtitle": "副题",
+         "posterPath": "/p.jpg", "backdropPaths": ["/b1.jpg", "/b1.jpg", "/b2.jpg"],
+         "description": "简介", "releaseDate": "2026-01-01", "mediaType": "tv",
+         "rating": "8.1", "genreItems": [{"id": 18, "title": "剧情"}],
+         "peoples": [{"id": 1, "title": "演员甲", "avatar": "a.jpg", "role": "主角"}],
+         "playerType": "app", "customHeaders": {"Referer": "https://x"},
+         "externalSubtitles": [{"url": "https://x/s.vtt", "title": "中文", "lang": "zh"}],
+         "relatedItems": [{"id": "r1", "title": "相似"}]}
+        """)
+        XCTAssertEqual(item.poster, "/p.jpg")
+        XCTAssertEqual(item.backdrop, "/b1.jpg")
+        XCTAssertEqual(item.backdropPaths, ["/b1.jpg", "/b2.jpg"])
+        XCTAssertEqual(item.summary, "简介")
+        XCTAssertEqual(item.genres, ["剧情"])
+        XCTAssertEqual(item.peoples?.first?.name, "演员甲")
+        XCTAssertEqual(item.peoples?.first?.character, "主角")
+        XCTAssertEqual(item.playerType, .app)
+        XCTAssertEqual(item.externalSubtitles?.first?.lang, "zh")
+        XCTAssertEqual(item.relatedItems?.first?.title, "相似")
+        XCTAssertTrue(item.droppedFields.isEmpty)
+    }
+
+    func testRexDetailEpisodeItemsSynthesizeSourceAndDiagnostics() throws {
+        let detail = try decode(DetailResult.self, """
+        {"id": "d1", "title": "剧", "mediaType": "tv", "tmdbId": 123,
+         "backdropPaths": ["https://x/b.jpg"],
+         "peoples": [{"title": "演员甲", "role": "主角"}],
+         "relatedItems": [{"id": "r1", "title": "相似"}],
+         "episodeItems": [
+           {"id": "e1", "title": "第一集", "overview": "集简介",
+            "airDate": "2026-01-02", "runtime": 45, "season": 1, "episode": 1,
+            "still": "https://x/still.jpg"}
+         ],
+         "continuousPlay": true, "playerType": "system"}
+        """)
+        XCTAssertEqual(detail.sources.count, 1)
+        XCTAssertEqual(detail.sources.first?.episodes.first?.name, "第一集")
+        XCTAssertEqual(detail.sources.first?.episodes.first?.overview, "集简介")
+        XCTAssertEqual(detail.cast?.first?.name, "演员甲")
+        XCTAssertEqual(detail.allStills, ["https://x/b.jpg", "https://x/still.jpg"])
+        XCTAssertEqual(detail.continuousPlay, true)
+        XCTAssertEqual(detail.playerType, .system)
+        let ctx = detail.playbackContext(episode: detail.sources.first?.episodes.first)
+        XCTAssertEqual(ctx.tmdbId, "123")
+        XCTAssertEqual(ctx.season, "1")
+        XCTAssertEqual(ctx.episode, "1")
+        XCTAssertNil(ctx.params(includeTitle: false)["title"])
+        XCTAssertEqual(ctx.params(includeTitle: true)["title"], "剧")
+    }
+
+    func testRexDroppedFieldDiagnosticAndResolveAliases() throws {
+        let detail = try decode(DetailResult.self, """
+        {"id": "d1", "title": "剧", "relatedItems": "不是数组", "sources": []}
+        """)
+        XCTAssertTrue(detail.droppedFields.contains("relatedItems"))
+        XCTAssertTrue(detail.droppedFields.contains("type")) // type 缺失记诊断（F4）
+        XCTAssertTrue(detail.contractDiagnostics.contains { $0.field == "relatedItems" })
+        let r = try decode(ResolveResult.self, """
+        {"name": "4K", "url": "https://x/v.m3u8", "playerType": "system",
+         "customHeaders": {"Referer": "https://x"},
+         "externalSubtitles": [{"url": "https://x/s.vtt", "title": "中文", "lang": "zh"}],
+         "variants": [{"name": "1080P", "url": "https://x/1080.m3u8",
+                       "description": "高清", "playerType": "app"}]}
+        """)
+        XCTAssertEqual(r.playerType, .system)
+        XCTAssertEqual(r.headers?["Referer"], "https://x")
+        XCTAssertEqual(r.subtitles?.first?.label, "中文")
+        XCTAssertEqual(r.subtitles?.first?.lang, "zh")
+        XCTAssertEqual(r.variants?.first?.label, "1080P")
+        XCTAssertEqual(r.variants?.first?.playerType, .app)
+    }
+
+    func testModuleValidatorAndI18n() {
+        let bad: [String: Any] = [
+            "id": "x", "modules": [
+                ["id": "res", "functionName": "res", "type": "stream"],
+                ["id": "s", "functionName": "s", "type": "search"],
+            ],
+            "globalParams": [["name": "k", "title": "密钥", "type": "password", "value": 123]],
+        ]
+        let issues = ModuleValidator.validate(metadata: bad).map { $0.field }
+        XCTAssertTrue(issues.contains("title"))
+        XCTAssertTrue(issues.contains("loadResource"))
+        XCTAssertTrue(issues.contains("search"))
+        XCTAssertTrue(issues.contains("param.k.value"))
+        let dicts = ["zh-Hant": ["首页": "首頁"], "zh": ["首页": "主页"]]
+        XCTAssertEqual(ModuleI18n.translate("首页", language: "zh-TW", dictionaries: dicts), "首頁")
+        XCTAssertEqual(ModuleI18n.translate("首页", language: "zh_CN", dictionaries: dicts), "主页")
+        XCTAssertEqual(ModuleI18n.translate("未知", language: "en", dictionaries: dicts), "未知")
+    }
+
     // MARK: JSONValue
 
     func testJSONValueRoundTripAndFoundation() throws {
@@ -192,5 +287,416 @@ final class ModelsTests: XCTestCase {
         let array = try XCTUnwrap(foundation["a"] as? [Any])
         XCTAssertEqual(array.count, 4)
         XCTAssertTrue(array[3] is NSNull)
+    }
+    // MARK: 监工1.2.0退修 F1 数组形态 / F4-F7 / actions / videoUrl
+
+    func testRexArrayFormsHomeDetailResource() throws {
+        // example-module.js 形态：loadHome/loadDetail/loadResource 全回数组
+        let home = try decode(HomeResult.self, """
+        [{"id":"1","type":"url","title":"示例片","subtitle":"2026",
+          "posterPath":"https://example.com/p.jpg",
+          "backdropPaths":["https://example.com/b.jpg"],
+          "description":"简介","link":"https://example.com/detail/1"}]
+        """)
+        XCTAssertEqual(home.items.first?.title, "示例片")
+        XCTAssertEqual(home.items.first?.poster, "https://example.com/p.jpg")
+        XCTAssertTrue(home.categories.isEmpty)
+        let list = try decode(ListResult.self,
+                              #"[{"id":"1","type":"url","title":"片"}]"#)
+        XCTAssertEqual(list.items.count, 1)
+        XCTAssertEqual(list.page, 1)
+        let detail = try decode(DetailResult.self, """
+        [{"id":"1","type":"url","title":"示例片",
+          "episodeItems":[{"id":"e1","title":"第1集"}],
+          "relatedItems":[],"peoples":[]}]
+        """)
+        XCTAssertEqual(detail.title, "示例片")
+        XCTAssertEqual(detail.sources.first?.episodes.first?.name, "第1集")
+        XCTAssertFalse(detail.droppedFields.contains("relatedItems")) // 空不误报
+        let res = try decode(ResolveResult.self, """
+        [{"name":"1080P","url":"https://example.com/v.m3u8",
+          "description":"高清","customHeaders":{},"playerType":""},
+         {"name":"720P","url":"https://example.com/720.m3u8","playerType":"app"}]
+        """)
+        XCTAssertEqual(res.url, "https://example.com/v.m3u8")
+        XCTAssertEqual(res.variants?.count, 2)
+        XCTAssertEqual(res.variants?.last?.label, "720P")
+        XCTAssertNil(res.playerType) // playerType:"" 未声明（F6）
+        XCTAssertEqual(res.variants?.last?.playerType, .app)
+    }
+
+    func testRexArrayEmptyDetailResourceHumanError() {
+        XCTAssertThrowsError(try decode(DetailResult.self, "[]")) { error in
+            XCTAssertTrue("\(error)".contains("loadDetail"))
+        }
+        XCTAssertThrowsError(try decode(ResolveResult.self, "[]")) { error in
+            XCTAssertTrue("\(error)".contains("loadResource"))
+        }
+        // 首页空数组是合法无内容，不抛
+        XCTAssertNoThrow(try decode(HomeResult.self, "[]"))
+    }
+
+    func testItemIdTypeMissingDiagnosticsAndMediaTypeNotType() throws {
+        let item = try decode(Item.self,
+                              #"{"title":"无id无type","mediaType":"tv"}"#)
+        XCTAssertFalse(item.id.isEmpty) // 临时 id 仍合成保身份
+        XCTAssertTrue(item.droppedFields.contains("id"))
+        XCTAssertTrue(item.droppedFields.contains("type"))
+        XCTAssertNil(item.type) // mediaType 不进 type（F4）
+        XCTAssertEqual(item.mediaType, "tv")
+        XCTAssertTrue(item.contractDiagnostics.contains { $0.field == "id" })
+        XCTAssertTrue(item.contractDiagnostics.contains { $0.field == "type" })
+        // droppedFields 编解码往返不丢（F5 入 CodingKeys）
+        let data = try JSONEncoder().encode(item)
+        let back = try JSONDecoder().decode(Item.self, from: data)
+        XCTAssertTrue(back.droppedFields.contains("id"))
+        XCTAssertEqual(back.id, item.id)
+    }
+
+    func testScalarShapeWrongDiagnosticsAndNullNotDropped() throws {
+        let item = try decode(Item.self, """
+        {"id":"1","type":"url","title":"片","rating":"abc",
+         "playerType":"weird","customHeaders":"不是对象",
+         "relatedItems":null,"season":"x"}
+        """)
+        for field in ["rating", "playerType", "customHeaders", "season"] {
+            XCTAssertTrue(item.droppedFields.contains(field), field)
+        }
+        XCTAssertFalse(item.droppedFields.contains("relatedItems")) // null 不误报
+        XCTAssertNil(item.rating)
+        XCTAssertNil(item.playerType)
+        let detail = try decode(DetailResult.self, """
+        {"id":"d1","type":"url","title":"剧","relatedItems":[],
+         "rating":"abc","playerType":"weird","sources":[]}
+        """)
+        XCTAssertTrue(detail.droppedFields.contains("rating"))
+        XCTAssertTrue(detail.droppedFields.contains("playerType"))
+        XCTAssertFalse(detail.contractDiagnostics.contains {
+            $0.field == "relatedItems"
+        }) // 空 relatedItems 不报缺失
+    }
+
+    func testPlayerTypeParseEmptyNilAutoExplicit() {
+        XCTAssertNil(PlayerTypeHint.parse(""))
+        XCTAssertNil(PlayerTypeHint.parse("  "))
+        XCTAssertNil(PlayerTypeHint.parse(nil))
+        XCTAssertEqual(PlayerTypeHint.parse("auto"), .auto)
+        XCTAssertEqual(PlayerTypeHint.parse("system"), .system)
+        XCTAssertNil(PlayerTypeHint.parse("weird"))
+    }
+
+    func testCrashClampBoundaries() throws {
+        // flexInt 2^63 边界：旧版 v<=Double(Int.max) 时 Int(2^63) trap
+        let item = try decode(Item.self, """
+        {"id":"1","type":"url","title":"片",
+         "season":9223372036854775808,"episode":1e30,"runtime":-9223372036854775808}
+        """)
+        XCTAssertNil(item.season)
+        XCTAssertNil(item.episode)
+        XCTAssertEqual(item.runtime, Int.min)
+        // playbackContext duration 1e30 不崩且钳制
+        let detail = try decode(DetailResult.self, """
+        {"id":"d1","type":"url","title":"剧","duration":1e30,"sources":[]}
+        """)
+        XCTAssertEqual(detail.playbackContext().runtime, "31536000")
+        let nanDetail = try decode(DetailResult.self, """
+        {"id":"d1","type":"url","title":"剧","duration":"nan","sources":[]}
+        """)
+        XCTAssertEqual(nanDetail.playbackContext().runtime, "")
+    }
+
+    func testItemActionsFullTableRoundTripAndDetailVideoUrl() throws {
+        let item = try decode(Item.self, """
+        {"id":"1","type":"url","title":"片","actions":[
+          {"id":"fav","title":"收藏","functionName":"toggleFav","icon":"heart","n":3}]}
+        """)
+        XCTAssertEqual(item.actions?.first?.id, "fav")
+        XCTAssertEqual(item.actions?.first?.functionName, "toggleFav")
+        XCTAssertEqual(item.actions?.first?.extra["icon"], .string("heart"))
+        let data = try JSONEncoder().encode(item)
+        let back = try JSONDecoder().decode(Item.self, from: data)
+        XCTAssertEqual(back.actions, item.actions) // 全表往返不丢未知字段
+        let detail = try decode(DetailResult.self, """
+        {"id":"d1","type":"url","title":"剧",
+         "videoUrl":"https://x/direct.m3u8","sources":[]}
+        """)
+        XCTAssertEqual(detail.videoUrl, "https://x/direct.m3u8")
+        let dData = try JSONEncoder().encode(detail)
+        XCTAssertEqual(try JSONDecoder().decode(DetailResult.self, from: dData)
+            .videoUrl, "https://x/direct.m3u8")
+    }
+
+    func testPosterResolverRelativeBase() {
+        XCTAssertEqual(PosterURLResolver.resolve("/p.jpg",
+                                                 base: "https://example.com/api/"),
+                       "https://example.com/p.jpg")
+        XCTAssertEqual(PosterURLResolver.resolve("img/p.jpg",
+                                                 base: "https://example.com/api/"),
+                       "https://example.com/api/img/p.jpg")
+        XCTAssertEqual(PosterURLResolver.resolve("https://cdn.x/p.jpg",
+                                                 base: "https://example.com"),
+                       "https://cdn.x/p.jpg")
+        XCTAssertEqual(PosterURLResolver.resolve("/p.jpg", base: nil), "/p.jpg")
+        XCTAssertNil(PosterURLResolver.resolve("", base: "https://example.com"))
+        // TMDB 原始路径：CDN 目录拼接，不被 RFC 相对解析丢尺寸段
+        XCTAssertEqual(PosterURLResolver.resolve(
+            "/abc.jpg", base: PosterURLResolver.tmdbImageBase),
+            "https://image.tmdb.org/t/p/w500/abc.jpg")
+        XCTAssertEqual(PosterURLResolver.resolve(
+            "https://cdn.x/p.jpg", base: PosterURLResolver.tmdbImageBase),
+            "https://cdn.x/p.jpg")
+    }
+
+    func testImageBaseURLSourcePriority() {
+        // 落盘 metadata 声明优先于已存参数与声明默认值
+        XCTAssertEqual(JSModule.resolveImageBase(
+            stored: "https://meta.example.com/",
+            savedConfig: ["baseUrl": "https://saved.example.com/"],
+            declarationJSONs: [#"{"globalParams":[{"name":"baseUrl","value":"https://decl.example.com/"}]}"#]),
+            "https://meta.example.com/")
+        // 畸形落盘不遮蔽已存参数值
+        XCTAssertEqual(JSModule.resolveImageBase(
+            stored: "not a url",
+            savedConfig: ["imageBaseUrl": "https://saved.example.com/img/"],
+            declarationJSONs: [nil]),
+            "https://saved.example.com/img/")
+        // 声明默认值：globalParams 首 placeholders（官方 input 默认）
+        XCTAssertEqual(JSModule.resolveImageBase(
+            stored: nil, savedConfig: [:],
+            declarationJSONs: [#"{"globalParams":[{"name":"baseUrl","type":"input","placeholders":[{"value":"https://decl.example.com/"}]}]}"#]),
+            "https://decl.example.com/")
+        // configSchema 数组条目 key 命中
+        XCTAssertEqual(JSModule.resolveImageBase(
+            stored: nil, savedConfig: [:],
+            declarationJSONs: [#"[{"key":"baseURL","default":"https://cfg.example.com/"}]"#]),
+            "https://cfg.example.com/")
+        // 全无声明=nil，不拼 link 域名不猜站方域名
+        XCTAssertNil(JSModule.resolveImageBase(
+            stored: nil, savedConfig: ["other": "https://x.example.com"],
+            declarationJSONs: [#"{"globalParams":[{"name":"token","value":"https://x.example.com"}]}"#]))
+        // JSModule 落盘字段往返 + 旧盘缺键解码
+        let m = JSModule(id: "m1", name: "M", version: "1", icon: nil,
+                         code: "", sourceURL: nil, configSchemaJSON: nil,
+                         capabilities: nil, envPaths: nil, readme: nil,
+                         subscriptionId: nil, subscriptionName: nil,
+                         subscriptionURL: nil,
+                         baseUrl: "https://meta.example.com/")
+        XCTAssertEqual(m.imageBaseURL, "https://meta.example.com/")
+    }
+
+    func testModuleValidatorJSONEntryAndJSModuleDiagnostics() throws {
+        let bad = Data(#"{"id":"x","modules":[]}"#.utf8)
+        XCTAssertFalse(ModuleValidator.validate(jsonData: bad).isEmpty)
+        XCTAssertEqual(ModuleValidator.validate(jsonData: Data("nope".utf8))
+            .first?.field, "WidgetMetadata")
+        var module = JSModule(id: "m1", name: "模块", version: "1.0.0",
+                              code: "")
+        XCTAssertTrue(module.contractDiagnostics.isEmpty) // 旧 Hamo 不误报
+        module.requiredVersion = "0.0.6"
+        module.actionsJSON = #"{"globalActions":[{"id":"a"}]}"#
+        let fields = module.contractDiagnostics.map { $0.field }
+        XCTAssertTrue(fields.contains("globalActions.functionName"))
+        XCTAssertEqual(module.displayName(
+            language: "zh-TW",
+            i18nJSON: #"{"zh-Hant":{"模块":"模組"}}"#), "模組")
+        // 落盘词典版（片⑤集成）：i18nJSON 存 JSModule 后直调
+        module.i18nJSON = #"{"zh-Hant":{"模块":"模組"}}"#
+        XCTAssertEqual(module.displayName(language: "zh-TW"), "模組")
+        XCTAssertEqual(module.displayName(language: "en"), "模块")
+    }
+
+    func testVariantsSameIdDifferentUrlKept() throws {
+        // 同 id（label 兜底相同）不同 url 是不同档逐条保留，
+        // 只去完全相同条目，重复 id 消歧（片④边界/片⑤集成）
+        let json = """
+        {"url":"https://x/a.m3u8","variants":[
+          {"label":"4K","url":"https://x/a.m3u8"},
+          {"label":"4K","url":"https://x/b.m3u8"},
+          {"label":"4K","url":"https://x/a.m3u8"}]}
+        """
+        let r = try JSONDecoder().decode(
+            ResolveResult.self, from: Data(json.utf8))
+        XCTAssertEqual(r.variants?.map { $0.url },
+                       ["https://x/a.m3u8", "https://x/b.m3u8"])
+        XCTAssertEqual(r.variants?.map { $0.id }, ["4K", "4K#2"])
+        // Rex 数组形态同口径
+        let arr = """
+        [{"name":"4K","url":"https://x/a.m3u8"},
+         {"name":"4K","url":"https://x/b.m3u8"}]
+        """
+        let r2 = try JSONDecoder().decode(
+            ResolveResult.self, from: Data(arr.utf8))
+        XCTAssertEqual(r2.variants?.count, 2)
+        XCTAssertEqual(Set(r2.variants?.map { $0.id } ?? []).count, 2)
+    }
+
+    // MARK: 审计退修片①二轮 P1/P2
+
+    func testAuditP1DetailIsLiveNotDroppedAndRatingInf() throws {
+        // isLive 明明给了不许误报 dropped（旧版诊断在赋值前读 nil）
+        let live = try decode(DetailResult.self, """
+        {"id":"d1","type":"url","title":"主播","isLive":true,"sources":[]}
+        """)
+        XCTAssertTrue(live.isLiveContent)
+        XCTAssertFalse(live.droppedFields.contains("isLive"))
+        let vod = try decode(DetailResult.self, """
+        {"id":"d2","type":"url","title":"剧","isLive":false,"sources":[]}
+        """)
+        XCTAssertFalse(vod.droppedFields.contains("isLive"))
+        // rating inf/1e999 不上屏，落别名或 nil 并记 dropped
+        let inf = try decode(DetailResult.self, """
+        {"id":"d3","type":"url","title":"剧","rating":"inf","score":"8.5",
+         "doubanRating":"1e999","sources":[]}
+        """)
+        XCTAssertEqual(inf.rating, 8.5)
+        XCTAssertNil(inf.doubanRating)
+        XCTAssertTrue(inf.droppedFields.contains("doubanRating"))
+    }
+
+    func testAuditP1StringListObjectForms() throws {
+        // 对象形态死分支：genres/backdropPaths/actors 对象数组全认
+        let detail = try decode(DetailResult.self, """
+        {"id":"d1","type":"url","title":"剧",
+         "genres":[{"title":"剧情"},{"name":"悬疑"}],
+         "backdropPaths":[{"url":"https://x/b1.jpg"},{"path":"https://x/b2.jpg"}],
+         "actors":[{"name":"演员甲"},{"title":"演员乙"}],
+         "sources":[]}
+        """)
+        XCTAssertEqual(detail.genres, ["剧情", "悬疑"])
+        XCTAssertEqual(detail.backdropPaths,
+                       ["https://x/b1.jpg", "https://x/b2.jpg"])
+        XCTAssertEqual(detail.actors, ["演员甲", "演员乙"])
+        XCTAssertFalse(detail.droppedFields.contains("genres"))
+        XCTAssertFalse(detail.droppedFields.contains("actors"))
+        // 混排 + 单对象形态
+        let item = try decode(Item.self, """
+        {"id":"1","type":"url","title":"片",
+         "genres":["剧情",{"title":"悬疑"}],
+         "backdropPaths":{"url":"https://x/b.jpg"}}
+        """)
+        XCTAssertEqual(item.genres, ["剧情", "悬疑"])
+        XCTAssertEqual(item.backdropPaths, ["https://x/b.jpg"])
+        // 空集合不误报 dropped、不遮蔽 genreItems 兜底
+        let empty = try decode(Item.self, """
+        {"id":"2","type":"url","title":"片","genres":[],
+         "genreItems":[{"id":1,"title":"剧情"}],"backdropPaths":[]}
+        """)
+        XCTAssertEqual(empty.genres, ["剧情"])
+        XCTAssertFalse(empty.droppedFields.contains("genres"))
+        XCTAssertFalse(empty.droppedFields.contains("backdropPaths"))
+        // 对象无可用键 = 形态错记 dropped，不静默吞
+        let bad = try decode(Item.self, """
+        {"id":"3","type":"url","title":"片","genres":[{"id":7}]}
+        """)
+        XCTAssertTrue(bad.droppedFields.contains("genres"))
+    }
+
+    func testAuditP1ContractDiagnosticsNoFakeModulesAndParseFailure() {
+        var module = JSModule(id: "m1", name: "模块", version: "1.0.0",
+                              code: "")
+        module.requiredVersion = "0.0.6"
+        module.paramsJSON = #"{"globalParams":[]}"#
+        // modules 未落盘不报假「入口列表缺失」
+        XCTAssertFalse(module.contractDiagnostics.contains {
+            $0.field == "modules"
+        })
+        // 落盘 JSON 损坏明示，不静默
+        module.paramsJSON = "{损坏"
+        XCTAssertTrue(module.contractDiagnostics.contains {
+            $0.field == "paramsJSON"
+        })
+        module.actionsJSON = #"["不是对象"]"#
+        XCTAssertTrue(module.contractDiagnostics.contains {
+            $0.field == "actionsJSON"
+        })
+        // Validator 形态错与缺失分开
+        let issues = ModuleValidator.validate(metadata: [
+            "id": 123, "title": "t", "version": "1",
+            "requiredVersion": "0.0.6", "modules": "不是数组",
+            "globalParams": ["name": "k"],
+        ])
+        XCTAssertTrue(issues.contains {
+            $0.field == "id" && $0.issue.contains("形态错误")
+        })
+        XCTAssertTrue(issues.contains {
+            $0.field == "modules" && $0.issue.contains("形态错误")
+        })
+        XCTAssertTrue(issues.contains {
+            $0.field == "globalParams" && $0.issue.contains("形态错误")
+        })
+    }
+
+    func testAuditP1ResolveEmptyURLVariantsAudioAndPromotion() throws {
+        // keyed 主 url 空、variants 有可播档：首档提升主 url
+        let promoted = try decode(ResolveResult.self, """
+        {"url":"","variants":[
+          {"label":"空档","url":""},
+          {"label":"1080P","url":"https://x/1080.m3u8","playerType":"app"}]}
+        """)
+        XCTAssertEqual(promoted.url, "https://x/1080.m3u8")
+        XCTAssertEqual(promoted.variants?.count, 1)
+        XCTAssertEqual(promoted.playerType, .app)
+        XCTAssertTrue(promoted.droppedFields.contains("variants"))
+        // 全空档蒙混不过守卫
+        XCTAssertThrowsError(try decode(ResolveResult.self, """
+        {"url":"","variants":[{"label":"空档","url":""}]}
+        """))
+        // 只剩 audio（无视频）蒙混不过
+        XCTAssertThrowsError(try decode(ResolveResult.self, """
+        {"url":"","audio":{"url":"https://x/a.m4a"}}
+        """))
+        // audio 空 url 假轨丢弃记诊断，主 url 正常放行
+        let fakeAudio = try decode(ResolveResult.self, """
+        {"url":"https://x/v.m3u8","audio":{"url":""}}
+        """)
+        XCTAssertNil(fakeAudio.audio)
+        XCTAssertTrue(fakeAudio.droppedFields.contains("audio"))
+    }
+
+    func testAuditP2AliasEmptySetsSubtitleDedupeNegativeContext() throws {
+        // 别名空集合不遮蔽真值
+        let cat = try decode(Category.self, """
+        {"id":"c1","name":"电影","filters":[],
+         "filter":[{"key":"area","name":"地区",
+                    "options":[],"value":[{"n":"大陆","v":"cn"}]}],
+         "children":[],"subcategories":[{"id":"sub1","name":"国产剧"}]}
+        """)
+        XCTAssertEqual(cat.filters?.first?.options.first?.value, "cn")
+        XCTAssertEqual(cat.children?.first?.id, "sub1")
+        let r = try decode(ResolveResult.self, """
+        {"url":"https://x/v.m3u8","customHeaders":{},
+         "headers":{"Referer":"https://x"},
+         "subtitles":[
+           {"url":"","title":"空"},
+           {"url":"https://x/s.vtt","title":"中文","lang":"zh"},
+           {"url":"https://x/s.vtt","title":"中文","lang":"zh"},
+           {"url":"https://x/s.vtt","title":"English","lang":"en"}]}
+        """)
+        XCTAssertEqual(r.headers?["Referer"], "https://x")
+        // 空 url 丢、完全相同去重、同 url 不同语言保留且 id 不撞
+        XCTAssertEqual(r.subtitles?.count, 2)
+        XCTAssertEqual(Set(r.subtitles?.map { $0.id } ?? []).count, 2)
+        // 负数上下文不进 params
+        let detail = try decode(DetailResult.self, """
+        {"id":"d1","type":"url","title":"剧","season":-1,"episode":-2,
+         "runtime":-5,"sources":[]}
+        """)
+        let params = detail.playbackContext().params(includeTitle: true)
+        XCTAssertNil(params["season"])
+        XCTAssertNil(params["episode"])
+        XCTAssertNil(params["runtime"])
+    }
+
+    func testAuditEpisodeSourceDisambiguation() throws {
+        let detail = try decode(DetailResult.self, """
+        {"id":"d1","type":"url","title":"剧","sources":[
+          {"id":"line","name":"线路A","episodes":[
+            {"id":"e1","name":"第1集"},{"id":"e1","name":"第1集备"}]},
+          {"id":"line","name":"线路B","episodes":[
+            {"id":"e1","name":"第1集"}]}]}
+        """)
+        XCTAssertEqual(detail.sources.map { $0.id }, ["line", "line#2"])
+        XCTAssertEqual(detail.sources.first?.episodes.map { $0.id },
+                       ["e1", "e1#2"])
     }
 }

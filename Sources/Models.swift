@@ -49,6 +49,32 @@ struct FlexString: Codable, Hashable {
     }
 }
 
+/// stringList 元素：标量（串/数/布尔）或对象 {title|name|url|path}。
+/// value=nil 表示形态全错（对象无可用键/嵌套数组），由 stringList
+/// 整字段判 dropped，不拿空串冒充解析成功。
+struct StringListElement: Decodable {
+    var value: String?
+    init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        if c.decodeNil() { value = ""; return }
+        if let s = try? c.decode(String.self) { value = s; return }
+        if let b = try? c.decode(Bool.self) { value = String(b); return }
+        if let n = try? c.decode(Int64.self) { value = String(n); return }
+        if let n = try? c.decode(UInt64.self) { value = String(n); return }
+        if let n = try? c.decode(Double.self) {
+            value = n.isFinite ? String(n) : nil; return
+        }
+        if let dict = try? c.decode([String: FlexString].self) {
+            value = LiveClassifier.firstNonEmpty(
+                [dict["title"]?.value, dict["name"]?.value,
+                 dict["url"]?.value, dict["path"]?.value])
+                ?? (dict.isEmpty ? "" : nil)
+            return
+        }
+        value = nil
+    }
+}
+
 extension KeyedDecodingContainer {
     // P1-宿1：字段缺失/null 回空数组（协议容忍），字段存在但形态错误抛带字段名
     // 的错误，不再吞成空列表让界面误报「无内容」
@@ -61,13 +87,325 @@ extension KeyedDecodingContainer {
                 debugDescription: "\(key.stringValue) 字段形态错误（期望数组）: \(error.localizedDescription)")
         }
     }
+    /// 字段存在且非 null：null 是「未报」不是形态错，不记 droppedFields
+    /// （relatedItems:null 旧版误报丢弃，监工 F5）
+    func presentNonNull(_ key: Key) -> Bool {
+        contains(key) && (try? decodeNil(forKey: key)) != true
+    }
     func flexString(_ key: Key) -> String? {
         (try? decodeIfPresent(FlexString.self, forKey: key))??.value
     }
     func flexStringDict(_ key: Key) -> [String: String]? {
-        guard let raw = (try? decodeIfPresent([String: FlexString].self, forKey: key)) ?? nil
+        guard let raw = (try? decodeIfPresent([String: FlexString].self, forKey: key)) ?? nil,
+              !raw.isEmpty
         else { return nil }
+        // 空对象是「未报」不是真值：customHeaders:{} 不得遮蔽
+        // headers 别名里的真值（别名空集合遮蔽同族）
         return raw.mapValues { $0.value }
+    }
+    // Rex 契约数值/布尔容错：字符串数字、0/1 布尔都认，非有限值视为未报
+    func flexDouble(_ keys: [Key]) -> Double? {
+        for key in keys {
+            if let v = flexString(key).flatMap(Double.init), v.isFinite { return v }
+        }
+        return nil
+    }
+    /// 评分别名链：跳过 0/负数/非有限（inf/nan）取首个正有限值。
+    /// Detail 旧版 compactMap(Double).first{$0>0} 把 "inf"/1e999
+    /// 当真分上屏（rating inf），且 rating=0 须落 score 别名。
+    func flexPositiveDouble(_ keys: [Key]) -> Double? {
+        for key in keys {
+            if let v = flexString(key).flatMap(Double.init),
+               v.isFinite, v > 0 { return v }
+        }
+        return nil
+    }
+    func flexInt(_ keys: [Key]) -> Int? {
+        for key in keys {
+            // 上界须严格 < 2^63：Double(Int.max) 本身舍入为 2^63，
+            // v == 2^63 时 Int(v) trap（监工 F7 崩溃钳制）
+            if let v = flexString(key).flatMap(Double.init), v.isFinite,
+               v >= -9223372036854775808.0, v < 9223372036854775808.0 { return Int(v) }
+        }
+        return nil
+    }
+    func flexBool(_ keys: [Key]) -> Bool? {
+        LiveClassifier.boolValue(firstOf: keys.map { flexString($0) })
+    }
+    // 字符串表容错：["a"] / [{title|name|url|path:"a"}] / "a" /
+    // {title|name|url|path:"a"} 四形态（含混排），去空去重保序。
+    // 旧版先解 [FlexString]：对象元素被 FlexString 吞成空串且不抛错，
+    // 对象形态分支恒为死分支（genres/backdropPaths/actors 对象数组
+    // 全丢）。现逐元素形态判别：标量转串、对象取 title/name/url/path，
+    // 任一元素形态全错（无可用键）整字段回 nil 记 droppedFields，
+    // 不静默丢一半。字段缺失/null 回 nil；存在但为空集合/空串回 []
+    // （「未报内容」不是形态错，调用方 note 不误报 dropped）。
+    func stringList(_ key: Key) -> [String]? {
+        guard contains(key), (try? decodeNil(forKey: key)) != true else { return nil }
+        var raw: [String] = []
+        if let list = (try? decodeIfPresent([StringListElement].self, forKey: key)) ?? nil {
+            guard list.allSatisfy({ $0.value != nil }) else { return nil }
+            raw = list.compactMap { $0.value }
+        } else if let one = (try? decodeIfPresent(StringListElement.self, forKey: key)) ?? nil,
+                  let v = one.value {
+            raw = [v]
+        } else { return nil }
+        var seen = Set<String>()
+        return raw.compactMap { LiveClassifier.firstNonEmpty([$0]) }
+            .filter { seen.insert($0).inserted }
+    }
+    func firstString(_ keys: [Key]) -> String? {
+        LiveClassifier.firstNonEmpty(keys.map { flexString($0) })
+    }
+}
+
+// MARK: - Rex 数据契约（1.2.0 全面对照重构 P0 单源）
+// 模块只交数据、App 同壳渲染：条目/详情/资源/字幕/弹幕字段表对齐 Rex
+// 官方 skill（2026-12-17 复核版），旧 Hamo 形态字段并存兼容。字段类型
+// 写错不再整组静默丢：能容错的归一，不能的记 droppedFields 供诊断台
+// 明示（Rex 口径：类型错整组可能丢弃且诊断标明）。
+
+/// playerType 声明：system 优先系统播放器、app 优先软件解码。
+/// 空串/缺失 = 未声明（nil，宿主自动选），只有显式 "auto" 才记 .auto
+/// （监工 F6：旧版 parse("")=.auto 把未声明冒充显式声明，诊断失真）。
+/// 声明优先、宿主兜底（HDR/杜比/代理档等宿主硬约束仍可覆盖并记日志）。
+enum PlayerTypeHint: String, Codable, Hashable {
+    case system, app, auto
+    static func parse(_ raw: String?) -> PlayerTypeHint? {
+        switch raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "system", "avplayer", "native": return .system
+        case "app", "software", "ffmpeg", "aether", "fsplayer", "fs": return .app
+        case "auto": return .auto
+        default: return nil
+        }
+    }
+}
+
+/// Rex 数组形态归一（监工 F1）：loadHome/search 回 [条目]、loadDetail
+/// 回 [详情条目]、loadResource 回 [资源]，旧版 Home/Detail/Resolve 只
+/// keyed 解码，Rex 模块首页/详情/资源全挂（loadDetail 回 [] 亦挂）。
+/// 归一在 Models 解码层做，call 层（JSModuleHost）不改也成立：
+/// 列表数组→items、详情数组取首（空数组人话错）、资源数组→variants。
+enum RexArrayForm {
+    static func isArray(_ decoder: Decoder) -> Bool {
+        (try? decoder.unkeyedContainer()) != nil
+    }
+    static func emptyError(_ what: String) -> DecodingError {
+        DecodingError.dataCorrupted(.init(
+            codingPath: [],
+            debugDescription: "\(what) 返回空数组：无可用内容（Rex 约定找不到应抛错，不返空数组）"))
+    }
+}
+
+/// posterPath 等相对路径基址拼接：基址来源定版（退修片①）——
+/// ①JSModule.baseUrl（metadata 声明 baseUrl/imageBaseUrl 落盘，
+/// 优先）②用户保存的同名 globalParam 值（moduleConfig）③声明
+/// 默认值（paramsJSON/configSchemaJSON 的 globalParams/config
+/// 条目 value/首 placeholders）。Rex 官方字段表无 baseUrl（官网
+/// SKILL.md 2026-12-21 复核：TMDB 条目给原始图片路径、type:url
+/// 条目图片字段无基址声明），故 baseUrl 是宿主扩展声明：模块
+/// 声明了才有，未声明不拼 link 域名、不猜站方域名。TMDB 条目
+/// （type:"tmdb"）原始路径按官方口径拼 TMDB 图片 CDN。
+/// 绝对 URL 原样返回，相对路径按 RFC3986 相对基址解析；
+/// 基址非法回原值不编造。
+enum PosterURLResolver {
+    /// TMDB 原始图片路径（"/abc.jpg"）的 CDN 基址（官方口径：
+    /// type:"tmdb" 条目 posterPath/backdropPath 给原始路径，
+    /// 宿主拼 image.tmdb.org/t/p/<尺寸>，不拼模块/link 域名）
+    static let tmdbImageBase = "https://image.tmdb.org/t/p/w500/"
+
+    /// 基址合法性单源：trim 后须 http/https 且有 host，
+    /// 否则视为未声明（不拿畸形声明拼图）
+    static func validatedBase(_ raw: String?) -> String? {
+        guard let t = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !t.isEmpty, let u = URL(string: t),
+              u.scheme == "http" || u.scheme == "https",
+              let host = u.host, !host.isEmpty
+        else { return nil }
+        return t
+    }
+
+    /// 条目图基址单源：任一 type 为 tmdb 走 TMDB CDN，其余走
+    /// 模块声明基址（JSModule.imageBaseURL）；都无则 nil，
+    /// 相对图落占位不猜域名
+    static func moduleBase(_ module: JSModule?,
+                           itemTypes: [String?]) -> String? {
+        if itemTypes.contains(where: {
+            $0?.trimmingCharacters(in: .whitespaces).lowercased() == "tmdb"
+        }) { return tmdbImageBase }
+        return module?.imageBaseURL
+    }
+
+    static func resolve(_ raw: String?, base: String?) -> String? {
+        guard let raw, !raw.trimmingCharacters(in: .whitespaces).isEmpty
+        else { return nil }
+        let lower = raw.lowercased()
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://")
+            || lower.hasPrefix("data:") { return raw }
+        // TMDB 原始路径带前导斜杠但不是站根相对路径：RFC3986
+        // 相对解析会把 /t/p/w500 整段丢掉，必须按 CDN 目录拼接
+        if let base, URL(string: base)?.host == "image.tmdb.org",
+           raw.hasPrefix("/") {
+            return base.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                + raw
+        }
+        guard let base, let baseURL = URL(string: base),
+              baseURL.scheme == "http" || baseURL.scheme == "https",
+              let joined = URL(string: raw, relativeTo: baseURL)?.absoluteString
+        else { return raw }
+        return joined
+    }
+}
+
+/// 条目级 actions（Rex 0.0.9 长按菜单，监工片③F1）：顶层 actions
+/// 全表编解码不丢——已知 id/title/functionName 类型化，未知字段
+/// 原样保存在 extra 并回写（全表往返不丢字段）。
+struct ItemAction: Codable, Identifiable, Hashable {
+    var id: String
+    var title: String
+    var functionName: String
+    var extra: [String: JSONValue] = [:]
+    private struct DynamicKey: CodingKey {
+        var stringValue: String
+        var intValue: Int? { nil }
+        init(_ s: String) { stringValue = s }
+        init?(stringValue: String) { self.stringValue = stringValue }
+        init?(intValue: Int) { return nil }
+    }
+    init(id: String, title: String, functionName: String,
+         extra: [String: JSONValue] = [:]) {
+        self.id = id; self.title = title
+        self.functionName = functionName; self.extra = extra
+    }
+    init(from decoder: Decoder) throws {
+        let all = try decoder.singleValueContainer()
+            .decode([String: JSONValue].self)
+        functionName = all["functionName"]?.stringValue ?? ""
+        id = all["id"]?.stringValue ?? (functionName.isEmpty ? "" : functionName)
+        title = all["title"]?.stringValue ?? id
+        extra = all.filter { !["id", "title", "functionName"].contains($0.key) }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: DynamicKey.self)
+        for (k, v) in extra { try c.encode(v, forKey: DynamicKey(k)) }
+        try c.encode(id, forKey: DynamicKey("id"))
+        try c.encode(title, forKey: DynamicKey("title"))
+        try c.encode(functionName, forKey: DynamicKey("functionName"))
+    }
+}
+
+struct GenreItem: Codable, Identifiable, Hashable {
+    var id: String
+    var title: String
+    enum CodingKeys: String, CodingKey { case id, title, name }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        title = c.firstString([.title, .name]) ?? ""
+        id = nonEmptyId(c.flexString(.id), fallback: nonEmptyId(title, fallback: UUID().uuidString))
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id); try c.encode(title, forKey: .title)
+    }
+    init(id: String, title: String) { self.id = id; self.title = title }
+}
+
+struct TrailerItem: Codable, Hashable {
+    var coverUrl: String?
+    var videoUrl: String?
+    var title: String?
+    enum CodingKeys: String, CodingKey { case coverUrl, videoUrl, title, name, url, poster }
+    init(coverUrl: String? = nil, videoUrl: String? = nil, title: String? = nil) {
+        self.coverUrl = coverUrl; self.videoUrl = videoUrl; self.title = title
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        coverUrl = c.firstString([.coverUrl, .poster])
+        videoUrl = c.firstString([.videoUrl, .url])
+        title = c.firstString([.title, .name])
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(coverUrl, forKey: .coverUrl)
+        try c.encodeIfPresent(videoUrl, forKey: .videoUrl)
+        try c.encodeIfPresent(title, forKey: .title)
+    }
+}
+
+/// 外挂字幕契约：Rex 用 title/lang（非 name/language），旧 label/language 并认。
+/// 与卡片 subtitle（副标题）严格分开，不混用。
+struct RexExternalSubtitle: Codable, Identifiable, Hashable {
+    var url: String
+    var title: String?
+    var lang: String?
+    var headers: [String: String]?
+    // 复合 identity：同 url 不同语言/标题是两条字幕，只认 url
+    // 会让 ForEach 身份相撞、去重误删一条
+    var id: String { url + "|" + (lang ?? "") + "|" + (title ?? "") }
+    enum CodingKeys: String, CodingKey {
+        case url, title, lang, label, language, name, headers, customHeaders
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        url = c.flexString(.url) ?? ""
+        title = c.firstString([.title, .label, .name])
+        lang = c.firstString([.lang, .language])
+        headers = c.flexStringDict(.customHeaders) ?? c.flexStringDict(.headers)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(url, forKey: .url)
+        try c.encodeIfPresent(title, forKey: .title)
+        try c.encodeIfPresent(lang, forKey: .lang)
+        try c.encodeIfPresent(headers, forKey: .customHeaders)
+    }
+    init(url: String, title: String? = nil, lang: String? = nil,
+         headers: [String: String]? = nil) {
+        self.url = url; self.title = title; self.lang = lang; self.headers = headers
+    }
+}
+
+/// 字段诊断一行：诊断台/错误页人话展示，空字段与丢弃字段都明示不静默。
+struct ContractDiagnostic: Codable, Hashable, Identifiable {
+    var field: String
+    var issue: String
+    var id: String { field + "|" + issue }
+}
+
+/// 播放上下文全表（Rex 定死）：资源/字幕/弹幕入口同口径、全字符串、
+/// title 仅字幕/弹幕入口、无 videoUrl。宿主单源拼装不散拼猜字段。
+struct PlaybackContext: Hashable {
+    var id: String = ""
+    var type: String = ""
+    var seriesName: String = ""
+    var episodeName: String = ""
+    var tmdbId: String = ""
+    var imdbId: String = ""
+    var season: String = ""
+    var episode: String = ""
+    var link: String = ""
+    var airDate: String = ""
+    var runtime: String = ""
+    var title: String = ""
+    /// 给入口的参数表：includeTitle 只在字幕/弹幕入口为 true（Rex 口径）；
+    /// 空值不传（拿不到不传，不传空串冒充有值）。
+    func params(includeTitle: Bool) -> [String: String] {
+        var out: [String: String] = [:]
+        let pairs: [(String, String)] = [
+            ("id", id), ("type", type), ("seriesName", seriesName),
+            ("episodeName", episodeName), ("tmdbId", tmdbId), ("imdbId", imdbId),
+            ("season", season), ("episode", episode), ("link", link),
+            ("airDate", airDate), ("runtime", runtime),
+        ]
+        for (k, v) in pairs {
+            let t = v.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !t.isEmpty { out[k] = t }
+        }
+        if includeTitle {
+            let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !t.isEmpty { out["title"] = t }
+        }
+        return out
     }
 }
 
@@ -90,6 +428,69 @@ extension Array where Element: Hashable {
     func dedupedExact() -> [Element] {
         var seen = Set<Element>()
         return filter { seen.insert($0).inserted }
+    }
+}
+extension Array where Element == ResolveResult.Variant {
+    // 档位逐条保留（片④边界/片⑤集成）：同 id（label 兜底 id 相同）
+    // 不同 url 是不同档，dedupedById 会吞档且 App 层无法恢复；
+    // 只去完全相同条目，重复 id 后缀消歧保 Identifiable 唯一，
+    // 首档 id 原样（回传键不变）
+    func uniquedVariantIds() -> [Element] {
+        var seen = Set<String>()
+        return dedupedExact().map { v in
+            var v = v
+            if !seen.insert(v.id).inserted {
+                var n = 2
+                while !seen.insert("\(v.id)#\(n)").inserted { n += 1 }
+                v.id = "\(v.id)#\(n)"
+            }
+            return v
+        }
+    }
+}
+
+extension Array where Element == RexExternalSubtitle {
+    /// 字幕去重：空 url 条目丢弃（点了没字幕还占位），完全相同
+    /// 条目去重，同 url 不同 lang/title 保留（复合 identity 不撞）
+    func dedupedSubtitles() -> [Element] {
+        filter { !$0.url.trimmingCharacters(in: .whitespaces).isEmpty }
+            .dedupedExact()
+    }
+}
+extension Array where Element == ResolveResult.Subtitle {
+    func dedupedSubtitles() -> [Element] {
+        filter { !$0.url.trimmingCharacters(in: .whitespaces).isEmpty }
+            .dedupedExact()
+    }
+}
+extension Array where Element == DetailResult.Source {
+    /// 线路消歧：同 id 不同线路逐条保留、重复 id 后缀消歧
+    /// （首条 id 原样保回传键，同 Variant 口径）
+    func uniquedSourceIds() -> [Element] {
+        var seen = Set<String>()
+        return dedupedExact().map { src in
+            var src = src
+            if !seen.insert(src.id).inserted {
+                var n = 2
+                while !seen.insert("\(src.id)#\(n)").inserted { n += 1 }
+                src.id = "\(src.id)#\(n)"
+            }
+            return src
+        }
+    }
+}
+extension Array where Element == DetailResult.Episode {
+    func uniquedEpisodeIds() -> [Element] {
+        var seen = Set<String>()
+        return dedupedExact().map { ep in
+            var ep = ep
+            if !seen.insert(ep.id).inserted {
+                var n = 2
+                while !seen.insert("\(ep.id)#\(n)").inserted { n += 1 }
+                ep.id = "\(ep.id)#\(n)"
+            }
+            return ep
+        }
     }
 }
 
@@ -199,6 +600,165 @@ struct JSModule: Codable, Identifiable, Hashable {
     var subscriptionId: String?
     var subscriptionName: String?
     var subscriptionURL: String?
+    // Rex 契约元数据（1.2.0）：requiredVersion 能力门禁、contentType
+    // 原生页套装、参数/动作声明 JSON（声明即生成设置 UI 与三档按钮）。
+    // 全部可选带默认，旧 modules.json 缺键照常解码。
+    var requiredVersion: String? = nil
+    var contentType: String? = nil
+    var paramsJSON: String? = nil
+    var actionsJSON: String? = nil
+    // i18n 词典落盘（片⑤集成）：meta 探针序列化 WidgetMetadata.i18n
+    // 原样存，展示名走 displayName(language:)；可选带默认旧盘兼容
+    var i18nJSON: String? = nil
+    // 图片基址声明落盘（退修片①）：metadata 顶层 baseUrl/
+    // imageBaseUrl（WidgetMetadata 或 hawk meta 同名）由导入探针
+    // 带回落此字段，相对 posterPath/coverUrl/avatar 的解析基址
+    // 第一来源。可选带默认，旧 modules.json 缺键照常解码；
+    // 未声明=nil，不拼 link 域名不猜站方域名
+    var baseUrl: String? = nil
+
+    /// 模块图片基址（相对图解析用）：落盘 baseUrl 优先，其次
+    /// 用户保存的同名参数值，最后声明默认值；全无/畸形=nil。
+    /// 解析结果进程内缓存（键含声明与已存值，改配置即换键），
+    /// 列表逐卡调用不重复解析声明 JSON
+    var imageBaseURL: String? {
+        let saved = UserDefaults.standard
+            .dictionary(forKey: "moduleConfig.\(id)") ?? [:]
+        let savedCandidate = Self.baseUrlKeys
+            .compactMap { saved[$0] as? String }.first
+        let key = [id, baseUrl ?? "", savedCandidate ?? "",
+                   paramsJSON ?? "", actionsJSON ?? "",
+                   configSchemaJSON ?? ""].joined(separator: "\u{1}")
+        Self.imageBaseCacheLock.lock()
+        if let hit = Self.imageBaseCache[key] {
+            Self.imageBaseCacheLock.unlock()
+            return hit
+        }
+        Self.imageBaseCacheLock.unlock()
+        let resolved = Self.resolveImageBase(
+            stored: baseUrl, savedConfig: saved,
+            declarationJSONs: [paramsJSON, actionsJSON, configSchemaJSON])
+        Self.imageBaseCacheLock.lock()
+        if Self.imageBaseCache.count > 256 { Self.imageBaseCache = [:] }
+        Self.imageBaseCache.updateValue(resolved, forKey: key)
+        Self.imageBaseCacheLock.unlock()
+        return resolved
+    }
+    private static var imageBaseCache: [String: String?] = [:]
+    private static let imageBaseCacheLock = NSLock()
+    /// 基址声明键名全集（metadata 顶层/参数名同认）
+    static let baseUrlKeys = ["baseUrl", "baseURL",
+                              "imageBaseUrl", "imageBaseURL"]
+
+    /// 基址来源优先级单源（可单测）：落盘声明 > 已存参数值 >
+    /// 声明默认值；每路过 validatedBase，畸形不遮蔽下一路
+    static func resolveImageBase(stored: String?,
+                                 savedConfig: [String: Any],
+                                 declarationJSONs: [String?]) -> String? {
+        if let v = PosterURLResolver.validatedBase(stored) { return v }
+        for k in baseUrlKeys {
+            if let v = PosterURLResolver.validatedBase(
+                savedConfig[k] as? String) { return v }
+        }
+        for json in declarationJSONs {
+            if let v = declaredImageBase(json: json) { return v }
+        }
+        return nil
+    }
+
+    /// 声明 JSON 里找基址默认值：顶层同名字段、globalParams
+    /// 条目（name 命中取 value/首 placeholders.value，官方
+    /// input 默认即首 placeholders）、configSchema 数组条目
+    /// （key/name 命中取 value/default/defaultValue）
+    static func declaredImageBase(json: String?) -> String? {
+        guard let json,
+              let obj = try? JSONSerialization.jsonObject(
+                  with: Data(json.utf8)) else { return nil }
+        func entryValue(_ e: [String: Any]) -> String? {
+            if let v = PosterURLResolver.validatedBase(
+                e["value"] as? String) { return v }
+            if let v = PosterURLResolver.validatedBase(
+                e["default"] as? String) { return v }
+            if let v = PosterURLResolver.validatedBase(
+                e["defaultValue"] as? String) { return v }
+            let ph = (e["placeholders"] as? [[String: Any]])?.first
+            return PosterURLResolver.validatedBase(ph?["value"] as? String)
+        }
+        if let dict = obj as? [String: Any] {
+            for k in baseUrlKeys {
+                if let v = PosterURLResolver.validatedBase(
+                    dict[k] as? String) { return v }
+            }
+            let params = (dict["globalParams"] as? [[String: Any]]) ?? []
+            for e in params
+            where baseUrlKeys.contains(e["name"] as? String ?? "") {
+                if let v = entryValue(e) { return v }
+            }
+        }
+        if let arr = obj as? [[String: Any]] {
+            for e in arr where baseUrlKeys.contains(
+                (e["name"] as? String) ?? (e["key"] as? String) ?? "") {
+                if let v = entryValue(e) { return v }
+            }
+        }
+        return nil
+    }
+
+    /// 已落盘声明的契约诊断（监工 F5）：把 paramsJSON/actionsJSON
+    /// 里落盘的 globalParams/modules/globalActions 拼回 metadata
+    /// 形态过 ModuleValidator，诊断台/设置页可直接展示；
+    /// 导入时拦截/提示属 ModuleStore 跨文件集成（见报告）。
+    var contractDiagnostics: [ContractDiagnostic] {
+        var metadata: [String: Any] = [
+            "id": id, "title": name, "version": version,
+        ]
+        if let requiredVersion { metadata["requiredVersion"] = requiredVersion }
+        // JSON 解析失败必须明示（旧版 continue 静默吞，落盘声明
+        // 损坏时诊断台一片空白像没问题）；非对象形态同样明示。
+        var parseIssues: [ContractDiagnostic] = []
+        for (jsonField, json) in [("paramsJSON", paramsJSON),
+                              ("actionsJSON", actionsJSON),
+                              ("configSchemaJSON", configSchemaJSON)] {
+            guard let json,
+                  !json.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            else { continue }
+            guard let obj = (try? JSONSerialization.jsonObject(
+                      with: Data(json.utf8))) as? [String: Any]
+            else {
+                parseIssues.append(ContractDiagnostic(
+                    field: jsonField, issue: "落盘 JSON 解析失败或不是对象，声明已丢弃"))
+                continue
+            }
+            for key in ["globalParams", "modules", "globalActions"]
+            where metadata[key] == nil {
+                if let v = obj[key] { metadata[key] = v }
+            }
+        }
+        // 旧 Hamo 模块无 Rex 声明：不拿 Rex 必填项误报，只查已声明部分
+        let isRexDeclared = requiredVersion != nil || contentType != nil
+            || paramsJSON != nil || actionsJSON != nil
+        if !isRexDeclared { return parseIssues }
+        // modules 未落盘 ≠ 模块没声明入口：旧版注入空数组再报
+        // 「入口列表缺失或为空」是假诊断。未落盘时不查 modules
+        // 必填，只查已落盘的 params/actions 形态。
+        let modulesPersisted = metadata["modules"] != nil
+        return parseIssues + ModuleValidator.validate(
+            metadata: metadata, requireModules: modulesPersisted)
+    }
+
+    /// i18n 展示名（监工 F5 接线）：词典 JSON 形态
+    /// {"zh-Hant": {"原文": "译文"}}，无词典/无命中回原名。
+    /// 落盘词典版：模块列表/诊断台直接调，不再传词典参数
+    func displayName(language: String) -> String {
+        displayName(language: language, i18nJSON: i18nJSON)
+    }
+    func displayName(language: String, i18nJSON: String?) -> String {
+        guard let i18nJSON,
+              let dicts = (try? JSONSerialization.jsonObject(
+                  with: Data(i18nJSON.utf8))) as? [String: [String: String]]
+        else { return name }
+        return ModuleI18n.translate(name, language: language, dictionaries: dicts)
+    }
 }
 
 struct Category: Codable, Identifiable, Hashable {
@@ -214,14 +774,14 @@ struct Category: Codable, Identifiable, Hashable {
         name = c.flexString(.name) ?? ""
         id = nonEmptyId(c.flexString(.id),
                         fallback: nonEmptyId(name, fallback: UUID().uuidString))
-        filters = ((try? c.decodeIfPresent([Filter].self, forKey: .filters)) ?? nil
-            ?? (try? c.decodeIfPresent([Filter].self, forKey: .filter)) ?? nil)?
-            .dedupedById()
-        if filters?.isEmpty == true { filters = nil }
-        children = ((try? c.decodeIfPresent([Category].self, forKey: .children)) ?? nil
-            ?? (try? c.decodeIfPresent([Category].self, forKey: .subcategories)) ?? nil)?
-            .dedupedById()
-        if children?.isEmpty == true { children = nil }
+        // 别名空集合不遮蔽真值：filters:[] 时落 filter 别名，
+        // children:[] 时落 subcategories（旧版 [] 非 nil 即遮蔽）
+        filters = [((try? c.decodeIfPresent([Filter].self, forKey: .filters)) ?? nil),
+                   ((try? c.decodeIfPresent([Filter].self, forKey: .filter)) ?? nil)]
+            .compactMap { $0 }.first { !$0.isEmpty }?.dedupedById()
+        children = [((try? c.decodeIfPresent([Category].self, forKey: .children)) ?? nil),
+                    ((try? c.decodeIfPresent([Category].self, forKey: .subcategories)) ?? nil)]
+            .compactMap { $0 }.first { !$0.isEmpty }?.dedupedById()
     }
     // 手写 encode 只编 canonical 键：CodingKeys 含别名 case（filter/subcategories）
     // 无存储属性，合成 Encodable 编不过（监工 00:49 编译阻断）
@@ -244,8 +804,9 @@ struct Category: Codable, Identifiable, Hashable {
                              fallback: nonEmptyId(name, fallback: UUID().uuidString))
             if name.isEmpty { name = key }
             // 官方 options:[{value,name}]；容忍猫源式 value:[{n,v}]
-            options = ((try? c.decodeIfPresent([Option].self, forKey: .options)) ?? nil
-                ?? (try? c.decodeIfPresent([Option].self, forKey: .value)) ?? nil ?? [])
+            options = ([((try? c.decodeIfPresent([Option].self, forKey: .options)) ?? nil),
+                        ((try? c.decodeIfPresent([Option].self, forKey: .value)) ?? nil)]
+                .compactMap { $0 }.first { !$0.isEmpty } ?? [])
                 .dedupedById()
         }
         func encode(to encoder: Encoder) throws {
@@ -277,19 +838,126 @@ struct Item: Codable, Identifiable, Hashable {
     enum CodingKeys: String, CodingKey {
         case id, title, poster, backdrop, summary, status, genres, ref, aspectRatio
         case type, streamType, isLive, is_live, live
+        // Rex 条目全表（1.2.0）：图片/信息/播放/关联，旧字段并存
+        case subtitle, description, releaseDate, mediaType, rating, genreTitle
+        case genreItems, peoples, language, link, season, episode
+        case posterPath, coverUrl, coverRatio, backdropPath, backdropPaths, detailPoster
+        case videoUrl, duration, durationText, previewUrl, trailers, playerType
+        case customHeaders, headers, externalSubtitles, episodeItems, childItems
+        case relatedItems, tmdbId, imdbId, airDate, runtime
+        case actions, droppedFields
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = nonEmptyId(c.flexString(.id), fallback: UUID().uuidString)
+        let rawId = c.flexString(.id)
+        id = nonEmptyId(rawId, fallback: UUID().uuidString)
         title = c.flexString(.title) ?? ""
-        poster = c.flexString(.poster); backdrop = c.flexString(.backdrop)
-        summary = c.flexString(.summary); status = c.flexString(.status)
-        genres = try? c.decodeIfPresent([String].self, forKey: .genres) ?? nil
+        // Rex 图片链归一进旧字段：posterPath/coverUrl/detailPoster 任一
+        // 喂 poster，backdropPath/backdropPaths 首图喂 backdrop，
+        // 壳只认一份不各拼各的（空串不遮蔽）
+        backdropPaths = c.stringList(.backdropPaths)
+        poster = c.firstString([.poster, .posterPath, .coverUrl, .detailPoster])
+        backdrop = c.firstString([.backdrop, .backdropPath]) ?? backdropPaths?.first
+        detailPoster = c.flexString(.detailPoster)
+        coverUrl = c.flexString(.coverUrl)
+        summary = c.firstString([.summary, .description])
+        description = c.flexString(.description)
+        subtitle = c.flexString(.subtitle)
+        status = c.flexString(.status)
+        releaseDate = c.flexString(.releaseDate)
+        mediaType = c.flexString(.mediaType)
+        rating = c.flexDouble([.rating]).flatMap { $0 > 0 ? $0 : nil }
+        genreTitle = c.flexString(.genreTitle)
+        genreItems = (try? c.decodeIfPresent([GenreItem].self, forKey: .genreItems)) ?? nil
+        genreItems = genreItems?.dedupedById()
+        // genres:[] 是空集合不是真值，不遮蔽 genreItems 兜底
+        genres = c.stringList(.genres).flatMap { list -> [String]? in list.isEmpty ? nil : list }
+            ?? genreItems?.map { $0.title }.filter { !$0.isEmpty }
+        if genres?.isEmpty == true { genres = nil }
+        peoples = (try? c.decodeIfPresent([DetailResult.CastMember].self, forKey: .peoples)) ?? nil
+        language = c.flexString(.language)
+        link = c.flexString(.link)
+        season = c.flexInt([.season]); episode = c.flexInt([.episode])
+        tmdbId = c.flexString(.tmdbId); imdbId = c.flexString(.imdbId)
+        airDate = c.flexString(.airDate)
+        runtime = c.flexInt([.runtime])
+        videoUrl = c.flexString(.videoUrl)
+        duration = c.flexDouble([.duration])
+        durationText = c.flexString(.durationText)
+        previewUrl = c.flexString(.previewUrl)
+        trailers = (try? c.decodeIfPresent([TrailerItem].self, forKey: .trailers)) ?? nil
+        playerType = PlayerTypeHint.parse(c.flexString(.playerType))
+        customHeaders = c.flexStringDict(.customHeaders) ?? c.flexStringDict(.headers)
+        externalSubtitles = (try? c.decodeIfPresent([RexExternalSubtitle].self,
+                                                    forKey: .externalSubtitles)) ?? nil
+        externalSubtitles = externalSubtitles?.dedupedSubtitles()
+        episodeItems = (try? c.decodeIfPresent([DetailResult.Episode].self,
+                                               forKey: .episodeItems)) ?? nil
+        episodeItems = episodeItems?.uniquedEpisodeIds()
+        childItems = (try? c.decodeIfPresent([Item].self, forKey: .childItems)) ?? nil
+        childItems = childItems?.dedupedById()
+        relatedItems = (try? c.decodeIfPresent([Item].self, forKey: .relatedItems)) ?? nil
+        relatedItems = relatedItems?.dedupedById()
         ref = try? c.decodeIfPresent(JSONValue.self, forKey: .ref) ?? nil
-        aspectRatio = try? c.decodeIfPresent(Double.self, forKey: .aspectRatio) ?? nil
+        aspectRatio = c.flexDouble([.aspectRatio, .coverRatio])
+        // type 不吃 mediaType（监工 F4）：mediaType 是 tv/movie 媒体形态，
+        // 混进 type 会污染直播判定与上下文 type 口径，两字段分开存
         type = LiveClassifier.firstNonEmpty([c.flexString(.type), c.flexString(.streamType)])
+        actions = (try? c.decodeIfPresent([ItemAction].self, forKey: .actions)) ?? nil
+        actions = actions?.dedupedById()
         isLive = LiveClassifier.boolValue(firstOf: [c.flexString(.isLive),
                                           c.flexString(.is_live), c.flexString(.live)])
+        // 字段存在但形态错被丢弃的记诊断（Rex：丢弃必标明）。
+        // null/空数组是「未报/无内容」不误报（监工 F5）；标量形态错
+        // （rating/playerType/customHeaders 等）同样记，不静默 nil。
+        droppedFields = (try? c.decodeIfPresent([String].self,
+                                                forKey: .droppedFields)) ?? nil ?? []
+        func note(_ name: String, _ ok: Bool) {
+            if !ok, !droppedFields.contains(name) { droppedFields.append(name) }
+        }
+        // id/type 是 Rex 条目必填（监工 F4）：缺失合成临时 id 也必须
+        // 记诊断，不静默造 UUID 冒充模块给了 id
+        if LiveClassifier.firstNonEmpty([rawId]) == nil { note("id", false) }
+        if type == nil { note("type", false) }
+        for key in [CodingKeys.genreItems, .peoples, .trailers, .externalSubtitles,
+                    .episodeItems, .childItems, .relatedItems, .backdropPaths, .actions]
+        where c.presentNonNull(key) {
+            let ok: Bool
+            switch key {
+            case .genreItems: ok = genreItems != nil
+            case .peoples: ok = peoples != nil
+            case .trailers: ok = trailers != nil
+            case .externalSubtitles: ok = externalSubtitles != nil
+            case .episodeItems: ok = episodeItems != nil
+            case .childItems: ok = childItems != nil
+            case .relatedItems: ok = relatedItems != nil
+            case .actions: ok = actions != nil
+            default: ok = backdropPaths != nil
+            }
+            note(key.stringValue, ok)
+        }
+        if c.presentNonNull(.rating) { note("rating", c.flexDouble([.rating]) != nil) }
+        if c.presentNonNull(.duration) { note("duration", duration != nil) }
+        if c.presentNonNull(.aspectRatio) || c.presentNonNull(.coverRatio) {
+            note("aspectRatio", aspectRatio != nil)
+        }
+        if c.presentNonNull(.season) { note("season", season != nil) }
+        if c.presentNonNull(.episode) { note("episode", episode != nil) }
+        if c.presentNonNull(.runtime) { note("runtime", runtime != nil) }
+        if let raw = c.flexString(.playerType),
+           !raw.trimmingCharacters(in: .whitespaces).isEmpty {
+            note("playerType", playerType != nil)
+        }
+        if c.presentNonNull(.customHeaders) || c.presentNonNull(.headers) {
+            note("customHeaders", customHeaders != nil)
+        }
+        if c.presentNonNull(.isLive) || c.presentNonNull(.is_live)
+            || c.presentNonNull(.live) {
+            note("isLive", isLive != nil)
+        }
+        if c.presentNonNull(.genres) {
+            note("genres", c.stringList(.genres) != nil)
+        }
         // 显式直播归一进 status：详情页 isLiveDetail 已认 item.status，
         // 不改 App 也能让「进入直播/直播线路」在详情层成立。
         if isLiveContent, status?.trimmingCharacters(in: .whitespaces).isEmpty ?? true {
@@ -308,6 +976,40 @@ struct Item: Codable, Identifiable, Hashable {
         try c.encodeIfPresent(aspectRatio, forKey: .aspectRatio)
         try c.encodeIfPresent(type, forKey: .type)
         try c.encodeIfPresent(isLive, forKey: .isLive)
+        try c.encodeIfPresent(subtitle, forKey: .subtitle)
+        try c.encodeIfPresent(description, forKey: .description)
+        try c.encodeIfPresent(releaseDate, forKey: .releaseDate)
+        try c.encodeIfPresent(mediaType, forKey: .mediaType)
+        try c.encodeIfPresent(rating, forKey: .rating)
+        try c.encodeIfPresent(genreTitle, forKey: .genreTitle)
+        try c.encodeIfPresent(genreItems, forKey: .genreItems)
+        try c.encodeIfPresent(peoples, forKey: .peoples)
+        try c.encodeIfPresent(language, forKey: .language)
+        try c.encodeIfPresent(link, forKey: .link)
+        try c.encodeIfPresent(season, forKey: .season)
+        try c.encodeIfPresent(episode, forKey: .episode)
+        try c.encodeIfPresent(backdropPaths, forKey: .backdropPaths)
+        try c.encodeIfPresent(detailPoster, forKey: .detailPoster)
+        try c.encodeIfPresent(coverUrl, forKey: .coverUrl)
+        try c.encodeIfPresent(videoUrl, forKey: .videoUrl)
+        try c.encodeIfPresent(duration, forKey: .duration)
+        try c.encodeIfPresent(durationText, forKey: .durationText)
+        try c.encodeIfPresent(previewUrl, forKey: .previewUrl)
+        try c.encodeIfPresent(trailers, forKey: .trailers)
+        try c.encodeIfPresent(playerType, forKey: .playerType)
+        try c.encodeIfPresent(customHeaders, forKey: .customHeaders)
+        try c.encodeIfPresent(externalSubtitles, forKey: .externalSubtitles)
+        try c.encodeIfPresent(episodeItems, forKey: .episodeItems)
+        try c.encodeIfPresent(childItems, forKey: .childItems)
+        try c.encodeIfPresent(relatedItems, forKey: .relatedItems)
+        try c.encodeIfPresent(tmdbId, forKey: .tmdbId)
+        try c.encodeIfPresent(imdbId, forKey: .imdbId)
+        try c.encodeIfPresent(airDate, forKey: .airDate)
+        try c.encodeIfPresent(runtime, forKey: .runtime)
+        try c.encodeIfPresent(actions, forKey: .actions)
+        if !droppedFields.isEmpty {
+            try c.encode(droppedFields, forKey: .droppedFields)
+        }
     }
     var poster: String?
     var backdrop: String?
@@ -319,8 +1021,64 @@ struct Item: Codable, Identifiable, Hashable {
     // 模块自报形态（直播判定真实字段）：type/isLive 缺失为 nil，不靠标题猜
     var type: String? = nil
     var isLive: Bool? = nil
+    // Rex 条目全表字段（缺失为 nil，壳有才显不编造）
+    var subtitle: String? = nil
+    var description: String? = nil
+    var releaseDate: String? = nil
+    var mediaType: String? = nil
+    var rating: Double? = nil
+    var genreTitle: String? = nil
+    var genreItems: [GenreItem]? = nil
+    var peoples: [DetailResult.CastMember]? = nil
+    var language: String? = nil
+    var link: String? = nil
+    var season: Int? = nil
+    var episode: Int? = nil
+    var backdropPaths: [String]? = nil
+    var detailPoster: String? = nil
+    var coverUrl: String? = nil
+    var videoUrl: String? = nil
+    var duration: Double? = nil
+    var durationText: String? = nil
+    var previewUrl: String? = nil
+    var trailers: [TrailerItem]? = nil
+    var playerType: PlayerTypeHint? = nil
+    var customHeaders: [String: String]? = nil
+    var externalSubtitles: [RexExternalSubtitle]? = nil
+    var episodeItems: [DetailResult.Episode]? = nil
+    var childItems: [Item]? = nil
+    var relatedItems: [Item]? = nil
+    var tmdbId: String? = nil
+    var imdbId: String? = nil
+    var airDate: String? = nil
+    var runtime: Int? = nil
+    var actions: [ItemAction]? = nil
+    var droppedFields: [String] = []
     var isLiveContent: Bool {
         LiveClassifier.classify(explicit: isLive, type: type, url: nil, duration: nil)
+    }
+    /// 字段存在性诊断：诊断台逐项明示，空壳不再靠真机猜
+    var contractDiagnostics: [ContractDiagnostic] {
+        var out = droppedFields.map { field in
+            ContractDiagnostic(field: field, issue: field == "id"
+                ? "缺失（已合成临时 id，详情/取流键不可靠）"
+                : field == "type" ? "缺失（Rex 条目必填）"
+                : "字段形态错误已丢弃")
+        }
+        if id.trimmingCharacters(in: .whitespaces).isEmpty,
+           !droppedFields.contains("id") {
+            out.append(ContractDiagnostic(field: "id", issue: "缺失"))
+        }
+        if type == nil, !droppedFields.contains("type") {
+            out.append(ContractDiagnostic(field: "type", issue: "缺失（Rex 条目必填）"))
+        }
+        if title.trimmingCharacters(in: .whitespaces).isEmpty {
+            out.append(ContractDiagnostic(field: "title", issue: "缺失"))
+        }
+        if poster == nil { out.append(ContractDiagnostic(field: "posterPath/coverUrl", issue: "缺失")) }
+        if backdrop == nil { out.append(ContractDiagnostic(field: "backdropPath", issue: "缺失")) }
+        if summary == nil { out.append(ContractDiagnostic(field: "description", issue: "缺失")) }
+        return out
     }
     init(id: String, title: String, poster: String? = nil) {
         self.id = id; self.title = title; self.poster = poster
@@ -333,11 +1091,21 @@ struct HomeResult: Codable {
     var filters: [Category.Filter]?
     enum CodingKeys: String, CodingKey { case categories, items, filters }
     init(from decoder: Decoder) throws {
+        // Rex loadHome 回 [条目] 数组形态（监工 F1）：归一进 items，
+        // 无分类/筛选（分区由入口声明给，不在此编造）
+        if RexArrayForm.isArray(decoder) {
+            categories = []
+            items = try decoder.singleValueContainer()
+                .decode([Item].self).dedupedById()
+            filters = nil
+            return
+        }
         let c = try decoder.container(keyedBy: CodingKeys.self)
         categories = try c.strictArray([Category].self, .categories).dedupedById()
         items = try c.strictArray([Item].self, .items).dedupedById()
         filters = (try? c.decodeIfPresent([Category.Filter].self, forKey: .filters) ?? nil)?
             .dedupedById()
+        if filters?.isEmpty == true { filters = nil }
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -354,6 +1122,13 @@ struct ListResult: Codable {
     var filters: [Category.Filter]?
     enum CodingKeys: String, CodingKey { case items, page, categories, filters }
     init(from decoder: Decoder) throws {
+        // Rex search/category 回 [条目] 数组形态同归一（监工 F1）
+        if RexArrayForm.isArray(decoder) {
+            items = try decoder.singleValueContainer()
+                .decode([Item].self).dedupedById()
+            page = 1; categories = nil; filters = nil
+            return
+        }
         let c = try decoder.container(keyedBy: CodingKeys.self)
         items = try c.strictArray([Item].self, .items).dedupedById()
         // 页码钳制：模块回 0/负数/超大数不进分页状态机（Int 解析失败已回 1）
@@ -362,6 +1137,7 @@ struct ListResult: Codable {
             .dedupedById()
         filters = (try? c.decodeIfPresent([Category.Filter].self, forKey: .filters) ?? nil)?
             .dedupedById()
+        if filters?.isEmpty == true { filters = nil }
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -386,16 +1162,50 @@ struct DetailResult: Codable {
     var doubanRating: Double?
     var actors: [String]?
     var cast: [CastMember]?
+    // Rex 详情全表（1.2.0）：缺失为 nil，壳有才显；peoples 归一进 cast、
+    // backdropPaths 喂剧照行、relatedItems 喂相似行、episodeItems 无
+    // sources 时合成一条线路（Rex 详情只给分集不给线路的形态）
+    var subtitle: String? = nil
+    var description: String? = nil
+    var releaseDate: String? = nil
+    var mediaType: String? = nil
+    var duration: Double? = nil
+    var runtime: Int? = nil
+    var language: String? = nil
+    var genreTitle: String? = nil
+    var genreItems: [GenreItem]? = nil
+    var backdropPaths: [String]? = nil
+    var detailPoster: String? = nil
+    var coverUrl: String? = nil
+    var relatedItems: [Item]? = nil
+    var childItems: [Item]? = nil
+    var episodeItems: [Episode]? = nil
+    var trailers: [TrailerItem]? = nil
+    var previewUrl: String? = nil
+    var playerType: PlayerTypeHint? = nil
+    var continuousPlay: Bool? = nil
+    var customHeaders: [String: String]? = nil
+    var externalSubtitles: [RexExternalSubtitle]? = nil
+    var link: String? = nil
+    var tmdbId: String? = nil
+    var imdbId: String? = nil
+    var season: Int? = nil
+    var episode: Int? = nil
+    var airDate: String? = nil
+    var videoUrl: String? = nil
+    var droppedFields: [String] = []
     // id/name 走 FlexString：模块回数值 id 不整表解码失败（P0-13 同类）
     struct CastMember: Codable, Hashable {
         var id: String?; var name: String; var avatar: String?; var character: String?; var ref: JSONValue?
-        enum CodingKeys: String, CodingKey { case id, name, avatar, character, ref }
+        // Rex peoples:[{id,title,avatar,role}] 别名归一进 name/character
+        enum CodingKeys: String, CodingKey { case id, name, avatar, character, ref, title, role }
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             id = c.flexString(.id)
             if id?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true { id = nil }
-            name = c.flexString(.name) ?? ""
-            avatar = c.flexString(.avatar); character = c.flexString(.character)
+            name = c.firstString([.name, .title]) ?? ""
+            avatar = c.flexString(.avatar)
+            character = c.firstString([.character, .role])
             ref = try? c.decodeIfPresent(JSONValue.self, forKey: .ref) ?? nil
         }
         func encode(to encoder: Encoder) throws {
@@ -431,23 +1241,152 @@ struct DetailResult: Codable {
         case id, title, poster, backdrop, previewPoster, summary, year, status, genres, actors, cast, sources
         case rating, score, vote_average, doubanRating, douban_score
         case type, streamType, isLive, is_live, live
+        case subtitle, description, releaseDate, mediaType, duration, runtime, language
+        case genreTitle, genreItems, peoples, backdropPath, backdropPaths, detailPoster
+        case posterPath, coverUrl, relatedItems, childItems, episodeItems, trailers
+        case previewUrl, playerType, continuousPlay, customHeaders, headers
+        case externalSubtitles, link, tmdbId, imdbId, season, episode, airDate
+        case videoUrl, droppedFields
     }
     init(from decoder: Decoder) throws {
+        // Rex loadDetail 回 [详情条目] 数组形态（监工 F1）：取首条；
+        // 空数组人话错（旧版 keyed 解码直接挂且错误不可读）
+        if RexArrayForm.isArray(decoder) {
+            let arr = try decoder.singleValueContainer()
+                .decode([DetailResult].self)
+            guard let first = arr.first else {
+                throw RexArrayForm.emptyError("loadDetail")
+            }
+            self = first
+            return
+        }
         let c = try decoder.container(keyedBy: CodingKeys.self)
         title = c.flexString(.title) ?? ""
-        id = nonEmptyId(c.flexString(.id),
+        let rawId = c.flexString(.id)
+        id = nonEmptyId(rawId,
                         fallback: nonEmptyId(title, fallback: UUID().uuidString))
-        poster = c.flexString(.poster); backdrop = c.flexString(.backdrop)
-        previewPoster = c.flexString(.previewPoster); summary = c.flexString(.summary)
-        year = c.flexString(.year); status = c.flexString(.status)
-        genres = try? c.decodeIfPresent([String].self, forKey: .genres) ?? nil
-        rating = [c.flexString(.rating), c.flexString(.score), c.flexString(.vote_average)]
-            .compactMap { $0.flatMap(Double.init) }.first { $0 > 0 }
-        doubanRating = [c.flexString(.doubanRating), c.flexString(.douban_score)]
-            .compactMap { $0.flatMap(Double.init) }.first { $0 > 0 }
-        actors = try? c.decodeIfPresent([String].self, forKey: .actors) ?? nil
-        cast = try? c.decodeIfPresent([CastMember].self, forKey: .cast) ?? nil
-        sources = try c.strictArray([Source].self, .sources).dedupedExact()
+        backdropPaths = c.stringList(.backdropPaths)
+        poster = c.firstString([.poster, .posterPath, .coverUrl, .detailPoster])
+        backdrop = c.firstString([.backdrop, .backdropPath]) ?? backdropPaths?.first
+        previewPoster = c.flexString(.previewPoster)
+        detailPoster = c.flexString(.detailPoster)
+        coverUrl = c.flexString(.coverUrl)
+        summary = c.firstString([.summary, .description])
+        description = c.flexString(.description)
+        subtitle = c.flexString(.subtitle)
+        releaseDate = c.flexString(.releaseDate)
+        mediaType = c.flexString(.mediaType)
+        duration = c.flexDouble([.duration])
+        runtime = c.flexInt([.runtime])
+        language = c.flexString(.language)
+        genreTitle = c.flexString(.genreTitle)
+        genreItems = (try? c.decodeIfPresent([GenreItem].self, forKey: .genreItems)) ?? nil
+        genreItems = genreItems?.dedupedById()
+        year = c.firstString([.year]) ?? releaseDate.map { String($0.prefix(4)) }
+        status = c.flexString(.status)
+        // genres:[] 是空集合不是真值，不遮蔽 genreItems 兜底
+        genres = c.stringList(.genres).flatMap { list -> [String]? in list.isEmpty ? nil : list }
+            ?? genreItems?.map { $0.title }.filter { !$0.isEmpty }
+        if genres?.isEmpty == true { genres = nil }
+        rating = c.flexPositiveDouble([.rating, .score, .vote_average])
+        doubanRating = c.flexPositiveDouble([.doubanRating, .douban_score])
+        actors = c.stringList(.actors)
+        // peoples 与 cast 同口径合并：cast 优先，peoples 补缺（按名去重）
+        let castList = (try? c.decodeIfPresent([CastMember].self, forKey: .cast)) ?? nil
+        let peoplesList = (try? c.decodeIfPresent([CastMember].self, forKey: .peoples)) ?? nil
+        if let castList, !castList.isEmpty {
+            var seen = Set(castList.map { $0.name })
+            cast = castList + (peoplesList ?? []).filter { seen.insert($0.name).inserted }
+        } else {
+            cast = peoplesList
+        }
+        if cast?.isEmpty == true { cast = nil }
+        relatedItems = (try? c.decodeIfPresent([Item].self, forKey: .relatedItems)) ?? nil
+        relatedItems = relatedItems?.dedupedById()
+        childItems = (try? c.decodeIfPresent([Item].self, forKey: .childItems)) ?? nil
+        childItems = childItems?.dedupedById()
+        episodeItems = (try? c.decodeIfPresent([Episode].self, forKey: .episodeItems)) ?? nil
+        episodeItems = episodeItems?.uniquedEpisodeIds()
+        trailers = (try? c.decodeIfPresent([TrailerItem].self, forKey: .trailers)) ?? nil
+        previewUrl = c.flexString(.previewUrl)
+        playerType = PlayerTypeHint.parse(c.flexString(.playerType))
+        continuousPlay = c.flexBool([.continuousPlay])
+        customHeaders = c.flexStringDict(.customHeaders) ?? c.flexStringDict(.headers)
+        externalSubtitles = (try? c.decodeIfPresent([RexExternalSubtitle].self,
+                                                    forKey: .externalSubtitles)) ?? nil
+        externalSubtitles = externalSubtitles?.dedupedSubtitles()
+        link = c.flexString(.link)
+        tmdbId = c.flexString(.tmdbId); imdbId = c.flexString(.imdbId)
+        season = c.flexInt([.season]); episode = c.flexInt([.episode])
+        airDate = c.flexString(.airDate)
+        videoUrl = c.flexString(.videoUrl)
+        // isLive/type 必须在 dropped 诊断之前赋值：旧版诊断段先读
+        // 尚未赋值的 isLive（恒 nil），字段明明给了也误报 dropped
+        type = LiveClassifier.firstNonEmpty([c.flexString(.type), c.flexString(.streamType)])
+        isLive = LiveClassifier.boolValue(firstOf: [c.flexString(.isLive),
+                                          c.flexString(.is_live), c.flexString(.live)])
+        // 本地累积再落属性：sources 未初始化前闭包捕获 self 有
+        // definite-initialization 编译风险
+        var dropped = (try? c.decodeIfPresent([String].self,
+                                              forKey: .droppedFields)) ?? nil ?? []
+        func note(_ name: String, _ ok: Bool) {
+            if !ok, !dropped.contains(name) { dropped.append(name) }
+        }
+        if LiveClassifier.firstNonEmpty([rawId]) == nil { note("id", false) }
+        for key in [CodingKeys.genreItems, .peoples, .relatedItems, .childItems,
+                    .episodeItems, .trailers, .externalSubtitles, .backdropPaths]
+        where c.presentNonNull(key) {
+            let ok: Bool
+            switch key {
+            case .genreItems: ok = genreItems != nil
+            case .peoples: ok = peoplesList != nil
+            case .relatedItems: ok = relatedItems != nil
+            case .childItems: ok = childItems != nil
+            case .episodeItems: ok = episodeItems != nil
+            case .trailers: ok = trailers != nil
+            case .externalSubtitles: ok = externalSubtitles != nil
+            default: ok = backdropPaths != nil
+            }
+            note(key.stringValue, ok)
+        }
+        // 标量形态错记诊断不静默 nil（监工 F5）；null/空不误报
+        if c.presentNonNull(.rating) || c.presentNonNull(.score)
+            || c.presentNonNull(.vote_average) {
+            note("rating", c.flexDouble([.rating, .score, .vote_average]) != nil)
+        }
+        if c.presentNonNull(.doubanRating) || c.presentNonNull(.douban_score) {
+            note("doubanRating", c.flexDouble([.doubanRating, .douban_score]) != nil)
+        }
+        if c.presentNonNull(.duration) { note("duration", duration != nil) }
+        if c.presentNonNull(.runtime) { note("runtime", runtime != nil) }
+        if c.presentNonNull(.season) { note("season", season != nil) }
+        if c.presentNonNull(.episode) { note("episode", episode != nil) }
+        if let raw = c.flexString(.playerType),
+           !raw.trimmingCharacters(in: .whitespaces).isEmpty {
+            note("playerType", playerType != nil)
+        }
+        if c.presentNonNull(.customHeaders) || c.presentNonNull(.headers) {
+            note("customHeaders", customHeaders != nil)
+        }
+        if c.presentNonNull(.continuousPlay) {
+            note("continuousPlay", continuousPlay != nil)
+        }
+        if c.presentNonNull(.isLive) || c.presentNonNull(.is_live)
+            || c.presentNonNull(.live) {
+            note("isLive", isLive != nil)
+        }
+        if c.presentNonNull(.genres) {
+            note("genres", c.stringList(.genres) != nil)
+        }
+        if c.presentNonNull(.actors) {
+            note("actors", c.stringList(.actors) != nil)
+        }
+        sources = try c.strictArray([Source].self, .sources).uniquedSourceIds()
+        // Rex 形态：只有 episodeItems 无 sources 时合成一条线路，
+        // 选集/资源壳照常渲染，不因缺 sources 整页无资源
+        if sources.isEmpty, let eps = episodeItems, !eps.isEmpty {
+            sources = [Source(id: "default", name: "播放资源", episodes: eps)]
+        }
         // 资源卡标题兜底：多条无名线路旧版全叫「线路」，卡面无法区分
         // 选哪条；按序编号（单条无名保持「线路」不编造站方名）
         if sources.count > 1 {
@@ -459,9 +1398,9 @@ struct DetailResult: Codable {
                 if sources[i].id == "线路" { sources[i].id = sources[i].name }
             }
         }
-        type = LiveClassifier.firstNonEmpty([c.flexString(.type), c.flexString(.streamType)])
-        isLive = LiveClassifier.boolValue(firstOf: [c.flexString(.isLive),
-                                          c.flexString(.is_live), c.flexString(.live)])
+        sources = sources.uniquedSourceIds()
+        if type == nil, !dropped.contains("type") { dropped.append("type") }
+        droppedFields = dropped
         // 显式直播归一进 status（同 Item）：详情页现行 isLiveDetail 认
         // status，归一后「直播线路」段与选集模板守卫不靠集数成立。
         if isLiveContent, status?.trimmingCharacters(in: .whitespaces).isEmpty ?? true {
@@ -485,16 +1424,152 @@ struct DetailResult: Codable {
         try c.encode(sources, forKey: .sources)
         try c.encodeIfPresent(type, forKey: .type)
         try c.encodeIfPresent(isLive, forKey: .isLive)
+        try c.encodeIfPresent(subtitle, forKey: .subtitle)
+        try c.encodeIfPresent(description, forKey: .description)
+        try c.encodeIfPresent(releaseDate, forKey: .releaseDate)
+        try c.encodeIfPresent(mediaType, forKey: .mediaType)
+        try c.encodeIfPresent(duration, forKey: .duration)
+        try c.encodeIfPresent(runtime, forKey: .runtime)
+        try c.encodeIfPresent(language, forKey: .language)
+        try c.encodeIfPresent(genreTitle, forKey: .genreTitle)
+        try c.encodeIfPresent(genreItems, forKey: .genreItems)
+        try c.encodeIfPresent(backdropPaths, forKey: .backdropPaths)
+        try c.encodeIfPresent(detailPoster, forKey: .detailPoster)
+        try c.encodeIfPresent(coverUrl, forKey: .coverUrl)
+        try c.encodeIfPresent(relatedItems, forKey: .relatedItems)
+        try c.encodeIfPresent(childItems, forKey: .childItems)
+        try c.encodeIfPresent(episodeItems, forKey: .episodeItems)
+        try c.encodeIfPresent(trailers, forKey: .trailers)
+        try c.encodeIfPresent(previewUrl, forKey: .previewUrl)
+        try c.encodeIfPresent(playerType, forKey: .playerType)
+        try c.encodeIfPresent(continuousPlay, forKey: .continuousPlay)
+        try c.encodeIfPresent(customHeaders, forKey: .customHeaders)
+        try c.encodeIfPresent(externalSubtitles, forKey: .externalSubtitles)
+        try c.encodeIfPresent(link, forKey: .link)
+        try c.encodeIfPresent(tmdbId, forKey: .tmdbId)
+        try c.encodeIfPresent(imdbId, forKey: .imdbId)
+        try c.encodeIfPresent(season, forKey: .season)
+        try c.encodeIfPresent(episode, forKey: .episode)
+        try c.encodeIfPresent(airDate, forKey: .airDate)
+        try c.encodeIfPresent(videoUrl, forKey: .videoUrl)
+        if !droppedFields.isEmpty {
+            try c.encode(droppedFields, forKey: .droppedFields)
+        }
+    }
+    /// 剧照全集单源：backdropPaths + 各集 still 合并去重保序
+    var allStills: [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        for url in (backdropPaths ?? []) where seen.insert(url).inserted { out.append(url) }
+        for source in sources {
+            for ep in source.episodes {
+                if let still = ep.still, !still.isEmpty, seen.insert(still).inserted {
+                    out.append(still)
+                }
+            }
+        }
+        return out
+    }
+    /// 字段存在性诊断（诊断台/错误页）：丢弃与缺失都明示
+    var contractDiagnostics: [ContractDiagnostic] {
+        var out = droppedFields.map { field in
+            ContractDiagnostic(field: field, issue: field == "id"
+                ? "缺失（已合成临时 id，详情/取流键不可靠）"
+                : field == "type" ? "缺失（Rex 条目必填）"
+                : "字段形态错误已丢弃")
+        }
+        if id.trimmingCharacters(in: .whitespaces).isEmpty,
+           !droppedFields.contains("id") {
+            out.append(ContractDiagnostic(field: "id", issue: "缺失"))
+        }
+        if type == nil, !droppedFields.contains("type") {
+            out.append(ContractDiagnostic(field: "type", issue: "缺失（Rex 条目必填）"))
+        }
+        if title.trimmingCharacters(in: .whitespaces).isEmpty {
+            out.append(ContractDiagnostic(field: "title", issue: "缺失"))
+        }
+        if poster == nil { out.append(ContractDiagnostic(field: "posterPath/coverUrl", issue: "缺失")) }
+        if backdrop == nil { out.append(ContractDiagnostic(field: "backdropPath(s)", issue: "缺失")) }
+        if summary == nil { out.append(ContractDiagnostic(field: "description", issue: "缺失")) }
+        if (genres ?? []).isEmpty {
+            out.append(ContractDiagnostic(field: "genreItems", issue: "缺失"))
+        }
+        if (cast ?? []).isEmpty && (actors ?? []).isEmpty {
+            out.append(ContractDiagnostic(field: "peoples", issue: "缺失"))
+        }
+        if allStills.isEmpty {
+            out.append(ContractDiagnostic(field: "backdropPaths/episode still", issue: "缺失"))
+        }
+        // relatedItems null/空数组是合法「无相似」不报缺失（监工 F5 误报）
+        if sources.isEmpty {
+            out.append(ContractDiagnostic(field: "sources/episodeItems", issue: "缺失"))
+        }
+        return out
+    }
+    /// 播放上下文单源拼装（Rex 全表）：集级字段优先、详情兜底
+    func playbackContext(episode ep: Episode? = nil) -> PlaybackContext {
+        var ctx = PlaybackContext()
+        ctx.id = id
+        ctx.type = mediaType ?? type ?? ""
+        ctx.seriesName = title
+        ctx.episodeName = ep?.name ?? ""
+        ctx.tmdbId = tmdbId ?? ""
+        ctx.imdbId = imdbId ?? ""
+        // 负数季/集号是模块脏数据，不进上下文冒充真值（字幕/弹幕
+        // 入口拿 -1 查集必错）；0 季（特别篇）合法保留
+        ctx.season = (ep?.season ?? season).flatMap { $0 >= 0 ? String($0) : nil } ?? ""
+        ctx.episode = (ep?.episodeNumber ?? episode)
+            .flatMap { $0 >= 0 ? String($0) : nil } ?? ""
+        ctx.link = ep?.link ?? link ?? ""
+        ctx.airDate = ep?.airDate ?? airDate ?? releaseDate ?? ""
+        // duration 钳制（监工 F7）：1e30/NaN 直接 Int() trap 崩 App；
+        // 非有限/负数视为未报，超大值钳到一年秒数上限
+        ctx.runtime = (ep?.runtime ?? runtime)
+            .flatMap { $0 > 0 ? String($0) : nil }
+            ?? duration.flatMap { d -> String? in
+                guard d.isFinite, d >= 0 else { return nil }
+                return String(Int(min(d, 31_536_000)))
+            } ?? ""
+        ctx.title = title
+        return ctx
     }
     struct Source: Codable, Identifiable, Hashable {
         var id: String
         var name: String
         var episodes: [Episode]
-        enum CodingKeys: String, CodingKey { case id, name, episodes }
+        // Rex loadResource 资源字段：description/playerType/customHeaders
+        var description: String? = nil
+        var playerType: PlayerTypeHint? = nil
+        var customHeaders: [String: String]? = nil
+        var url: String? = nil
+        var droppedFields: [String] = []
+        enum CodingKeys: String, CodingKey {
+            case id, name, episodes, description, playerType, customHeaders, headers, url
+            case droppedFields
+        }
+        init(id: String, name: String, episodes: [Episode]) {
+            self.id = id; self.name = name
+            self.episodes = episodes.uniquedEpisodeIds()
+        }
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             name = nonEmptyId(c.flexString(.name), fallback: "线路")
             id = nonEmptyId(c.flexString(.id), fallback: name)
+            description = c.flexString(.description)
+            playerType = PlayerTypeHint.parse(c.flexString(.playerType))
+            customHeaders = c.flexStringDict(.customHeaders) ?? c.flexStringDict(.headers)
+            url = c.flexString(.url)
+            droppedFields = (try? c.decodeIfPresent([String].self,
+                                                    forKey: .droppedFields)) ?? nil ?? []
+            if let raw = c.flexString(.playerType),
+               !raw.trimmingCharacters(in: .whitespaces).isEmpty, playerType == nil,
+               !droppedFields.contains("playerType") {
+                droppedFields.append("playerType")
+            }
+            if (c.presentNonNull(.customHeaders) || c.presentNonNull(.headers)),
+               customHeaders == nil, !droppedFields.contains("customHeaders") {
+                droppedFields.append("customHeaders")
+            }
             episodes = try c.strictArray([Episode].self, .episodes)
             // 资源卡 desc/选集兜底：集名缺失旧版卡面只剩「其他 · 」、
             // 选集空白钮；单集「正片」、多集按序「第N集」（不拿 id
@@ -503,12 +1578,19 @@ struct DetailResult: Codable {
             where episodes[i].name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 episodes[i].name = episodes.count == 1 ? "正片" : "第\(i + 1)集"
             }
-            episodes = episodes.dedupedExact()
+            episodes = episodes.uniquedEpisodeIds()
         }
         func encode(to encoder: Encoder) throws {
             var c = encoder.container(keyedBy: CodingKeys.self)
             try c.encode(id, forKey: .id); try c.encode(name, forKey: .name)
             try c.encode(episodes, forKey: .episodes)
+            try c.encodeIfPresent(description, forKey: .description)
+            try c.encodeIfPresent(playerType, forKey: .playerType)
+            try c.encodeIfPresent(customHeaders, forKey: .customHeaders)
+            try c.encodeIfPresent(url, forKey: .url)
+            if !droppedFields.isEmpty {
+                try c.encode(droppedFields, forKey: .droppedFields)
+            }
         }
     }
     struct Episode: Codable, Identifiable, Hashable {
@@ -516,10 +1598,25 @@ struct DetailResult: Codable {
         var name: String
         var ref: JSONValue?
         var still: String?
-        enum CodingKeys: String, CodingKey { case id, name, ref, still, still_path, poster, thumbnail, previewPoster, image }
+        // Rex episodeItems 集字段：集名/简介/日期/时长/季集号/链接
+        var overview: String? = nil
+        var airDate: String? = nil
+        var runtime: Int? = nil
+        var duration: Double? = nil
+        var season: Int? = nil
+        var episodeNumber: Int? = nil
+        var link: String? = nil
+        var videoUrl: String? = nil
+        var playerType: PlayerTypeHint? = nil
+        var droppedFields: [String] = []
+        enum CodingKeys: String, CodingKey {
+            case id, name, ref, still, still_path, poster, thumbnail, previewPoster, image
+            case title, overview, description, airDate, air_date, runtime, duration
+            case season, episode, episodeNumber, link, videoUrl, playerType, droppedFields
+        }
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
-            name = c.flexString(.name) ?? ""
+            name = c.firstString([.name, .title]) ?? ""
             id = nonEmptyId(c.flexString(.id),
                             fallback: nonEmptyId(name, fallback: UUID().uuidString))
             ref = try? c.decodeIfPresent(JSONValue.self, forKey: .ref) ?? nil
@@ -527,12 +1624,48 @@ struct DetailResult: Codable {
                      c.flexString(.thumbnail), c.flexString(.previewPoster), c.flexString(.image)]
                 .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .first { !$0.isEmpty }
+            overview = c.firstString([.overview, .description])
+            airDate = c.firstString([.airDate, .air_date])
+            runtime = c.flexInt([.runtime])
+            duration = c.flexDouble([.duration])
+            season = c.flexInt([.season])
+            episodeNumber = c.flexInt([.episodeNumber, .episode])
+            link = c.flexString(.link)
+            videoUrl = c.flexString(.videoUrl)
+            playerType = PlayerTypeHint.parse(c.flexString(.playerType))
+            droppedFields = (try? c.decodeIfPresent([String].self,
+                                                    forKey: .droppedFields)) ?? nil ?? []
+            func note(_ name: String, _ ok: Bool) {
+                if !ok, !droppedFields.contains(name) { droppedFields.append(name) }
+            }
+            if c.presentNonNull(.runtime) { note("runtime", runtime != nil) }
+            if c.presentNonNull(.duration) { note("duration", duration != nil) }
+            if c.presentNonNull(.season) { note("season", season != nil) }
+            if c.presentNonNull(.episodeNumber) || c.presentNonNull(.episode) {
+                note("episodeNumber", episodeNumber != nil)
+            }
+            if let raw = c.flexString(.playerType),
+               !raw.trimmingCharacters(in: .whitespaces).isEmpty {
+                note("playerType", playerType != nil)
+            }
         }
         func encode(to encoder: Encoder) throws {
             var c = encoder.container(keyedBy: CodingKeys.self)
             try c.encode(id, forKey: .id); try c.encode(name, forKey: .name)
             try c.encodeIfPresent(ref, forKey: .ref)
             try c.encodeIfPresent(still, forKey: .still)
+            try c.encodeIfPresent(overview, forKey: .overview)
+            try c.encodeIfPresent(airDate, forKey: .airDate)
+            try c.encodeIfPresent(runtime, forKey: .runtime)
+            try c.encodeIfPresent(duration, forKey: .duration)
+            try c.encodeIfPresent(season, forKey: .season)
+            try c.encodeIfPresent(episodeNumber, forKey: .episodeNumber)
+            try c.encodeIfPresent(link, forKey: .link)
+            try c.encodeIfPresent(videoUrl, forKey: .videoUrl)
+            try c.encodeIfPresent(playerType, forKey: .playerType)
+            if !droppedFields.isEmpty {
+                try c.encode(droppedFields, forKey: .droppedFields)
+            }
         }
     }
 }
@@ -542,32 +1675,102 @@ struct ResolveResult: Codable {
     enum CodingKeys: String, CodingKey {
         case url, headers, type, kernel, format, variants, audio, danmaku, subtitles
         case streamType, isLive, is_live, live, duration, durationSeconds
+        case name, description, playerType, customHeaders, continuousPlay, externalSubtitles
+        case droppedFields
     }
     init(from decoder: Decoder) throws {
+        // Rex loadResource 回 [资源] 数组形态（监工 F1）：归一进
+        // variants，首个有 url 的档作主 url/name/playerType/headers；
+        // 空数组人话错
+        if RexArrayForm.isArray(decoder) {
+            let decoded = try decoder.singleValueContainer()
+                .decode([Variant].self)
+            // 空 url 档是假档：过滤掉不占清晰度菜单、不蒙混可播
+            let arr = decoded.filter {
+                !$0.url.trimmingCharacters(in: .whitespaces).isEmpty
+            }.uniquedVariantIds()
+            guard let first = arr.first else {
+                throw RexArrayForm.emptyError("loadResource")
+            }
+            url = first.url
+            name = first.label.isEmpty ? nil : first.label
+            description = first.description
+            playerType = first.playerType
+            headers = first.headers
+            variants = arr
+            droppedFields = Array(Set(arr.flatMap { $0.droppedFields })).sorted()
+            if arr.count != decoded.count, !droppedFields.contains("variants") {
+                droppedFields.append("variants")
+            }
+            return
+        }
         let c = try decoder.container(keyedBy: CodingKeys.self)
         url = c.flexString(.url) ?? ""
-        headers = c.flexStringDict(.headers)
+        name = c.flexString(.name)
+        description = c.flexString(.description)
+        playerType = PlayerTypeHint.parse(c.flexString(.playerType))
+        continuousPlay = c.flexBool([.continuousPlay])
+        headers = c.flexStringDict(.customHeaders) ?? c.flexStringDict(.headers)
         type = LiveClassifier.firstNonEmpty([c.flexString(.type), c.flexString(.streamType)])
         kernel = c.flexString(.kernel); format = c.flexString(.format)
         isLive = LiveClassifier.boolValue(firstOf: [c.flexString(.isLive),
                                           c.flexString(.is_live), c.flexString(.live)])
         duration = LiveClassifier.firstDuration([c.flexString(.duration),
                                                  c.flexString(.durationSeconds)])
-        variants = (try? c.decodeIfPresent([Variant].self, forKey: .variants) ?? nil)?
-            .dedupedById()
+        let decodedVariants = (try? c.decodeIfPresent([Variant].self, forKey: .variants) ?? nil)?
+            .uniquedVariantIds()
+        // 空 url 档过滤：variants:[{url:""}] 旧版蒙混过「无 url」
+        // 守卫、清晰度菜单点开是假档
+        variants = decodedVariants?.filter {
+            !$0.url.trimmingCharacters(in: .whitespaces).isEmpty
+        }
+        if variants?.isEmpty == true { variants = nil }
         audio = try? c.decodeIfPresent(AudioTrack.self, forKey: .audio) ?? nil
+        // audio.url 为空的分离音轨是假轨：留着会把内核路由带去
+        // remux/AVPlayer 分离音轨路却无音可播，丢弃记诊断
+        if let a = audio, a.url.trimmingCharacters(in: .whitespaces).isEmpty {
+            audio = nil
+        }
         // danmaku 形态：字符串 / [字符串] / [{url|api}] / {url|api}
+        // 数组首项为空/非 http 不遮蔽后续可用项（别名空集合同族）
         if let s = c.flexString(.danmaku), s.hasPrefix("http") { danmaku = s }
         else if let a = (try? c.decodeIfPresent([FlexString].self, forKey: .danmaku)) ?? nil,
-                let first = a.first?.value, first.hasPrefix("http") {
+                let first = a.map({ $0.value }).first(where: { $0.hasPrefix("http") }) {
             danmaku = first
         } else if let a = (try? c.decodeIfPresent([[String: FlexString]].self, forKey: .danmaku)) ?? nil {
-            danmaku = a.first?["url"]?.value ?? a.first?["api"]?.value
+            danmaku = a.compactMap {
+                LiveClassifier.firstNonEmpty([$0["url"]?.value, $0["api"]?.value])
+            }.first { $0.hasPrefix("http") }
         } else if let d = (try? c.decodeIfPresent([String: FlexString].self, forKey: .danmaku)) ?? nil {
-            danmaku = d["url"]?.value ?? d["api"]?.value
+            danmaku = LiveClassifier.firstNonEmpty([d["url"]?.value, d["api"]?.value])
         } else { danmaku = nil }
-        subtitles = (try? c.decodeIfPresent([Subtitle].self, forKey: .subtitles) ?? nil)?
-            .dedupedById()
+        let decodedSubtitles = (try? c.decodeIfPresent([Subtitle].self, forKey: .subtitles) ?? nil)
+        subtitles = decodedSubtitles?.dedupedSubtitles()
+        // Rex externalSubtitles 与旧 subtitles 同口径合并：按
+        // url+lang+label 复合键去重，同 url 不同语言保留两条
+        if let ext = (try? c.decodeIfPresent([RexExternalSubtitle].self,
+                                              forKey: .externalSubtitles)) ?? nil,
+           !ext.isEmpty {
+            var seen = Set((subtitles ?? []).map { $0.id })
+            let extra = ext.dedupedSubtitles().map {
+                Subtitle(label: $0.title, url: $0.url, headers: $0.headers, lang: $0.lang)
+            }.filter { seen.insert($0.id).inserted }
+            subtitles = (subtitles ?? []) + extra
+        }
+        if subtitles?.isEmpty == true { subtitles = nil }
+        // keyed 主 url 提升：url 空但 variants 有可播档时首档升
+        // 主 url（同数组形态口径），name/playerType/headers 缺失
+        // 时一并补；旧版 url 空串留着，下游拿空串硬播/判形态
+        if url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let first = variants?.first {
+            url = first.url
+            if name?.trimmingCharacters(in: .whitespaces).isEmpty ?? true {
+                name = first.label.isEmpty ? nil : first.label
+            }
+            if playerType == nil { playerType = first.playerType }
+            if headers == nil { headers = first.headers }
+            if description == nil { description = first.description }
+        }
         // 直播归一进 type：播放页 isLiveStream 现行只认 resolved.type，
         // 显式 isLive/时长/流形态在此折进同一通道，不改 App 也生效。
         // type=web 是嗅探入口不覆盖。名称兜底（标题/线路名含直播）
@@ -582,12 +1785,49 @@ struct ResolveResult: Codable {
             || (isLive == false && LiveClassifier.typeIndicatesLive(t) == true) {
             type = "vod"
         }
-        // P1-宿1：resolve 无 url 不再回空串硬播；有 variants/audio 兜底才放行
-        if url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-           (variants?.isEmpty ?? true), audio == nil {
+        droppedFields = (try? c.decodeIfPresent([String].self,
+                                                forKey: .droppedFields)) ?? nil ?? []
+        func note(_ name: String, _ ok: Bool) {
+            if !ok, !droppedFields.contains(name) { droppedFields.append(name) }
+        }
+        if let raw = c.flexString(.playerType),
+           !raw.trimmingCharacters(in: .whitespaces).isEmpty {
+            note("playerType", playerType != nil)
+        }
+        if c.presentNonNull(.customHeaders) || c.presentNonNull(.headers) {
+            note("customHeaders", headers != nil)
+        }
+        if c.presentNonNull(.continuousPlay) {
+            note("continuousPlay", continuousPlay != nil)
+        }
+        if c.presentNonNull(.duration) || c.presentNonNull(.durationSeconds) {
+            note("duration", duration != nil)
+        }
+        if c.presentNonNull(.variants) {
+            // 全空档/部分空档被过滤都记诊断，不静默
+            note("variants", variants != nil
+                 && variants?.count == decodedVariants?.count)
+        }
+        if c.presentNonNull(.audio) { note("audio", audio != nil) }
+        if c.presentNonNull(.subtitles) || c.presentNonNull(.externalSubtitles) {
+            // 空 url 字幕被过滤记诊断；合法空数组不误报
+            let hadEmptyURL = decodedSubtitles?.contains {
+                $0.url.trimmingCharacters(in: .whitespaces).isEmpty
+            } ?? false
+            note("subtitles", !hadEmptyURL
+                 && !(subtitles == nil && (decodedSubtitles?.isEmpty == false)))
+        }
+        if c.presentNonNull(.isLive) || c.presentNonNull(.is_live)
+            || c.presentNonNull(.live) {
+            note("isLive", isLive != nil)
+        }
+        // P1-宿1：resolve 无可播视频 url 不回空串硬播。variants
+        // 空档已过滤、首档已提升主 url；只剩 audio（分离音轨无
+        // 视频）同样不可播，不拿 audio 蒙混放行
+        if url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             throw DecodingError.dataCorruptedError(
                 forKey: .url, in: c,
-                debugDescription: "resolve.url 缺失或为空（且无 variants/audio 兜底）")
+                debugDescription: "resolve.url 缺失或为空（且无可播 variants 档）")
         }
     }
     func encode(to encoder: Encoder) throws {
@@ -603,24 +1843,71 @@ struct ResolveResult: Codable {
         try c.encodeIfPresent(subtitles, forKey: .subtitles)
         try c.encodeIfPresent(isLive, forKey: .isLive)
         try c.encodeIfPresent(duration, forKey: .duration)
+        try c.encodeIfPresent(name, forKey: .name)
+        try c.encodeIfPresent(description, forKey: .description)
+        try c.encodeIfPresent(playerType, forKey: .playerType)
+        try c.encodeIfPresent(continuousPlay, forKey: .continuousPlay)
+        if !droppedFields.isEmpty {
+            try c.encode(droppedFields, forKey: .droppedFields)
+        }
+    }
+    var name: String? = nil
+    var description: String? = nil
+    var playerType: PlayerTypeHint? = nil
+    var continuousPlay: Bool? = nil
+    var droppedFields: [String] = []
+    /// 直达构造：集/线路自带 videoUrl 时 resolve 失败兜底，
+    /// 不必拼 JSON 再解码
+    init(url: String, headers: [String: String]? = nil,
+         playerType: PlayerTypeHint? = nil,
+         subtitles: [Subtitle]? = nil) {
+        self.url = url; self.headers = headers
+        self.playerType = playerType; self.subtitles = subtitles
+    }
+    /// 字段诊断：无档/无字幕/无声明都明示，清晰度假档不再靠猜
+    var contractDiagnostics: [ContractDiagnostic] {
+        var out = droppedFields.map {
+            ContractDiagnostic(field: $0, issue: "字段形态错误已丢弃")
+        }
+        if url.trimmingCharacters(in: .whitespaces).isEmpty {
+            out.append(ContractDiagnostic(field: "url", issue: "缺失"))
+        }
+        if (variants ?? []).count <= 1 {
+            out.append(ContractDiagnostic(field: "variants", issue: "无多档（清晰度钮应隐藏）"))
+        }
+        if playerType == nil {
+            out.append(ContractDiagnostic(field: "playerType", issue: "未声明（宿主自动选内核）"))
+        }
+        return out
     }
     var subtitles: [Subtitle]?
     struct Subtitle: Codable, Identifiable, Hashable {
-        var id: String { url }
+        // 复合 identity 同 RexExternalSubtitle：同 url 不同
+        // lang/label 是两条，不撞 ForEach 身份
+        var id: String { url + "|" + (lang ?? "") + "|" + (label ?? "") }
         var label: String?
         var url: String
         var headers: [String: String]?
-        enum CodingKeys: String, CodingKey { case label, url, headers }
+        // Rex loadSubtitle 用 title/lang，旧 label/language 并认归一
+        var lang: String? = nil
+        enum CodingKeys: String, CodingKey {
+            case label, url, headers, title, lang, language, name, customHeaders
+        }
+        init(label: String?, url: String, headers: [String: String]?, lang: String? = nil) {
+            self.label = label; self.url = url; self.headers = headers; self.lang = lang
+        }
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
-            label = c.flexString(.label)
+            label = c.firstString([.title, .label, .name])
+            lang = c.firstString([.lang, .language])
             url = c.flexString(.url) ?? ""
-            headers = c.flexStringDict(.headers)
+            headers = c.flexStringDict(.customHeaders) ?? c.flexStringDict(.headers)
         }
         func encode(to encoder: Encoder) throws {
             var c = encoder.container(keyedBy: CodingKeys.self)
-            try c.encodeIfPresent(label, forKey: .label); try c.encode(url, forKey: .url)
-            try c.encodeIfPresent(headers, forKey: .headers)
+            try c.encodeIfPresent(label, forKey: .title); try c.encode(url, forKey: .url)
+            try c.encodeIfPresent(lang, forKey: .lang)
+            try c.encodeIfPresent(headers, forKey: .customHeaders)
         }
     }
     var headers: [String: String]?
@@ -644,20 +1931,45 @@ struct ResolveResult: Codable {
         var label: String
         var url: String
         var headers: [String: String]?
-        enum CodingKeys: String, CodingKey { case id, label, url, headers }
+        // Rex loadResource 条目：name/description/playerType/customHeaders
+        var description: String? = nil
+        var playerType: PlayerTypeHint? = nil
+        var droppedFields: [String] = []
+        enum CodingKeys: String, CodingKey {
+            case id, label, url, headers, name, description, playerType, customHeaders
+            case droppedFields
+        }
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             url = c.flexString(.url) ?? ""
-            label = c.flexString(.label) ?? ""
+            label = c.firstString([.label, .name]) ?? ""
             id = nonEmptyId(c.flexString(.id),
                             fallback: nonEmptyId(label, fallback: url))
-            headers = c.flexStringDict(.headers)
+            description = c.flexString(.description)
+            playerType = PlayerTypeHint.parse(c.flexString(.playerType))
+            headers = c.flexStringDict(.customHeaders) ?? c.flexStringDict(.headers)
+            droppedFields = (try? c.decodeIfPresent([String].self,
+                                                    forKey: .droppedFields)) ?? nil ?? []
+            if let raw = c.flexString(.playerType),
+               !raw.trimmingCharacters(in: .whitespaces).isEmpty, playerType == nil,
+               !droppedFields.contains("playerType") {
+                droppedFields.append("playerType")
+            }
+            if (c.presentNonNull(.customHeaders) || c.presentNonNull(.headers)),
+               headers == nil, !droppedFields.contains("customHeaders") {
+                droppedFields.append("customHeaders")
+            }
         }
         func encode(to encoder: Encoder) throws {
             var c = encoder.container(keyedBy: CodingKeys.self)
             try c.encode(id, forKey: .id); try c.encode(label, forKey: .label)
             try c.encode(url, forKey: .url)
-            try c.encodeIfPresent(headers, forKey: .headers)
+            try c.encodeIfPresent(headers, forKey: .customHeaders)
+            try c.encodeIfPresent(description, forKey: .description)
+            try c.encodeIfPresent(playerType, forKey: .playerType)
+            if !droppedFields.isEmpty {
+                try c.encode(droppedFields, forKey: .droppedFields)
+            }
         }
     }
     struct AudioTrack: Codable, Hashable {
@@ -716,6 +2028,16 @@ enum JSONValue: Codable, Hashable {
         case .object(let v): try c.encode(v)
         }
     }
+    var stringValue: String? {
+        switch self {
+        case .string(let v): return v.isEmpty ? nil : v
+        case .int(let v): return String(v)
+        case .uint(let v): return String(v)
+        case .number(let v): return v.isFinite ? String(format: "%.0f", v) : nil
+        case .bool(let v): return String(v)
+        case .null, .array, .object: return nil
+        }
+    }
     var foundation: Any {
         switch self {
         case .null: return NSNull()
@@ -727,5 +2049,191 @@ enum JSONValue: Codable, Hashable {
         case .array(let v): return v.map { $0.foundation }
         case .object(let v): return v.mapValues { $0.foundation }
         }
+    }
+}
+
+// MARK: - 模块校验与 i18n（R-03/R-13/R-46/R-59，1.2.0）
+
+/// 模块静态校验（validate 口径）：元数据必填、入口固定名、参数全字符串，
+/// 错误可读逐条列，不静默。输入为模块声明的 JSON 对象形态。
+enum ModuleValidator {
+    /// requireModules=false：落盘诊断场景 modules 未落盘时不报
+    /// 入口缺失（假诊断）；完整 metadata 校验恒 true。
+    static func validate(metadata: [String: Any],
+                         requireModules: Bool = true) -> [ContractDiagnostic] {
+        var out: [ContractDiagnostic] = []
+        for key in ["id", "title", "version", "requiredVersion"] {
+            guard let raw = metadata[key] else {
+                out.append(ContractDiagnostic(field: key, issue: "WidgetMetadata 必填缺失"))
+                continue
+            }
+            // 形态错与缺失分开明示：数值/对象冒充字符串不再报「缺失」
+            guard let v = raw as? String else {
+                out.append(ContractDiagnostic(field: key, issue: "形态错误（须为字符串）"))
+                continue
+            }
+            if v.trimmingCharacters(in: .whitespaces).isEmpty {
+                out.append(ContractDiagnostic(field: key, issue: "WidgetMetadata 必填缺失"))
+            }
+        }
+        // 集合形态错明示：modules/globalParams/globalActions 写成
+        // 对象/字符串时旧版 as? 失败当空表，要么假报缺失要么静默放行
+        func dictList(_ raw: Any?, field: String) -> [[String: Any]]? {
+            guard let raw else { return nil }
+            guard let list = raw as? [[String: Any]] else {
+                out.append(ContractDiagnostic(
+                    field: field, issue: "形态错误（须为对象数组）"))
+                return nil
+            }
+            return list
+        }
+        let modules = dictList(metadata["modules"], field: "modules")
+        if requireModules, metadata["modules"] == nil || modules?.isEmpty == true {
+            out.append(ContractDiagnostic(field: "modules", issue: "入口列表缺失或为空"))
+        }
+        for entry in modules ?? [] {
+            let id = entry["id"] as? String ?? ""
+            let fn = entry["functionName"] as? String ?? ""
+            let type = entry["type"] as? String ?? "video"
+            if entry["id"] != nil, !(entry["id"] is String) {
+                out.append(ContractDiagnostic(field: "modules.id", issue: "形态错误（须为字符串）"))
+            } else if id.isEmpty {
+                out.append(ContractDiagnostic(field: "modules.id", issue: "入口 id 缺失（缺省用标题计算，改标题即变入口）"))
+            }
+            if entry["functionName"] != nil, !(entry["functionName"] is String) {
+                out.append(ContractDiagnostic(field: "modules.functionName", issue: "形态错误（须为字符串）"))
+            } else if fn.isEmpty {
+                out.append(ContractDiagnostic(field: "modules.functionName", issue: "入口 functionName 缺失（按钮/入口点了没回调）"))
+            }
+            if entry["type"] != nil, !(entry["type"] is String) {
+                out.append(ContractDiagnostic(field: "modules.type", issue: "形态错误（须为字符串）"))
+            }
+            if type == "stream", id != "loadResource" || fn != "loadResource" {
+                out.append(ContractDiagnostic(field: "loadResource", issue: "资源入口 id/functionName 必须都是 loadResource"))
+            }
+            if type == "subtitle", id != "loadSubtitle" || fn != "loadSubtitle" {
+                out.append(ContractDiagnostic(field: "loadSubtitle", issue: "字幕入口 id/functionName 必须都是 loadSubtitle"))
+            }
+            if type == "danmu", !["searchDanmu", "getDetail", "getComments",
+                                  "getCommentsWithSegmentTime"].contains(id) {
+                out.append(ContractDiagnostic(field: "danmu", issue: "弹幕入口 id 须为 searchDanmu/getDetail/getComments"))
+            }
+            if type == "search" {
+                out.append(ContractDiagnostic(field: "search", issue: "搜索应写顶层 search，不是 type:search 入口"))
+            }
+        }
+        // 三档按钮声明形态：globalActions/editActions/条目 actions
+        // 均须 {id,title,functionName}（functionName 缺失按钮点了没回调）
+        var actionGroups: [(String, [[String: Any]])] = []
+        if let ga = dictList(metadata["globalActions"], field: "globalActions") {
+            actionGroups.append(("globalActions", ga))
+        }
+        for entry in modules ?? [] {
+            if let ea = dictList(entry["editActions"], field: "editActions") {
+                actionGroups.append(("editActions", ea))
+            }
+        }
+        for (kind, group) in actionGroups {
+            for action in group {
+                for key in ["id", "title", "functionName"] {
+                    if let raw = action[key], !(raw is String) {
+                        out.append(ContractDiagnostic(
+                            field: "\(kind).\(key)", issue: "形态错误（须为字符串）"))
+                    } else if (action[key] as? String)?.isEmpty ?? true {
+                        out.append(ContractDiagnostic(
+                            field: "\(kind).\(key)", issue: "按钮声明必填缺失"))
+                    }
+                }
+            }
+        }
+        // 参数一律字符串：value/enumOptions[].value/placeholders[].value
+        var paramGroups: [[[String: Any]]] = []
+        if let gp = dictList(metadata["globalParams"], field: "globalParams") {
+            paramGroups.append(gp)
+        }
+        for entry in modules ?? [] {
+            if let ps = dictList(entry["params"], field: "modules.params") {
+                paramGroups.append(ps)
+            }
+        }
+        for params in paramGroups {
+            for param in params {
+                let name = param["name"] as? String ?? "?"
+                if let v = param["value"], !(v is String) {
+                    out.append(ContractDiagnostic(field: "param.\(name).value", issue: "参数值必须为字符串"))
+                }
+                for opt in dictList(param["enumOptions"],
+                                    field: "param.\(name).enumOptions") ?? [] {
+                    if let v = opt["value"], !(v is String) {
+                        out.append(ContractDiagnostic(field: "param.\(name).enumOptions", issue: "enumOptions value 必须为字符串"))
+                    }
+                }
+                for ph in dictList(param["placeholders"],
+                                   field: "param.\(name).placeholders") ?? [] {
+                    if let v = ph["value"], !(v is String) {
+                        out.append(ContractDiagnostic(field: "param.\(name).placeholders", issue: "placeholders value 必须为字符串"))
+                    }
+                }
+                for key in ["name", "title", "type"] {
+                    if let raw = param[key], !(raw is String) {
+                        out.append(ContractDiagnostic(field: "param.\(name).\(key)", issue: "形态错误（须为字符串）"))
+                    } else if (param[key] as? String)?.isEmpty ?? true {
+                        out.append(ContractDiagnostic(field: "param.\(name).\(key)", issue: "参数声明必填缺失"))
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    /// 导入诊断入口（监工 F5 死代码接线，Models 内可做部分）：
+    /// 导入层把 WidgetMetadata JSON 原文喂进来即可逐条明示；
+    /// ModuleStore 导入时调用并落诊断台属跨文件集成（见报告）。
+    static func validate(jsonData: Data) -> [ContractDiagnostic] {
+        guard let obj = (try? JSONSerialization.jsonObject(with: jsonData))
+                as? [String: Any] else {
+            return [ContractDiagnostic(field: "WidgetMetadata",
+                                       issue: "不是 JSON 对象，无法校验")]
+        }
+        return validate(metadata: obj)
+    }
+}
+
+/// i18n 词典解析（R-59）：键=原文，只译展示文字；查找链
+/// 完整语言代码 → 文字体系（zh-TW→zh-Hant）→ 基础语言 → 原文。
+enum ModuleI18n {
+    static func translate(_ text: String, language: String,
+                          dictionaries: [String: [String: String]]) -> String {
+        let normalized = language.replacingOccurrences(of: "_", with: "-")
+        var candidates = [normalized]
+        let parts = normalized.lowercased().split(separator: "-").map(String.init)
+        if parts.first == "zh" {
+            var script = parts.dropFirst().first { $0 == "hant" || $0 == "hans" }
+            let region = parts.dropFirst().first {
+                $0.count == 2 && $0 != "hant" && $0 != "hans"
+            }
+            if script == nil, let region {
+                if ["tw", "hk", "mo"].contains(region) { script = "hant" }
+                if ["cn", "sg"].contains(region) { script = "hans" }
+            }
+            if let script { candidates.append("zh-" + script) }
+            if let region, normalized.lowercased() != "zh-" + region {
+                candidates.append("zh-" + region)
+            }
+        }
+        if let base = parts.first {
+            candidates.append(base)
+        }
+        candidates = candidates.reduce(into: [String]()) {
+            if !$0.contains($1) { $0.append($1) }
+        }
+        for key in candidates {
+            if let hit = dictionaries[key]?[text] { return hit }
+            // 大小写不敏感兜底
+            if let dictKey = dictionaries.keys.first(where: {
+                $0.lowercased() == key.lowercased()
+            }), let hit = dictionaries[dictKey]?[text] { return hit }
+        }
+        return text
     }
 }
