@@ -230,4 +230,19 @@ final class DanmakuLoaderParseTests: XCTestCase {
             titles: ["总集篇", "序章", "决战"],
             declared: [nil, nil, nil], episode: 2, season: nil), 2)
     }
+
+    // 局域网弹幕基址回环兜底:私网IP改127.0.0.1同端口,公网不改
+    func testLoopbackVariantPrivateOnly() {
+        XCTAssertEqual(DanmakuSearch.loopbackVariant(
+            "http://192.168.31.77:9999"), "http://127.0.0.1:9999")
+        XCTAssertEqual(DanmakuSearch.loopbackVariant(
+            "http://10.0.0.5:9999"), "http://127.0.0.1:9999")
+        XCTAssertNil(DanmakuSearch.loopbackVariant(
+            "https://danmu.example.com"))
+        XCTAssertNil(DanmakuSearch.loopbackVariant(
+            "http://8.8.8.8:9999"))
+        XCTAssertEqual(DanmakuSearch.withLoopbackFallbacks(
+            ["http://192.168.31.77:9999"]),
+            ["http://192.168.31.77:9999", "http://127.0.0.1:9999"])
+    }
 }
