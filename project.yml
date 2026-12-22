@@ -319,6 +319,7 @@ targets:
       - path: Sources/Danmaku.swift
       - path: Sources/DataGuard.swift
       - path: Sources/ModuleStore.swift
+      - path: Sources/PythonSpiderHost.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.merlin.player.tests
