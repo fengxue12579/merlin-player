@@ -79,13 +79,19 @@ build_slice() {
   libtool -static -o "$WORK/slice-$name/libMagnetBridge.a" \
     "$WORK/MagnetBridge-$name.o" "$lt_lib"
   # 符号自检：C ABI 必须全在（缺一个 Swift dlopen 整表失败）
-  for sym in mb_session_create mb_add_magnet mb_wait_metadata \
+  # nm 输出先落文件再 grep：nm|grep -q 时 grep 命中即退，
+  # nm 写海量符号表吃 SIGPIPE（LLVM broken pipe），pipefail
+  # 把整条判失败误报缺符号（run#486 实锤，符号其实在）。
+  nm -g "$WORK/slice-$name/libMagnetBridge.a" \
+    > "$WORK/slice-$name/symbols.txt"
+  for sym in mb_session_create mb_session_destroy \
+             mb_add_magnet mb_wait_metadata \
              mb_file_count mb_file_info mb_piece_length \
              mb_set_file_priority mb_set_piece_deadline \
              mb_clear_piece_deadlines mb_read_file_range \
              mb_progress mb_remove mb_last_error; do
-    nm -g "$WORK/slice-$name/libMagnetBridge.a" \
-      | grep -q " T _$sym" || { echo "缺符号 $sym ($name)"; exit 1; }
+    grep -q " T _$sym" "$WORK/slice-$name/symbols.txt" \
+      || { echo "缺符号 $sym ($name)"; exit 1; }
   done
   echo "slice $name ok: $(du -h "$WORK/slice-$name/libMagnetBridge.a" | cut -f1)"
 }
