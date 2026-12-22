@@ -142,7 +142,7 @@ final class PythonSpiderHost {
             DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [weak self] in
                 // 超时只回错误并毒化解释器：被卡住的 Python 线程还在
                 // 串行队列里，后续调用排队也只会一起卡死，直接拒。
-                self?.queue.async { self?.poisoned = true }
+                self?.poisoned = true
                 finish(#"{"__error__":"Python 源超时，请重启 App 后重试"}"#)
             }
             queue.async {

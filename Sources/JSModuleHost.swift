@@ -1104,8 +1104,8 @@ final class JSRunLimiter {
     private var perModule: [String: Int] = [:]
     private var waiters: [(moduleId: String, cont: CheckedContinuation<Void, Never>)] = []
     private var poisoned: [String: Date] = [:]   // "runKey|entry" -> 解毒时刻
-    private let maxGlobal = 24
-    private let maxPerModule = 8
+    private let maxGlobal = 6
+    private let maxPerModule = 3
     private let poisonSeconds: TimeInterval = 120
 
     func poisonRemaining(moduleId: String, entry: String) -> TimeInterval? {
