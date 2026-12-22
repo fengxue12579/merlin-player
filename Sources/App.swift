@@ -1965,7 +1965,7 @@ struct PosterImage: View {
                             CCOptions(kCCOptionPKCS7Padding),
                             key, key.count, iv,
                             inBuf.baseAddress, d.count,
-                            outBuf.baseAddress, out.count,
+                            outBuf.baseAddress, outBuf.count,
                             &moved)
                 }
             }
