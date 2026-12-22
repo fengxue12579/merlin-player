@@ -9,6 +9,9 @@ struct CatSite: Codable, Identifiable, Hashable {
     var type: Int?
     var api: String?
     var id: String { key }
+    // Python 源站：key="py:<文件名>"（PySpiderSite 映射），
+    // CatClient 五动作按此分流到 PythonCatClient，不打猫源 HTTP。
+    var pyFileName: String? { PySpiderSite.fileName(fromKey: key) }
     // 继续观看/历史记录的 moduleId：cat|<base>|<key>|<api>|<name>
     // 旧版只存 cat|<base>|<key>|<name>，丢了 api，点进 detail 只能按
     // /spider/<key>/3 猜地址，站方 api 与此不一致/已变更即 404「站源不存在」。
@@ -21,8 +24,10 @@ struct CatSite: Codable, Identifiable, Hashable {
         let parts = moduleId.split(separator: "|", maxSplits: 4, omittingEmptySubsequences: false).map(String.init)
         guard parts.first == "cat", parts.count >= 4 else { return nil }
         let base = currentBase.isEmpty ? parts[1] : currentBase
-        // 新格式第 4 段是 api（空或 / 开头）；旧记录站名含 | 时第 4 段是站名前半截，不误认
-        if parts.count == 5, parts[3].isEmpty || parts[3].hasPrefix("/") {
+        // 新格式第 4 段是 api（空、/ 开头或 py:// Python 源）；
+        // 旧记录站名含 | 时第 4 段是站名前半截，不误认
+        if parts.count == 5, parts[3].isEmpty || parts[3].hasPrefix("/")
+            || parts[3].hasPrefix("py://") {
             return (base, CatSite(key: parts[2], name: parts[4], type: 3,
                                   api: parts[3].isEmpty ? nil : parts[3]))
         }
@@ -330,24 +335,51 @@ final class CatClient {
         sitesCache.removeAll()
         sitesCacheLock.unlock()
     }
+    /// Python 源分流：站是 py 站回对应 PythonCatClient，非 py
+    /// 回 nil 走猫源 HTTP；py 文件已删/停用抛人话错，不回退猫源
+    /// 猜地址（key 带 py: 前缀猫源配置里不存在，猜必 404）。
+    private func pyClient(for site: CatSite) throws -> PythonCatClient? {
+        guard site.pyFileName != nil else { return nil }
+        guard let path = PySpiderSite.spiderPath(forKey: site.key) else {
+            throw JSError.message(
+                "Python 源「\(site.pyFileName ?? site.name)」已停用或删除，在设置「Python 源」里启用后重试")
+        }
+        return PythonCatClient(spiderPath: path)
+    }
     func sites() async throws -> [CatSite] {
+        // 启用的 Python 源并入站表（猫源首页/全局搜索同表消费）；
+        // py 站不进 30 秒缓存，启用/停用即时生效。
+        let pySites = PySpiderSite.enabledSites()
         CatClient.sitesCacheLock.lock()
         let cached = CatClient.sitesCache[base]
         CatClient.sitesCacheLock.unlock()
-        if let cached, Date().timeIntervalSince(cached.0) < 30 { return cached.1 }
-        let data = try await get("/config")
-        let cfg = try JSONDecoder().decode(CatConfig.self, from: data)
-        let list = (cfg.video?.sites ?? cfg.sites ?? []).filter { ($0.type ?? 3) == 3 }
-        CatClient.sitesCacheLock.lock()
-        CatClient.sitesCache[base] = (Date(), list)
-        CatClient.sitesCacheLock.unlock()
-        return list
+        if let cached, Date().timeIntervalSince(cached.0) < 30 {
+            return cached.1 + pySites
+        }
+        do {
+            let data = try await get("/config")
+            let cfg = try JSONDecoder().decode(CatConfig.self, from: data)
+            let list = (cfg.video?.sites ?? cfg.sites ?? []).filter { ($0.type ?? 3) == 3 }
+            CatClient.sitesCacheLock.lock()
+            CatClient.sitesCache[base] = (Date(), list)
+            CatClient.sitesCacheLock.unlock()
+            return list + pySites
+        } catch {
+            // 猫源 Node 没起/地址无效时 py 源不陪葬：有 py 站先
+            // 回 py 站表（猫源站缺席记日志），无 py 才抛原错。
+            guard !pySites.isEmpty else { throw error }
+            NSLog("[CatSites] config failed, py-only sites=%d", pySites.count)
+            return pySites
+        }
     }
     // 封面归一化：猫源 vod_pic 形态杂——相对路径、协议相对 //cdn、带 @Referer 后缀、
     // 回环代理地址（spider 按 TVBox 本地服务端口拼的 127.0.0.1:<旧端口>/proxy?…，
     // 本机 Node 在 base 端口，不改写必连不上）。入口统一归一化，列表/详情/历史存的都是可用地址。
     func normalizePic(_ raw: String?) -> String? {
         guard var t = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty else { return nil }
+        // Python 源 localProxy 已改写的本地端点原样保留：下面回环
+        // 改写会把 127.0.0.1:<py端口>/pyproxy/… 误改到猫源端口。
+        if t.contains("/pyproxy/") { return t }
         // 后缀标记取最早出现者（与 PosterImage.parse 同口径）：旧版按
         // Referer→UA→Cookie→Origin 顺序找，UA 在 Referer 前时把
         // @User-Agent=… 留在 URL 本体里，地址解析失败封面空白
@@ -385,12 +417,16 @@ final class CatClient {
         it.vod_pic = normalizePic(it.vod_pic); return it
     }
     func home(site: CatSite) async throws -> CatList {
+        if let py = try pyClient(for: site) { return try await py.home() }
         _ = try? await post(site, "init", [:])
         let data = try await post(site, "home", [:])
         return normalize(try JSONDecoder().decode(CatList.self, from: data))
     }
     func category(site: CatSite, tid: String, page: Int,
                   filters: [String: String] = [:]) async throws -> CatList {
+        if let py = try pyClient(for: site) {
+            return try await py.category(tid: tid, page: page, filters: filters)
+        }
         // FEAT-05：真传用户选的二级筛选（旧版写死空字典，站方筛选永远不生效）
         let data = try await post(site, "category",
                                   ["id": tid, "page": page, "filter": true, "filters": filters])
@@ -405,6 +441,12 @@ final class CatClient {
     private static let detailCacheLock = NSLock()
     func detail(site: CatSite, id: String,
                 recordDiagnostic: Bool = true) async throws -> CatItem? {
+        // Python 源：detailContent 直达，不走猫源多形态试探/
+        // folder 下钻（那是猫包站形态，py 契约 ids 数组单发）；
+        // 先分流再查缓存，源停用后不拿 5 分钟缓存冒充可用。
+        if let py = try pyClient(for: site) {
+            return try await py.detail(id: id)
+        }
         let cacheKey = base + "|" + site.key + "|" + id
         Self.detailCacheLock.lock()
         let hit = Self.detailCache[cacheKey]
@@ -556,6 +598,9 @@ final class CatClient {
         return nil
     }
     func search(site: CatSite, keyword: String, page: Int, timeout: TimeInterval = 60) async throws -> CatList {
+        if let py = try pyClient(for: site) {
+            return try await py.search(keyword: keyword, page: page)
+        }
         let data = try await post(site, "search", ["wd": keyword, "page": page], timeout: timeout)
         return normalize(try JSONDecoder().decode(CatList.self, from: data))
     }
@@ -572,6 +617,11 @@ final class CatClient {
         var duration: Double? = nil
     }
     func play(site: CatSite, flag: String, id: String) async throws -> PlayResult {
+        // Python 源 playerContent；localProxy 形态播放址已在
+        // PythonCatClient.play 内改写到本地端点再回。
+        if let py = try pyClient(for: site) {
+            return try await py.play(flag: flag, id: id)
+        }
         let data = try await post(site, "play", ["flag": flag, "id": id])
         guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             // P1-宿1：非 JSON 不再拿集 id 当 URL 硬播；纯文本 http(s) 地址容忍，
@@ -846,8 +896,10 @@ struct CatHomeView: View {
                             NavigationLink { CatSiteView(base: base, site: site) } label: {
                                 SourceRowCard(
                                     title: site.name.isEmpty ? site.key : site.name,
-                                    subtitle: site.key == site.name
-                                        ? "猫源站" : "猫源站 · \(site.key)") {
+                                    subtitle: site.pyFileName.map {
+                                        "Python 源 · \($0)"
+                                    } ?? (site.key == site.name
+                                        ? "猫源站" : "猫源站 · \(site.key)")) {
                                     ZStack {
                                         // 猫源站图标走 catGradient 橙（BUG-43），
                                         // 旧版误用模块色与 Hamo 来源卡撞色
@@ -943,6 +995,9 @@ struct CatSiteView: View {
     @State private var switching = false
     @State private var pendingScrollTop = false
     @State private var listError = false
+    // 列表失败人话（Python 源 spider 报错/运行时缺失原样上屏，
+    // 旧版 try? 全吞只剩通用文案，真机无法定点）
+    @State private var listErrorMessage: String?
     @Namespace private var chipNS
     var body: some View {
         VStack(spacing: 0) {
@@ -1027,7 +1082,7 @@ struct CatSiteView: View {
                 Spacer()
                 VStack(spacing: 12) {
                     Image(systemName: "exclamationmark.triangle").font(.largeTitle).foregroundStyle(.orange)
-                    Text("加载失败，源站可能较慢或不可用").font(.footnote)
+                    Text(listErrorMessage ?? "加载失败，源站可能较慢或不可用").font(.footnote)
                         .foregroundStyle(.secondary).multilineTextAlignment(.center)
                     Button("重试") { Task { await retryCurrent() } }
                 }
@@ -1242,7 +1297,15 @@ struct CatSiteView: View {
         loading = true
         if !items.isEmpty { switching = true }
         listError = false
-        if let r = try? await CatClient(base: base).home(site: site) {
+        listErrorMessage = nil
+        let homeResult: CatList?
+        do {
+            homeResult = try await CatClient(base: base).home(site: site)
+        } catch {
+            if gen == listGen { listErrorMessage = error.localizedDescription }
+            homeResult = nil
+        }
+        if let r = homeResult {
             guard gen == listGen else { return }
             classes = r.class_ ?? []
             if let f = r.filters, !f.isEmpty { filterDefs = f }
@@ -1320,8 +1383,16 @@ struct CatSiteView: View {
         loading = true
         if reset { page = 1; switching = true } else { page += 1 }
         let reqPage = page
-        if let r = try? await CatClient(base: base).category(site: site, tid: selected.type_id, page: reqPage,
-                                                              filters: selectedFilters) {
+        let categoryResult: CatList?
+        do {
+            categoryResult = try await CatClient(base: base).category(
+                site: site, tid: selected.type_id, page: reqPage,
+                filters: selectedFilters)
+        } catch {
+            if gen == listGen { listErrorMessage = error.localizedDescription }
+            categoryResult = nil
+        }
+        if let r = categoryResult {
             guard gen == listGen else { return }
             if let f = r.filters, !f.isEmpty { filterDefs.merge(f) { _, new in new } }
             let list = r.list ?? []
@@ -1358,7 +1429,15 @@ struct CatSiteView: View {
         loading = true
         if reset { switching = true }
         let reqPage = page
-        if let r = try? await CatClient(base: base).search(site: site, keyword: searchKeyword, page: reqPage) {
+        let searchResult: CatList?
+        do {
+            searchResult = try await CatClient(base: base).search(
+                site: site, keyword: searchKeyword, page: reqPage)
+        } catch {
+            if gen == listGen { listErrorMessage = error.localizedDescription }
+            searchResult = nil
+        }
+        if let r = searchResult {
             guard gen == listGen else { return }
             let list = r.list ?? []
             if reset {
@@ -2170,9 +2249,13 @@ struct CatDetailView: View {
             if CatClient.lastSiteError.isEmpty {
                 NSLog("[CatDetail] load failed id=%@ err=%@", effItemId,
                       String(describing: error))
-                detailError = CatClient.lastDetailBusinessError.isEmpty
-                    ? "播放源没加载出来，可重试或换个站"
-                    : CatClient.lastDetailBusinessError
+                // Python 源报错人话原样上屏（运行时缺失/spider
+                // 异常），不被猫源业务错误残留或通用文案盖掉
+                detailError = effSite.pyFileName != nil
+                    ? error.localizedDescription
+                    : (CatClient.lastDetailBusinessError.isEmpty
+                        ? "播放源没加载出来，可重试或换个站"
+                        : CatClient.lastDetailBusinessError)
                 let diag = CatDetailPlay.diagnostic(raw: CatClient.lastDetailRaw)
                 detailDiagnostic = diag.isEmpty ? nil : diag
             }
@@ -2282,7 +2365,9 @@ struct CatDetailView: View {
             resolvingTitle = nil
             NSLog("[CatPlay] resolve failed err=%@",
                   JSModuleHost.sanitizeError(error.localizedDescription))
-            playError = "没找到能播的地址，换一条线路试试"
+            playError = effSite.pyFileName != nil
+                ? error.localizedDescription
+                : "没找到能播的地址，换一条线路试试"
         }
     }
 }

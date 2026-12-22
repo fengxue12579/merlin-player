@@ -68,9 +68,37 @@ enum HostErrorText {
             head = "\(action)失败"
         }
         // 内部诊断只进日志不上屏（真机：服务端未返回/字段格式类
-        // 原文外漏）；屏上只留人话+可重试
+        // 原文外漏）；屏上只留人话+可重试。例外：模块自带
+        // 版本/主机链的脱敏诊断走 diagnostic() 次行上屏定点
+        // （SupJav 1.4.6 真机仍失败、错误页只有泛话无法区分
+        // 设备未更新/末跳 CF，2026-12-22）
         if !r.isEmpty { NSLog("[HostError] action=%@ raw=%@", action, r) }
         return head + "，可重试"
+    }
+
+    /// 错误页诊断次行：模块名+设备现行版本恒显（先证设备装的
+    /// 是哪版）；原文含「已试 …→…」主机链时脱敏上屏（剥 URL
+    /// 查询串与长 token，只留 host/状态/形态），无链不编造。
+    static func diagnostic(_ raw: String, moduleName: String,
+                           moduleVersion: String) -> String {
+        var line = "模块 \(moduleName) v\(moduleVersion)"
+        let r = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let range = r.range(of: "已试 ") {
+            var chain = String(r[range.lowerBound...])
+            if let end = chain.firstIndex(of: "）") {
+                chain = String(chain[...end])
+            }
+            chain = chain.replacingOccurrences(
+                of: #"https?://([^/\s）]+)[^\s）]*"#,
+                with: "$1", options: .regularExpression)
+            chain = chain.replacingOccurrences(
+                of: #"[A-Za-z0-9_\-]{32,}"#,
+                with: "…", options: .regularExpression)
+            line += " · " + String(chain.prefix(220))
+        } else if r.contains("PLAYER_CONFIG") {
+            line += " · 播放页未返回 PLAYER_CONFIG（模块未带主机链，疑旧版）"
+        }
+        return line
     }
 }
 
@@ -3105,7 +3133,8 @@ struct DetailView: View {
                                         ModulePersonView(module: module, cast: members[idx])
                                     } else {
                                         PersonView(name: name,
-                                                   knownForTitle: LiveClassifier.firstNonEmpty([d.title, item.title]))
+                                                   knownForTitle: LiveClassifier.firstNonEmpty([d.title, item.title]),
+                                                   module: module)
                                     }
                                 } label: {
                                 VStack(spacing: 8) {
@@ -4288,6 +4317,10 @@ struct PlayerPage: View {
                                     .font(.footnote)
                                     .foregroundStyle(.white.opacity(0.8))
                                     .multilineTextAlignment(.center).padding(.horizontal)
+                                Text(HostErrorText.diagnostic(error, moduleName: module.name, moduleVersion: module.version))
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.white.opacity(0.65))
+                                    .multilineTextAlignment(.center).padding(.horizontal)
                                 Button("重试") { Task { await resolve() } }
                             }
                         }
@@ -4762,6 +4795,10 @@ struct PlayerPage: View {
                         Text(HostErrorText.human(error, action: "播放解析"))
                             .font(.footnote)
                             .foregroundStyle(.white.opacity(0.85))
+                            .multilineTextAlignment(.center).padding(.horizontal, 32)
+                        Text(HostErrorText.diagnostic(error, moduleName: module.name, moduleVersion: module.version))
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.white.opacity(0.65))
                             .multilineTextAlignment(.center).padding(.horizontal, 32)
                         HStack(spacing: 14) {
                             Button("重试") { Task { await resolve() } }

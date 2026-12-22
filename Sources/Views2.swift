@@ -6357,6 +6357,11 @@ struct DirectPlayerPage: View {
 
     @ViewBuilder private func remuxBranch(url: URL) -> some View {
                     RemuxPlayerView(url: url, headers: activeHeaders, title: activeTitle,
+                                    // 宿主已知总时长固定进度分母（Emby runtime
+                                    // 优先、直链探得次之），不随产出一段段涨
+                                    knownTotalDuration: serverDurationSeconds[curEp]
+                                        ?? (directDurationURL == activeURL
+                                            ? (directDuration ?? 0) : 0),
                                     danmakuInfoText: danmakuInfoText,
                                     onOpenDanmakuPanel: { showDanmakuPanel = true },
                                     danmakuLayer: danmakuLayer,

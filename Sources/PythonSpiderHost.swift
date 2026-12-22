@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import Network
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -198,9 +199,12 @@ final class PythonSpiderHost {
 // MARK: - Cat 模型映射（与 CatClient 同形，UI 层可同壳复用）
 
 /// 一个 .py 源文件 = 一个站。home/category/detail/search/play
-/// 回 CatList/CatItem/PlayResult，与猫源详情/播放链同形；
-/// localProxy 回归一后的 (status, contentType, body, headers)，
-/// 本地 HTTP 服务接线是下一步（播放器只认 http 地址）。
+/// 回 CatList/CatItem/PlayResult，与猫源详情/播放链同形，CatClient
+/// 按 CatSite.key 的 "py:" 前缀分流到这里，复用猫源列表/详情/
+/// 播放 UI（2026-12-22 消费接线，监工 FAIL「导入≠可用」退修）。
+/// localProxy 形态的封面/播放地址（127.0.0.1:<port>/proxy?…）
+/// 在回 UI 前改写到 PyLocalProxyServer 本地端点，播放器/封面
+/// 每次请求都经 localProxy dispatch 拿回 body，不留死端口地址。
 struct PythonCatClient {
     let spiderPath: String
     var extendJSON: String = "null"
@@ -225,27 +229,60 @@ struct PythonCatClient {
         return (try? JSONDecoder().decode(String.self, from: data)) ?? "Python 源"
     }
 
+    /// 封面 localProxy 形态改写到本地端点；改写失败（端点起不来）
+    /// 保留原址让封面占位，不拖死整个列表。
+    private func rewritePics(_ list: CatList) -> CatList {
+        var out = list
+        out.list = list.list?.map { item in
+            var it = item
+            if let pic = it.vod_pic {
+                it.vod_pic = PyLocalProxyServer.shared
+                    .rewriteIfNeeded(pic, spiderPath: spiderPath) ?? pic
+            }
+            return it
+        }
+        return out
+    }
+
     func home() async throws -> CatList {
-        let data = try await dispatch("homeContent", [false])
-        return try JSONDecoder().decode(CatList.self, from: data)
+        let data = try await dispatch("homeContent", [true])
+        var home = try JSONDecoder().decode(CatList.self, from: data)
+        // TVBox 契约：homeContent 只回分类、推荐条目在
+        // homeVideoContent 的源不少；list 空时补拉合并，
+        // 否则首页恒空（分类在也只能靠点分类，推荐段死）。
+        if (home.list ?? []).isEmpty,
+           let videoData = try? await dispatch("homeVideoContent", []),
+           let video = try? JSONDecoder().decode(CatList.self, from: videoData),
+           let items = video.list, !items.isEmpty {
+            home.list = items
+        }
+        return rewritePics(home)
     }
 
     func category(tid: String, page: Int,
                   filters: [String: String] = [:]) async throws -> CatList {
+        // filter=true 与猫源 category 同口径：用户选的二级筛选
+        // 真传 extend，旧版写死 false 站方筛选永远不生效。
         let data = try await dispatch(
-            "categoryContent", [tid, String(page), false, filters])
-        return try JSONDecoder().decode(CatList.self, from: data)
+            "categoryContent", [tid, String(page), true, filters])
+        return rewritePics(try JSONDecoder().decode(CatList.self, from: data))
     }
 
     func detail(id: String) async throws -> CatItem? {
         let data = try await dispatch("detailContent", [[id]])
-        return try JSONDecoder().decode(CatList.self, from: data).list?.first
+        guard var item = try JSONDecoder().decode(CatList.self, from: data)
+            .list?.first else { return nil }
+        if let pic = item.vod_pic {
+            item.vod_pic = PyLocalProxyServer.shared
+                .rewriteIfNeeded(pic, spiderPath: spiderPath) ?? pic
+        }
+        return item
     }
 
     func search(keyword: String, page: Int) async throws -> CatList {
         let data = try await dispatch(
             "searchContent", [keyword, false, String(page)], timeout: 60)
-        return try JSONDecoder().decode(CatList.self, from: data)
+        return rewritePics(try JSONDecoder().decode(CatList.self, from: data))
     }
 
     func play(flag: String, id: String) async throws -> CatClient.PlayResult {
@@ -269,15 +306,82 @@ struct PythonCatClient {
         if let h = (obj["header"] as? [String: Any]) ?? (obj["headers"] as? [String: Any]) {
             result.headers = h.mapValues { "\($0)" }
         }
-        if result.url.isEmpty {
-            throw JSError.message("Python 源未返回播放地址")
+        // 直播/时长字段与 CatClient.play 同口径透传，旧版全丢弃
+        // 入口只剩 URL 形态、裸 m3u8 直播漏判。
+        func liveField(_ keys: [String]) -> String? {
+            for k in keys {
+                if let v = obj[k] as? String, !v.isEmpty { return v }
+                if let v = obj[k] as? NSNumber { return v.stringValue }
+            }
+            return nil
         }
+        result.isLive = LiveClassifier.boolValue(firstOf: [
+            liveField(["isLive"]), liveField(["is_live"]), liveField(["live"])])
+        result.type = LiveClassifier.firstNonEmpty([
+            liveField(["type"]), liveField(["streamType"])])
+        result.duration = LiveClassifier.firstDuration([
+            liveField(["duration"]), liveField(["durationSeconds"])])
+        // 弹幕/外挂字幕：字符串与 {url} 形态（extra 与顶层同认，
+        // 与 CatClient.play 同口径的最小面）。
+        func danmakuURL(_ v: Any?) -> String? {
+            if let s = v as? String { return s.hasPrefix("http") ? s : nil }
+            if let a = v as? [Any] {
+                for el in a { if let u = danmakuURL(el) { return u } }
+                return nil
+            }
+            if let d = v as? [String: Any] {
+                return danmakuURL(d["url"]) ?? danmakuURL(d["api"])
+            }
+            return nil
+        }
+        result.danmaku = danmakuURL((obj["extra"] as? [String: Any])?["danmaku"])
+            ?? danmakuURL(obj["danmaku"])
+        func parseSubs(_ v: Any?) -> [AetherExternalSubtitle] {
+            if let str = v as? String, let u = URL(string: str),
+               u.scheme?.hasPrefix("http") == true {
+                return [AetherExternalSubtitle(url: u)]
+            }
+            if let a = v as? [Any] { return a.flatMap { parseSubs($0) } }
+            if let d = v as? [String: Any], let str = d["url"] as? String,
+               let u = URL(string: str), u.scheme?.hasPrefix("http") == true {
+                let label = (d["label"] as? String) ?? (d["name"] as? String)
+                    ?? (d["title"] as? String)
+                let hdrs = ((d["headers"] as? [String: Any])
+                    ?? (d["header"] as? [String: Any]))?.mapValues { "\($0)" }
+                return [AetherExternalSubtitle(url: u, label: label, headers: hdrs)]
+            }
+            return []
+        }
+        result.subtitles = parseSubs((obj["extra"] as? [String: Any])?["subtitles"])
+        if result.subtitles.isEmpty {
+            result.subtitles = parseSubs(obj["subtitles"])
+        }
+        if result.url.hasPrefix("push://") {
+            result.url = String(result.url.dropFirst(7))
+        }
+        if result.url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let msg = (obj["msg"] as? String) ?? (obj["message"] as? String)
+            throw JSError.message(msg ?? "Python 源未返回播放地址")
+        }
+        // localProxy 形态播放址（getProxyUrl 拼的 127.0.0.1:9978
+        // /proxy?… 本机没有 TVBox 服务在听）改写到本地端点，
+        // 档位同口径；端点起不来明确报错，不喂死端口黑屏。
+        func consumable(_ raw: String) throws -> String {
+            guard PyProxyURL.isLocalProxyURL(raw) else { return raw }
+            guard let rewritten = PyLocalProxyServer.shared
+                .rewriteIfNeeded(raw, spiderPath: spiderPath)
+            else { throw JSError.message("Python 源本地代理服务启动失败") }
+            return rewritten
+        }
+        result.url = try consumable(result.url)
+        result.variants = try result.variants.map { ($0.0, try consumable($0.1)) }
         return result
     }
 
     func localProxy(params: [String: String]) async throws
         -> (status: Int, contentType: String, body: Data, headers: [String: String]) {
-        let data = try await dispatch("localProxy", [params])
+        // 分片/清单经 spider 现拉上游，30 秒对慢站不够，封顶 60。
+        let data = try await dispatch("localProxy", [params], timeout: 60)
         guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let b64 = obj["bodyBase64"] as? String
         else { throw JSError.message("Python 源 localProxy 返回形态不对") }
@@ -285,6 +389,394 @@ struct PythonCatClient {
                 contentType: (obj["contentType"] as? String) ?? "application/octet-stream",
                 body: Data(base64Encoded: b64) ?? Data(),
                 headers: ((obj["headers"] as? [String: Any]) ?? [:]).mapValues { "\($0)" })
+    }
+}
+
+// MARK: - localProxy URL 纯逻辑（识别/改写/清单重写/Range 切片）
+
+/// TVBox 约定：spider 用 getProxyUrl() 拼
+/// http://127.0.0.1:9978/proxy?do=py&<params>，壳的本地服务
+/// 把 query 解析成 params 调 spider.localProxy(params)。
+/// 本机没有 9978 服务，这类地址原样喂播放器/封面必连不上；
+/// 识别后改写到 PyLocalProxyServer 端点（随机端口+源 token），
+/// query 原样保留（参数编码形态不二次加工，spider 自己 quote
+/// 的值不被宿主改写毁掉）。
+enum PyProxyURL {
+    /// 回环 /proxy 形态才认：外部站的 /proxy 路径、猫源 Node 的
+    /// 127.0.0.1:9988/spider|website 路径都不劫持。
+    static func isLocalProxyURL(_ raw: String) -> Bool {
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return false }
+        // 相对形态 /proxy?…（spider 只回路径）
+        if t.hasPrefix("/proxy?") || t == "/proxy" || t.hasPrefix("/proxy/") {
+            return true
+        }
+        guard let u = URL(string: t),
+              let scheme = u.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = u.host?.lowercased(),
+              ["127.0.0.1", "localhost", "::1"].contains(host)
+        else { return false }
+        let path = u.path.lowercased()
+        return path == "/proxy" || path.hasPrefix("/proxy/")
+    }
+
+    /// query 解析成 params（TVBox 同口径：值 URL 解码、同名后者
+    /// 覆盖、无 = 的键值为空串）。入参可为完整 URL 或 /proxy?…
+    /// 相对形态或裸 query 串。
+    static func queryParams(from raw: String) -> [String: String] {
+        var query = raw
+        if let q = raw.firstIndex(of: "?") {
+            query = String(raw[raw.index(after: q)...])
+        }
+        if let hash = query.firstIndex(of: "#") {
+            query = String(query[..<hash])
+        }
+        var params: [String: String] = [:]
+        for pair in query.split(separator: "&", omittingEmptySubsequences: true) {
+            let kv = pair.split(separator: "=", maxSplits: 1,
+                                omittingEmptySubsequences: false)
+            let key = String(kv[0])
+                .replacingOccurrences(of: "+", with: " ")
+                .removingPercentEncoding ?? String(kv[0])
+            let value = kv.count == 2
+                ? (String(kv[1])
+                    .replacingOccurrences(of: "+", with: " ")
+                    .removingPercentEncoding ?? String(kv[1]))
+                : ""
+            if !key.isEmpty { params[key] = value }
+        }
+        return params
+    }
+
+    /// 改写到本地端点：<serverBase>/pyproxy/<token>?<原 query>。
+    /// 非 localProxy 形态回 nil（调用方保留原址）。
+    static func rewritten(_ raw: String, serverBase: String,
+                          token: String) -> String? {
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isLocalProxyURL(t) else { return nil }
+        var query = ""
+        if let q = t.firstIndex(of: "?") {
+            query = String(t[q...])
+            if let hash = query.firstIndex(of: "#") {
+                query = String(query[..<hash])
+            }
+        }
+        let base = serverBase.hasSuffix("/")
+            ? String(serverBase.dropLast()) : serverBase
+        return base + "/pyproxy/" + token + query
+    }
+
+    /// HLS 清单内 localProxy 地址重写：spider 在 localProxy 里
+    /// 重写清单时用 getProxyUrl() 拼分片/KEY 地址，播放器直连
+    /// 9978 必死；服务端回写前把整行 URI 与 URI="..." 两种
+    /// 形态的回环 /proxy 地址换成本地端点，其余行原样。
+    static func rewritePlaylist(_ text: String, serverBase: String,
+                                token: String) -> String {
+        text.components(separatedBy: "\n").map { line in
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.hasPrefix("#"),
+               let r = rewritten(trimmed, serverBase: serverBase, token: token) {
+                return r
+            }
+            if trimmed.hasPrefix("#"),
+               let start = line.range(of: "URI=\""),
+               let end = line[start.upperBound...].firstIndex(of: "\"") {
+                let uri = String(line[start.upperBound..<end])
+                if let r = rewritten(uri, serverBase: serverBase, token: token) {
+                    return String(line[..<start.upperBound]) + r
+                        + String(line[end...])
+                }
+            }
+            return line
+        }.joined(separator: "\n")
+    }
+
+    /// 单段 Range 切片（mp4 经 localProxy 拖动靠它；spider 回
+    /// 全量 body，服务端按 Range 切 206）。无 Range 头回 nil
+    /// （整包 200）；形态非法/越界回 status 416 空 body。
+    static func slice(body: Data, rangeHeader: String?)
+        -> (status: Int, body: Data, contentRange: String?)? {
+        guard let header = rangeHeader?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+            header.lowercased().hasPrefix("bytes=")
+        else { return nil }
+        let spec = String(header.dropFirst(6))
+            .split(separator: ",").first.map(String.init) ?? ""
+        let parts = spec.split(separator: "-", maxSplits: 1,
+                               omittingEmptySubsequences: false)
+        guard parts.count == 2 else {
+            return (416, Data(), "bytes */\(body.count)")
+        }
+        let total = body.count
+        let startText = parts[0].trimmingCharacters(in: .whitespaces)
+        let endText = parts[1].trimmingCharacters(in: .whitespaces)
+        var start: Int
+        var end: Int
+        if startText.isEmpty {
+            // 后缀段 bytes=-N：取尾部 N 字节
+            guard let n = Int(endText), n > 0, total > 0 else {
+                return (416, Data(), "bytes */\(total)")
+            }
+            start = max(0, total - n)
+            end = total - 1
+        } else {
+            guard let s = Int(startText), s >= 0, s < total else {
+                return (416, Data(), "bytes */\(total)")
+            }
+            start = s
+            if endText.isEmpty {
+                end = total - 1
+            } else if let e = Int(endText), e >= s {
+                end = min(e, total - 1)
+            } else {
+                return (416, Data(), "bytes */\(total)")
+            }
+        }
+        return (206, body.subdata(in: start..<(end + 1)),
+                "bytes \(start)-\(end)/\(total)")
+    }
+}
+
+// MARK: - localProxy 本地 HTTP 服务（127.0.0.1 随机端口）
+
+/// 播放器/封面只认 http 地址：本服务把 /pyproxy/<token>?<query>
+/// 转成对应 spider 的 localProxy(params) 调用，status/
+/// contentType/headers/body 原样回写（清单 body 先重写内嵌
+/// localProxy 地址、Range 请求切片）。token 按源文件路径注册，
+/// 同一源多条代理址共用一个 token；只绑回环，局域网连不上。
+/// 已知边界：Python 串行队列下分片请求逐个经 spider 现拉，
+/// 慢站长播可能卡（TVBox 同为单实例口径）；未真机，关闭 0。
+final class PyLocalProxyServer {
+    static let shared = PyLocalProxyServer()
+    private let lock = NSLock()
+    private var listener: NWListener?
+    private var port: UInt16 = 0
+    private var pathByToken: [String: String] = [:]
+    private var tokenByPath: [String: String] = [:]
+
+    /// localProxy 形态地址改写到本服务；非该形态原样回，
+    /// 服务起不来回 nil（调用方决定报错还是保留原址）。
+    func rewriteIfNeeded(_ raw: String, spiderPath: String) -> String? {
+        guard PyProxyURL.isLocalProxyURL(raw) else { return raw }
+        guard ensureStarted() else { return nil }
+        lock.lock()
+        let token: String
+        if let existing = tokenByPath[spiderPath] {
+            token = existing
+        } else {
+            token = UUID().uuidString.lowercased()
+            tokenByPath[spiderPath] = token
+            pathByToken[token] = spiderPath
+        }
+        let p = port
+        lock.unlock()
+        guard p > 0 else { return nil }
+        return PyProxyURL.rewritten(raw,
+                                    serverBase: "http://127.0.0.1:\(p)",
+                                    token: token)
+    }
+
+    private func ensureStarted() -> Bool {
+        lock.lock()
+        if port > 0 { lock.unlock(); return true }
+        if listener != nil { lock.unlock(); return waitPort() }
+        let params = NWParameters.tcp
+        params.requiredLocalEndpoint =
+            NWEndpoint.hostPort(host: "127.0.0.1", port: .any)
+        guard let l = try? NWListener(using: params) else {
+            lock.unlock(); return false
+        }
+        listener = l
+        lock.unlock()
+        l.newConnectionHandler = { [weak self] conn in self?.handle(conn) }
+        l.stateUpdateHandler = { [weak self] state in
+            guard let self else { return }
+            if case .ready = state {
+                self.lock.lock()
+                self.port = l.port?.rawValue ?? 0
+                self.lock.unlock()
+            }
+        }
+        l.start(queue: .global(qos: .userInitiated))
+        return waitPort()
+    }
+
+    private func waitPort() -> Bool {
+        // 首次改写同步等端口就绪（通常毫秒级），封顶 1.5 秒，
+        // 与 LocalPlaylistServer 同口径。
+        for _ in 0..<150 {
+            lock.lock(); let p = port; lock.unlock()
+            if p > 0 { return true }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        return false
+    }
+
+    private func handle(_ conn: NWConnection) {
+        conn.start(queue: .global(qos: .userInitiated))
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) {
+            [weak self] data, _, _, _ in
+            guard let self, let data,
+                  let req = String(data: data, encoding: .utf8)
+            else { conn.cancel(); return }
+            let lines = req.components(separatedBy: "\r\n")
+            guard let first = lines.first else { conn.cancel(); return }
+            let parts = first.split(separator: " ")
+            guard parts.count >= 2 else { conn.cancel(); return }
+            let method = String(parts[0]).uppercased()
+            guard method == "GET" || method == "HEAD" else {
+                self.send(conn, status: 405, contentType: "text/plain",
+                          headers: [:], body: Data(), isHead: false)
+                return
+            }
+            let target = String(parts[1])
+            let pathOnly = target.split(separator: "?").first
+                .map(String.init) ?? target
+            let segments = pathOnly.split(separator: "/").map(String.init)
+            guard segments.count == 2, segments[0] == "pyproxy" else {
+                self.send(conn, status: 404, contentType: "text/plain",
+                          headers: [:], body: Data(), isHead: method == "HEAD")
+                return
+            }
+            self.lock.lock()
+            let spiderPath = self.pathByToken[segments[1]]
+            let serverPort = self.port
+            self.lock.unlock()
+            guard let spiderPath else {
+                self.send(conn, status: 404, contentType: "text/plain",
+                          headers: [:], body: Data(), isHead: method == "HEAD")
+                return
+            }
+            var rangeHeader: String?
+            for line in lines.dropFirst() {
+                if line.lowercased().hasPrefix("range:") {
+                    rangeHeader = String(line.dropFirst(6))
+                        .trimmingCharacters(in: .whitespaces)
+                }
+            }
+            let params = PyProxyURL.queryParams(from: target)
+            let token = segments[1]
+            let isHead = method == "HEAD"
+            Task {
+                do {
+                    let r = try await PythonCatClient(spiderPath: spiderPath)
+                        .localProxy(params: params)
+                    var body = r.body
+                    // 清单 body 内嵌的 9978 代理址换成本服务地址，
+                    // 播放器拉分片/KEY 才回得来。
+                    if r.status == 200, serverPort > 0,
+                       r.contentType.lowercased().contains("mpegurl")
+                        || String(decoding: body.prefix(64), as: UTF8.self)
+                            .contains("#EXTM3U"),
+                       let text = String(data: body, encoding: .utf8) {
+                        body = Data(PyProxyURL.rewritePlaylist(
+                            text,
+                            serverBase: "http://127.0.0.1:\(serverPort)",
+                            token: token).utf8)
+                    }
+                    self.send(conn, status: r.status,
+                              contentType: r.contentType,
+                              headers: r.headers, body: body,
+                              isHead: isHead, rangeHeader: rangeHeader)
+                } catch {
+                    // 错误详情可能带签名直链，只记 token 不记原文。
+                    NSLog("[PyProxy] localProxy failed token=%@", token)
+                    self.send(conn, status: 502, contentType: "text/plain",
+                              headers: [:], body: Data(), isHead: isHead)
+                }
+            }
+        }
+    }
+
+    private func send(_ conn: NWConnection, status: Int,
+                      contentType: String, headers: [String: String],
+                      body: Data, isHead: Bool,
+                      rangeHeader: String? = nil) {
+        var status = status
+        var body = body
+        var extra: [String: String] = [:]
+        if status == 200,
+           let sliced = PyProxyURL.slice(body: body, rangeHeader: rangeHeader) {
+            status = sliced.status
+            body = sliced.body
+            if let cr = sliced.contentRange { extra["Content-Range"] = cr }
+        }
+        let reason: String
+        switch status {
+        case 200: reason = "OK"
+        case 206: reason = "Partial Content"
+        case 301: reason = "Moved Permanently"
+        case 302: reason = "Found"
+        case 304: reason = "Not Modified"
+        case 400: reason = "Bad Request"
+        case 403: reason = "Forbidden"
+        case 404: reason = "Not Found"
+        case 405: reason = "Method Not Allowed"
+        case 416: reason = "Range Not Satisfiable"
+        case 500: reason = "Internal Server Error"
+        case 502: reason = "Bad Gateway"
+        default: reason = "Status"
+        }
+        var head = "HTTP/1.1 \(status) \(reason)\r\n"
+        head += "Content-Type: \(contentType)\r\n"
+        // spider 自带头透传（Location/Set-Cookie 等），长度/连接
+        // 类由本服务单源给出，不双写。
+        let drop: Set<String> = ["content-length", "content-type",
+                                 "connection", "transfer-encoding",
+                                 "content-range", "accept-ranges",
+                                 "cache-control"]
+        for (k, v) in headers where !drop.contains(k.lowercased()) {
+            let cleanKey = k.components(separatedBy: .newlines).joined()
+            let cleanValue = v.components(separatedBy: .newlines).joined()
+            if !cleanKey.isEmpty {
+                head += "\(cleanKey): \(cleanValue)\r\n"
+            }
+        }
+        for (k, v) in extra { head += "\(k): \(v)\r\n" }
+        head += "Accept-Ranges: bytes\r\n"
+        head += "Cache-Control: no-store\r\n"
+        head += "Content-Length: \(body.count)\r\n"
+        head += "Connection: close\r\n\r\n"
+        var payload = Data(head.utf8)
+        if !isHead { payload.append(body) }
+        conn.send(content: payload,
+                  completion: .contentProcessed { _ in conn.cancel() })
+    }
+}
+
+// MARK: - .py 源 = 猫源站映射（CatClient 分流键）
+
+/// 启用的 .py 源映射成 CatSite：key="py:<文件名>" 是分流键，
+/// api="py://<文件名>" 进历史记录（fromHistory 认此形态），
+/// 站名先用文件主名（getName 要起解释器逐源 init，站表阶段
+/// 不付这个代价；导入页「测试」可看真名）。
+enum PySpiderSite {
+    static func site(for file: PySpiderFile) -> CatSite {
+        let stem = (file.fileName as NSString).deletingPathExtension
+        return CatSite(key: "py:" + file.fileName,
+                       name: stem.isEmpty ? file.fileName : stem,
+                       type: 3, api: "py://" + file.fileName)
+    }
+
+    static func fileName(fromKey key: String) -> String? {
+        guard key.hasPrefix("py:") else { return nil }
+        let name = String(key.dropFirst(3))
+        return name.isEmpty ? nil : name
+    }
+
+    /// 分流键 -> 源文件路径；文件已被删/停用回 nil，
+    /// 调用方报错明说，不拿旧路径硬跑。
+    static func spiderPath(forKey key: String) -> String? {
+        guard let name = fileName(fromKey: key),
+              let file = PySpiderStore.enabledSpiders()
+                .first(where: { $0.fileName == name })
+        else { return nil }
+        return file.url.path
+    }
+
+    static func enabledSites() -> [CatSite] {
+        PySpiderStore.enabledSpiders().map { site(for: $0) }
     }
 }
 
@@ -297,8 +789,15 @@ extension PythonSpiderHost {
     fileprivate static func resolveBridgeDir(resourcePath: String) -> String? {
         let fm = FileManager.default
         let bundled = resourcePath + "/app"
+        // 随包垫片须含消费接线必需的 getProxyUrl（localProxy
+        // 地址拼装口）；CI 拷的 cpython-trial 副本未同步时落
+        // 内嵌新版，不让旧垫片把 localProxy 链打死。同步后
+        // 两处逐字节一致，本守卫自然走随包。
         if fm.fileExists(atPath: bundled + "/host_bridge.py"),
-           fm.fileExists(atPath: bundled + "/base/spider.py") {
+           let shim = try? String(
+               contentsOfFile: bundled + "/base/spider.py",
+               encoding: .utf8),
+           shim.contains("def getProxyUrl") {
             return bundled
         }
         guard let docs = fm.urls(for: .documentDirectory,
@@ -508,6 +1007,12 @@ class Spider:
     def getDependence(self):
         return []
 
+    def getProxyUrl(self):
+        # TVBox 约定形态：宿主 Swift 侧识别回环 /proxy 地址并
+        # 改写到 PyLocalProxyServer 本地端点，再以 query params
+        # 调本源 localProxy；9978 本身没有服务在听，不要直连。
+        return "http://127.0.0.1:9978/proxy?do=py"
+
     def setExtendInfo(self, extend):
         self.extend = extend
 
@@ -646,7 +1151,8 @@ public enum PySpiderStore {
             }
     }
 
-    /// 启用的源（供首页/搜索接线用；本片只落导入与存储）。
+    /// 启用的源：CatClient.sites() 并入站表（猫源首页/全局搜索
+    /// 可见），导入页「打开」直达该源列表；停用的不参与。
     public static func enabledSpiders() -> [PySpiderFile] {
         list().filter(\.enabled)
     }
@@ -731,7 +1237,7 @@ public struct PySpiderImportView: View {
                     Text(status).font(.footnote).foregroundStyle(.secondary)
                 }
             } footer: {
-                Text("源文件存 Documents/PySpiders，同名导入即更新。停用的源不参与后续接线；删除左滑。")
+                Text("源文件存 Documents/PySpiders，同名导入即更新。启用的源出现在猫源站表与全局搜索，也可点「打开」进列表；停用的不参与；删除左滑。")
             }
 
             Section("已导入（\(spiders.count)）") {
@@ -747,6 +1253,17 @@ public struct PySpiderImportView: View {
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()
+                        // 消费入口：启用源直达猫源列表页（分类/搜索/
+                        // 详情/取流全链），不依赖猫源地址已配置。
+                        if spider.enabled {
+                            NavigationLink {
+                                CatSiteView(base: "",
+                                            site: PySpiderSite.site(for: spider))
+                            } label: {
+                                Text("打开").font(.footnote)
+                            }
+                            .buttonStyle(.borderless)
+                        }
                         Button(testing == spider.fileName ? "测试中…" : "测试") {
                             test(spider)
                         }

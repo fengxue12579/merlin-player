@@ -246,3 +246,80 @@ enum PreloadNetworkGate {
         return expensive || constrained
     }
 }
+
+// RemuxStallLogic 自 RemuxRoute.swift 整段迁入（2026-12-22 r5 收口：
+// 本文件已入测试 target，纯逻辑单测闭包；RemuxRoute 引用不变）。
+// MARK: - 重封装卡住判定/进度口径（纯逻辑单源，可单测）
+//
+// 2026-12-22 真机「重封装卡住就续播不了」+「进度条一小段一小段
+// 加」+「拖进度多了怕播不了」：旧看门狗只判产出停滞（且只在贴
+// 边缘时），播放头冻住但产出还在涨（EVENT 清单新片已到、
+// AVPlayer 不续播）只能等内层 15s 冻结看门狗；总时长探不到时
+// 分母=已产出随产出涨；拖越已产出/续播追赶期无任何提示，
+// 看着像拖了没反应。判定与口径抽纯函数，watchPump 只采样喂数。
+enum RemuxStallLogic {
+    static let maxRebuildAttempts = 3
+    static let producedStallLimit = 10
+    static func headStallLimit(isLive: Bool) -> Int { isLive ? 8 : 12 }
+
+    static func canRebuild(attempts: Int) -> Bool {
+        attempts < maxRebuildAttempts
+    }
+
+    enum Verdict: Equatable {
+        case ok
+        case waitEdge            // 贴边缘/产出追赶中：显提示等产出
+        case rebuildProducedStall
+        case rebuildHeadStall
+    }
+
+    // 双判：产出停滞（泵/供字节挂住）与播放头停滞（有数据不播）
+    // 任一实锤即重建。产出追赶期（produced 远低于续播位 head、
+    // 产出在涨）播放头不动是预期，只等不重建——旧版 onTime 冲位
+    // 修后 head 停在续播位，误判会把追赶中的会话反复打掉。
+    static func verdict(headStallSeconds: Int, producedStallSeconds: Int,
+                        produced: Double, head: Double,
+                        finished: Bool, paused: Bool, suppressed: Bool,
+                        isLive: Bool) -> Verdict {
+        if finished || paused || suppressed { return .ok }
+        if producedStallSeconds >= producedStallLimit, produced - head < 2 {
+            return .rebuildProducedStall
+        }
+        if headStallSeconds >= headStallLimit(isLive: isLive),
+           produced > 0, produced >= head - 1 {
+            return .rebuildHeadStall
+        }
+        if produced - head < 2, headStallSeconds >= 2 {
+            return .waitEdge
+        }
+        return .ok
+    }
+
+    // 进度分母：探到真总长（demuxer/EXTINF/宿主）就固定，不随
+    // 产出一段段涨；产出明显越过总长（探值严重偏小）才认现实
+    // 抬升。探不到如实回已产出（G101 兜底，不编造总长）。
+    static func displayTotal(knownTotal: Double, produced: Double,
+                             finished: Bool) -> Double {
+        if knownTotal > 0, produced <= knownTotal + 2 { return knownTotal }
+        return max(knownTotal, produced)
+    }
+
+    // 贴边缘/追赶等待提示：拖越已产出与续播追赶都落在这里，
+    // 明示已产出到哪、离目标/总长多远；超时出口由双判重建与
+    // 重建耗尽后的降档/错误页（可切内核）承担，不无限死等。
+    static func edgeWaitHint(produced: Double, head: Double,
+                             knownTotal: Double) -> String {
+        func fmt(_ t: Double) -> String {
+            let v = max(0, Int(t))
+            return String(format: "%d:%02d", v / 60, v % 60)
+        }
+        if produced < head - 1 {
+            return "重封装产出追赶中：已产出 \(fmt(produced)) / 续播位 \(fmt(head))"
+        }
+        if knownTotal > produced + 2 {
+            return "等待重封装产出：已产出 \(fmt(produced)) / 总 \(fmt(knownTotal))"
+        }
+        return "等待重封装产出：已产出 \(fmt(produced))"
+    }
+}
+
