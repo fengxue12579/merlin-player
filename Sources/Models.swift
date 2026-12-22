@@ -2581,7 +2581,8 @@ enum MagnetRoute: Equatable {
         if low.hasPrefix("ed2k://") {
             let hash = s.split(separator: "|")
                 .first { $0.count == 32 && $0.allSatisfy(\.isHexDigit) }
-            return .ed2kUnsupported(hash: hash?.lowercased())
+            return .ed2kUnsupported(
+                hash: hash.map { String($0).lowercased() })
         }
         if low.hasPrefix("avdb:mag:") {
             // avdb:mag:<mid>:<32-40 hex>（AVDB-Hamo.js 正则同形）
@@ -2773,7 +2774,7 @@ extension DetailResult {
         if let videoUrl = LiveClassifier.firstNonEmpty([videoUrl]),
            let route = MagnetRoute.classify(videoUrl) {
             let isEd2k: Bool = {
-                if case .ed2kUnsupported? = route { return true }
+                if case .ed2kUnsupported = route { return true }
                 return false
             }()
             if let ep = makeSynthesizedEpisode(
