@@ -7923,23 +7923,28 @@ enum OrientationResolver {
         guard isFirstToken, !manualOverride else { return generation }
         // 不清manualOverride:解析页->播放页换宿主/切集重挂begin会
         // 清掉用户手动方向随后被autoRotate拽回(f7);真退出exitPlayer清
-        // 直播锁竖屏并立即请求转回；点播进页即请求横屏（影视横屏
-        // 为主，百度等网盘资源 resolve/预探慢，旧版只解锁等视频
-        // 尺寸回调才 autoRotate，竖屏小窗 loading 停留久再分段
-        // 转横）。竖屏视频尺寸回来后 autoRotate 纠回竖屏；设置关
-        // 自动旋转只解锁不强转，尊重用户。切集/切内核新视图接管
-        // 同样直接横屏，不转竖再转回。
+        // 直播不预判方向（2026-12-22 真机 SOOP/KBJ 横屏直播被
+        // 锁竖屏上下大黑边）：旧版直播无条件 apply(.portrait)
+        // 且 autoRotateIfEnabled 挡直播，16:9 直播永不转横。
+        // 直播进页只解锁等视频尺寸，autoRotate 按宽高比定
+        // 横/竖（竖屏直播尺寸回来照样锁竖）。点播进页即请求
+        // 横屏（影视横屏为主，百度等网盘资源 resolve/预探慢，
+        // 旧版只解锁等尺寸回调，竖屏小窗 loading 停留久再分段
+        // 转横），竖屏视频尺寸回来后 autoRotate 纠回竖屏；
+        // 设置关自动旋转只解锁不强转，尊重用户。切集/切内核
+        // 新视图接管同样直接横屏，不转竖再转回。
         applyInitialOrientation(isLive: isLive)
         return generation
     }
     private static func applyInitialOrientation(isLive: Bool) {
-        if isLive {
-            apply(.portrait)
-        } else if UserDefaults.standard.object(
-            forKey: SettingsKey.autoRotate) as? Bool ?? true {
-            apply(.landscape)
-        } else {
+        let autoRotateOn = UserDefaults.standard.object(
+            forKey: SettingsKey.autoRotate) as? Bool ?? true
+        if isLive || !autoRotateOn {
+            // 直播方向未定：只解锁不强转，尺寸回调 autoRotate
+            // 按宽高比锁横/竖；设置关自动旋转同口径尊重用户
             apply(.allButUpsideDown, request: false)
+        } else {
+            apply(.landscape)
         }
     }
     // isLive 中途翻转（流形态纠正）定向：嵌套宿主在场时新
@@ -7990,10 +7995,12 @@ enum OrientationResolver {
         if ratio > 1.15 { apply(.landscape) }
         else if ratio < 0.87 { apply(.portrait) }
     }
-    // 三路共用入口：直播不转、设置关不转、手动切过不覆盖
+    // 三路共用入口：直播同样按尺寸定方向（横屏直播转横、
+    // 竖屏直播锁竖），设置关不转、手动切过不覆盖（autoRotate 内守）
     static func autoRotateIfEnabled(videoSize: CGSize, isLive: Bool) {
-        guard !isLive,
-              UserDefaults.standard.object(forKey: SettingsKey.autoRotate) as? Bool ?? true
+        _ = isLive
+        guard UserDefaults.standard.object(
+            forKey: SettingsKey.autoRotate) as? Bool ?? true
         else { return }
         autoRotate(videoSize: videoSize)
     }

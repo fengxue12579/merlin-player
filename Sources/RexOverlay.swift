@@ -331,15 +331,12 @@ struct RexOverlay: View {
         // 真机：控制层消失慢。显隐只走 0.18s 淡入淡出，不等弹簧滑出；
         // 自动隐藏的秒数由宿主 scheduleHide 定（不在本文件）
         .animation(.easeOut(duration: 0.18), value: chromeVisible)
-        // 锁钮跟 chromeVisible：本层统一发控制层显隐信号，宿主
-        // PlayerLockOverlay 据此撤/显锁钮（已锁定时解锁钮例外在宿主）。
-        // 字面通知名不引宿主符号，三 target 同一份可编；宿主同值
-        // 重发无害。消失不发 false，防切内核旧层盖掉新层状态。
-        .onChange(of: chromeVisible) { visible in
-            NotificationCenter.default.post(
-                name: Notification.Name("MerlinPlayerControlsVisible"),
-                object: nil, userInfo: ["visible": visible])
-        }
+        // 锁钮显隐信号单源归三内核宿主（Aether/FS/AV 各发
+        // showControls，面板开合另走 PlayerPanelSignal）：本层
+        // 旧版与宿主双发同一通知，chromeVisible=showControls
+        // &&panel==nil 与宿主值口径不同、onAppear 还补发当前
+        // 态，切内核/重挂时旧层 true 能盖掉新层已隐藏的 false，
+        // 锁钮独自常驻（2026-12-22 直播截图）。本层不再发。
         .onChange(of: showSpeed) { onSpeedChange($0) }
         .onChange(of: effectiveLive) { live in
             if live { endLongPressRate(); lockForLive() } else { unlockFromLive() }
@@ -355,9 +352,6 @@ struct RexOverlay: View {
         }
         .onDisappear { endLongPressRate(); noteWaitStage("") }
         .onAppear {
-            NotificationCenter.default.post(
-                name: Notification.Name("MerlinPlayerControlsVisible"),
-                object: nil, userInfo: ["visible": chromeVisible])
             // 初始即直播（宿主进页已判直播）onChange 不触发，旧版
             // 保存的 2x/填充全程作用在直播流上、只藏按钮。进页补锁。
             if effectiveLive { lockForLive() }
