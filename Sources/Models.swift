@@ -2554,6 +2554,107 @@ enum LoadResourceDeclarationCache {
     }
 }
 
+/// 磁力拦截判定单源（1.2.4 片B）：magnet: 原链与 AVDB 选集
+/// link avdb:mag:<mid>:<hash> 归一成本地磁力线路，点选直走
+/// 本地 libtorrent（MagnetPlaybackService）不走 115 离线；
+/// ed2k 与 avdb 32 位 hex（AVDB-Hamo.js 同口径：32 位是
+/// ed2k 记录）明示不支持。本类型只做字符串判定、不依赖
+/// Magnet.swift（Models 编入单测 target，Magnet 不编入），
+/// 引擎侧 MagnetLink.parse 复用本判定归一。
+enum MagnetRoute: Equatable {
+    /// 归一磁力 URI（avdb 链合成 magnet:?xt=urn:btih:<hash>，
+    /// magnet 原链原样保留 tracker）+ info hash（小写）
+    case magnet(uri: String, infoHash: String)
+    case ed2kUnsupported(hash: String?)
+    var isMagnet: Bool {
+        if case .magnet = self { return true }
+        return false
+    }
+    var normalizedLink: String? {
+        if case .magnet(let uri, _) = self { return uri }
+        return nil
+    }
+    static func classify(_ raw: String?) -> MagnetRoute? {
+        guard let raw else { return nil }
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let low = s.lowercased()
+        if low.hasPrefix("ed2k://") {
+            let hash = s.split(separator: "|")
+                .first { $0.count == 32 && $0.allSatisfy(\.isHexDigit) }
+            return .ed2kUnsupported(hash: hash?.lowercased())
+        }
+        if low.hasPrefix("avdb:mag:") {
+            // avdb:mag:<mid>:<32-40 hex>（AVDB-Hamo.js 正则同形）
+            let parts = s.split(separator: ":",
+                                omittingEmptySubsequences: false)
+            guard parts.count == 4, !parts[2].isEmpty,
+                  parts[2].allSatisfy({
+                      $0.isLetter || $0.isNumber || $0 == "_"
+                          || $0 == "-"
+                  })
+            else { return nil }
+            let hash = String(parts[3]).lowercased()
+            guard hash.allSatisfy(\.isHexDigit) else { return nil }
+            if hash.count == 40 {
+                return .magnet(
+                    uri: "magnet:?xt=urn:btih:" + hash,
+                    infoHash: hash)
+            }
+            if hash.count == 32 {
+                return .ed2kUnsupported(hash: hash)
+            }
+            return nil
+        }
+        if low.hasPrefix("magnet:?") {
+            // 只认带 btih/btmh 的真磁力，坏链不拦截走原路报错
+            for pair in s.dropFirst("magnet:?".count)
+                .split(separator: "&") {
+                let kv = pair.split(separator: "=", maxSplits: 1)
+                guard kv.count == 2, kv[0] == "xt" else { continue }
+                let v = String(kv[1]).lowercased()
+                if v.hasPrefix("urn:btih:") {
+                    let h = String(v.dropFirst(9))
+                    if h.count == 40, h.allSatisfy(\.isHexDigit) {
+                        return .magnet(uri: s, infoHash: h)
+                    }
+                    if h.count == 32,
+                       h.allSatisfy({
+                           ("a"..."z").contains($0)
+                               || ("2"..."7").contains($0)
+                       }) {
+                        return .magnet(uri: s, infoHash: h)
+                    }
+                    return nil
+                }
+                if v.hasPrefix("urn:btmh:") {
+                    let h = String(v.dropFirst(9))
+                    if h.count >= 68, h.allSatisfy(\.isHexDigit) {
+                        return .magnet(uri: s, infoHash: h)
+                    }
+                    return nil
+                }
+            }
+            return nil
+        }
+        return nil
+    }
+    /// 集/条目多字段判定：link 优先，id/videoUrl 兜底
+    /// （AVDB episodeItems id 与 link 同为 avdb:mag: 链）
+    static func classify(link: String?, id: String?,
+                         videoUrl: String?) -> MagnetRoute? {
+        classify(link) ?? classify(id) ?? classify(videoUrl)
+    }
+}
+
+extension DetailResult.Episode {
+    /// 本集磁力路由（App resolve 拦截单源：命中 magnet 直走
+    /// MagnetPlaybackService.prepare，不调模块 loadResource/
+    /// 115；命中 ed2k 明示不支持）
+    var magnetRoute: MagnetRoute? {
+        MagnetRoute.classify(link: link, id: id, videoUrl: videoUrl)
+    }
+}
+
 extension DetailResult {
     /// 有无可播集单源：sources 空或全线 episodes 空都算无源，
     /// 合成兜底与播放键共用此判据，不各算各的。
@@ -2581,19 +2682,46 @@ extension DetailResult {
         let declared = loadResourceDeclared
             ?? LoadResourceDeclarationCache.declared(detailId: id)
         // episodeItems 同认声明：未声明时只留 videoUrl 直达集，
-        // 纯 link 集取流无门不造假播放键；全滤空落下方分支
+        // 纯 link 集取流无门不造假播放键；全滤空落下方分支。
+        // 磁力集例外（片B）：magnet:/avdb:mag: link 宿主本地
+        // libtorrent 直播、不依赖模块 loadResource/115，未声明
+        // 也保留并合成「本地磁力」线路，link 归一 magnet URI；
+        // ed2k 集保留但明示不支持，不假装可播。
         let eps = (episodeItems ?? []).filter {
             declared != false
+                || $0.magnetRoute != nil
                 || !($0.videoUrl?.trimmingCharacters(
                     in: .whitespacesAndNewlines).isEmpty ?? true)
         }
         if !eps.isEmpty {
-            return [Source(id: "default", name: "播放资源",
-                           episodes: eps)]
+            let routes = eps.map(\.magnetRoute)
+            let allMagnet = routes.allSatisfy { $0?.isMagnet == true }
+            let allEd2k = routes.allSatisfy {
+                if case .ed2kUnsupported? = $0 { return true }
+                return false
+            }
+            let normalized = zip(eps, routes).map { ep, route in
+                var ep = ep
+                if let uri = route?.normalizedLink { ep.link = uri }
+                if case .ed2kUnsupported? = route {
+                    let note = "ed2k 不支持本地磁力播放"
+                    ep.overview = [note, ep.overview]
+                        .compactMap { $0 }.joined(separator: " · ")
+                }
+                return ep
+            }
+            return [Source(
+                id: "default",
+                name: allMagnet ? "本地磁力"
+                    : (allEd2k ? "ed2k（不支持）" : "播放资源"),
+                episodes: normalized)]
         }
         let playable = (childItems ?? []).filter {
             $0.isPlayableChildItem
                 && (declared != false
+                    || MagnetRoute.classify(
+                        link: $0.link, id: $0.id,
+                        videoUrl: $0.videoUrl) != nil
                     || !($0.videoUrl?.trimmingCharacters(
                         in: .whitespacesAndNewlines).isEmpty ?? true))
         }
@@ -2605,11 +2733,23 @@ extension DetailResult {
                 let childLink = LiveClassifier.firstNonEmpty(
                     [child.link,
                      child.type?.lowercased() == "url" ? child.id : nil])
+                // 磁力子条目（片B）：link 归一 magnet URI 直走
+                // 本地磁力，ed2k 明示不支持，不走模块取流/115
+                let route = MagnetRoute.classify(
+                    link: childLink, id: child.id,
+                    videoUrl: child.videoUrl)
+                let isEd2k: Bool = {
+                    if case .ed2kUnsupported? = route { return true }
+                    return false
+                }()
                 guard let ep = makeSynthesizedEpisode(
                     id: uniquedSynthesizedId(child.id, seen: &seenEpisodeIds),
-                    link: childLink, videoUrl: child.videoUrl,
+                    link: route?.normalizedLink ?? childLink,
+                    videoUrl: route == nil ? child.videoUrl : nil,
                     still: child.poster,
-                    overview: child.summary ?? child.description,
+                    overview: isEd2k
+                        ? "ed2k 不支持本地磁力播放"
+                        : child.summary ?? child.description,
                     season: child.season, episode: child.episode,
                     playerType: child.playerType, ref: child.ref)
                 else { continue }
@@ -2618,13 +2758,38 @@ extension DetailResult {
                 var source = Source(
                     id: uniquedSynthesizedId(child.id, seen: &seenSourceIds),
                     name: name, episodes: [ep])
-                source.description = child.summary ?? child.description
+                source.description = route?.isMagnet == true
+                    ? "本地磁力"
+                    : child.summary ?? child.description
                 source.playerType = child.playerType
                 source.customHeaders = child.customHeaders
-                source.url = child.videoUrl
+                source.url = route == nil ? child.videoUrl : nil
                 out.append(source)
             }
             if !out.isEmpty { return out.uniquedSourceIds() }
+        }
+        // videoUrl 本身是磁力/ed2k（片B）：不作直链交播放器
+        // （playURL 必拒），归一成本地磁力线路 link
+        if let videoUrl = LiveClassifier.firstNonEmpty([videoUrl]),
+           let route = MagnetRoute.classify(videoUrl) {
+            let isEd2k: Bool = {
+                if case .ed2kUnsupported? = route { return true }
+                return false
+            }()
+            if let ep = makeSynthesizedEpisode(
+                id: id, link: route.normalizedLink ?? videoUrl,
+                videoUrl: nil, still: nil,
+                overview: isEd2k ? "ed2k 不支持本地磁力播放" : nil,
+                season: season, episode: episode,
+                playerType: playerType, ref: nil) {
+                var source = Source(
+                    id: "default",
+                    name: isEd2k ? "ed2k（不支持）" : "本地磁力",
+                    episodes: [ep])
+                source.playerType = playerType
+                source.customHeaders = customHeaders
+                return [source]
+            }
         }
         if let videoUrl = LiveClassifier.firstNonEmpty([videoUrl]),
            let ep = makeSynthesizedEpisode(
@@ -2652,21 +2817,37 @@ extension DetailResult {
             .lowercased() ?? ""
         let mediaKey = mediaType?.trimmingCharacters(in: .whitespaces)
             .lowercased() ?? ""
-        guard declared != false,
+        // 磁力 link-only（片B）：avdb:mag:/magnet: 详情自身
+        // link 即磁力时不认 loadResource 声明、直合成本地
+        // 磁力线路；ed2k 合成明示不支持线路
+        let linkRoute = MagnetRoute.classify(
+            link: link, id: id, videoUrl: nil)
+        let linkIsEd2k: Bool = {
+            if case .ed2kUnsupported? = linkRoute { return true }
+            return false
+        }()
+        guard declared != false || linkRoute != nil,
               (childItems ?? []).isEmpty
                 || ["detail", "url"].contains(typeKey)
                 || isLive == true,
               !navTypes.contains(typeKey),
               !["person", "album", "playlist", "genre"].contains(mediaKey),
-              let link = LiveClassifier.firstNonEmpty([link]),
+              let link = LiveClassifier.firstNonEmpty(
+                  [link, linkRoute != nil ? id : nil]),
               let ep = makeSynthesizedEpisode(
-                  id: id, link: link, videoUrl: nil, still: nil,
-                  overview: nil, season: season, episode: episode,
+                  id: id, link: linkRoute?.normalizedLink ?? link,
+                  videoUrl: nil, still: nil,
+                  overview: linkIsEd2k
+                      ? "ed2k 不支持本地磁力播放" : nil,
+                  season: season, episode: episode,
                   playerType: playerType, ref: nil)
         else { return [] }
-        var source = Source(id: "default",
-                            name: isLive == true ? "直播" : "播放资源",
-                            episodes: [ep])
+        var source = Source(
+            id: "default",
+            name: linkRoute?.isMagnet == true ? "本地磁力"
+                : (linkIsEd2k ? "ed2k（不支持）"
+                   : (isLive == true ? "直播" : "播放资源")),
+            episodes: [ep])
         source.playerType = playerType
         source.customHeaders = customHeaders
         return [source]

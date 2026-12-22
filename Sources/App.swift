@@ -4119,10 +4119,18 @@ struct PlayerPage: View {
         // 名称判据（点播误判直播）、detail/item 自报被丢弃、线路名
         // hasPrefix 直播把「直播回放线路」误判，均在此收口。
         let cur = currentURL?.absoluteString
-        if detectedLiveURL != nil && detectedLiveURL == cur { return true }
+        // 1.2.4 红果误判直播锁定：显式 isLive=false/type=vod/
+        // duration>0 点播实锤压无 ENDLIST 探针（EVENT 清单点播
+        // 完整清单也无 ENDLIST）；显式 true 仍直播。
         if let v = resolved?.isLive ?? detail.isLive ?? sourceItem?.isLive {
             return v
         }
+        if LiveClassifier.typeIndicatesLive(
+            resolved?.type ?? detail.type ?? sourceItem?.type) == false {
+            return false
+        }
+        if let d = resolved?.duration, d > 0 { return false }
+        if detectedLiveURL != nil && detectedLiveURL == cur { return true }
         // ENDLIST 点播实锤压 type 形态：resolve 解码会把 m3u8+
         // duration<=0 哨兵折成 type=live，旧序 type 在纠回之前，
         // 清单实锤点播仍被合成 type 钉死直播（藏进度/选集/倍速）。
@@ -5341,6 +5349,25 @@ struct PlayerPage: View {
         return (direct.trimmingCharacters(in: .whitespacesAndNewlines), hint)
     }
     private func fetchResolve(for ep: DetailResult.Episode) async throws -> ResolveResult {
+        // 1.2.4 AVDB 点磁力：磁力集直走本地 libtorrent 引擎，
+        // 不调模块 loadResource（不走 115）；ed2k 明示不支持。
+        if let route = ep.magnetRoute {
+            switch route {
+            case .magnet(let uri, _):
+                let pb = try await MagnetPlaybackService.shared
+                    .prepare(link: uri)
+                var r = ResolveResult(url: pb.url.absoluteString)
+                r.isLive = false
+                r.type = "vod"
+                NSLog("[Magnet] AVDB local play file=%@ url=%@",
+                      pb.file.fileName, pb.url.absoluteString)
+                return r
+            case .ed2kUnsupported:
+                throw NSError(domain: "MerlinMagnet", code: 1,
+                    userInfo: [NSLocalizedDescriptionKey:
+                        "ed2k 链接不支持，请选磁力线路"])
+            }
+        }
         var params: [String: Any] = [
             "itemId": detail.id, "sourceId": source.id, "episodeId": ep.id,
             "mediaTitle": detail.title, "episodeName": ep.name, "extra": [:]]

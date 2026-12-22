@@ -2046,6 +2046,9 @@ struct DetailBackdrop: View {
     var module: JSModule? = nil
     var baseURL: String? = nil
     var headers: [String: String]? = nil
+    // 背景备图链（AVDB 封面/演员图等待重试同链）：主图失败
+    // 切备图不整屏等待，headers 同透传
+    var fallbackURLStrings: [String] = []
     @State private var tint: Color? = nil
     @State private var tintURL: String? = nil // 取色与图绑定，旧图晚到不串色（监工04:19 backdrop）
     @State private var latestURL: String? = nil // 当前图代次：慢A取色晚到不覆盖快B
@@ -2071,6 +2074,7 @@ struct DetailBackdrop: View {
             if let effectiveURL {
             PosterImage(urlString: effectiveURL, module: module, baseURL: baseURL,
                         headers: headers,
+                        fallbackURLStrings: fallbackURLStrings,
                         onLoaded: { [effectiveURL] ui in
                             // 事件驱动取色：海报落位即算主色（后台采样），
                             // 不再轮询等缓存（慢网晚到同样命中）
@@ -2147,6 +2151,7 @@ struct DetailHost<Content: View>: View {
     var module: JSModule? = nil
     var baseURL: String? = nil
     var headers: [String: String]? = nil
+    var backdropFallbackURLStrings: [String] = []
     var title: String = ""
     var immersive: Bool = true
     @ViewBuilder var content: () -> Content
@@ -2166,7 +2171,8 @@ struct DetailHost<Content: View>: View {
         // 确认整页正常后再单独评估恢复。
         ZStack {
             DetailBackdrop(urlString: backdropURL, module: module, baseURL: baseURL,
-                           headers: headers)
+                           headers: headers,
+                           fallbackURLStrings: backdropFallbackURLStrings)
             content()
                 .frame(maxWidth: .infinity, maxHeight: .infinity,
                        alignment: .topLeading)
@@ -4017,7 +4023,7 @@ struct SettingsView: View {
         Self.sectionKeywords.contains { matchSection($0) }
     }
     private static let sectionKeywords = [
-        "播放 倍速 内核 缓冲 旋转 进度 画质 HDR",
+        "播放 倍速 内核 缓冲 旋转 进度 画质 HDR 磁力 Python py 源 导入",
         "播放控制 快进 快退 手势 锁定 音量 亮度",
         "弹幕 字号 透明度 密度 基址",
         "缓存 清理 图片 预加载 存储 空间",
@@ -4033,9 +4039,10 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
-                if matchSection("播放 倍速 内核 缓冲 旋转 进度 画质 HDR") {
+                if matchSection("播放 倍速 内核 缓冲 旋转 进度 画质 HDR 磁力 Python py 源 导入") {
                 Section("播放") {
-                    NavigationLink { MagnetTrialView() } label: { Label("磁力播放（试验）", systemImage: "link") }
+                    NavigationLink { MagnetTrialView() } label: { Label("磁力播放", systemImage: "link") }
+                    NavigationLink { PySpiderImportView() } label: { Label("Python 源", systemImage: "doc.badge.plus") }
                     Picker("默认播放倍速", selection: $defaultRate) {
                         ForEach([0.5, 0.75, 1.0, 1.25, 1.5, 2.0], id: \.self) { r in
                             Text(r == 1.0 ? "1×" : String(format: "%g×", r)).tag(r)
@@ -5613,6 +5620,27 @@ struct DirectPlayerPage: View {
     @State private var playbackRate: Double = UserDefaults.standard.object(forKey: "settings.defaultRate") as? Double ?? 1
     @StateObject private var danmaku = DanmakuController()
     @State private var showDanmakuPanel = false
+    // 竖屏限高限宽同更多/线路面板（70% 宽×72% 高）：
+    // DanmakuPanel 本体在 Danmaku.swift（320×全高，非本片
+    // 文件），宿主侧竖屏等比缩放整面板不裁切内容，横屏
+    // 原样；自带压暗层补缩放后露出的边，点空白关闭。
+    // App/Aether/FS 路同规格须并行片补。
+    @ViewBuilder private var danmakuPanelOverlay: some View {
+        let bounds = UIScreen.main.bounds
+        if bounds.width <= bounds.height {
+            ZStack(alignment: .trailing) {
+                Color.black.opacity(0.35).ignoresSafeArea()
+                    .onTapGesture { showDanmakuPanel = false }
+                DanmakuPanel(controller: danmaku) { showDanmakuPanel = false }
+                    .scaleEffect(
+                        x: min(272, bounds.width * 0.70)
+                            / min(320, bounds.width - 48),
+                        y: 0.72, anchor: .trailing)
+            }
+        } else {
+            DanmakuPanel(controller: danmaku) { showDanmakuPanel = false }
+        }
+    }
     @State private var exitingPlayer = false
     // 退出时序与 App 路对齐：①先淡（+微缩）0.18s，方向仍锁横屏
     // 不动，旋转不落在播放画面上斜转；②淡完锁竖屏+同事务无动画
@@ -5923,7 +5951,25 @@ struct DirectPlayerPage: View {
         return cur.contains(showName) ? cur : "\(showName) · \(cur)"
     }
     private var curEp: Int { epIndex ?? startEpisode }
-    private var isLive: Bool { isLiveInput || detectedLiveURL == activeURL }
+    // 点播实锤（红果误判直播锁定）：点播 HLS 清单可无 ENDLIST
+    // （服务端不下发尾标），无 ENDLIST 单信号不得压过集号集表/
+    // 已知时长。带集号的多集表（第N集/EPn）或服务端/探得时长
+    // >0 即点播；直播房间名无集号不受影响，显式 isLiveInput
+    // 仍最高。锁钮/方向/选集全认 isLive，纠回一处全链生效。
+    private var hasVODEvidence: Bool {
+        if (serverDurationSeconds[curEp] ?? 0) > 0 { return true }
+        if directDurationURL == activeURL, (directDuration ?? 0) > 0 {
+            return true
+        }
+        let numbered = episodeTitles.filter {
+            DanmakuTitle.episodeNumber(
+                in: $0.components(separatedBy: "·").last ?? $0) != nil
+        }
+        return episodeTitles.count > 1 && numbered.count >= 2
+    }
+    private var isLive: Bool {
+        isLiveInput || (detectedLiveURL == activeURL && !hasVODEvidence)
+    }
     // 直播底栏误显选集：四内核分支统一在宿主边界清集表/下一集，
     // 不靠各内核 overlay 自觉隐藏（isLiveInput 接线后即生效）
     private var branchEpisodeTitles: [String] { isLive ? [] : episodeTitles }
@@ -6037,7 +6083,7 @@ struct DirectPlayerPage: View {
             // 弹幕已注入各内核分支内部（画面上、控制/等待下），
             // 宿主只留面板（压弹幕）与锁钮（压面板、面板开时撤）
             if showDanmakuPanel {
-                DanmakuPanel(controller: danmaku) { showDanmakuPanel = false }
+                danmakuPanelOverlay
             }
             // overlay 整页常挂：探测/取流/报错/退出期只撤锁钮+边缘条
             // （interactive=false），系统音量桥不撤，实体音量键不触发
@@ -6200,9 +6246,17 @@ struct DirectPlayerPage: View {
             }
             // HLS 直播清单实锤（无 ENDLIST）：翻直播形态，四分支集表/
             // 下一集/进度/方向同帧按 isLive 守卫，不靠标题集数猜。
+            // 例外：basis=no-endlist 且有点播实锤（集号集表/已知
+            // 时长，红果点播清单不下发 ENDLIST）不翻直播；
+            // PLAYLIST-TYPE:EVENT 是站方明示直播形态，不抑制。
             if r.isLiveHLS == true {
-                detectedLiveURL = target
-                NSLog("[Live] direct detected basis=%@", r.liveBasis)
+                if r.liveBasis == "no-endlist" && hasVODEvidence {
+                    NSLog("[Live] direct no-endlist suppressed by VOD evidence eps=%d",
+                          episodeTitles.count)
+                } else {
+                    detectedLiveURL = target
+                    NSLog("[Live] direct detected basis=%@", r.liveBasis)
+                }
             }
             probeDoneURL = target
         }
@@ -7523,6 +7577,14 @@ struct MerlinPlayerView: View {
 
     @ViewBuilder
     private func panelView(_ kind: String) -> some View {
+        // 竖屏面板限高限宽（真机：320 宽×全高占大半屏）：竖屏
+        // 宽封顶屏宽 70%（≤272）、高封顶屏高 72% 居中悬浮，
+        // 内容 ScrollView 内滚；横屏 280×全高与右裁切修
+        // （内容 maxWidth 钳制+clipped）原样不回退。
+        let bounds = UIScreen.main.bounds
+        let isPortrait = bounds.width <= bounds.height
+        let panelWidth = isPortrait ? min(272, bounds.width * 0.70) : 280
+        let panelMaxHeight = isPortrait ? bounds.height * 0.72 : CGFloat.infinity
         ZStack(alignment: .trailing) {
             Color.black.opacity(0.35).ignoresSafeArea()
                 .onTapGesture { closePanel() }
@@ -7665,10 +7727,13 @@ struct MerlinPlayerView: View {
                 }
             }
             .padding(18)
-            .frame(width: UIScreen.main.bounds.width > UIScreen.main.bounds.height ? 280 : min(320, UIScreen.main.bounds.width - 48), alignment: .leading)
+            .frame(width: panelWidth, alignment: .leading)
             .clipped()
-            .frame(maxHeight: .infinity)
-            .background(.regularMaterial) // 面板层统一 regular，与弹幕面板同材质
+            .frame(maxHeight: panelMaxHeight)
+            // 面板层统一 regular，与弹幕面板同材质；竖屏悬浮圆角
+            .background(.regularMaterial,
+                        in: RoundedRectangle(cornerRadius: isPortrait ? Theme.Radius.l : 0))
+            .padding(.trailing, isPortrait ? 10 : 0)
         }
         // 播放面板恒深色玻璃（Rex）：浅色模式下 regularMaterial 是白卡，
         // 与画面/紫色选中钮割裂实锤；强制 dark 只作用面板子树

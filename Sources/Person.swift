@@ -377,14 +377,21 @@ struct ModulePersonView: View {
         DetailHost(backdropURL: person?.avatar ?? cast.avatar, module: module,
                    baseURL: module.imageBaseURL,
                    headers: cast.customHeaders,
+                   backdropFallbackURLStrings: [cast.avatar, person?.avatar]
+                       .compactMap { $0 },
                    title: cast.name, immersive: false) {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 if loading { ProgressView().frame(maxWidth: .infinity) }
                 HStack(alignment: .top, spacing: 16) {
+                    // 头像主备互备：person 回包图与详情 cast 图
+                    // 互为备图（AVDB 演员图等待重试同链），
+                    // customHeaders 透传防盗链头
                     PosterImage(urlString: person?.avatar ?? cast.avatar, module: module,
                                 baseURL: module.imageBaseURL,
-                                headers: cast.customHeaders)
+                                headers: cast.customHeaders,
+                                fallbackURLStrings: [cast.avatar, person?.avatar]
+                                    .compactMap { $0 })
                         .frame(width: 110, height: 150)
                         .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.l))
                     VStack(alignment: .leading, spacing: 8) {
@@ -403,10 +410,19 @@ struct ModulePersonView: View {
                         ForEach(Array(credits.enumerated()), id: \.element.id) { idx, item in
                             NavigationLink { ModuleItemDestination(module: module, item: item) } label: {
                                 VStack(alignment: .leading, spacing: 6) {
-                                    PosterImage(urlString: item.poster, module: module,
+                                    // 备图链同列表卡口径（AVDB 封面等待
+                                    // 重试）：主图失败逐个切 detailPoster/
+                                    // coverUrl/backdrop/backdropPaths，
+                                    // 不单图钉死；customHeaders 透传
+                                    let chain = PeopleCleaner.cleanAvatarChain(
+                                        [item.poster, item.detailPoster,
+                                         item.coverUrl, item.backdrop]
+                                        + (item.backdropPaths ?? []).map { $0 as String? })
+                                    PosterImage(urlString: chain.first, module: module,
                                                 baseURL: PosterURLResolver.moduleBase(
                                                     module, itemTypes: [item.type]),
-                                                headers: item.customHeaders)
+                                                headers: item.customHeaders,
+                                                fallbackURLStrings: Array(chain.dropFirst()))
                                         .aspectRatio(2 / 3, contentMode: .fit)
                                         .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.m))
                                     Text(item.title).font(.caption.bold())

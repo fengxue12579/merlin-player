@@ -1697,11 +1697,162 @@ final class JSModuleHost {
             + HamoFile.sha256(material)
     }
 
+    /// 归一后处理单源（片C 三修，内层归一形态不变）：
+    /// ①AVDB 图默认走 img-proxy/裁图代理，代理不可达整屏
+    /// 等待重试：图字段改直连原图，代理原址留 coverUrl 作
+    /// 备图链尾（poster→detailPoster→coverUrl→backdrop），
+    /// 同 dict 注入 customHeaders Referer（已有不覆盖），
+    /// 封面/演员 avatar/剧照 backdropPaths 同链；
+    /// ②海角爱 loadResource 回 data:…;base64,<清单>=.m3u8，
+    /// 宿主 MemoryPlaylist 只认 =/index.m3u8 尾剥离，=.m3u8
+    /// 尾使 base64 严格解码失败、data: 址被 playURL 拒
+    /// （详情合成线路后取流播不了）；归一改尾为宿主认形态；
+    /// ③resolve 数组归一顶层只派生首档 url/name/headers，
+    /// type/isLive/duration 丢弃后点播无 ENDLIST 被误判
+    /// 直播锁定：首档形态字段提升顶层（已有不覆盖）。
+    static func normalizeResult(resolved: ResolvedEntry,
+                                params: [String: Any],
+                                contract: RexModuleContract?,
+                                json: String,
+                                resultIsArray: Bool = false,
+                                capabilities: [String]? = nil) throws -> String {
+        let inner = try normalizeResultInner(
+            resolved: resolved, params: params, contract: contract,
+            json: json, resultIsArray: resultIsArray,
+            capabilities: capabilities)
+        guard let data = inner.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(
+                with: data, options: [.fragmentsAllowed])
+        else { return inner }
+        var changed = false
+        var out = Self.postProcessResult(obj, changed: &changed)
+        let isResolve = resolved.decl?.type == "stream"
+            || ["resolve", "loadResource"].contains(resolved.raw)
+        if isResolve, var dict = out as? [String: Any],
+           let variants = dict["variants"] as? [[String: Any]],
+           let first = variants.first(where: {
+               !(($0["url"] as? String) ?? "").isEmpty
+           }) {
+            for k in ["type", "streamType", "isLive", "is_live",
+                      "live", "duration", "durationSeconds",
+                      "kernel", "format"]
+            where dict[k] == nil && first[k] != nil {
+                dict[k] = first[k]
+                changed = true
+            }
+            out = dict
+        }
+        guard changed,
+              let encoded = try? JSONSerialization.data(
+                withJSONObject: out),
+              let s = String(data: encoded, encoding: .utf8)
+        else { return inner }
+        return s
+    }
+
+    /// AVDB 图代理原址拆直连：img-proxy ?url= 与裁图代理
+    /// ?u= 两形态，解出 http(s) 原图才认，其余原样。
+    private static func directImageURL(_ s: String) -> String? {
+        let prefixes = [
+            "https://avdb.5569999.xyz/api/v1/img-proxy/?url=",
+            "http://avdb.5569999.xyz/api/v1/img-proxy/?url=",
+            "http://23.238.54.221/avdb/poster?u=",
+            "https://23.238.54.221/avdb/poster?u=",
+        ]
+        for p in prefixes where s.hasPrefix(p) {
+            let raw = String(s.dropFirst(p.count))
+            guard let direct = raw.removingPercentEncoding,
+                  direct.hasPrefix("http://")
+                    || direct.hasPrefix("https://")
+            else { return nil }
+            return direct
+        }
+        return nil
+    }
+
+    private static func postProcessResult(
+        _ v: Any, changed: inout Bool) -> Any {
+        if let arr = v as? [Any] {
+            return arr.map { postProcessResult($0, changed: &changed) }
+        }
+        guard var dict = v as? [String: Any] else {
+            if let s = v as? String {
+                // 海角爱内存清单尾形态归一（见上②）
+                let lower = s.lowercased()
+                if lower.hasPrefix("data:"),
+                   lower.contains("mpegurl") || lower.contains("m3u8"),
+                   !s.contains("=/"), s.hasSuffix(".m3u8") {
+                    changed = true
+                    // 剥 .m3u8 尾与全部 base64 padding 再补宿主
+                    // 尾：宿主按首个 =/ 截断后自补 padding，
+                    // 留 padding 会截出多余 = 使严格解码失败
+                    var core = String(s.dropLast(".m3u8".count))
+                    while core.hasSuffix("=") { core.removeLast() }
+                    return core + "=/index.m3u8"
+                }
+            }
+            return v
+        }
+        let imageKeys: Set<String> = [
+            "posterPath", "backdropPath", "detailPoster",
+            "coverUrl", "poster", "backdrop", "previewPoster",
+            "avatar", "avatarUrl", "still", "thumbnail",
+            "image", "cover_url", "thumb_url",
+        ]
+        var proxyOriginal: String? = nil
+        for (k, rawField) in dict {
+            if imageKeys.contains(k), let s = rawField as? String,
+               let direct = directImageURL(s) {
+                dict[k] = direct
+                if proxyOriginal == nil { proxyOriginal = s }
+                changed = true
+            } else if k == "backdropPaths",
+                      let list = rawField as? [Any] {
+                var unwrapped = false
+                let mapped: [Any] = list.map { el in
+                    if let s = el as? String,
+                       let direct = directImageURL(s) {
+                        unwrapped = true
+                        if proxyOriginal == nil { proxyOriginal = s }
+                        return direct
+                    }
+                    return el
+                }
+                if unwrapped {
+                    dict[k] = mapped
+                    changed = true
+                }
+            } else {
+                dict[k] = postProcessResult(rawField, changed: &changed)
+            }
+        }
+        if let proxyOriginal {
+            // 备图链尾：coverUrl 空缺时留代理原址，直连全
+            // 失败后 PosterImage 链尾仍可试代理；已有
+            // coverUrl（自身已改直连）不覆盖。
+            if dict["coverUrl"] == nil,
+               dict["posterPath"] != nil || dict["detailPoster"] != nil
+                || dict["backdropPath"] != nil {
+                dict["coverUrl"] = proxyOriginal
+            }
+            // customHeaders 透传：直连原图带 Referer 防盗链，
+            // 模块自带头优先不覆盖同名键
+            var headers = dict["customHeaders"] as? [String: Any]
+                ?? dict["headers"] as? [String: Any] ?? [:]
+            if headers["Referer"] == nil && headers["referer"] == nil {
+                headers["Referer"] = "https://javdb.com/"
+                dict["customHeaders"] = headers
+                changed = true
+            }
+        }
+        return dict
+    }
+
     /// 数组返回归一（run 层，配合 Models 数组解码）：Rex 入口回
     /// [条目]/[详情]/[资源]，宿主模型认对象形态。home 另合成
     /// categories=video 入口声明（分区切换靠 categoryId=入口 id
     /// 映射回任意 functionName，F1）。
-    static func normalizeResult(resolved: ResolvedEntry,
+    private static func normalizeResultInner(resolved: ResolvedEntry,
                                 params: [String: Any],
                                 contract: RexModuleContract?,
                                 json: String,
