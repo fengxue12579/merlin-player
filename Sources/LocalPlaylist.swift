@@ -135,19 +135,43 @@ enum MouflonLocal {
         }.joined(separator: "\n")
     }
 
+    /// 多钥匙试解（录屏片4）：master 内含一串 PSCH 轮换钥匙，
+    /// 模块取首个、Worker/宿主 master 取最后一个已知，media
+    /// 清单自带 PSCH 又可能与两者都不同；pkey 对不上时旧版
+    /// 单钥匙解码必败回 502、高档整档死。首选钥匙先试，失败
+    /// 再逐把试表内其余钥匙：tokenDecrypt 的可打印 ASCII +
+    /// 全有全无占位校验足够强，错钥匙不会误解出假分片。
+    static func decodeAny(_ text: String, preferredPdkey: String?,
+                          keys: [String: String]) -> String? {
+        var tried: [String] = []
+        if let preferredPdkey, !preferredPdkey.isEmpty {
+            tried.append(preferredPdkey)
+        }
+        for k in keys.keys.sorted() {
+            if let v = keys[k], !tried.contains(v) { tried.append(v) }
+        }
+        for pdkey in tried {
+            if let decoded = decode(text, pdkey: pdkey) { return decoded }
+        }
+        return nil
+    }
+
     static func absolutize(_ uri: String, base: URL) -> String {
         let s = uri.trimmingCharacters(in: .whitespaces)
         if s.hasPrefix("http://") || s.hasPrefix("https://") { return s }
         return URL(string: s, relativeTo: base)?.absoluteString ?? s
     }
 
-    /// 整形普通直播清单：只取 MSN/MAP/(EXTINF,分片)，分片与
-    /// MAP 绝对化（本地端点下相对址会解析到 127.0.0.1 必死）。
+    /// 整形普通直播清单：取 MSN/MAP/KEY/(EXTINF,分片)，分片与
+    /// MAP/KEY 绝对化（本地端点下相对址会解析到 127.0.0.1 必死）。
+    /// KEY/DISCONTINUITY/BYTERANGE 必须保留：旧版整段丢弃，
+    /// AES 分片无钥匙、字节范围分片错位都直接播不了。
     static func shape(_ text: String, base: URL) -> String? {
         var msn = 0
         var mapLine: String? = nil
-        var segs: [(inf: String, url: String)] = []
+        var segs: [(pre: [String], inf: String, url: String)] = []
         var pendingInf: String? = nil
+        var pendingPre: [String] = []
         var maxInf = 2.0
         for raw in text.components(separatedBy: "\n") {
             let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -157,11 +181,17 @@ enum MouflonLocal {
                 continue
             }
             if s.hasPrefix("#EXT-X-MAP:") {
-                if let r = s.range(of: "URI=\""),
-                   let end = s[r.upperBound...].firstIndex(of: "\"") {
-                    let uri = String(s[r.upperBound..<end])
-                    mapLine = "#EXT-X-MAP:URI=\"\(absolutize(uri, base: base))\""
-                } else { mapLine = s }
+                mapLine = absolutizeURIAttr(s, base: base)
+                continue
+            }
+            if s.hasPrefix("#EXT-X-KEY:")
+                || (s.hasPrefix("#EXT-X-DISCONTINUITY")
+                    && !s.hasPrefix("#EXT-X-DISCONTINUITY-SEQUENCE")) {
+                pendingPre.append(absolutizeURIAttr(s, base: base))
+                continue
+            }
+            if s.hasPrefix("#EXT-X-BYTERANGE:") {
+                pendingPre.append(s)
                 continue
             }
             if s.hasPrefix("#EXTINF:") {
@@ -172,8 +202,9 @@ enum MouflonLocal {
             }
             if s.hasPrefix("#") { continue }
             if let inf = pendingInf {
-                segs.append((inf, absolutize(s, base: base)))
+                segs.append((pendingPre, inf, absolutize(s, base: base)))
                 pendingInf = nil
+                pendingPre = []
             }
         }
         guard !segs.isEmpty else { return nil }
@@ -181,8 +212,22 @@ enum MouflonLocal {
                    "#EXT-X-TARGETDURATION:\(Int(ceil(maxInf)))",
                    "#EXT-X-MEDIA-SEQUENCE:\(msn)"]
         if let mapLine { out.append(mapLine) }
-        for seg in segs { out.append(seg.inf); out.append(seg.url) }
+        for seg in segs {
+            out.append(contentsOf: seg.pre)
+            out.append(seg.inf); out.append(seg.url)
+        }
         return out.joined(separator: "\n") + "\n"
+    }
+
+    /// 标签内 URI="..." 绝对化（MAP/KEY/MEDIA 共用）；无 URI
+    /// 属性原样返回。
+    static func absolutizeURIAttr(_ line: String, base: URL) -> String {
+        guard let r = line.range(of: "URI=\""),
+              let end = line[r.upperBound...].firstIndex(of: "\"")
+        else { return line }
+        let uri = String(line[r.upperBound..<end])
+        return String(line[..<r.upperBound])
+            + absolutize(uri, base: base) + String(line[end...])
     }
 
     /// 广告/快照/VOD 整份拒绝（与模块 _isLiveMediaPlaylist 同口径）。
@@ -311,8 +356,11 @@ final class LocalPlaylistServer {
             guard parts.count >= 2 else { conn.cancel(); return }
             let isHead = parts[0] == "HEAD"
             let path = String(parts[1])
-            // /mouflon/<token>.m3u8
-            let token = path.split(separator: "/").last
+            // 本地清单址/<token>.m3u8（播放器可能带 query 探活，
+            // 旧版 token 含 ?... 注册表必 miss 回 404）
+            let cleanPath = path.split(separator: "?").first
+                .map(String.init) ?? path
+            let token = cleanPath.split(separator: "/").last
                 .map { $0.replacingOccurrences(of: ".m3u8", with: "") } ?? ""
             self.lock.lock()
             let entry = self.registry[token]
@@ -372,6 +420,24 @@ final class LocalPlaylistServer {
             for raw in text.components(separatedBy: "\n") {
                 let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
                 if s.hasPrefix("#EXT-X-MOUFLON") { continue }
+                // 音轨/字幕/I-frame 的 URI="..." 同样改写：旧版
+                // 原样透传，相对址解析到 127.0.0.1 必 404，
+                // doppiocdn 址不经端点解密也播不了
+                if s.hasPrefix("#EXT-X-MEDIA:")
+                    || s.hasPrefix("#EXT-X-I-FRAME-STREAM-INF:") {
+                    if let r = s.range(of: "URI=\""),
+                       let end = s[r.upperBound...].firstIndex(of: "\"") {
+                        let abs = MouflonLocal.absolutize(
+                            String(s[r.upperBound..<end]), base: upstream)
+                        let rewritten = MouflonLocal.isMouflonURL(abs)
+                            ? (register(upstream: MouflonLocal.withPsch(
+                                abs, pkey: pkey)) ?? abs)
+                            : abs
+                        out.append(String(s[..<r.upperBound]) + rewritten
+                            + String(s[end...]))
+                    } else { out.append(raw) }
+                    continue
+                }
                 if !s.isEmpty, !s.hasPrefix("#") {
                     let abs = MouflonLocal.absolutize(s, base: upstream)
                     if MouflonLocal.isMouflonURL(abs) {
@@ -395,8 +461,10 @@ final class LocalPlaylistServer {
                 pkeys = [q]
             }
             let pkey = pkeys.last(where: { known[$0] != nil }) ?? ""
-            if let pdkey = known[pkey],
-               let decoded = MouflonLocal.decode(text, pdkey: pdkey),
+            // pkey 对不上（模块取首个 PSCH、media 自带另一把）
+            // 时多钥匙试解，不单钥匙必败回 502 杀高档
+            if let decoded = MouflonLocal.decodeAny(
+                   text, preferredPdkey: known[pkey], keys: known),
                let shaped = MouflonLocal.shape(decoded, base: upstream) {
                 send(conn, status: "200 OK", body: Data(shaped.utf8),
                      isHead: isHead)

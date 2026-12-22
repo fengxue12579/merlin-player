@@ -400,12 +400,36 @@ enum DanmakuSearch {
         return []
     }
 
+    /// 局域网基址回环变体:猫源setting下发内置弹幕为手机局域网
+    /// IP(真机192.168.31.77:9999),服务实际在机内Node监听,
+    /// 局域网发夹/本地网络权限下连不上恒0条;同端口127.0.0.1
+    /// 变体作兜底并列试。公网/域名基址不改写。
+    static func loopbackVariant(_ base: String) -> String? {
+        guard var comps = URLComponents(string: base),
+              let host = comps.host else { return nil }
+        let parts = host.split(separator: ".").compactMap { Int($0) }
+        guard parts.count == 4 else { return nil }
+        let isPrivate = parts[0] == 10
+            || (parts[0] == 172 && (16...31).contains(parts[1]))
+            || (parts[0] == 192 && parts[1] == 168)
+        guard isPrivate else { return nil }
+        comps.host = "127.0.0.1"
+        return comps.string
+    }
+    static func withLoopbackFallbacks(_ bases: [String]) -> [String] {
+        var out = bases
+        for b in bases {
+            if let v = loopbackVariant(b), !out.contains(v) { out.append(v) }
+        }
+        return out
+    }
+
     static func baseURL() async -> String? { await bases().first }
 
     /// 返回 nil = 基址不可用；空数组 = 搜了没结果。两者面板文案不同，不许混。
     /// 多源按面板顺序逐个试（用户 API 死/空再试内置弹幕），首个非空结果为准。
     static func search(keyword: String) async -> [DanmakuAnime]? {
-        let all = await bases()
+        let all = withLoopbackFallbacks(await bases())
         guard !all.isEmpty else { return nil }
         var anyValidResponse = false
         for base in all {
@@ -2813,10 +2837,12 @@ struct DanmakuPanel: View {
                         Button("导入弹幕") { controller.importURL(importText)}
                         .foregroundStyle(.white)
                     }
+                    .frame(maxWidth:.infinity, alignment:.leading)
                 }
             }
             .padding(18)
-            .frame(width: UIScreen.main.bounds.width > UIScreen.main.bounds.height ? 280 : min(320, UIScreen.main.bounds.width - 48))
+            .frame(width: UIScreen.main.bounds.width > UIScreen.main.bounds.height ? 280 : min(320, UIScreen.main.bounds.width - 48), alignment:.leading)
+            .clipped()
             .frame(maxHeight:.infinity)
             // 恒深色：regularMaterial 在浅色模式是白罩子、白字压白底
             // （2026-12-21 录屏弹幕面板整片发白实锤），与播放面板同深色

@@ -353,18 +353,28 @@ struct LibraryEntryIcon: View {
     let entry: LibraryEntry
     let size: CGFloat
 
+    private var candidates: [String] {
+        entry.module?.libraryIconURLs ?? []
+    }
+
     var body: some View {
         ZStack {
             RoundedRectangle(cornerRadius: size * 0.22)
                 .fill(iconGradient)
-            if let icon = entry.module?.icon, !icon.isEmpty {
-                // 改走 PosterImage 三级缓存+命中计数（旧 AsyncImage 绕过缓存）；
-                // 透明占位露出底下符号，加载失败不留破图
+            if let text = entry.module?.libraryIconText {
+                // emoji/短文本形态 icon 直接显字，不当图片 URL 拉
+                Text(text)
+                    .font(.system(size: size * 0.5))
+            } else if let first = candidates.first {
+                // 候选链（落盘 icon→代码字面量→site favicon 三档）
+                // 走 PosterImage 三级缓存+兜底链逐档试；透明占位
+                // 露出底下符号，全档失败不留破图（G114）
                 Image(systemName: symbolName)
                     .font(.system(size: size * 0.42))
                     .foregroundStyle(.white)
-                PosterImage(urlString: icon, module: entry.module,
+                PosterImage(urlString: first, module: entry.module,
                             baseURL: entry.module?.imageBaseURL,
+                            fallbackURLStrings: Array(candidates.dropFirst()),
                             transparentPlaceholder: true)
                 .frame(width: size, height: size)
                 .clipShape(RoundedRectangle(cornerRadius: size * 0.22))

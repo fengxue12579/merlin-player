@@ -163,6 +163,10 @@ struct RexOverlay: View {
     @AppStorage("gesture.longPressRate") private var gestureLongPressRate = 2.0
     @State private var longPressRestoreRate: Float? = nil
     @State private var externalPanelOpen = false
+    // 宿主弹幕面板开:控制层整撤,底栏右钮不被面板压住截断
+    // (2026-12-22真机底栏裁切);只认danmaku来源,内核面板
+    // 本就chromeVisible=false不重复门控
+    @State private var danmakuPanelOpen = false
     // 补-17 等待阶段拆分：当前段 + 本段起点，段切换 NSLog elapsed
     @State private var waitStage = ""
     @State private var waitStageSince = Date()
@@ -258,7 +262,7 @@ struct RexOverlay: View {
 
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
-            if chromeVisible {
+            if chromeVisible && !danmakuPanelOpen {
             VStack(spacing: 0) {
                 topBar
                 // Spacer 不吃点按：中部空白落回画面层手势，不挡单击显隐/双击暂停
@@ -346,6 +350,8 @@ struct RexOverlay: View {
             // 宿主面板（更多/选集/弹幕等）开时禁长按，防面板上长按改速
             guard let open = note.userInfo?["open"] as? Bool else { return }
             externalPanelOpen = open
+            if let source = note.userInfo?["source"] as? String,
+               source.hasPrefix("danmaku") { danmakuPanelOpen = open }
             if open { endLongPressRate() }
         }
         .onDisappear { endLongPressRate(); noteWaitStage("") }

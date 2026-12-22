@@ -176,6 +176,52 @@ enum KernelStickiness {
     }
 }
 
+// 直播 FLV/RTMP 内核路由单源（半糖录屏片3 2026-12-22，连接中黑屏）：
+// AVPlayer 根本不认 FLV/RTMP、重封装本地清单贴直播边缘起不来
+// （liveRemuxBlocked 已挡），自动链只许 FSPlayer<->Aether 两路；
+// 默认 FS 起始（FFmpeg 认 FLV，AetherKit 注释真机已验含直播 FLV），
+// Aether 首帧看门狗 30 秒才降是录屏「连接中」等很久的直接来源，
+// 不再拿它当直播 FLV 第一路。双路都失败回 nil 走错误页明示重试，
+// 绝不落 AV：旧链 Aether 失败落 avplayer 又被 liveRemuxBlocked
+// 挡回 Aether 分支、同 kernel 值不重挂、内层 fellBack 已置，
+// 看门狗停摆连接中无限（代码层实锤，真机入口未证实）。
+// 本集显性手动与杜比身份不经此路由（手动选啥播啥、杜比回 Aether）。
+enum LiveFLVRoute {
+    // 宿主首帧看门狗：直播 FLV 任一内核 12 秒无首帧即换另一路，
+    // 不等内层 30 秒看门狗；双路各 12 秒封顶后错误页，不无限连接中。
+    static let firstFrameTimeout: TimeInterval = 12
+
+    static func isLiveFLV(isLive: Bool, url: String) -> Bool {
+        isLive && LiveClassifier.isLiveStreamContainer(url)
+    }
+
+    // 起始内核：FS 未失败过直达 FS，FS 已失败本 URL 才 Aether；
+    // 非直播 FLV/显性手动/杜比回 nil 由上层原路由定案。
+    static func startKernel(isLive: Bool, url: String, fsFailed: Bool,
+                            explicitManual: Bool, dolby: Bool) -> String? {
+        guard isLiveFLV(isLive: isLive, url: url),
+              !explicitManual, !dolby else { return nil }
+        return fsFailed ? "aether" : "fsplayer"
+    }
+
+    // 自动失败去向：只在 FS/Aether 间换，另一路也失败过回 nil
+    // （错误页）；from 为 avplayer/remux（手动误选后失败）同样
+    // 只回 FS/Aether 未失败路，永不自动落 AV/重封装。
+    static func afterFailure(from: String, isLive: Bool, url: String,
+                             fsFailed: Bool, aetherFailed: Bool) -> String? {
+        guard isLiveFLV(isLive: isLive, url: url) else { return nil }
+        switch from {
+        case "fsplayer":
+            return aetherFailed ? nil : "aether"
+        case "aether":
+            return fsFailed ? nil : "fsplayer"
+        default:
+            if !fsFailed { return "fsplayer" }
+            return aetherFailed ? nil : "aether"
+        }
+    }
+}
+
 // 预加载网络门：蜂窝（isExpensive）/受限（isConstrained，低数据模式）
 // 不预加载、不探时长，省流量；Wi-Fi/有线放行。共享一个 NWPathMonitor
 // 常驻监听，路径未知（刚启动未回调）不误拦正片相关预载。

@@ -111,9 +111,14 @@ final class ModuleStore: ObservableObject {
             modules = list
             dataRecoveryBlocked = false
             dataError = nil
+            // 已装 icon 为空当场派生回填落盘（G114）：清单与
+            // 多数模块代码都不带 icon，只等刷新订阅永远补不上
+            backfillDerivedIcons(persist: true)
         case .recoveredFromBackup(let list, let primaryError):
             // 恢复上一版到内存；损坏主文件保留未覆盖，下次保存时隔离留档
             modules = list
+            // 只回填内存不落盘：不抢在用户确认前触发损坏文件隔离
+            backfillDerivedIcons(persist: false)
             dataRecoveryBlocked = false
             dataError = "modules.json 无法读取（\(primaryError)），已恢复上一版备份（\(list.count) 个模块）；损坏文件已保留，下次保存时隔离留档。"
         case .empty:
@@ -122,6 +127,7 @@ final class ModuleStore: ObservableObject {
             guard let data = UserDefaults.standard.data(forKey: key) else { return }
             do {
                 modules = try JSONDecoder().decode([JSModule].self, from: data)
+                backfillDerivedIcons(persist: false)
                 if save() {
                     // 已落双槽文件，删旧 UD 副本防日后文件被删时古董数据复活
                     UserDefaults.standard.removeObject(forKey: key)
@@ -137,6 +143,26 @@ final class ModuleStore: ObservableObject {
             dataRecoveryBlocked = true
             dataError = "modules.json 与备份均无法读取（主文件：\(primaryError)；备份：\(backupError ?? "无")）。原文件已保留并暂停自动保存以防覆盖，确认放弃后可隔离损坏文件恢复保存。"
         }
+    }
+
+    /// 已装模块 icon 回填（G114）：空 icon 按候选链首档派生
+    /// （代码字面量 icon 优先、site favicon 兜底），空串清成
+    /// nil 不堵后续回填；emoji/短文本 icon 原样保留。persist
+    /// 只在正常载入时落盘，恢复/迁移路只改内存。
+    private func backfillDerivedIcons(persist: Bool) {
+        var changed = false
+        for i in modules.indices
+        where modules[i].libraryIconText == nil
+            && JSModule.normalizedIcon(modules[i].icon) == nil {
+            if let derived = modules[i].libraryIconURLs.first {
+                modules[i].icon = derived
+                changed = true
+            } else if modules[i].icon != nil {
+                modules[i].icon = nil
+                changed = true
+            }
+        }
+        if changed && persist { save() }
     }
 
     /// 保存失败可见：返回 false 并置 dataError + 日志，磁盘保留上一版。
@@ -230,6 +256,14 @@ final class ModuleStore: ObservableObject {
     /// 同版同码只补订阅归属；旧版不覆盖。effectiveVersion 为实际比较口径（订阅取清单/脚本两者较低者）。
     @discardableResult
     func upsertVersioned(_ m: JSModule, effectiveVersion: String? = nil) -> UpsertOutcome {
+        var m = m
+        // 落盘前派生 icon 首档（G114）：meta/清单都无 icon 时认
+        // 代码字面量与 site favicon，相对路径 icon 解析成绝对；
+        // emoji/短文本 icon 不覆盖。skipped 两路回填认此 m.icon，
+        // 已装空 icon 刷新订阅即补上、不必删重装
+        if m.libraryIconText == nil, let first = m.libraryIconURLs.first {
+            m.icon = first
+        }
         let incoming = effectiveVersion ?? m.version
         if let i = modules.firstIndex(where: { $0.id == m.id }) {
             let existing = modules[i]
@@ -414,7 +448,7 @@ final class ModuleStore: ObservableObject {
         let probe = JSModule(id: "probe", name: "probe", version: "0", icon: nil, code: code, sourceURL: sourceURL)
         let meta = try await JSModuleHost(module: probe).meta()
         return JSModule(id: meta.id, name: meta.name, version: meta.version,
-                        icon: meta.icon, code: code, sourceURL: sourceURL, configSchemaJSON: meta.configSchemaJSON,
+                        icon: JSModule.normalizedIcon(meta.icon), code: code, sourceURL: sourceURL, configSchemaJSON: meta.configSchemaJSON,
                         capabilities: meta.capabilities, envPaths: meta.envPaths, readme: meta.readme,
                         subscriptionId: subscriptionId, subscriptionName: subscriptionName,
                         subscriptionURL: subscriptionURL,
@@ -656,7 +690,8 @@ final class ModuleStore: ObservableObject {
                 SubscriptionManifest.Entry(id: $0.id, name: $0.title, type: "source",
                                            version: $0.version, url: $0.url,
                                            apiVersion: nil, category: nil,
-                                           icon: $0.icon ?? $0.iconurl ?? $0.iconUrl ?? $0.iconURL)
+                                           icon: [$0.icon, $0.iconurl, $0.iconUrl, $0.iconURL]
+                                               .compactMap(JSModule.normalizedIcon).first)
             })
     }
 

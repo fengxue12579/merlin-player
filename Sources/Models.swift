@@ -1184,6 +1184,180 @@ struct JSModule: Codable, Identifiable, Hashable {
     }
 }
 
+// 媒体库图标候选链（2026-12-22 录屏片2，G114）：真因不是别名
+// 没认——合集清单 53 条 widgets 无一带 icon、模块代码 53 个仅
+// 10 个写了 icon/iconurl 字面量（花猫写了 iconurl 故独有图），
+// 其余 metadata 只有 site。刷新订阅无米下锅、已装 icon 落盘
+// 为空永远补不上。候选链：落盘 icon → 代码 metadata 字面量
+// icon/iconurl（已装未刷新也认）→ site/baseUrl 源站 favicon
+// 三档（ico/apple-touch/png，PosterImage 兜底链逐档试，HTML
+// 兜底页/403 解码失败自动落下一档）。纯派生不改落盘结构，
+// 结果按 id+代码长+icon+baseUrl 缓存，列表逐格不重扫代码。
+extension JSModule {
+    /// 空串/纯空白 icon 归 nil：清单 icon:"" 落盘成空串会堵死
+    /// 一切 `icon == nil` 回填判定（ASMRHoney icon:"" 实况）。
+    static func normalizedIcon(_ raw: String?) -> String? {
+        guard let t = raw?.trimmingCharacters(
+            in: .whitespacesAndNewlines), !t.isEmpty else { return nil }
+        return t
+    }
+
+    /// emoji/短文本形态 icon（非 URL 非 data 非相对路径）：
+    /// 渲染走 Text，不进图片候选链也不被 favicon 覆盖。
+    var libraryIconText: String? {
+        guard let t = Self.normalizedIcon(icon), t.count <= 4,
+              !t.contains("/"), !t.contains("."),
+              !t.contains(":") else { return nil }
+        return t
+    }
+
+    private enum IconCandidateCache {
+        static var map: [String: [String]] = [:]
+        static let lock = NSLock()
+    }
+
+    var libraryIconURLs: [String] {
+        let key = [id, String(code.count), icon ?? "", baseUrl ?? ""]
+            .joined(separator: "\u{1}")
+        IconCandidateCache.lock.lock()
+        if let hit = IconCandidateCache.map[key] {
+            IconCandidateCache.lock.unlock()
+            return hit
+        }
+        IconCandidateCache.lock.unlock()
+        let derived = Self.deriveIconCandidates(
+            icon: icon, code: code, baseUrl: baseUrl)
+        IconCandidateCache.lock.lock()
+        if IconCandidateCache.map.count > 512 {
+            IconCandidateCache.map = [:]
+        }
+        IconCandidateCache.map[key] = derived
+        IconCandidateCache.lock.unlock()
+        return derived
+    }
+
+    static func deriveIconCandidates(icon: String?, code: String,
+                                     baseUrl: String?) -> [String] {
+        let segment = metadataSegment(code)
+        let siteLiteral = literalValue(
+            in: segment,
+            keys: ["site", "baseUrl", "baseURL",
+                   "imageBaseUrl", "imageBaseURL"])
+        let codeIcon = literalValue(
+            in: segment,
+            keys: ["iconurl", "iconUrl", "iconURL", "icon"])
+        let base = [siteLiteral, baseUrl]
+            .compactMap { validatedOrigin($0) }.first
+        var out: [String] = []
+        func append(_ candidate: String?) {
+            guard let candidate, !out.contains(candidate) else { return }
+            out.append(candidate)
+        }
+        append(resolvedIcon(icon, base: base))
+        append(resolvedIcon(codeIcon, base: base))
+        if let base, !isMisbrandHost(base) {
+            for path in ["/favicon.ico", "/apple-touch-icon.png",
+                         "/favicon.png"] {
+                append(base + path)
+            }
+        }
+        return out
+    }
+
+    /// metadata 区：WidgetMetadata 起 6000 字、截到 modules 数组
+    /// 前（入口级 iconurl/site 不冒充模块图标）；无 WidgetMetadata
+    /// 的 hawk 形态认代码头 6000 字同口径截断。
+    private static func metadataSegment(_ code: String) -> String {
+        var start = code.startIndex
+        if let re = RegexCache.regex("WidgetMetadata\\s*="),
+           let m = re.firstMatch(
+               in: code,
+               range: NSRange(code.startIndex..., in: code)),
+           let r = Range(m.range, in: code) {
+            start = r.lowerBound
+        }
+        let end = code.index(start, offsetBy: 6000,
+                             limitedBy: code.endIndex) ?? code.endIndex
+        var segment = String(code[start..<end])
+        if let re = RegexCache.regex(
+               "[\"']?modules[\"']?\\s*:\\s*\\["),
+           let m = re.firstMatch(
+               in: segment,
+               range: NSRange(segment.startIndex..., in: segment)),
+           let r = Range(m.range, in: segment) {
+            segment = String(segment[..<r.lowerBound])
+        }
+        return segment
+    }
+
+    /// metadata 字面量字段：键可带引号（JSON 式 "site":）、值须
+    /// 引号字符串；变量形态（site: HOST）不认、不猜。键名前不
+    /// 许粘标识符字符，防 myicon/siteKey 误命中。
+    private static func literalValue(in segment: String,
+                                     keys: [String]) -> String? {
+        for key in keys {
+            let pattern = "(?<![A-Za-z0-9_$])[\"']?" + key
+                + "[\"']?\\s*:\\s*[\"']([^\"']+)[\"']"
+            guard let re = RegexCache.regex(pattern),
+                  let m = re.firstMatch(
+                      in: segment,
+                      range: NSRange(segment.startIndex...,
+                                     in: segment)),
+                  m.numberOfRanges > 1,
+                  let r = Range(m.range(at: 1), in: segment)
+            else { continue }
+            if let v = normalizedIcon(String(segment[r])) {
+                return v
+            }
+        }
+        return nil
+    }
+
+    /// icon 形态归一：data/image 直通、绝对 http(s) 直通、协议
+    /// 相对补 https、相对路径按 site/baseUrl 源站解析；emoji/
+    /// 短文本与异 scheme 回 nil 不进图片链。
+    private static func resolvedIcon(_ raw: String?,
+                                     base: String?) -> String? {
+        guard let t = normalizedIcon(raw) else { return nil }
+        if t.hasPrefix("data:image") || t.hasPrefix("image://") {
+            return t
+        }
+        if t.hasPrefix("//") { return "https:" + t }
+        if let u = URL(string: t), let scheme = u.scheme?.lowercased(),
+           scheme == "http" || scheme == "https", u.host != nil {
+            return t
+        }
+        guard t.contains("/") || t.contains("."),
+              !t.contains(":"), let base,
+              let baseURL = URL(string: base),
+              let joined = URL(string: t, relativeTo: baseURL)?
+                  .absoluteURL,
+              joined.host != nil else { return nil }
+        return joined.absoluteString
+    }
+
+    private static func validatedOrigin(_ raw: String?) -> String? {
+        guard let t = normalizedIcon(raw),
+              let comps = URLComponents(string: t),
+              let scheme = comps.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = comps.host, !host.isEmpty else { return nil }
+        var origin = scheme + "://" + host
+        if let port = comps.port { origin += ":\(port)" }
+        return origin
+    }
+
+    /// site 指向代码仓/网盘而非站方本身时不拼 favicon，
+    /// 免媒体库挂 GitHub/Drive 标志冒充模块图标（聚合弹幕/
+    /// 다현/ONE 实况）；这类模块维持默认符号或等模块补 iconurl。
+    private static func isMisbrandHost(_ origin: String) -> Bool {
+        guard let host = URLComponents(string: origin)?.host?
+            .lowercased() else { return true }
+        return host == "github.com" || host == "drive.google.com"
+            || host.hasSuffix(".github.io")
+    }
+}
+
 // Rex 入口枚举子分类（2026-12-22 溏心次元分类空）：video 入口
 // 的分类型 enumeration 选项作二级 chip，子 id 编码入口/参数/值，
 // 宿主 resolve/compose 解码注入枚举参数。纯函数单源，测试直达。

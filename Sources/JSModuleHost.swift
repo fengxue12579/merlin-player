@@ -2804,7 +2804,8 @@ final class JSModuleHost {
                 self.installBridges(ctx: ctx, queue: queue, token: token,
                                     allowNetwork: !isMeta,
                                     actionContext: actionContext,
-                                    globalActionNames: Set(contract?.globalActions.map { $0.functionName } ?? []))
+                                    globalActionNames: Set(contract?.globalActions.map { $0.functionName } ?? []),
+                                    isLazyImage: entry == "lazyImage")
                 ctx.evaluateScript(Self.shim)
                 // i18n 查找 locale 注入（词典在模块 WidgetMetadata/
                 // hawk.i18n，shim Widget.i18n 按查找链取，F6）
@@ -3412,7 +3413,7 @@ final class JSModuleHost {
     """#
 
     // MARK: - 原生桥
-    private func installBridges(ctx: JSContext, queue: DispatchQueue, token: JSCallToken, allowNetwork: Bool, actionContext: Bool = false, globalActionNames: Set<String> = []) {
+    private func installBridges(ctx: JSContext, queue: DispatchQueue, token: JSCallToken, allowNetwork: Bool, actionContext: Bool = false, globalActionNames: Set<String> = [], isLazyImage: Bool = false) {
         let moduleId = module.id
         let moduleVersion = module.version
         // __native(name, payloadJSON, callback) callback(errString, resultJSON)
@@ -3492,7 +3493,17 @@ final class JSModuleHost {
             case "http":
                 // P0-1：__meta 探针阶段 $http 直接拒绝，顶层代码无法借探针外发任何数据
                 guard allowNetwork else { done("__meta 阶段禁止 $http 网络访问", nil); break }
-                Self.http(obj, moduleId: moduleId) { err, res in
+                // lazyImage 总预算:入口 30 秒含 evaluate+DNS
+                // 预检(封顶6)+取图+纯JS解密/base64,模块自报
+                // 20 秒取图超时与前项叠加必被入口先杀且无
+                // 可重试错误。封面取图封顶 15 秒 fail-fast,
+                // 失败走宿主退避重试换新连接。
+                var httpObj = obj
+                if isLazyImage {
+                    let t = (obj["timeout"] as? NSNumber)?.doubleValue ?? 15000
+                    httpObj["timeout"] = min(t, 15000)
+                }
+                Self.http(httpObj, moduleId: moduleId) { err, res in
                     // 诊断请求日志只记方法+host+状态（不记 query/token）
                     let host = URL(string: obj["url"] as? String ?? "")?.host ?? "?"
                     let method = (obj["method"] as? String ?? "GET").uppercased()
@@ -4271,10 +4282,28 @@ final class JSModuleHost {
         return false
     }
 
+    // DNS 预检成功缓存(2026-12-22 录屏封面整屏等待重试):
+    // 整屏 20 张同 CDN host 封面旧版每张 getaddrinfo 预检,
+    // 代理/fake-ip 下解析慢且系统解析器串行,预检 deadline
+    // 原等于请求 timeout(20 秒)+请求再 20 秒,超 lazyImage
+    // 入口 30 秒先被宿主杀,每张必失败重试。同 host 校验
+    // 成功缓存 300 秒(rebinding 窗口由秒级扩到 300 秒,
+    // 字面量/重定向逐跳校验不变,边界明示),预检封顶
+    // 6 秒 fail-fast 不吃请求预算。
+    private static let dnsCacheLock = NSLock()
+    private static var dnsOKUntil: [String: Date] = [:]
     /// 域名解析后校验：全部 A/AAAA 任一落内网/回环即拒绝；解析失败/超时失败关闭
     /// （与 URLSession 自身解析失败同口径，不放行未校验域名）。
     static func resolveAndCheck(host: String, deadline: TimeInterval,
                                 completion: @escaping (String?) -> Void) {
+        dnsCacheLock.lock()
+        let cached = dnsOKUntil[host].map { $0 > Date() } ?? false
+        if dnsOKUntil.count > 512 {
+            let now = Date()
+            dnsOKUntil = dnsOKUntil.filter { $0.value > now }
+        }
+        dnsCacheLock.unlock()
+        if cached { completion(nil); return }
         let lock = NSLock()
         var done = false
         let finish: (String?) -> Void = { err in
@@ -4282,9 +4311,14 @@ final class JSModuleHost {
             if done { lock.unlock(); return }
             done = true
             lock.unlock()
+            if err == nil {
+                dnsCacheLock.lock()
+                dnsOKUntil[host] = Date().addingTimeInterval(300)
+                dnsCacheLock.unlock()
+            }
             completion(err)
         }
-        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + max(deadline, 1)) {
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + max(min(deadline, 6), 1)) {
             finish("域名解析超时: \(host)")
         }
         DispatchQueue.global(qos: .userInitiated).async {

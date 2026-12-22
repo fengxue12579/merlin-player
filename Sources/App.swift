@@ -5,6 +5,7 @@ import FSKit
 import UniformTypeIdentifiers
 import ImageIO
 import WebKit
+import CommonCrypto
 
 // 集号单源（退修片4二轮）：声明 episodeNumber 优先、集名解析次之，
 // 下标/集序不冒充集号。详情选集/资源匹配/播放上下文/弹幕共用，
@@ -1538,7 +1539,11 @@ struct PosterImage: View {
         if lazy {
             lazyRunning -= 1
             if !lazyWaiters.isEmpty && lazyRunning < 4 {
-                wake = lazyWaiters.removeLast().1; lazyRunning += 1
+                // lazy 池 FIFO(2026-12-22 录屏整屏等待重试):旧
+                // LIFO+失败2秒重试重入队头,先入队的可见图被
+                // 重试流反复插队饿死,整屏无一完成。先到先跑,
+                // 离屏排队仍由取消摘除不占位。普通图池 LIFO 不变。
+                wake = lazyWaiters.removeFirst().1; lazyRunning += 1
             }
         } else {
             fetchRunning -= 1
@@ -1613,6 +1618,140 @@ struct PosterImage: View {
             flightLock.unlock()
         }
         return ui
+    }
+    // 原生封面快路(2026-12-22 录屏黄果/麻豆整屏等待重试):
+    // 已知两模块的 image:// 封面方案(aggdrama v0.6.18
+    // aggcov/mdgw v1.1.12 mdgwcov,密钥/还原序与模块
+    // lazyImage 逐字同)由宿主 URLSession 直拉+CommonCrypto
+    // 本机还原,不再每张新起 JSContext evaluate 整模块
+    // (aggdrama 722KB)+JS http DNS预检+纯JS AES/base64
+    // 三趟 175KB 级 base64 JSON 过桥。任一步失败/形态
+    // 不符一律回落模块 lazyImage 原路,方案漂移不回归。
+    // 只认两模块 id+自家 scheme,其他模块 lazyImage 不动。
+    static func nativeLazyCover(module: JSModule,
+                                address: String) async -> Data? {
+        let isAgg = module.id == "forward.aggdrama"
+            && address.hasPrefix("image://aggcov?")
+        let isMdgw = module.id == "forward.mdgw"
+            && address.hasPrefix("image://mdgwcov?")
+        guard isAgg || isMdgw,
+              let comps = URLComponents(string: address) else {
+            return nil
+        }
+        var q: [String: String] = [:]
+        for item in comps.queryItems ?? [] {
+            if let v = item.value { q[item.name] = v }
+        }
+        guard let raw = q["u"], let url = URL(string: raw),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              url.host?.isEmpty == false else { return nil }
+        var req = URLRequest(url: url)
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        req.timeoutInterval = 15
+        req.setValue("image/*,*/*;q=0.8",
+                     forHTTPHeaderField: "Accept")
+        if isMdgw {
+            req.setValue("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+                         forHTTPHeaderField: "User-Agent")
+            req.setValue("https://mdgw.com/",
+                         forHTTPHeaderField: "Referer")
+        } else {
+            switch q["e"] {
+            case "hguo":
+                req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
+                             forHTTPHeaderField: "User-Agent")
+                req.setValue("https://huangguoai.com/",
+                             forHTTPHeaderField: "Referer")
+                req.setValue("https://huangguoai.com",
+                             forHTTPHeaderField: "Origin")
+            case "yg":
+                req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
+                             forHTTPHeaderField: "User-Agent")
+                req.setValue("https://yeguodj.com/",
+                             forHTTPHeaderField: "Referer")
+                req.setValue("https://yeguodj.com",
+                             forHTTPHeaderField: "Origin")
+            case "md":
+                req.setValue("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                             forHTTPHeaderField: "User-Agent")
+                req.setValue("https://madouai.xyz/",
+                             forHTTPHeaderField: "Referer")
+                req.setValue("https://madouai.xyz",
+                             forHTTPHeaderField: "Origin")
+            default:
+                req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
+                             forHTTPHeaderField: "User-Agent")
+            }
+        }
+        let fetched: Data
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            guard (200...299).contains(status),
+                  data.count >= 100,
+                  data.count <= 8 * 1024 * 1024 else { return nil }
+            fetched = data
+        } catch { return nil }
+        func isImage(_ d: Data) -> Bool {
+            let b = [UInt8](d.prefix(12))
+            guard b.count >= 3 else { return false }
+            if b[0] == 0xff, b[1] == 0xd8, b[2] == 0xff { return true }
+            if b.count >= 4, b[0] == 0x89, b[1] == 0x50,
+               b[2] == 0x4e, b[3] == 0x47 { return true }
+            if b.count >= 12, b[0] == 0x52, b[1] == 0x49,
+               b[2] == 0x46, b[3] == 0x46, b[8] == 0x57,
+               b[9] == 0x45, b[10] == 0x42, b[11] == 0x50 {
+                return true
+            }
+            return b[0] == 0x47 && b[1] == 0x49 && b[2] == 0x46
+        }
+        func xor100(_ d: Data, _ key: String) -> Data {
+            var out = d
+            let kb = [UInt8](key.utf8)
+            for i in 0..<min(100, out.count) {
+                out[i] ^= kb[i % kb.count]
+            }
+            return out
+        }
+        func aesDecrypt(_ d: Data) -> Data? {
+            guard d.count >= 16, d.count % 16 == 0 else { return nil }
+            let key = [UInt8]("f5d965df75336270".utf8)
+            let iv = [UInt8]("97b60394abc2fbe1".utf8)
+            var out = Data(count: d.count + 16)
+            var moved = 0
+            let status = out.withUnsafeMutableBytes { outBuf in
+                d.withUnsafeBytes { inBuf in
+                    CCCrypt(CCOperation(kCCDecrypt),
+                            CCAlgorithm(kCCAlgorithmAES),
+                            CCOptions(kCCOptionPKCS7Padding),
+                            key, key.count, iv,
+                            inBuf.baseAddress, d.count,
+                            outBuf.baseAddress, out.count,
+                            &moved)
+                }
+            }
+            guard status == CCCryptorStatus(kCCSuccess),
+                  moved > 0 else { return nil }
+            return out.prefix(moved)
+        }
+        if isImage(fetched) { return fetched }
+        // 还原序与模块 lazyImage 同:agg AES→XOR(2020-zq3-888);
+        // mdgw AES→AES+XOR(2019ysapp7527)→XOR。每路验魔数。
+        let dec = aesDecrypt(fetched)
+        if let dec, isImage(dec) { return dec }
+        if isMdgw {
+            if let dec {
+                let dx = xor100(dec, "2019ysapp7527")
+                if isImage(dx) { return dx }
+            }
+            let x = xor100(fetched, "2019ysapp7527")
+            if isImage(x) { return x }
+        } else {
+            let x = xor100(fetched, "2020-zq3-888")
+            if isImage(x) { return x }
+        }
+        return nil
     }
     /// 缓存键归一：同图不同防盗链头顺序/相对绝对形态只存一份；
     /// 头指纹进键防同 URL 不同头串图
@@ -1853,7 +1992,7 @@ struct PosterImage: View {
     @State private var retryPending = false
     @State private var retryToken = UUID() // 换图作废旧重试任务（A→B→A不串）
     @State private var retryTask: Task<Void, Never>? = nil // 可取消，离屏不抢并发位
-    private func scheduleRetry(key: String) {
+    private func scheduleRetry(key: String, maxAttempts: Int = 4) {
         // 四视频片A：旧版 remaining>7 直接 failedURL 落空白占位且无后续
         // 重试；更甚自身拉取失败时 sharedFetch 先写 30 秒负缓存，
         // remaining 恒≈30>7，自动重试主路径是死代码，封面一失败就钉死。
@@ -1864,9 +2003,17 @@ struct PosterImage: View {
         if retryGen >= 1, fallbackURLStrings.contains(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty && $0 != normalized }) {
             retryPending = false; failedURL = identity; return
         }
-        guard retryGen < 4 else { retryPending = false; failedURL = identity; return }
+        guard retryGen < maxAttempts else { retryPending = false; failedURL = identity; return }
         let remaining = Self.negativeRemaining(key)
-        let delay = (retryGen == 0 ? 2.0 : retryGen == 1 ? 5.0 : max(remaining, 15.0))
+        // lazy(maxAttempts 6)短退避 1.5/3/6/12/20:首轮冷失败
+        // 多为并发/DNS/连接未预热,等 15 秒级只显等待重试;
+        // 普通图原退避不变
+        let delay = (maxAttempts > 4
+            ? (retryGen == 0 ? 1.5 : retryGen == 1 ? 3.0
+               : retryGen == 2 ? 6.0 : retryGen == 3 ? 12.0
+               : max(remaining, 20.0))
+            : (retryGen == 0 ? 2.0 : retryGen == 1 ? 5.0
+               : max(remaining, 15.0)))
             + Double.random(in: 0...(retryGen < 2 ? 1.5 : 0.8))
         let scheduledFor = identity
         let token = UUID(); retryToken = token
@@ -1988,17 +2135,45 @@ struct PosterImage: View {
                 // 在途去重+负缓存同网络路：同图多 cell 只调一次 lazyImage
                 let fetched = await Self.sharedFetch(key: lazyKey, lazy: true) {
                     struct LazyResult: Codable { var mimeType: String?; var base64: String }
-                    let lazyResult: LazyResult?
-                    do {
-                        lazyResult = try await JSModuleHost(module: module)
-                            .call("lazyImage", params: ["address": s])
-                    } catch {
-                        NSLog("[Cover] lazyImage failed module=%@ err=%@",
-                              module.id, String(describing: error))
-                        lazyResult = nil
+                    let startedAt = Date()
+                    // 原生快路优先(已知两方案),失败回落 JS 原路
+                    var data = await Self.nativeLazyCover(
+                        module: module, address: s)
+                    let viaNative = data != nil
+                    if data == nil {
+                        do {
+                            // address+url 双送:两模块认 address,
+                            // 部分 Rex lazyImage 认 url,只送一键
+                            // 另一类整屏引用无效(沙箱变体实测)
+                            let r: LazyResult = try await JSModuleHost(
+                                module: module).call(
+                                    "lazyImage",
+                                    params: ["address": s, "url": s])
+                            var b64 = r.base64.trimmingCharacters(
+                                in: .whitespacesAndNewlines)
+                            if b64.hasPrefix("data:"),
+                               let comma = b64.firstIndex(of: ",") {
+                                b64 = String(
+                                    b64[b64.index(after: comma)...])
+                            }
+                            data = Data(base64Encoded: b64,
+                                        options: .ignoreUnknownCharacters)
+                        } catch {
+                            NSLog("[Cover] lazyImage failed module=%@ ms=%d err=%@",
+                                  module.id,
+                                  Int(Date().timeIntervalSince(startedAt) * 1000),
+                                  String(describing: error))
+                            data = nil
+                        }
                     }
-                    guard let r = lazyResult,
-                          let data = Data(base64Encoded: r.base64) else { return nil }
+                    guard let data else { return nil }
+                    let elapsedMs = Int(
+                        Date().timeIntervalSince(startedAt) * 1000)
+                    if elapsedMs > 4000 {
+                        NSLog("[Cover] lazyImage slow module=%@ ms=%d native=%@",
+                              module.id, elapsedMs,
+                              viaNative ? "yes" : "no")
+                    }
                     // 先解码后入缓存（全量自查1）：旧版未验解码先
                     // setObject+落盘，模块返坏 base64/非图数据即
                     // 毒化内存+磁盘两层，后续恒命中坏图钉死失败
@@ -2018,7 +2193,11 @@ struct PosterImage: View {
                 }
                 if let fetched, !Task.isCancelled, normalized == s { decodedImage = (identity, fetched) }
                 else if fetched == nil, !Task.isCancelled, normalized == s {
-                    scheduleRetry(key: lazyKey) // 耗尽由 scheduleRetry 落 failedURL 走兜底链
+                    // lazy 重试预算 6 次(普通图 4 次不变):冷启动
+                    // 整屏并发首轮批量失败后,4 次在 91 秒录屏内
+                    // 耗尽/未耗尽都整屏等待重试;6 次短退避给
+                    // 连接池/DNS 预热后真恢复机会,耗尽仍落兜底
+                    scheduleRetry(key: lazyKey, maxAttempts: 6)
                 }
             }
         } else if let s = normalized, s.hasPrefix("data:image") {
@@ -3346,6 +3525,13 @@ struct PlayerPage: View {
     // Aether 的防环凭据。旧版拿 kernel != "avplayer" 当防环，
     // 粘性/模块钉/默认选的 AV 也被当失败终点，身份压不过粘性
     @State private var aetherFailedURL: String? = nil
+    // 直播 FLV 宿主首帧看门狗记账（半糖连接中 App 镜像）：真首帧
+    // URL（onVideoSize 尺寸>0 / 位置真推进实锤，不认 loading 期
+    // playing=true）；liveRetryGeneration 进 FS/Aether 分支 .id，
+    // 重取同址（半糖 sid 固定拼址恒同 URL）/手动重试强制重挂，
+    // 旧版同 URL 不重挂、内层 fellBack 已置连接中无限。
+    @State private var liveFrameURL: String? = nil
+    @State private var liveRetryGeneration = 0
     // 已起播证据（本 URL 位置真推进过）：起播后不自动换内核、
     // 预探身份不中途重路由。旧守卫认 aetherTime<=2+成功粘性
     // 记录，直播/抑制粘性永不记成功、长播后失败仍自动切走，
@@ -3515,6 +3701,9 @@ struct PlayerPage: View {
         detectedLiveURL = nil; detectedVODURL = nil
         fsFailedURL = nil; remuxFailedURL = nil; nativeFallbackURL = nil
         aetherFailedURL = nil; currentDuration = nil; durationProbeURL = nil
+        // 切档清首帧账+强制重挂：同址档位头不同也重挂，旧档首帧
+        // 不遮蔽新档直播看门狗
+        liveFrameURL = nil; liveRetryGeneration += 1
         resetSuccessTracking()
         resetAutoFallbackRound()
     }
@@ -3724,10 +3913,11 @@ struct PlayerPage: View {
     private var subtitleDroppedNotice: String? {
         guard currentURL != nil, !probePending,
               !effectiveSubtitles.isEmpty else { return nil }
-        let aetherBranch = (dolbyRoutedAether || hdrOriginalRoutedAether
-            || kernel == "aether" || kernel == "auto")
-            && !hasSeparateAudio
-        if !useRemux && (useFS || aetherBranch) { return nil }
+        // 认 actualKernel 单源（与分支序同口径，含直播 FLV
+        // 分离音轨进 FS/Aether 例外，旧拼布尔会误报丢弃）
+        if actualKernel == "fsplayer" || actualKernel == "aether" {
+            return nil
+        }
         return "外挂字幕在当前内核不支持，已忽略（切 FS/Aether 可用）"
     }
     // 自动路由资格：选了「自动」，或没手动切、模块没钉内核且默认 Aether 时预探怪流
@@ -3818,18 +4008,72 @@ struct PlayerPage: View {
         }
         return []
     }
+    // 直播 FLV/RTMP 判定（半糖连接中 App 镜像，共享单源
+    // LiveFLVRoute，同 Views2 liveFLV）：起始/失败去向/首帧看门狗
+    // 全认此口径，自动链只许 FS<->Aether，永不 AV/重封装。
+    private var liveFLV: Bool {
+        LiveFLVRoute.isLiveFLV(isLive: isLiveStream,
+                               url: currentURL?.absoluteString ?? "")
+    }
+    // 当前实际在播内核（直播看门狗记账，与 fullscreen 分支序同
+    // 口径：重封装 > FS > Aether 分支 > AV；分离音轨直播 FLV
+    // 例外进 FS/Aether 无声有画面，不落不认 FLV 的 AV 死路）
+    private var actualKernel: String {
+        if useRemux { return "remux" }
+        if useFS { return "fsplayer" }
+        if (dolbyRoutedAether || hdrOriginalRoutedAether
+            || liveRemuxBlocked || kernel == "aether" || kernel == "auto")
+            && (!hasSeparateAudio || liveFLV) { return "aether" }
+        return "avplayer"
+    }
+    // 直播 FLV 宿主首帧看门狗触发（同 Views2）：12 秒无首帧实锤
+    // 即记坏当前内核换另一路，双坏落错误页明示重试；不等内层
+    // 30 秒看门狗（录屏连接中），也不落 AV/重封装。显性手动与
+    // 杜比身份不抢（杜比回 Aether/AV 终点既有口径不变）。
+    private func liveFLVFirstFrameTimeout(kernelAtStart: String,
+                                          urlAtStart: String) {
+        guard liveFLV, !explicitManualSelection, !isDolbyContent,
+              error == nil, currentURL?.absoluteString == urlAtStart,
+              actualKernel == kernelAtStart,
+              liveFrameURL != urlAtStart,
+              kernelAtStart == "fsplayer" || kernelAtStart == "aether"
+        else { return }
+        NSLog("[LiveFLV] first-frame timeout %.0fs kernel=%@ -> switch",
+              LiveFLVRoute.firstFrameTimeout, kernelAtStart)
+        if kernelAtStart == "fsplayer" { fsFailedURL = urlAtStart }
+        else { aetherFailedURL = urlAtStart }
+        StallMemory.record(line: stallLine, badKernel: kernelAtStart)
+        KernelStickiness.recordBad(line: stickyLine, kernel: kernelAtStart)
+        manualKernelChosenURL = nil; userManuallyChoseKernel = false
+        kernelManuallySet = true
+        resetSuccessTracking()
+        if let dest = LiveFLVRoute.afterFailure(
+            from: kernelAtStart, isLive: isLiveStream, url: urlAtStart,
+            fsFailed: fsFailedURL == urlAtStart,
+            aetherFailed: aetherFailedURL == urlAtStart) {
+            kernel = dest
+        } else {
+            error = "直播连接失败，FSPlayer 与 Aether 均无首帧，房间可能已下线或网络不通"
+            currentURL = nil
+        }
+    }
     private var useFS: Bool {
         // 同 Views2：杜比永不自动进 FS、FS 已失败本 URL 不再自动进，
         // 均只让本集显性手动（旧版 !isDolbyContent 在显性手动外层，
         // 手动选 FS 杜比落 AV、allowDolbyVision 成死接线）。
         // HDR10 设置原样时粘性/模块钉/卡顿选的 FS 不进（原样回 Aether，
         // 怪流搭车 probeRoutedFS 的 FS 直出除外，同 Views2 autoFS 口径）。
-        !hasSeparateAudio
+        // 直播 FLV 自动链 FS 优先（半糖连接中 App 镜像）：kernel
+        // 残留 aether/avplayer/remux 自动值也不落 AV/重封装死路，
+        // 只让本集显性手动与杜比（外层守卫）；FS 已失败本 URL 后
+        // 外层挡回、落 Aether 分支不抢回成环。分离音轨直播 FLV
+        // 同例外：FS 无声有画面，AV 不认 FLV 是死路。
+        (!hasSeparateAudio || liveFLV)
             && (explicitManualSelection
                 || (!isDolbyContent && fsFailedURL != currentURL?.absoluteString))
             && (explicitManualSelection
                 ? kernel == "fsplayer"
-                : hdrRoutedFS || probeRoutedFS
+                : hdrRoutedFS || probeRoutedFS || liveFLV
                     || (kernel == "fsplayer"
                         && !(isHDR10Content && !hdrToSDRSetting)))
     }
@@ -4162,14 +4406,31 @@ struct PlayerPage: View {
                                             remuxFailedURL = url.absoluteString
                                             manualKernelChosenURL = nil; userManuallyChoseKernel = false // 自动降档不冒充显性手动，身份路由恢复
                                             KernelStickiness.recordBad(line: stickyLine, kernel: "remux")
+                                            liveFrameURL = nil
                                             resetSuccessTracking()
                                             StallMemory.record(line: stallLine, badKernel: "remux")
                                             kernelManuallySet = true
-                                            // 自动链 Aether→FS→重封装→AV：FS 已失败过不再回 Aether 互踢
-                                            kernel = hasSeparateAudio ? "avplayer"
-                                                : hdrRoutedFS ? "fsplayer"
-                                                : (fsFailedURL == url.absoluteString && !isDolbyContent && !isHDR10Content
-                                                   ? "avplayer" : "aether")
+                                            // 直播 FLV（显性手动重封装失败）：自动降档
+                                            // 只去 FS/Aether 未失败路，双坏错误页，
+                                            // 永不落不认 FLV 的 AV（半糖 App 镜像）
+                                            if liveFLV && !isDolbyContent {
+                                                if let dest = LiveFLVRoute.afterFailure(
+                                                    from: "remux", isLive: isLiveStream,
+                                                    url: url.absoluteString,
+                                                    fsFailed: fsFailedURL == url.absoluteString,
+                                                    aetherFailed: aetherFailedURL == url.absoluteString) {
+                                                    kernel = dest
+                                                } else {
+                                                    error = "直播连接失败，FSPlayer 与 Aether 均无首帧，房间可能已下线或网络不通"
+                                                    currentURL = nil
+                                                }
+                                            } else {
+                                                // 自动链 Aether→FS→重封装→AV：FS 已失败过不再回 Aether 互踢
+                                                kernel = hasSeparateAudio ? "avplayer"
+                                                    : hdrRoutedFS ? "fsplayer"
+                                                    : (fsFailedURL == url.absoluteString && !isDolbyContent && !isHDR10Content
+                                                       ? "avplayer" : "aether")
+                                            }
                                         },
                                         onExpiredLink: {
                                             // 过期重取同集封顶 1 次（半糖录屏循环）：
@@ -4196,7 +4457,7 @@ struct PlayerPage: View {
                                         autoNextEnabled: !continuousPlayDeclaredFalse,
                                         skipOutro: (isLiveStream || continuousPlayDeclaredFalse) ? 0 : Double(UserDefaults.standard.integer(forKey: "skipOutro." + detail.title)))
                             .ignoresSafeArea()
-                            .id("remux" + url.absoluteString + "\(episodeIndex)|" + episode.id)
+                            .id("remux" + url.absoluteString + "\(episodeIndex)|" + episode.id + "|\(liveRetryGeneration)")
                     } else if useFS {
                         makeFSPlayerTrialView(
                             url: url, headers: currentHeaders,
@@ -4246,6 +4507,7 @@ struct PlayerPage: View {
                             onPlayingChange: { if $0 { OrientationResolver.reassertOnFirstFrame() }; danmakuPlaying = $0 },
                             onRateChange: { playbackRate = $0 },
                             onVideoSize: { size in
+                                if size.width > 0 { liveFrameURL = url.absoluteString }
                                 OrientationResolver.autoRotateIfEnabled(videoSize: size, isLive: isLiveStream)
                             },
                             startAt: aetherStartAt,
@@ -4268,27 +4530,40 @@ struct PlayerPage: View {
                                     probeDolbyURL = url.absoluteString; probeHDRURL = nil
                                 }
                                 let wasHDR = isHDR10Content
-                                let dest = isDolbyContent ? "avplayer"
-                                    : (wasHDR || remuxFailedURL == url.absoluteString
-                                       || liveRemuxBlocked)
-                                        ? "aether" : "remux"
+                                // 直播 FLV：FS 失败只去 Aether，Aether 也
+                                // 失败过落错误页（dest=nil），不落 AV/重封装
+                                // （旧链落 AV 又被挡回 Aether 不重挂连接中无限）
+                                let dest: String? = liveFLV && !isDolbyContent
+                                    ? LiveFLVRoute.afterFailure(
+                                        from: "fsplayer", isLive: isLiveStream,
+                                        url: url.absoluteString, fsFailed: true,
+                                        aetherFailed: aetherFailedURL == url.absoluteString)
+                                    : (isDolbyContent ? "avplayer"
+                                       : (wasHDR || remuxFailedURL == url.absoluteString
+                                          || liveRemuxBlocked)
+                                           ? "aether" : "remux")
                                 fsFailedURL = url.absoluteString
                                 manualKernelChosenURL = nil; userManuallyChoseKernel = false
                                 KernelStickiness.recordBad(line: stickyLine, kernel: "fsplayer")
+                                liveFrameURL = nil
                                 resetSuccessTracking()
                                 StallMemory.record(line: stallLine, badKernel: "fsplayer")
                                 kernelManuallySet = true
                                 // HDR 路由进 FS 失败直接回 Aether（退修6），不经重封装再亮/黑一轮
                                 NSLog("[HDR] FS fail ep=%@ hdrRouted=%@ reason=%@ -> %@",
-                                      episode.id, wasHDR ? "yes" : "no", reason, dest)
-                                kernel = dest
+                                      episode.id, wasHDR ? "yes" : "no", reason,
+                                      dest ?? "error-page")
+                                if let dest { kernel = dest } else {
+                                    error = "直播连接失败，FSPlayer 与 Aether 均无首帧，房间可能已下线或网络不通"
+                                    currentURL = nil
+                                }
                             },
                             progressKey: progressKey,
                             allowDolbyVision: explicitManualSelection)
                             .ignoresSafeArea()
-                            .id("fsplayer" + url.absoluteString + "\(episodeIndex)|" + episode.id)
+                            .id("fsplayer" + url.absoluteString + "\(episodeIndex)|" + episode.id + "|\(liveRetryGeneration)")
                             .onAppear { NativePiPSession.shared.takeover(except: nil) }
-                    } else if (dolbyRoutedAether || hdrOriginalRoutedAether || liveRemuxBlocked || kernel == "aether" || kernel == "auto") && !hasSeparateAudio {
+                    } else if (dolbyRoutedAether || hdrOriginalRoutedAether || liveRemuxBlocked || kernel == "aether" || kernel == "auto") && (!hasSeparateAudio || liveFLV) {
                         makeAetherTrialView(url: url, headers: currentHeaders,
                                             onClose: { closeFullscreen() },
                                             onFullscreen: { OrientationResolver.toggleFullscreen() },
@@ -4339,17 +4614,35 @@ struct PlayerPage: View {
                                                 // 不进 FS 转 SDR；转 SDR 才进 FS，FS 已失败落 AV；
                                                 // 其余 FS 失败降重封装、重封装也失败落 AV 防互踢
                                                 KernelStickiness.recordBad(line: stickyLine, kernel: "aether")
+                                                liveFrameURL = nil
                                                 resetSuccessTracking()
                                                 StallMemory.record(line: stallLine, badKernel: "aether")
                                                 kernelManuallySet = true
                                                 aetherFailedURL = url.absoluteString
                                                 manualKernelChosenURL = nil; userManuallyChoseKernel = false
-                                                kernel = isDolbyContent ? "avplayer"
-                                                    : (isHDR10Content && !QualityBucket.hdrRouteFSEnabled
-                                                       ? "avplayer"
-                                                       : (fsFailedURL != url.absoluteString ? "fsplayer"
-                                                          : (isHDR10Content ? "avplayer"
-                                                             : (remuxFailedURL != url.absoluteString && !liveRemuxBlocked ? "remux" : "avplayer"))))
+                                                // 直播 FLV：Aether 失败只去 FS，FS 也
+                                                // 失败过落错误页，绝不落 AV（旧链落
+                                                // AV 又被挡回 Aether 不重挂、内层
+                                                // fellBack 已置连接中无限，半糖录屏）
+                                                if liveFLV && !isDolbyContent {
+                                                    if let dest = LiveFLVRoute.afterFailure(
+                                                        from: "aether", isLive: isLiveStream,
+                                                        url: url.absoluteString,
+                                                        fsFailed: fsFailedURL == url.absoluteString,
+                                                        aetherFailed: true) {
+                                                        kernel = dest
+                                                    } else {
+                                                        error = "直播连接失败，FSPlayer 与 Aether 均无首帧，房间可能已下线或网络不通"
+                                                        currentURL = nil
+                                                    }
+                                                } else {
+                                                    kernel = isDolbyContent ? "avplayer"
+                                                        : (isHDR10Content && !QualityBucket.hdrRouteFSEnabled
+                                                           ? "avplayer"
+                                                           : (fsFailedURL != url.absoluteString ? "fsplayer"
+                                                              : (isHDR10Content ? "avplayer"
+                                                                 : (remuxFailedURL != url.absoluteString && !liveRemuxBlocked ? "remux" : "avplayer"))))
+                                                }
                                             },
                                             // 粘性手动选的 Aether 黑屏不自动切走（同 Views2
                                             // autoRouteEligible 口径）；身份路由进的 Aether
@@ -4369,6 +4662,7 @@ struct PlayerPage: View {
                                             },
                                             onPlayingChange: { if $0 { OrientationResolver.reassertOnFirstFrame() }; danmakuPlaying = $0 },
                                             onVideoSize: { size in
+                                                if size.width > 0 { liveFrameURL = url.absoluteString }
                                                 OrientationResolver.autoRotateIfEnabled(videoSize: size, isLive: isLiveStream)
                                             },
                                             startAt: aetherStartAt,
@@ -4385,7 +4679,7 @@ struct PlayerPage: View {
                                             skipOutro: (isLiveStream || continuousPlayDeclaredFalse) ? 0 : Double(UserDefaults.standard.integer(forKey: "skipOutro." + detail.title)),
                                             progressKey: progressKey)
                             .ignoresSafeArea()
-                            .id("aether" + url.absoluteString + kernel + "\(episodeIndex)|" + episode.id)
+                            .id("aether" + url.absoluteString + kernel + "\(episodeIndex)|" + episode.id + "|\(liveRetryGeneration)")
                             // Aether 页接管：停旧 Native 小窗，防跨内核双播
                             .onAppear { NativePiPSession.shared.takeover(except: nil) }
                     } else {
@@ -4410,6 +4704,7 @@ struct PlayerPage: View {
                                           guard nativeFallbackURL != url.absoluteString else { return }
                                           nativeFallbackURL = url.absoluteString
                                           KernelStickiness.recordBad(line: stickyLine, kernel: "avplayer")
+                                          liveFrameURL = nil
                                           resetSuccessTracking()
                                           StallMemory.record(line: stallLine, badKernel: "avplayer")
                                           kernelManuallySet = true
@@ -4418,7 +4713,22 @@ struct PlayerPage: View {
                                           // 才成立，旧版手动 AV 的 HDR 集降 Aether 过亮）；分离音轨
                                           // 降重封装合流（已失败过不重进）；FS/重封装都失败过停
                                           // 错误页手动选，不回 Aether 互踢（同 Views2）。直播不进重封装。
-                                          if let dest = KernelFallbackRoute.afterAVFailure(
+                                          // 直播 FLV（显性手动 AV 失败）：自动降档
+                                          // 只去 FS/Aether 未失败路，双坏错误页，
+                                          // 不回 AV/重封装死路（半糖 App 镜像）
+                                          if liveFLV && !isDolbyContent {
+                                              if let dest = LiveFLVRoute.afterFailure(
+                                                  from: "avplayer", isLive: isLiveStream,
+                                                  url: url.absoluteString,
+                                                  fsFailed: fsFailedURL == url.absoluteString,
+                                                  aetherFailed: aetherFailedURL == url.absoluteString) {
+                                                  NSLog("[Kernel] avplayer failure -> %@ pos=%.1f", dest, aetherTime)
+                                                  kernel = dest
+                                              } else {
+                                                  error = "直播连接失败，FSPlayer 与 Aether 均无首帧，房间可能已下线或网络不通"
+                                                  currentURL = nil
+                                              }
+                                          } else if let dest = KernelFallbackRoute.afterAVFailure(
                                               isLive: isLiveStream,
                                               hasSeparateAudio: hasSeparateAudio,
                                               hdrRoutedFS: hdrRoutedFS,
@@ -4459,7 +4769,7 @@ struct PlayerPage: View {
                                       onCloseHost: { closeFullscreen() }, resumeAt: aetherTime,
                                       skipOutro: (isLiveStream || continuousPlayDeclaredFalse) ? 0 : Double(UserDefaults.standard.integer(forKey: "skipOutro." + detail.title)))
                         .ignoresSafeArea()
-                        .id("fs" + url.absoluteString + kernel + "\(episodeIndex)|" + episode.id)
+                        .id("fs" + url.absoluteString + kernel + "\(episodeIndex)|" + episode.id + "|\(liveRetryGeneration)")
                     }
                 } else if let error {
                     VStack(spacing: 16) {
@@ -4522,6 +4832,23 @@ struct PlayerPage: View {
             // 不触发 begin/end，横屏切集不转竖再转回
             .playerOrientation(isLive: isLiveStream)
             .statusBarHidden(true)
+            // 直播 FLV 首帧看门狗（半糖连接中 App 镜像）：按
+            // URL+内核+重试代次+集序起表，换内核/重取/切集自动
+            // 重起；首帧实锤后到期自检放行。显性手动/杜比不抢。
+            .task(id: liveFLV && !explicitManualSelection && !isDolbyContent
+                  && error == nil
+                  ? "\(currentURL?.absoluteString ?? "")|\(actualKernel)|\(liveRetryGeneration)|\(episodeIndex)"
+                  : "liveflv-off|\(liveRetryGeneration)") {
+                guard liveFLV, !explicitManualSelection, !isDolbyContent,
+                      error == nil, let urlAtStart = currentURL?.absoluteString,
+                      liveFrameURL != urlAtStart else { return }
+                let kernelAtStart = actualKernel
+                try? await Task.sleep(nanoseconds: UInt64(
+                    LiveFLVRoute.firstFrameTimeout * 1_000_000_000))
+                guard !Task.isCancelled else { return }
+                liveFLVFirstFrameTimeout(kernelAtStart: kernelAtStart,
+                                         urlAtStart: urlAtStart)
+            }
             .task(id: danmakuTaskID) {
                 // resolved 到位才 prepare：自带源与自动匹配一次定案，不先搜后被自带覆盖。
                 // 集号优先集名解析，解析不到用集序（废弃标题末数字组猜集）
@@ -4721,7 +5048,9 @@ struct PlayerPage: View {
     // 跨集/重进保持；选「自动」清粘性并抑制成功记录（自动路由结果不钉死）。
     // 直播不记粘性：直播守卫优先，手动重封装等选择不带进下一间/下一集。
     private func manualKernelChosen(_ k: String) {
-        // 手动选内核重开一轮：新内核未起播前失败可自动回退一次
+        // 手动选内核重开一轮：新内核未起播前失败可自动回退一次；
+        // 首帧账清零，旧内核帧不遮蔽新内核/回自动后看门狗
+        liveFrameURL = nil
         resetAutoFallbackRound()
         kernelManuallySet = true
         playerTypeKernelApplied = false
@@ -4794,6 +5123,7 @@ struct PlayerPage: View {
     // 预加载的健康判定（推进间隔正常且在播才算缓冲健康，卡顿/暂停不预载）。
     private func notePlaybackTime(actualKernel: String, time t: Double, urlString: String) {
         guard currentURL?.absoluteString == urlString, t.isFinite, t > 0 else { return }
+        liveFrameURL = urlString  // 位置真推进=首帧实锤（直播看门狗）
         let now = Date()
         // 回拖基线回落（退修片4二轮）：旧版 lastNoteTime 只增不减，
         // 回拖后 healthy 恒假，预载/成功判定停滞到播回原位；
@@ -5149,7 +5479,10 @@ struct PlayerPage: View {
         resolved = r
         hlsVariantLabels = []; hlsVariantURLs = []; hlsVariantMaster = nil
         // 新一轮 resolve（切集/重试）：上集显性手动选择不带入本集，
-        // 杜比守卫对粘性/模块钉 FS 重新生效
+        // 杜比守卫对粘性/模块钉 FS 重新生效。入口 userManually
+        // 为真只可能是 resolve preserveLiveManual 保住的直播手动
+        // （其余路 resolve 已清），粘性手动在下方才置位不冒充。
+        let preservedLiveManual = userManuallyChoseKernel
         manualKernelChosenURL = nil
         // 同剧同线路粘性优先：已验证能播的内核挡模块自报 kernel 与预探
         // 直达 FS（kernelManuallySet 置位后 autoRouteEligible 为 false，
@@ -5266,6 +5599,28 @@ struct PlayerPage: View {
                   episode.id, r.type ?? "nil")
             error = "这个地址播不了，换一条线路试试"
         }
+        // 直播显性手动跨重取保留（同 Views2 reResolve 更新手动
+        // 作用域到新 URL）：resolve preserveLiveManual 保住 kernel
+        // 与 userManuallyChoseKernel，此处恢复显性作用域，起始/
+        // 看门狗不抢手动；双坏/失败清手动后重试不经此路。
+        if isLiveStream && preservedLiveManual {
+            manualKernelChosenURL = currentURL?.absoluteString
+        }
+        // 直播 FLV 默认 FS 起始（半糖连接中 App 镜像，共享单源
+        // startKernel）：压粘性/模块钉/卡顿/playerType/设置默认
+        // 选的 Aether/AV/重封装，只让显性手动与杜比；FS 已失败
+        // 本 URL 才 Aether 起始。currentURL 定案后判，档位/嗅探
+        // 选出的真 URL 与 isLiveStream 同口径，不拿 r.url 猜。
+        if let liveStart = LiveFLVRoute.startKernel(
+            isLive: isLiveStream, url: currentURL?.absoluteString ?? "",
+            fsFailed: fsFailedURL == currentURL?.absoluteString,
+            explicitManual: explicitManualSelection, dolby: isDolbyContent) {
+            if kernel != liveStart {
+                NSLog("[LiveFLV] start kernel %@ -> %@", kernel, liveStart)
+            }
+            kernel = liveStart
+            kernelManuallySet = true
+        }
     }
     private func resolve(expiredRefetch: Bool = false) async {
         resolveGen += 1; let gen = resolveGen
@@ -5285,6 +5640,12 @@ struct PlayerPage: View {
         // 与重取双循环）；切集/手动重试（非过期路）才清
         if !expiredRefetch { expiredRefetchCount = 0 }
         autoFSURL = nil; probeDoneURL = nil; probeGeneration += 1; probeDolbyURL = nil; probeHDRURL = nil; hdrNameRefutedURL = nil; detectedLiveURL = nil; detectedVODURL = nil; fsFailedURL = nil; if !expiredRefetch { remuxFailedURL = nil }; nativeFallbackURL = nil; aetherFailedURL = nil; currentDuration = nil; durationProbeURL = nil; resetSuccessTracking(); resetAutoFallbackRound()
+        // 重取/重试清账强制重挂（半糖连接中 App 镜像）：上方已清
+        // fs/aether/native 失败账，此处清首帧账并 bump 代次进
+        // FS/Aether 分支 .id，重取同址也重挂新内核实例；手动
+        // 重试（错误页/等待页 resolve）与过期重取同走此单入口，
+        // 非过期路另清过期计数（上方），回 FS 起始不残留双坏账。
+        liveFrameURL = nil; liveRetryGeneration += 1
         // 回退/模块钉残留不带入下一集：旧版 kernel+kernelManuallySet
         // 跨集残留，无粘性时上集回退落的 AV/重封装、模块钉的 FS
         // 直接成下一集起始且挡新模块钉。手动粘性由 applyResolved

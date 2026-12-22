@@ -458,7 +458,10 @@ final class EmbyClient {
     /// 诊断形态：只留路径 + 查询参数名，不带 token/参数值，可安全上屏截图
     static func diagnosticForm(_ urlString: String) -> String {
         guard let c = URLComponents(string: urlString) else { return "无法解析的URL" }
-        let keys = (c.queryItems ?? []).map { $0.name }.joined(separator: "&")
+        let keys = (c.queryItems ?? []).map { item in
+            let v = item.value ?? ""
+            return item.name + (v.isEmpty ? "(空)" : "(长\(v.count))")
+        }.joined(separator: "&")
         return keys.isEmpty ? c.path : c.path + "?" + keys
     }
 
@@ -473,7 +476,10 @@ final class EmbyClient {
     static func hasApiKeyParam(_ urlString: String) -> Bool {
         let head = urlString.split(separator: "#", maxSplits: 1).first.map(String.init) ?? urlString
         if let items = URLComponents(string: head)?.queryItems {
-            return items.contains { ["api_key", "apikey"].contains($0.name.lowercased()) }
+            return items.contains {
+                ["api_key", "apikey"].contains($0.name.lowercased())
+                    && !($0.value ?? "").isEmpty
+            }
         }
         let lower = head.lowercased()
         return lower.contains("?api_key=") || lower.contains("&api_key=")
@@ -497,6 +503,26 @@ final class EmbyClient {
             }
         }
         return out
+    }
+    /// 服务端模板空参修复：DirectStreamUrl 可能下发
+    /// ?MediaSourceId&api_key（参数名在、值空），旧版 hasApiKeyParam
+    /// 只认参数名即不补 api_key，空 MediaSourceId 也原样探活必 404。
+    /// 只填空值、不覆盖服务端非空值；同源才填 token。
+    static func repairEmptyQuery(_ urlString: String,
+                                 values: [String: String]) -> String {
+        guard var c = URLComponents(string: urlString),
+              var items = c.queryItems, !items.isEmpty else { return urlString }
+        var changed = false
+        for i in items.indices where (items[i].value ?? "").isEmpty {
+            if let v = values.first(where: {
+                $0.key.lowercased() == items[i].name.lowercased()
+            })?.value, !v.isEmpty {
+                items[i].value = v; changed = true
+            }
+        }
+        guard changed else { return urlString }
+        c.queryItems = items
+        return c.string ?? urlString
     }
     private func absolutize(_ raw: String, addApiKey: Bool = true) -> String {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -528,6 +554,9 @@ final class EmbyClient {
         // 显式 false 时不追加（字段缺失的聚合服务端维持追加，旧行为）；
         // DirectStreamUrl 若是第三方签名 URL，无条件追加可能破签
         let sameOrigin = Self.isSameOrigin(s, base)
+        if sameOrigin, addApiKey, !server.token.isEmpty {
+            s = Self.repairEmptyQuery(s, values: ["api_key": server.token])
+        }
         // api_key 须拼在 #fragment 之前（拼到 fragment 里不随请求发出，
         // 鉴权形同没带）；是否已带也只看 fragment 之前的部分
         let head = s.split(separator: "#", maxSplits: 1).first.map(String.init) ?? s
@@ -847,8 +876,16 @@ final class EmbyClient {
                     noteCandidate(url: out.last?.url ?? "", raw: openDirect)
                 }
                 if let direct = clean(src["DirectStreamUrl"]) {
-                    out.append(("DirectStreamUrl", absolutize(direct, addApiKey: (src["AddApiKeyToDirectStreamUrl"] as? Bool) ?? true), 0))
-                    noteCandidate(url: out.last?.url ?? "", raw: direct)
+                    let directURL = absolutize(direct, addApiKey: (src["AddApiKeyToDirectStreamUrl"] as? Bool) ?? true)
+                    out.append(("DirectStreamUrl", directURL, 0))
+                    noteCandidate(url: directURL, raw: direct)
+                    let repaired = Self.repairEmptyQuery(directURL, values: [
+                        "MediaSourceId": msId, "PlaySessionId": playSession,
+                        "DeviceId": Self.deviceId, "api_key": server.token,
+                        "Static": "true", "static": "true"])
+                    if repaired != directURL {
+                        out.append(("DirectStreamUrl-repaired", repaired, 0))
+                    }
                 }
                 if let openTrans = plan.openTrans {
                     out.append(("OpenTranscodingUrl", absolutize(openTrans), 0))
@@ -889,6 +926,9 @@ final class EmbyClient {
             out.append(("stream-itemId", constructed(ext: "", sourceId: itemId), 1))
             out.append(("stream-msId", "\(normalizedBase)/Videos/\(enc(msId))/stream?static=true&MediaSourceId=\(enc(msId))&PlaySessionId=\(enc(playSession))&DeviceId=\(enc(Self.deviceId))&api_key=\(enc(server.token))", 1))
             out.append(("stream-nostatic", "\(normalizedBase)/Videos/\(enc(itemId))/stream?MediaSourceId=\(enc(msId))&PlaySessionId=\(enc(playSession))&DeviceId=\(enc(Self.deviceId))&api_key=\(enc(server.token))", 1))
+            if let etag = clean(src["ETag"]) {
+                out.append(("stream-tag", constructed(ext: plan.container.isEmpty ? "" : ".\(plan.container)", sourceId: msId) + "&Tag=\(enc(etag))", 1))
+            }
             out.append(("Download", "\(normalizedBase)/Items/\(enc(itemId))/Download?api_key=\(enc(server.token))", 1))
             // 官方客户端大小写形态:/emby/videos小写+Static大写
             // (社区日志实锤),聚合层路由大小写敏感时自拼全404
