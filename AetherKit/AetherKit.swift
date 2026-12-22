@@ -270,22 +270,18 @@ final class AetherPiPSession: NSObject, @preconcurrency AVPictureInPictureContro
     }
 }
 
-// Token 镜像：AetherKit 独立 target 不能引主模块 Theme，镜像同名同值，
-// 改值两处同改（grep 门禁核对 Color(red: 只许出现在 token 定义处）。
+// 令牌单源 DesignTokens.swift（project.yml 同编入本 target），
+// 此处只别名引用，不再镜像第二份同值（gate G117）。
 enum AetherTheme {
-    static let accent = Color(red: 0.45, green: 0.35, blue: 0.95)
-    static let accentSoft = Color(red: 0.45, green: 0.35, blue: 0.95).opacity(0.12)
-    static let live = Color(red: 1, green: 0.23, blue: 0.19)
-    enum Radius { static let s: CGFloat = 8; static let m: CGFloat = 12; static let l: CGFloat = 16; static let xl: CGFloat = 20 }
-    enum Space { static let xs: CGFloat = 4; static let s: CGFloat = 8; static let m: CGFloat = 12; static let l: CGFloat = 16; static let xl: CGFloat = 24 }
-    enum Motion {
-        static let fast = Animation.easeOut(duration: 0.16)
-        static let base = Animation.spring(response: 0.34, dampingFraction: 0.86)
-        static let drawer = Animation.easeOut(duration: 0.28)
-    }
+    static let accent = MerlinDesignTokens.accent
+    static let accentSoft = MerlinDesignTokens.accentSoft
+    static let live = MerlinDesignTokens.live
+    typealias Radius = MerlinDesignTokens.Radius
+    typealias Space = MerlinDesignTokens.Space
+    typealias Motion = MerlinDesignTokens.Motion
     // 直播模糊加载占位渐变（功能性占位，非选中态渐变）
     static let liveBackdrop = LinearGradient(
-        colors: [.black, Color(red: 0.16, green: 0.14, blue: 0.28), .black],
+        colors: [.black, Color(red: 0.08, green: 0.12, blue: 0.22), .black],
         startPoint: .topLeading, endPoint: .bottomTrailing)
 }
 
