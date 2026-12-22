@@ -55,6 +55,13 @@ class Spider:
     def getDependence(self):
         return []
 
+    def getProxyUrl(self):
+        # TVBox 约定形态：宿主 Swift 侧识别回环 /proxy 地址并
+        # 改写到 PyLocalProxyServer 本地端点，再以 query params
+        # 调本源 localProxy；9978 本身没有服务在听，不要直连。
+        # （2026-12-22 与 PythonSpiderHost 内嵌垫片同步）
+        return "http://127.0.0.1:9978/proxy?do=py"
+
     def setExtendInfo(self, extend):
         self.extend = extend
 
