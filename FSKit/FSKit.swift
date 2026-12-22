@@ -100,17 +100,14 @@ public struct FSExternalSubtitle {
     return AnyView(v)
 }
 
+// 令牌单源 DesignTokens.swift（project.yml 同编入本 target），只别名引用
 private enum FSTheme {
-    static let accent = Color(red: 0.45, green: 0.35, blue: 0.95)
-    static let accentSoft = Color(red: 0.45, green: 0.35, blue: 0.95).opacity(0.12)
-    static let live = Color(red: 1, green: 0.23, blue: 0.19)
-    enum Radius { static let m: CGFloat = 12; static let l: CGFloat = 16 }
-    enum Space { static let s: CGFloat = 8; static let m: CGFloat = 16 }
-    enum Motion {
-        static let fast = Animation.easeOut(duration: 0.16)
-        static let base = Animation.spring(response: 0.34, dampingFraction: 0.86)
-        static let drawer = Animation.easeOut(duration: 0.28)
-    }
+    static let accent = MerlinDesignTokens.accent
+    static let accentSoft = MerlinDesignTokens.accentSoft
+    static let live = MerlinDesignTokens.live
+    typealias Radius = MerlinDesignTokens.Radius
+    typealias Space = MerlinDesignTokens.Space
+    typealias Motion = MerlinDesignTokens.Motion
 }
 
 
