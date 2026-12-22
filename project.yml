@@ -110,6 +110,70 @@ targets:
           cp -R "$SRC" "$DEST/FSPlayer.framework"
           test -f "$DEST/FSPlayer.framework/FSPlayer"
           echo "Embedded FSPlayer.framework from $SRC"
+      # 1.2.4 片A Python 源：BeeWare Python.xcframework 由 CI 拉到
+      # Vendor/python-support（build.yml Fetch Python，钉 3.13-b13）。
+      # 本脚本只做标准库+桥拷贝与 .so 转 Framework（PEP 730 形态，
+      # 照 BeeWare utils.sh install_stdlib/process_dylibs 口径），
+      # 不 codesign：CI 未签名构建（CODE_SIGNING_ALLOWED=NO），
+      # utils.sh 原版会拿空 identity 签名而失败；用户自签工具会
+      # 覆盖签 Frameworks 下全部 framework（含此处生成的）。
+      # Vendor 缺失（本地/test job 未拉）只警告跳过，CI 打包步
+      # 有硬断言兜底，不会静默出无 Python 的包。
+      - name: Embed Python stdlib and bridge
+        script: |
+          set -e
+          APP="$TARGET_BUILD_DIR/$WRAPPER_NAME"
+          SRC="$SRCROOT/Vendor/python-support/Python.xcframework"
+          if [ ! -d "$SRC/ios-arm64/Python.framework" ]; then
+            echo "warning: Python.xcframework not fetched, skipping Python embed"
+            exit 0
+          fi
+          # 标准库：xcframework/lib 为全平台共用部分（47MB，含
+          # test 32MB 必裁），ios-arm64/lib-arm64 为 device 专属
+          # （lib-dynload/*.so + _sysconfigdata）。布局对齐
+          # PythonSpiderHost 的 PYTHONHOME=$APP/python。
+          mkdir -p "$APP/python/lib" "$APP/Frameworks"
+          rsync -a --delete \
+            --exclude 'python3.13/test/' \
+            --exclude 'python3.13/idlelib/' \
+            --exclude 'python3.13/tkinter/' \
+            --exclude 'python3.13/turtledemo/' \
+            --exclude 'python3.13/ensurepip/' \
+            --exclude '__pycache__/' \
+            "$SRC/lib/" "$APP/python/lib/"
+          rsync -a "$SRC/ios-arm64/lib-arm64/" "$APP/python/lib/"
+          # 桥随包：app/host_bridge.py + app/base/（PYTHONPATH=$APP/app）
+          mkdir -p "$APP/app/base"
+          cp "$SRCROOT/cpython-trial/host_bridge.py" "$APP/app/host_bridge.py"
+          cp "$SRCROOT/cpython-trial/base/__init__.py" "$APP/app/base/__init__.py"
+          cp "$SRCROOT/cpython-trial/base/spider.py" "$APP/app/base/spider.py"
+          # 扩展 .so 转 Framework：iOS 只加载 framework 形态的
+          # 动态库，原位置留 .fwork 占位指向 framework 二进制
+          # （CPython iOS 导入器按此寻址），.origin 回指占位。
+          DYN="$APP/python/lib/python3.13/lib-dynload"
+          # 测试扩展不进包（减体积与签名面）
+          rm -f "$DYN"/_test*.so "$DYN"/_xxtestfuzz*.so "$DYN"/_ctypes_test*.so
+          for so in "$DYN"/*.so; do
+            [ -e "$so" ] || continue
+            base=$(basename "$so")
+            mod=$(echo "$base" | cut -d. -f1)
+            fw="$APP/Frameworks/$mod.framework"
+            mkdir -p "$fw"
+            cp "$SRC/build/iOS-dylib-Info-template.plist" "$fw/Info.plist"
+            plutil -replace CFBundleExecutable -string "$mod" "$fw/Info.plist"
+            plutil -replace CFBundleIdentifier \
+              -string "$(echo "$PRODUCT_BUNDLE_IDENTIFIER.$mod" | tr '_' '-')" \
+              "$fw/Info.plist"
+            mv "$so" "$fw/$mod"
+            chmod 755 "$fw/$mod"
+            echo "Frameworks/$mod.framework/$mod" > "${so%.so}.fwork"
+            echo "python/lib/python3.13/lib-dynload/${base%.so}.fwork" > "$fw/$mod.origin"
+          done
+          chmod -R u+w "$APP/python" "$APP/app"
+          test -f "$APP/python/lib/python3.13/encodings/__init__.py"
+          test -f "$APP/Frameworks/_ssl.framework/_ssl"
+          test -f "$APP/app/host_bridge.py"
+          echo "Embedded Python stdlib + bridge + dynload frameworks"
     dependencies:
       - target: AetherKit
         embed: true
@@ -126,6 +190,20 @@ targets:
       - package: FSPlayer
         product: FSPlayer
       - framework: Vendor/NodeMobile.xcframework
+        embed: true
+        codeSign: true
+      # 1.2.4 片A：Python.framework 嵌入 Frameworks/，与
+      # PythonSpiderHost dlopen 路径（privateFrameworksPath +
+      # /Python.framework/Python）对齐；标准库/桥由上方
+      # postBuildScript 拷入。codeSign 与 NodeMobile 同口径，
+      # 未签名构建时不签、自签时由签名工具覆盖。
+      - framework: Vendor/python-support/Python.xcframework
+        embed: true
+        codeSign: true
+      # 1.2.4 磁力引擎：CI 自建 libtorrent 桥 xcframework
+      # （magnet-trial/build-libtorrent-xcframework.sh），
+      # MagnetEngine dlopen Frameworks/MagnetBridge.framework。
+      - framework: Vendor/MagnetBridge.xcframework
         embed: true
         codeSign: true
       # 靠齐1 桌面小组件扩展：embed 进 App 的 PlugIns；主 target import
