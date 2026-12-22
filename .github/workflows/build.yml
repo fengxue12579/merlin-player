@@ -36,7 +36,7 @@ jobs:
       - name: Build libtorrent bridge (MagnetBridge)
         run: |
           bash magnet-trial/build-libtorrent-xcframework.sh
-          test -d Vendor/MagnetBridge.xcframework
+          test -f Vendor/MagnetBridge.xcframework/ios-arm64/MagnetBridge.framework/MagnetBridge
           du -sh Vendor/MagnetBridge.xcframework
       - name: Build remux libs
         run: |
@@ -66,6 +66,12 @@ jobs:
           APP=$(find build/Build/Products -name "MerlinPlayer.app" -maxdepth 3 | head -1)
           test -n "$APP"
           for fw in $(find build/Build/Products -name "AetherLib*.framework" -maxdepth 3); do cp -R "$fw" "$APP/Frameworks/"; done
+          # MagnetBridge 只被 dlopen 不被 link，embed 漏拷时从 Vendor 切片兜底
+          if [ ! -d "$APP/Frameworks/MagnetBridge.framework" ]; then
+            mkdir -p "$APP/Frameworks"
+            cp -R Vendor/MagnetBridge.xcframework/ios-arm64/MagnetBridge.framework "$APP/Frameworks/"
+          fi
+          test -f "$APP/Frameworks/MagnetBridge.framework/MagnetBridge" || { echo "::error::缺 MagnetBridge.framework 二进制"; exit 1; }
           echo "APP=$APP"
           # P2-6/PR#1：framework 二进制统一 755、只读文件拦截（签名只读防复发）
           chmod -R u+w "$APP"
