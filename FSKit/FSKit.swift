@@ -846,10 +846,12 @@ private struct FSPlayerTrialView: View {
                     VStack(alignment: .leading, spacing: 10) {
                         panelContent(kind)
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
             .padding(18)
-            .frame(width: min(320, width - 48))
+            .frame(width: min(320, width - 48), alignment: .leading)
+            .clipped()
             .frame(maxHeight: .infinity)
             .background(.regularMaterial)
         }
