@@ -35,7 +35,14 @@ jobs:
           du -sh Vendor/python-support/Python.xcframework
       - name: Build libtorrent bridge (MagnetBridge)
         run: |
-          bash magnet-trial/build-libtorrent-xcframework.sh
+          set +e
+          bash magnet-trial/build-libtorrent-xcframework.sh 2>&1 | tee magnet.log
+          code=${PIPESTATUS[0]}
+          if [ "$code" -ne 0 ]; then
+            grep -E -A2 "undefined symbols|Undefined symbols|referenced from:|ld: |error:|缺符号|缺导出符号" magnet.log | head -n 120 | while IFS= read -r line; do echo "::error::$line"; done
+          fi
+          set -e
+          test "$code" -eq 0
           test -f Vendor/MagnetBridge.xcframework/ios-arm64/MagnetBridge.framework/MagnetBridge
           du -sh Vendor/MagnetBridge.xcframework
       - name: Build remux libs
@@ -57,7 +64,7 @@ jobs:
             -derivedDataPath build build 2>&1 | tee build.log
           code=${PIPESTATUS[0]}
           if [ "$code" -ne 0 ]; then
-            grep -E "error:|fatal error|undefined symbols|ld: |Command .* failed|BUILD FAILED" build.log | head -n 60 | while IFS= read -r line; do echo "::error::$line"; done
+            grep -E -A2 "error:|fatal error|undefined symbols|referenced from:|ld: |Command .* failed|BUILD FAILED" build.log | head -n 120 | while IFS= read -r line; do echo "::error::$line"; done
           fi
           exit "$code"
       - name: Package IPA
