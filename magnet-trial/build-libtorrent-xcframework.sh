@@ -11,6 +11,10 @@
 # 沙箱无 macOS 工具链未实编，首次 CI 日志定版。
 # 边界：首版不接 OpenSSL（HTTPS tracker 不可用，DHT/UDP
 # tracker 照常）；接 openssl-apple 为后续片。
+# GnuTLS/LibGcrypt 同样禁 find：runner 上 brew 装有其
+# macOS 版时 CMake 会误检出并定义 TORRENT_USE_GNUTLS，
+# 静态库带 gnutls_* 未定义符号，dynamiclib 链接必挂
+# （run#491 undefined symbols 定性，日志原文待 CI 回读）。
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -62,6 +66,8 @@ build_slice() {
     -Dpython-bindings=OFF \
     -Ddeprecated-functions=OFF \
     -DCMAKE_DISABLE_FIND_PACKAGE_OpenSSL=TRUE \
+    -DCMAKE_DISABLE_FIND_PACKAGE_GnuTLS=TRUE \
+    -DCMAKE_DISABLE_FIND_PACKAGE_LibGcrypt=TRUE \
     -DBoost_INCLUDE_DIR="$BOOST_DIR" \
     -DBOOST_ROOT="$BOOST_DIR"
   cmake --build "$build" -j"$(sysctl -n hw.ncpu)"
@@ -130,9 +136,10 @@ PLIST
     -install_name @rpath/MagnetBridge.framework/MagnetBridge \
     -Wl,-force_load,"$WORK/slice-$name/libMagnetBridge.a" \
     -Wl,-exported_symbols_list,"$WORK/slice-$name/exports.txt" \
-    -framework Foundation -framework SystemConfiguration \
+    -framework Foundation -framework CoreFoundation \
+    -framework SystemConfiguration \
     -framework Security -framework CFNetwork \
-    -liconv -lz \
+    -liconv -lz -lresolv \
     -o "$fw/MagnetBridge"
   chmod 755 "$fw/MagnetBridge"
   test -f "$fw/MagnetBridge"
