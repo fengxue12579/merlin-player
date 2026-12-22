@@ -201,12 +201,14 @@ targets:
       # 未签名构建时不签、自签时由签名工具覆盖。
       - framework: Vendor/python-support/Python.xcframework
         embed: true
+        link: false
         codeSign: true
       # 1.2.4 磁力引擎：CI 自建 libtorrent 桥 xcframework
       # （magnet-trial/build-libtorrent-xcframework.sh），
       # MagnetEngine dlopen Frameworks/MagnetBridge.framework。
       - framework: Vendor/MagnetBridge.xcframework
         embed: true
+        link: false
         codeSign: true
       # 靠齐1 桌面小组件扩展：embed 进 App 的 PlugIns；主 target import
       # WidgetKit 只为 WidgetCenter.reloadAllTimelines（History.swift）。
@@ -248,8 +250,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.merlin.player
-        MARKETING_VERSION: "1.2.4"
-        CURRENT_PROJECT_VERSION: "45"
+        MARKETING_VERSION: "1.2.5"
+        CURRENT_PROJECT_VERSION: "46"
         SWIFT_VERSION: "5.0"
         SWIFT_OBJC_BRIDGING_HEADER: Sources/BridgingHeader.h
         ENABLE_BITCODE: NO
@@ -288,8 +290,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.merlin.player.widget
-        MARKETING_VERSION: "1.2.4"
-        CURRENT_PROJECT_VERSION: "45"
+        MARKETING_VERSION: "1.2.5"
+        CURRENT_PROJECT_VERSION: "46"
         SWIFT_VERSION: "5.0"
         IPHONEOS_DEPLOYMENT_TARGET: "17.4"
         TARGETED_DEVICE_FAMILY: "1"
