@@ -1164,6 +1164,8 @@ struct AetherTrialView: View {
                     }
                 }
                 ScrollView {
+                    // 内容宽钳面板内宽:长行(状态文案/Toggle)旧版撑宽
+                    // VStack 溢出右缘,开关截断(2026-12-22真机)
                     VStack(alignment: .leading, spacing: 10) {
                         switch kind {
                         case "more":
@@ -1280,10 +1282,12 @@ struct AetherTrialView: View {
                                 : (blackScreenSuspect ? "疑似黑屏（无视频尺寸）" : "未报尺寸"))
                         }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
             .padding(18)
-            .frame(width: min(320, width - 48))
+            .frame(width: min(320, width - 48), alignment: .leading)
+            .clipped()
             .frame(maxHeight: .infinity)
             .background(.regularMaterial)
         }
