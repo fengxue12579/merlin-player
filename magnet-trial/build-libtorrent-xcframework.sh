@@ -19,10 +19,17 @@ DEPLOY="${DEPLOY:-17.4}"
 mkdir -p "$WORK" "$ROOT/Vendor"
 
 # ---- 源码：libtorrent 钉版 + Boost 头文件（header-only 用法）
+# libtorrent 的 deps/try_signal 是 git 子模块，非 recursive
+# 克隆只留空目录，CMake 配置期找不到 try_signal 直接失败。
+# 新克隆带 --recurse-submodules；已有缓存克隆（旧脚本产物）
+# 靠下面 submodule update 补齐，两路都必须落到同一状态。
 if [ ! -d "$WORK/libtorrent/.git" ]; then
   git clone --depth 1 --branch "$LIBTORRENT_REF" \
+    --recurse-submodules --shallow-submodules \
     https://github.com/arvidn/libtorrent "$WORK/libtorrent"
 fi
+git -C "$WORK/libtorrent" submodule update --init --recursive --depth 1
+test -f "$WORK/libtorrent/deps/try_signal/CMakeLists.txt"
 BOOST_DIR="$WORK/boost_${BOOST_VER//./_}"
 if [ ! -d "$BOOST_DIR/boost" ]; then
   curl -sL -o "$WORK/boost.tar.gz" \
