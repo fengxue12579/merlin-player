@@ -19,6 +19,25 @@ jobs:
           echo "3fa1b8fb0720768b01c2e0dae3a17e788476e8c1613a1d9a54e206793b45326e  node.zip" | shasum -a 256 -c -
           mkdir -p Vendor && unzip -q node.zip "NodeMobile.xcframework/*" -d Vendor
           du -sh Vendor/NodeMobile.xcframework
+      # 1.2.4 片A Python 源运行时：BeeWare Python-Apple-support
+      # 钉 3.13-b13（Python 3.13.11）；sha256 为 2026-12-22
+      # 本地下载实算钉死，升版须重算。project.yml 以
+      # Vendor/python-support/Python.xcframework 嵌入。
+      - name: Fetch Python (BeeWare)
+        run: |
+          curl -fsSL -o python.tar.gz https://github.com/beeware/Python-Apple-support/releases/download/3.13-b13/Python-3.13-iOS-support.b13.tar.gz
+          echo "d1f95f95137a4b91dc0cbe9b99ddfc0a78918dde883c7fbe7147074a5e715274  python.tar.gz" | shasum -a 256 -c -
+          mkdir -p Vendor/python-support
+          tar -xzf python.tar.gz -C Vendor/python-support
+          test -d Vendor/python-support/Python.xcframework/ios-arm64/Python.framework
+          test -d Vendor/python-support/Python.xcframework/lib/python3.13
+          test -f Vendor/python-support/Python.xcframework/build/iOS-dylib-Info-template.plist
+          du -sh Vendor/python-support/Python.xcframework
+      - name: Build libtorrent bridge (MagnetBridge)
+        run: |
+          bash magnet-trial/build-libtorrent-xcframework.sh
+          test -d Vendor/MagnetBridge.xcframework
+          du -sh Vendor/MagnetBridge.xcframework
       - name: Build remux libs
         run: |
           bash ffmpeg-build/build-ffmpeg-ios.sh
@@ -55,9 +74,19 @@ jobs:
             echo "::error::只读文件残留，签名会失败"; find "$APP" -type f ! -perm -200; exit 1
           fi
           # P2-6 打包后系统校验：四 framework + Aether 9 库 + 架构 + Info.plist 版本
-          for fw in AetherKit FSKit RemuxKit FSPlayer NodeMobile; do
+          for fw in AetherKit FSKit RemuxKit FSPlayer NodeMobile Python MagnetBridge; do
             test -d "$APP/Frameworks/$fw.framework" || { echo "::error::缺 $fw.framework"; exit 1; }
           done
+          # 1.2.4 片A Python 布局硬断言（postBuildScript 跳过即在此拦）
+          test -f "$APP/Frameworks/Python.framework/Python" || { echo "::error::缺 Python.framework 二进制"; exit 1; }
+          test -f "$APP/app/host_bridge.py" || { echo "::error::缺 app/host_bridge.py"; exit 1; }
+          test -f "$APP/app/base/spider.py" || { echo "::error::缺 app/base/spider.py"; exit 1; }
+          test -f "$APP/python/lib/python3.13/encodings/__init__.py" || { echo "::error::缺 Python 标准库"; exit 1; }
+          test -f "$APP/Frameworks/_ssl.framework/_ssl" || { echo "::error::缺 _ssl framework（dynload 未转）"; exit 1; }
+          if find "$APP/python" -name "*.so" | grep -q .; then
+            echo "::error::python/ 下残留 .so（未转 framework）"; find "$APP/python" -name "*.so"; exit 1
+          fi
+          du -sh "$APP/python" "$APP/app" "$APP/Frameworks/Python.framework"
           AETHER_LIBS=$(ls -d "$APP"/Frameworks/AetherLib*.framework | wc -l | tr -d ' ')
           test "$AETHER_LIBS" = "9" || { echo "::error::AetherLib 应 9 个实 $AETHER_LIBS"; exit 1; }
           file "$APP/MerlinPlayer" | grep -q arm64 || { echo "::error::主二进制非 arm64"; exit 1; }
