@@ -74,11 +74,17 @@ build_slice() {
   local lt_lib
   lt_lib="$(find "$build" -name 'libtorrent*.a' | head -1)"
   test -n "$lt_lib"
+  echo "lt_lib=$lt_lib size=$(stat -f%z "$lt_lib")"
   # 桥编译 + 与 libtorrent 合并成单静态库
   local min_flag="-mios-version-min=$DEPLOY"
   [ "$sdk" = "iphonesimulator" ] && \
     min_flag="-mios-simulator-version-min=$DEPLOY"
+  # 桥编译宏须与 libtorrent PUBLIC 定义对齐（run#493 实锤：
+  # 缺 TORRENT_NO_DEPRECATE 等宏时头文件形态与静态库不一致，
+  # 链接缺 libtorrent:: 析构/add_torrent 等自身符号）。
   xcrun --sdk "$sdk" clang++ -std=c++17 -O2 \
+    -DTORRENT_NO_DEPRECATE -DBOOST_ASIO_ENABLE_CANCELIO \
+    -DBOOST_ASIO_NO_DEPRECATED \
     -arch "$arch" -isysroot "$sysroot" "$min_flag" \
     -I"$ROOT/magnet-trial/bridge" \
     -I"$WORK/libtorrent/include" -I"$BOOST_DIR" \
@@ -131,10 +137,13 @@ build_slice() {
 </dict>
 </plist>
 PLIST
+  # 动态库直连桥 .o + force_load libtorrent 静态库，
+  # 不经 libtool 合并中转（run#493 合并后链接缺自身符号）。
   xcrun --sdk "$sdk" clang++ -dynamiclib \
     -arch "$arch" -isysroot "$sysroot" "$min_flag" \
     -install_name @rpath/MagnetBridge.framework/MagnetBridge \
-    -Wl,-force_load,"$WORK/slice-$name/libMagnetBridge.a" \
+    "$WORK/MagnetBridge-$name.o" \
+    -Wl,-force_load,"$lt_lib" \
     -Wl,-exported_symbols_list,"$WORK/slice-$name/exports.txt" \
     -framework Foundation -framework CoreFoundation \
     -framework SystemConfiguration \
