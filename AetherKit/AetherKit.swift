@@ -449,6 +449,25 @@ struct AetherTrialView: View {
     @State private var sawPlaying = false
     @State private var fellBack = false
     @State private var stalledSince: Date? = nil
+    // Rex1.3靠齐片2 seek 合并+落点防回退（口径同主模块
+    // PlaybackRecoveryLogic，独立 target 复刻）：旧版 onSeek
+    // 直发 engine.seek，连拖多次在途打架且落点前轮询旧位
+    // 覆盖显示回退。现 250ms 合并只执行最后一次，乐观 pos
+    // 保到落点（前跳 >=目标-1.5/后跳 <=目标+1.5）或 4s 宽限。
+    @State private var seekTask: Task<Void, Never>? = nil
+    @State private var seekGeneration = 0
+    @State private var seekTarget: Double? = nil
+    @State private var seekFrom: Double = 0
+    @State private var seekAt: Date? = nil
+    // Rex1.3靠齐片2 提前结束重连账：同 URL 封顶 2 次原地
+    // 重连续位，推进 >30s/换 URL/手动重试清零
+    @State private var reconnectAttempts = 0
+    @State private var lastReconnectPosition: Double? = nil
+    @State private var reconnectURL: URL? = nil
+    // ended 重连在途闩：loadAttempt bump 后 loadCurrent 重置
+    // 前 poll 可能再跑一轮同 phase=.ended，不闩会连扣计数
+    // 甚至直接 fallback；resetForLoad 清闩
+    @State private var endedReconnectPending = false
     @State private var lastWatchPos: Double = 0
     @State private var lastPosAdvance = Date()
     @State private var reportedVideoSize = false
@@ -539,9 +558,18 @@ struct AetherTrialView: View {
     @MainActor private func syncChrome() {
         chromeState.onPlay = { if !playing { togglePlay() } }
         chromeState.onPause = { if playing { togglePlay() } }
-        chromeState.onSeek = { t in Task { await engine?.seek(to: t) } }
+        chromeState.onSeek = { t in seekCoalesced(to: t) }
         chromeState.onRate = { r in
             rate = r; engine?.setRate(r); onRateChange?(Double(r))
+            // Rex1.3靠齐片2 倍速切换不暂停：setRate 后意图在播
+            // 即重申 play（引擎切速顺手停成 paused 时 playing
+            // 同步转 false、pos 冻结看门狗以 playing 为门被堵，
+            // 停在中途像用户暂停）；暂停/小窗暂停/中断不抢播
+            if wantsPlayback && !pipUserPaused && !interrupted
+                && !failed {
+                engine?.play()
+                playing = true
+            }
         }
         chromeState.onAspectFill = { f in
             aspectFill = f
@@ -550,7 +578,9 @@ struct AetherTrialView: View {
         }
         chromeState.onRetry = {
             resumeStartAt = isLive ? 0 : pos; resumeURL = url
-            wantsPlayback = true; failed = false; loadAttempt += 1
+            wantsPlayback = true; failed = false
+            reconnectAttempts = 0; lastReconnectPosition = nil
+            loadAttempt += 1
             loadStart = Date(); loadElapsed = 0
         }
         chromeState.onPiP = { AetherPiPSession.shared.startPiP() }
@@ -616,7 +646,7 @@ struct AetherTrialView: View {
                             guard v.startLocation.y <= geo.size.height - 150 else { seekHintText = nil; return }
                             guard gestureHorizontalSeek, !effectiveLive, dur > 0 else { seekHintText = nil; return }
                             let target = min(max(pos + v.translation.width / 5, 0), dur)
-                            Task { await engine.seek(to: target) }
+                            seekCoalesced(to: target)
                             Task { try? await Task.sleep(nanoseconds: 600_000_000); seekHintText = nil }
                         })
                     .frame(width: geo.size.width, height: geo.size.height,
@@ -880,7 +910,29 @@ struct AetherTrialView: View {
                     if isReady && !scrubbing {
                         // 节流：值没变不写 @State（暂停/缓冲时免 2fps 空转重绘）；
                         // onTime 只在整秒变化时回调（宿主弹幕/进度本就按秒用）
-                        if abs(engine.currentTime - pos) > 0.01 { pos = engine.currentTime }
+                        // seek 未落点保乐观 pos 不被旧位覆盖回退
+                        var acceptPolledPos = true
+                        if let target = seekTarget, let at = seekAt {
+                            let polled = engine.currentTime
+                            let landed = target >= seekFrom
+                                ? polled >= target - 1.5
+                                : polled <= target + 1.5
+                            if landed || Date().timeIntervalSince(at) > 4 {
+                                seekTarget = nil
+                                seekAt = nil
+                            } else {
+                                acceptPolledPos = false
+                            }
+                        }
+                        if acceptPolledPos
+                            && abs(engine.currentTime - pos) > 0.01 {
+                            pos = engine.currentTime
+                        }
+                        if let last = lastReconnectPosition,
+                           pos > last + 30 {
+                            reconnectAttempts = 0
+                            lastReconnectPosition = nil
+                        }
                         if abs(engine.sourceTime - cueTime) > 0.01 { cueTime = engine.sourceTime }
                         if abs(engine.duration - dur) > 0.01 { dur = engine.duration }
                         if Int(pos) != lastSentSecond { lastSentSecond = Int(pos); onTime?(pos) }
@@ -905,6 +957,7 @@ struct AetherTrialView: View {
                             if effectiveStart > 5 {
                                 let target = dur > 15 ? min(effectiveStart, dur - 10)
                                     : min(effectiveStart, max(0, dur - 1))
+                                noteSeekLatch(target: target)
                                 await engine.seek(to: target)
                             }
                             resumeStartAt = 0
@@ -1002,6 +1055,37 @@ struct AetherTrialView: View {
                         // phase 异常停 paused 时 playing=false 会把看门狗堵死。
                         // PiP/后台/断网 suppress 期间上面已重置 loadStart，
                         // 回前台重新给满 30 秒。
+                        // Rex1.3靠齐片2 提前结束/直播结束有界出口：
+                        // phase=.ended 后 playing 同步转 false，首播
+                        // 看门狗（sawPlaying 后）与 pos 冻结看门狗
+                        // （以 playing 为门）双双抓不到，MKV 不稳定
+                        // 网络提前结束/直播断流停在中途无限转。
+                        // 点播距片尾 >10s（总长 >20s 才判，口径同
+                        // PlaybackRecoveryLogic）原地重连续位封顶
+                        // 2 次，耗尽 fallback 换路；直播 ended 直接
+                        // fallback 明示/换路。抑制期不判（回前台
+                        // 重新给宽限后仍 ended 再判，不困死小窗）。
+                        if !suppressFallback && isReady
+                            && phase == .ended && wantsPlayback
+                            && !pipUserPaused {
+                            if effectiveLive {
+                                if sawPlaying { fallbackToRemux() }
+                            } else if dur > 20 && pos < dur - 10
+                                && !endedReconnectPending {
+                                if reconnectAttempts < 2 {
+                                    endedReconnectPending = true
+                                    reconnectAttempts += 1
+                                    lastReconnectPosition = pos
+                                    NSLog("[Recovery] Aether premature end pos=%.1f dur=%.1f reconnect %d/2",
+                                          pos, dur, reconnectAttempts)
+                                    resumeStartAt = pos
+                                    resumeURL = url
+                                    loadAttempt += 1
+                                } else {
+                                    fallbackToRemux()
+                                }
+                            }
+                        }
                         let timedOut = wantsPlayback && !sawPlaying
                             && Date().timeIntervalSince(loadStart) > 30
                         // stalled(false) 是引擎 reopen 自愈中，连续8秒仍如此才降；只认当前 URL 已 ready 的 phase
@@ -1030,7 +1114,9 @@ struct AetherTrialView: View {
                         } else {
                             lastWatchPos = pos; lastPosAdvance = Date()
                         }
-                        if !suppressFallback && (timedOut || dead || isError || posFrozen) {
+                        // ended 重连已排队时不让同 tick timedOut 抢先 fallback
+                        if !suppressFallback && !endedReconnectPending
+                            && (timedOut || dead || isError || posFrozen) {
                             fallbackToRemux()
                         }
                     }
@@ -1101,6 +1187,8 @@ struct AetherTrialView: View {
                             resumeStartAt = isLive ? 0 : pos
                             resumeURL = url
                             wantsPlayback = true
+                            reconnectAttempts = 0
+                            lastReconnectPosition = nil
                             failed = false; loadAttempt += 1
                         }
                         Button("切 FSPlayer") { switchKernel("fsplayer") }
@@ -1594,7 +1682,15 @@ struct AetherTrialView: View {
         closedExplicitly = true
         AetherPiPSession.shared.teardown()
         engine?.stop()
-        onKernel?("remux")
+        if let onKernel {
+            onKernel("remux")
+        } else {
+            // 无宿主回调时旧版静默停引擎、failed 不置，预加载
+            // 缓冲层无限转；现明示失败页可重试/切内核/关闭
+            failed = true
+            failMsg = "播放超时或中断，可重试或切 FSPlayer/重封装"
+            playing = false
+        }
     }
     // 缓冲替代路（BUG-12，上游 7.83.1 源码核实）：远程 HLS 点播被引擎 reroute 到
     // nativeRemoteHLS bypass（PlayerState.swift nativeRemoteHLS 注释 AE#154），
@@ -1693,6 +1789,19 @@ struct AetherTrialView: View {
     }
     // 每个 URL 一套播放状态；倍速是用户偏好，不随 URL 重置。
     @MainActor private func resetForLoad(_ target: URL) -> Int {
+        // 换 URL 清重连账；同 URL 重连/重试重载保账封顶
+        // （手动重试入口已显式清账，不靠此处）
+        if reconnectURL != target {
+            reconnectURL = target
+            reconnectAttempts = 0
+            lastReconnectPosition = nil
+        }
+        seekGeneration += 1
+        seekTask?.cancel()
+        seekTask = nil
+        seekTarget = nil
+        seekAt = nil
+        endedReconnectPending = false
         loadGeneration += 1
         loadingURL = target
         readyURL = nil
@@ -1747,6 +1856,35 @@ struct AetherTrialView: View {
         engine?.stop()
         onClose()
     }
+    // seek 落点 latch 登记（内部 seek 与合并 seek 共用）：
+    // 方向认 seek 前引擎真位，连拖时乐观 pos 已是上一目标，
+    // 拿它判方向会把前拖未落点误判后跳已落点放行旧位回退。
+    @MainActor private func noteSeekLatch(target: Double) {
+        seekFrom = engine?.currentTime ?? pos
+        seekTarget = target
+        seekAt = Date()
+        pos = target
+        lastWatchPos = target
+        lastPosAdvance = Date()
+    }
+    // 重复拖动合并：250ms 内新 seek 作废旧任务只执行最后
+    // 一次（同 FS P1-8 口径）；乐观 pos 立即到目标，连点
+    // 快进按新 pos 累加不被旧位拽回。
+    @MainActor private func seekCoalesced(to target: Double) {
+        guard !effectiveLive else { return }
+        let clamped = dur > 0 ? min(max(0, target), dur) : max(0, target)
+        noteSeekLatch(target: clamped)
+        seekGeneration += 1
+        let gen = seekGeneration
+        seekTask?.cancel()
+        seekTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard !Task.isCancelled, gen == seekGeneration,
+                  !closedExplicitly, !failed else { return }
+            seekAt = Date()
+            await engine?.seek(to: clamped)
+        }
+    }
     @MainActor private func togglePlay() {
         if playing {
             wantsPlayback = false; pipUserPaused = false
@@ -1795,6 +1933,7 @@ struct AetherTrialView: View {
                     loadAttempt += 1
                 } else {
                     if !isLive && pos < snapshot.position - 2 {
+                        noteSeekLatch(target: snapshot.position)
                         await engine.seek(to: snapshot.position)
                     }
                     engine.play()
