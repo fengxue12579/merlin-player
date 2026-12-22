@@ -323,3 +323,97 @@ enum RemuxStallLogic {
     }
 }
 
+
+// MARK: - Rex 1.3 靠齐片2 播放链纯逻辑（2026-12-22）
+//
+// 要点2-3：预加载一直缓冲不起播、MKV 不稳定网络提前结束/重连后
+// 冻结、倍速切换不暂停、重复拖动/缓存段续播不回退。判定抽纯
+// 函数单源于此（已入测试 target）；NativePlayer 同 target 直用，
+// AetherKit/FSKit 独立 target 不能引主模块（project.yml 未同编
+// 本文件，本片不改 project.yml），两 kit 按同常量/同口径复刻
+// 判定并在接线处注明，改口径须三处同改。
+// 既有看门狗不重做：AE 首播 30s/stalled 8s/冻结 15s（直播 8s）、
+// FS 首帧 30s/冻结 15s（直播 8s）、AV 宿主起播 30s/冻结 15s
+// （直播 8s）、直播 FLV 宿主首帧 12s，均已有界换路/明示；
+// 本片只补看门狗抓不到的形态：提前 ended（phase 已停、playing
+// 转 false，冻结看门狗以 playing 为门永不触发）、切速把引擎
+// 停成 paused（同理堵死冻结看门狗）、seek 落点前轮询旧位置
+// 覆盖乐观目标（进度回退闪/连拖累加基线被旧位拽回）。
+enum PlaybackRecoveryLogic {
+    // 提前结束判定余量：距真片尾 >10s 才算提前（片尾标记 seek
+    // 到 dur、续播钳 dur-10 重播末段、时长探值小误差都不误判）；
+    // 总长 <=20s 的短片不判（探值/片尾误差占比太高，宁可走
+    // 正常播完/下一集，不拿重连赌短片）。
+    static let prematureEndMargin: Double = 10
+    static let prematureEndMinDuration: Double = 20
+    // 同位置重连续位封顶：2 次仍提前结束/冻结即换路或错误页
+    // 明示，不无限重连转圈；重连后真推进 >30s 视为已自愈，
+    // 计数清零（长片多次断网各给满额，不一辈子只给 2 次）。
+    static let maxReconnectAttempts = 2
+    static let reconnectResetAdvance: Double = 30
+    // seek 落点宽限：落点前轮询旧位置不得覆盖乐观目标；
+    // 4s 仍未落点（缓存段外/慢网 accurate seek）放行轮询真值，
+    // 不把显示冻在目标位冒充已播到。
+    static let seekLandingGrace: TimeInterval = 4
+    static let seekLandingTolerance: Double = 1.5
+
+    enum ReconnectVerdict: Equatable {
+        case reconnect   // 原地重连续位（同 URL 同头，位置续当前位）
+        case giveUp      // 封顶耗尽：换路/错误页明示，不再转
+    }
+
+    // 提前结束：点播、用户意图在播、未被 PiP/后台/中断抑制、
+    // 总长可信且当前位置距片尾超余量。直播 ended 不走此判
+    // （直播无总长，结束即断流，由各内核走换路/错误页明示）。
+    static func isPrematureEnd(position: Double, duration: Double,
+                               isLive: Bool, wantsPlayback: Bool,
+                               suppressed: Bool) -> Bool {
+        guard !isLive, wantsPlayback, !suppressed else { return false }
+        guard duration.isFinite, duration > prematureEndMinDuration,
+              position.isFinite, position >= 0 else { return false }
+        return position < duration - prematureEndMargin
+    }
+
+    static func reconnectVerdict(attempts: Int) -> ReconnectVerdict {
+        attempts < maxReconnectAttempts ? .reconnect : .giveUp
+    }
+
+    // 重连后推进足够远才清零计数；原地反复提前结束不清零，
+    // 保证封顶真封顶（防每次 ended 都重置计数无限重连）。
+    static func shouldResetReconnectAttempts(position: Double,
+                                             lastReconnectPosition: Double?) -> Bool {
+        guard let last = lastReconnectPosition else { return false }
+        return position > last + reconnectResetAdvance
+    }
+
+    // 倍速切换不暂停：切速前意图在播、未被中断/PiP 暂停抑制时，
+    // 切速后须重申 play（部分引擎 setRate/playbackRate 会顺手
+    // 停成 paused，Rex 1.3 非杜比音轨修的就是这形态）；用户已
+    // 暂停/来电拔耳机/小窗暂停时绝不借切速抢播。
+    static func rateChangeShouldResume(wantsPlayback: Bool,
+                                       suppressed: Bool) -> Bool {
+        wantsPlayback && !suppressed
+    }
+
+    enum SeekPollVerdict: Equatable {
+        case landed          // 已落点：清 pending，认轮询真值
+        case holdOptimistic  // 未落点：保乐观目标，不被旧位覆盖回退
+        case acceptPolled    // 宽限耗尽：认轮询真值，不冻显示
+    }
+
+    // seek 落点判定：前跳认轮询 >= 目标-容差（落点后继续推进
+    // 越过目标同样算落点，不冻在目标位）；后跳认轮询 <= 目标
+    // +容差。方向由目标与 seek 前位置定；小步 seek（目标≈原
+    // 位）轮询本就在容差内直接 landed，不hold。
+    static func seekPollVerdict(polled: Double, target: Double,
+                                seekFrom: Double,
+                                elapsed: TimeInterval) -> SeekPollVerdict {
+        if elapsed > seekLandingGrace { return .acceptPolled }
+        if target >= seekFrom {
+            return polled >= target - seekLandingTolerance
+                ? .landed : .holdOptimistic
+        }
+        return polled <= target + seekLandingTolerance
+            ? .landed : .holdOptimistic
+    }
+}

@@ -2459,6 +2459,19 @@ final class JSModuleHost {
                                            params: effectiveParams,
                                            forceRefresh: forceRefresh,
                                            contract: contract)
+            // 返回结果内存上限（Rex 1.3 靠齐片1）：模块回
+            // 超大 JSON 时在解码/归一前截断报错并记超限，
+            // 不让后续多份拷贝继续放大内存。32MiB 对列表/
+            // 详情/弹幕均宽裕，lazyImage 封面不记异常。
+            if rawJSON.utf8.count > 32 * 1024 * 1024 {
+                if resolved.functionName != "lazyImage" {
+                    ModulePauseStore.shared.recordAnomaly(
+                        moduleId: module.id, kind: .overLimit,
+                        entry: resolved.functionName)
+                }
+                throw JSError.message(
+                    "返回结果超过 32MiB 上限，已取消处理")
+            }
         } catch {
             let msg = Self.sanitizeError(error.localizedDescription)
             Self.recordDiagError(moduleId: module.id, message: "\(entry): \(msg)")
@@ -2902,10 +2915,30 @@ final class JSModuleHost {
         let runKey = module.id == "probe" ? "probe:" + HamoFile.sha256(module.code) : module.id
         // lazyImage 不毒化：一张封面超时不能连坐整屏封面，靠并发上限+30 秒分档 bound
         let poisonable = entry != "lazyImage"
+        // 异常自动暂停门禁（Rex 1.3 靠齐片1）：已暂停模块
+        // 入口快速失败明示原因，不起 JS 线程、不发请求；
+        // meta 探针（导入）与 lazyImage（封面）不拦不记，
+        // 恢复只认媒体库一键恢复/模块更新/删除清状态。
+        let pauseTracked = poisonable && !isMeta && module.id != "probe"
+        if pauseTracked,
+           let paused = ModulePauseStore.shared.pausedState(
+               moduleId: module.id),
+           let message = ModulePausePolicy.pausedMessage(paused) {
+            throw JSError.message(message)
+        }
         if poisonable, let left = JSRunLimiter.shared.poisonRemaining(moduleId: runKey, entry: entry) {
             throw JSError.message("模块上次执行超时仍未恢复，已暂停重试（约 \(Int(left.rounded())) 秒后再试）")
         }
         await JSRunLimiter.shared.acquire(moduleId: runKey)
+        // 排队期间可能刚达异常阈值被暂停，拿到名额后再查
+        // 一次（与毒化复查同口径），已暂停释放名额快速失败
+        if pauseTracked,
+           let paused = ModulePauseStore.shared.pausedState(
+               moduleId: module.id),
+           let message = ModulePausePolicy.pausedMessage(paused) {
+            JSRunLimiter.shared.release(moduleId: runKey)
+            throw JSError.message(message)
+        }
         // 排队期间同入口可能刚超时被毒化，拿到名额后再查一次（P0-9）
         if poisonable, let left = JSRunLimiter.shared.poisonRemaining(moduleId: runKey, entry: entry) {
             JSRunLimiter.shared.release(moduleId: runKey)
@@ -2932,6 +2965,30 @@ final class JSModuleHost {
                     // 结束/超时即取消令牌：迟到桥调用与回调投递全被拦（P0-9）
                     token.cancel()
                     if timedOut && poisonable { JSRunLimiter.shared.poison(moduleId: runKey, entry: entry) }
+                    // 异常自动暂停上报（Rex 1.3 靠齐片1）：finish2
+                    // 是全部成功/失败路径单点收口，在此记不漏；
+                    // 超限已在 http 源头记 overLimit，分类器对
+                    // 超限文案回 nil 防一次失败计两次；成功清零
+                    // 未暂停计数。meta/lazyImage 不记（pauseTracked）。
+                    if pauseTracked {
+                        switch r {
+                        case .success:
+                            ModulePauseStore.shared.recordSuccess(
+                                moduleId: module.id)
+                        case .failure(let error):
+                            if timedOut {
+                                ModulePauseStore.shared.recordAnomaly(
+                                    moduleId: module.id, kind: .timeout,
+                                    entry: entry)
+                            } else if let kind = ModulePausePolicy
+                                .classifyFailure(
+                                    message: error.localizedDescription) {
+                                ModulePauseStore.shared.recordAnomaly(
+                                    moduleId: module.id, kind: kind,
+                                    entry: entry)
+                            }
+                        }
+                    }
                     JSRunLimiter.shared.release(moduleId: runKey)
                     cont.resume(with: r)
                 }
@@ -3654,7 +3711,8 @@ final class JSModuleHost {
                     let t = (obj["timeout"] as? NSNumber)?.doubleValue ?? 15000
                     httpObj["timeout"] = min(t, 15000)
                 }
-                Self.http(httpObj, moduleId: moduleId) { err, res in
+                Self.http(httpObj, moduleId: moduleId,
+                          recordAnomaly: !isLazyImage) { err, res in
                     // 诊断请求日志只记方法+host+状态（不记 query/token）
                     let host = URL(string: obj["url"] as? String ?? "")?.host ?? "?"
                     let method = (obj["method"] as? String ?? "GET").uppercased()
@@ -3756,7 +3814,8 @@ final class JSModuleHost {
                 var dl = obj
                 dl["responseType"] = "base64"
                 dl["maxBytes"] = HamoFile.maxBytes
-                Self.http(dl, moduleId: moduleId) { err, res in
+                Self.http(dl, moduleId: moduleId,
+                          recordAnomaly: !isLazyImage) { err, res in
                     if token.isCancelled { return }
                     if let err { done(err, nil); return }
                     let r = res as? [String: Any] ?? [:]
@@ -4105,7 +4164,9 @@ final class JSModuleHost {
         return pairs.map { "\(enc($0.0))=\(enc($0.1))" }
             .joined(separator: "&")
     }
-    private static func http(_ o: [String: Any], moduleId: String, completion: @escaping (String?, Any?) -> Void) {
+    private static func http(_ o: [String: Any], moduleId: String,
+                             recordAnomaly: Bool = true,
+                             completion: @escaping (String?, Any?) -> Void) {
         guard let urlStr = o["url"] as? String, var comps = URLComponents(string: urlStr) else {
             completion("URL 无效", nil); return
         }
@@ -4172,6 +4233,17 @@ final class JSModuleHost {
                 }
             }
         }
+        // 请求体内存上限（Rex 1.3 靠齐片1）：模块拼超大
+        // body（base64/JSON）时发送前截断并记超限，不让
+        // 请求体与响应缓冲叠加撑爆内存。32MiB 与响应默认
+        // 上限同档，正常表单/JSON 请求远达不到。
+        if let body = req.httpBody, body.count > 32 * 1024 * 1024 {
+            if recordAnomaly {
+                ModulePauseStore.shared.recordAnomaly(
+                    moduleId: moduleId, kind: .overLimit, entry: "http")
+            }
+            completion("请求体超过 32MiB 上限", nil); return
+        }
         // P1-宿5：默认启用本模块 cookie jar（登录态跨请求保留）；opts.cookies=false 可关。
         // 系统 cookie 处理全关，存/发走手动 jar，防 shared 存储跨模块串
         let useCookies = (o["cookies"] as? Bool) != false
@@ -4192,11 +4264,25 @@ final class JSModuleHost {
             limitError = "响应超过 32MiB 上限"
         }
         let start = {
+            let cumulativeError = "模块请求累计响应超限，已取消"
+                + "（并发合计上限 \(max(64, limit / 1024 / 1024))MiB）"
             let delegate = HTTPStreamDelegate(limit: limit, limitError: limitError,
+                                              cumulativeError: cumulativeError,
                                               timeout: req.timeoutInterval,
                                               moduleId: moduleId, useCookies: useCookies,
                                               followRedirects: (o["allowRedirects"] as? Bool) != false) { err, http, body in
-                if let err { completion(err, nil); return }
+                if let err {
+                    // 超限源头记异常（Rex 1.3 靠齐片1）：单请求
+                    // 超限与并发累计超限同记 overLimit；入口
+                    // 失败分类对超限文案回 nil，一次只计一次。
+                    if recordAnomaly,
+                       err == limitError || err == cumulativeError {
+                        ModulePauseStore.shared.recordAnomaly(
+                            moduleId: moduleId, kind: .overLimit,
+                            entry: "http")
+                    }
+                    completion(err, nil); return
+                }
                 let status = http?.statusCode ?? 0
                 var headers: [String: Any] = [:]
                 http?.allHeaderFields.forEach { headers["\($0.key)"] = "\($0.value)" }
@@ -4517,6 +4603,7 @@ final class JSModuleHost {
     private final class HTTPStreamDelegate: NSObject, URLSessionDataDelegate {
         private let limit: Int
         private let limitError: String
+        private let cumulativeError: String
         private let timeout: TimeInterval
         private let completion: (String?, HTTPURLResponse?, Data) -> Void
         private var session: URLSession?
@@ -4525,17 +4612,23 @@ final class JSModuleHost {
         private var storedError: String?
         private var redirectCount = 0
         private var finished = false
+        // 本请求已向模块累计预算预留的字节（与 buffer 同步
+        // 增减，完成/重定向时归还，见 ModuleByteBudget）
+        private var reservedBytes = 0
         private let lock = NSLock()
 
         private let moduleId: String
         private let useCookies: Bool
         private let followRedirects: Bool
-        init(limit: Int, limitError: String, timeout: TimeInterval,
+        init(limit: Int, limitError: String,
+             cumulativeError: String = "模块请求累计响应超限，已取消",
+             timeout: TimeInterval,
              moduleId: String = "", useCookies: Bool = false,
              followRedirects: Bool = true,
              completion: @escaping (String?, HTTPURLResponse?, Data) -> Void) {
             self.limit = limit
             self.limitError = limitError
+            self.cumulativeError = cumulativeError
             self.timeout = timeout
             self.moduleId = moduleId
             self.useCookies = useCookies
@@ -4575,7 +4668,16 @@ final class JSModuleHost {
             lock.lock()
             redirectCount += 1
             let count = redirectCount
+            // 跳转前已收的响应体不属于最终结果：清缓冲并
+            // 归还累计预留，最终响应重新累计（Rex 1.3 片1）
+            let staleReserved = reservedBytes
+            reservedBytes = 0
+            buffer = Data()
             lock.unlock()
+            if staleReserved > 0 {
+                ModuleByteBudgetStore.shared.release(
+                    moduleId: moduleId, bytes: staleReserved)
+            }
             func reject(_ msg: String) {
                 setStoredError(msg)
                 completionHandler(nil)
@@ -4628,6 +4730,18 @@ final class JSModuleHost {
                 dataTask.cancel()
                 return
             }
+            // 并发累计上限（Rex 1.3 靠齐片1）：同模块多请求
+            // 合计在途缓冲封顶，超限取消本请求不整包入内存；
+            // 预留成功才追加，额度在完成/重定向时归还。
+            if !ModuleByteBudgetStore.shared.tryReserve(
+                moduleId: moduleId, bytes: data.count,
+                requestLimit: limit) {
+                storedError = cumulativeError
+                lock.unlock()
+                dataTask.cancel()
+                return
+            }
+            reservedBytes += data.count
             buffer.append(data)
             lock.unlock()
         }
@@ -4640,7 +4754,13 @@ final class JSModuleHost {
             let resp = response ?? (task.response as? HTTPURLResponse)
             let body = buffer
             buffer = Data()
+            let reserved = reservedBytes
+            reservedBytes = 0
             lock.unlock()
+            if reserved > 0 {
+                ModuleByteBudgetStore.shared.release(
+                    moduleId: moduleId, bytes: reserved)
+            }
             session.finishTasksAndInvalidate()
             self.session = nil
             if let stored { completion(stored, nil, Data()); return }

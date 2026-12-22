@@ -55,7 +55,20 @@ final class NativePlayerCoordinator: NSObject, ObservableObject, AVPictureInPict
     @Published var videoBitrate: Double = 0
     @Published var errorText: String?
     @Published var rate: Float = 1 {
-        didSet { if !isPaused { player.rate = rate } }
+        // Rex1.3靠齐片2 倍速切换不暂停：旧门 !isPaused 在 waiting/
+        // 系统顺手暂停时 isPaused 已翻 true，切速不下发、且切速
+        // 本身把 player 停住后无人重申（冻结看门狗以 !isPaused
+        // 为门同步被堵）。改认播放意图：意图在播且未被中断/小窗
+        // 暂停抑制即下发新 rate（rate>0 即保持/恢复播放）；用户
+        // 已暂停/来电/小窗暂停不借切速抢播，play() 时以新 rate 起。
+        didSet {
+            if PlaybackRecoveryLogic.rateChangeShouldResume(
+                wantsPlayback: wantsPlayback,
+                suppressed: interruptionMonitor.suppressesWatchdog
+                    || pipUserPaused) {
+                player.rate = rate
+            }
+        }
     }
     @Published var volume: Float = 1 {
         didSet { player.volume = volume }
@@ -101,6 +114,18 @@ final class NativePlayerCoordinator: NSObject, ObservableObject, AVPictureInPict
     // P0-3 续播等时长起点：总长与可 seek 范围都未知时保留 pending
     // 的起始时刻，超时兜底 seek 一次（无时长源不无限等）
     private var pendingStartSince: Date? = nil
+    // Rex1.3靠齐片2 seek 落点防回退：seek 后落点前轮询旧位置
+    // 不得覆盖乐观 currentTime（拖动松手进度先回退再跳、连拖
+    // 累加基线被旧位拽回）；落点/宽限耗尽才认轮询真值。
+    private var pendingSeekTarget: Double? = nil
+    private var pendingSeekFrom: Double = 0
+    private var pendingSeekAt: Date? = nil
+    // Rex1.3靠齐片2 提前结束重连账：同 URL 封顶 2 次原地重连
+    // 续位，推进 >30s 清零；换 URL/手动重试清零。重建走 load()
+    // 不得清账（否则每次重连都重置封顶无限重连）。
+    private var reconnectAttempts = 0
+    private var lastReconnectPosition: Double? = nil
+    private var reconnectURL: URL? = nil
     private var updateTick = 0
     // BUG-21 外界干扰续播：用户意图与系统暂停分离。play()/pause() 改意图；
     // 系统中断/切后台只改真实状态，恢复时按意图+快照补播，不从头不报错。
@@ -189,6 +214,13 @@ final class NativePlayerCoordinator: NSObject, ObservableObject, AVPictureInPict
         stopAetherPiPSession()
         // 同 URL 换 headers（令牌续期/Cookie 变更）必须重载,旧版只比 URL 会拿旧头播到失败
         guard loadedURL != url || loadedHeaders != headers else { return }
+        if reconnectURL != url {
+            reconnectURL = url
+            reconnectAttempts = 0
+            lastReconnectPosition = nil
+        }
+        pendingSeekTarget = nil
+        pendingSeekAt = nil
         loadedURL = url
         loadedHeaders = headers
         failureFired = false
@@ -271,7 +303,10 @@ final class NativePlayerCoordinator: NSObject, ObservableObject, AVPictureInPict
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
         endObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.isPaused = true }
+            Task { @MainActor in
+                guard let self, self.player.currentItem === item else { return }
+                self.handlePlayToEnd(item: item)
+            }
         }
         if timeControlObservation == nil {
             // 小窗暂停即时同步意图：0.5 秒轮询有「暂停后立刻关窗」竞态，KVO 补齐
@@ -400,7 +435,30 @@ final class NativePlayerCoordinator: NSObject, ObservableObject, AVPictureInPict
         if paused != isPaused { isPaused = paused }
         syncPiPPauseIntent()
         let cur = player.currentTime().seconds
-        if cur.isFinite, max(0, Int(cur)) != currentTime { currentTime = max(0, Int(cur)) }
+        if cur.isFinite {
+            // seek 未落点保乐观目标（见 pendingSeekTarget 注）；
+            // 落点/宽限耗尽清 pending 并认轮询真值。
+            var acceptPolled = true
+            if let target = pendingSeekTarget, let at = pendingSeekAt {
+                let verdict = PlaybackRecoveryLogic.seekPollVerdict(
+                    polled: cur, target: target, seekFrom: pendingSeekFrom,
+                    elapsed: Date().timeIntervalSince(at))
+                if verdict == .holdOptimistic {
+                    acceptPolled = false
+                } else {
+                    pendingSeekTarget = nil
+                    pendingSeekAt = nil
+                }
+            }
+            if acceptPolled, max(0, Int(cur)) != currentTime {
+                currentTime = max(0, Int(cur))
+            }
+            if PlaybackRecoveryLogic.shouldResetReconnectAttempts(
+                position: cur, lastReconnectPosition: lastReconnectPosition) {
+                reconnectAttempts = 0
+                lastReconnectPosition = nil
+            }
+        }
         let total = item.duration.seconds
         let itemTotal = total.isFinite && total > 0 ? Int(total) : 0
         // EVENT 清单 itemTotal 为 0，靠 demuxer knownDuration 显示真实总时长；
@@ -648,12 +706,60 @@ final class NativePlayerCoordinator: NSObject, ObservableObject, AVPictureInPict
         player.playImmediately(atRate: rate)
     }
 
+    // Rex1.3靠齐片2 提前结束自愈（MKV/不稳定网络形态在 AV 路
+    // 的对应面：截断 MP4/HLS 提前 DidPlayToEnd）：旧版只置
+    // isPaused，意图仍在播但宿主冻结看门狗以 !isPaused||waiting
+    // 为门永不触发，画面停在中途像暂停。现判提前结束即原地
+    // 重连续位（封顶 2 次），耗尽明示错误+onFailure 换路；
+    // 重封装本地清单（127.0.0.1）不自重建——产出/重建归
+    // RemuxRoute watchPump，提前结束直接 onFailure 交宿主重建，
+    // 防两层同时重建互抢。直播结束（主播下线/断流）同理明示
+    // 换路，不停在假暂停。真片尾保持旧行为（宿主 autoNext）。
+    private func handlePlayToEnd(item: AVPlayerItem) {
+        isPaused = true
+        let pos = player.currentTime().seconds
+        let position = pos.isFinite ? max(0, pos) : Double(currentTime)
+        let suppressed = interruptionMonitor.suppressesWatchdog
+            || pipUserPaused || isPictureInPictureActive
+        if isLivePlayback {
+            guard wantsPlayback, !suppressed, !failureFired else { return }
+            failureFired = true
+            errorText = "直播已结束或连接中断，可重试或切内核"
+            onFailure?()
+            return
+        }
+        let itemDur = item.duration.seconds
+        let duration = itemDur.isFinite && itemDur > 0 ? itemDur : 0
+        guard PlaybackRecoveryLogic.isPrematureEnd(
+            position: position, duration: duration, isLive: false,
+            wantsPlayback: wantsPlayback, suppressed: suppressed)
+        else { return }
+        let isLocalRemux = loadedURL?.host == "127.0.0.1"
+        if !isLocalRemux,
+           PlaybackRecoveryLogic.reconnectVerdict(
+               attempts: reconnectAttempts) == .reconnect {
+            reconnectAttempts += 1
+            lastReconnectPosition = position
+            NSLog("[Recovery] AV premature end pos=%.1f dur=%.1f reconnect %d/%d",
+                  position, duration, reconnectAttempts,
+                  PlaybackRecoveryLogic.maxReconnectAttempts)
+            rebuildCurrentItem(startAt: position)
+            return
+        }
+        guard !failureFired else { return }
+        failureFired = true
+        errorText = "播放提前结束（网络不稳定），可重试或切内核"
+        onFailure?()
+    }
+
     // 错误页「重试」真重建：同 URL 强制重载，位置取快照/当前进度，不从头
     func retryPlayback() {
         let pos = resumeSnapshot?.position ?? Double(currentTime)
         resumeSnapshot = nil
         wantsPlayback = true
         failureFired = false
+        reconnectAttempts = 0
+        lastReconnectPosition = nil
         rebuildCurrentItem(startAt: isLivePlayback ? 0 : pos)
     }
 
@@ -701,6 +807,12 @@ final class NativePlayerCoordinator: NSObject, ObservableObject, AVPictureInPict
                 pendingStartSince = nil
             }
         }
+        // 落点 latch：方向认 seek 前轮询真位（连拖时乐观位已是
+        // 上一目标，拿它判方向会把前拖未落点误判后跳已落点）。
+        let polledNow = player.currentTime().seconds
+        pendingSeekFrom = polledNow.isFinite ? polledNow : Double(currentTime)
+        pendingSeekTarget = clamped
+        pendingSeekAt = Date()
         let target = CMTime(seconds: clamped, preferredTimescale: 600)
         // 容差 0.5 秒:零容差在 HLS 上要等关键帧精确落点,拖动/快进明显卡顿;0.5 秒内误差无感
         let tolerance = CMTime(seconds: 0.5, preferredTimescale: 600)
@@ -835,6 +947,8 @@ final class NativePlayerCoordinator: NSObject, ObservableObject, AVPictureInPict
         sizeObservation?.invalidate(); sizeObservation = nil
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
         endObserver = nil
+        pendingSeekTarget = nil
+        pendingSeekAt = nil
         player.replaceCurrentItem(with: nil)
         loadedURL = nil
         loadedHeaders = [:]

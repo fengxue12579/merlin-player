@@ -748,6 +748,11 @@ struct TMDBHomeView: View {
     @State private var loadGen = 0
     @State private var failedSections: [String] = []
     @State private var showSearch = false
+    // 片3-5 播放/详情返回恢复可见内容：跟踪在屏分区，
+    // 离开首页时快照最靠前可见分区，返回时滚回该分区
+    // （NavigationStack 本身保滚动位，此为视图重建兜底）
+    @State private var visibleBlocks: Set<String> = []
+    @State private var restoreBlock: String? = nil
 
     // 继续观看只留点播：直播条目（ref 标 live/模块 contentType
     // 直播/标题段级直播）不混入；同模块同条目去重保最新
@@ -823,9 +828,13 @@ struct TMDBHomeView: View {
                                         .lineLimit(2)
                                         .frame(maxWidth: .infinity, alignment: .leading)
                                     Spacer(minLength: 0)
-                                    if let s = historyStore.progressSeconds(e), s > 0 {
-                                        Text("看到 \(s / 60):\(String(format: "%02d", s % 60))")
+                                    // 片3-4 续播信息：看到/共/已看%（总时长
+                                    // 无记录只显看到，不编造）；无进度显
+                                    // 上次打开时间，不留空白行
+                                    if let resume = historyStore.resumeInfoText(e) {
+                                        Text(resume)
                                             .font(.caption).foregroundStyle(Theme.accent)
+                                            .lineLimit(1)
                                         if let f = historyStore.progressFraction(e) {
                                             GeometryReader { bar in
                                                 Capsule().fill(Theme.accentSoft)
@@ -835,6 +844,9 @@ struct TMDBHomeView: View {
                                                     }
                                             }.frame(height: 4)
                                         }
+                                    } else {
+                                        Text(e.date, style: .relative)
+                                            .font(.caption).foregroundStyle(.secondary)
                                     }
                                 }
                                 .frame(height: 80)
@@ -846,6 +858,41 @@ struct TMDBHomeView: View {
                                 .stroke(Theme.separator, lineWidth: 1))
                             }
                             .buttonStyle(.plain)
+                            // 片3-4 继续观看长按菜单：续播信息+
+                            // 添加到（待看/播放列表）+移除/清进度，
+                            // 触感与菜单同开
+                            .contextMenu {
+                                if let resume = historyStore.resumeInfoText(e) {
+                                    Button {} label: {
+                                        Label(resume, systemImage: "play.circle")
+                                    }.disabled(true)
+                                }
+                                if let mid = e.moduleId, let iid = e.itemId {
+                                    AddToMenuItems(
+                                        moduleId: mid,
+                                        item: { var it = Item(id: iid, title: e.title, poster: e.poster); it.ref = e.itemRef; return it }())
+                                }
+                                Section {
+                                    if historyStore.progressSeconds(e) != nil,
+                                       e.progressKey != nil {
+                                        Button {
+                                            historyStore.clearProgress(e)
+                                            AddToFeedback.confirm("已清除续播进度")
+                                        } label: {
+                                            Label("清除续播进度",
+                                                  systemImage: "gobackward")
+                                        }
+                                    }
+                                    Button(role: .destructive) {
+                                        historyStore.remove(ids: [e.id])
+                                        AddToFeedback.confirm("已从继续观看移除")
+                                    } label: {
+                                        Label("从继续观看移除",
+                                              systemImage: "trash")
+                                    }
+                                }
+                            }
+                            .longPressHaptic()
                         }
                     }
                     .horizontalScrollSnapLayout()
@@ -868,6 +915,24 @@ struct TMDBHomeView: View {
                 && seen.insert($0.id).inserted }
             .prefix(8).map { $0 }
     }
+    // 片3-4 轮播前景自适应不闪：只认已缓存 backdrop 的
+    // 平均色亮度（cachedTint 不发网络请求），亮图切深字+
+    // 白渐变、暗图/未缓存维持白字+黑渐变；颜色切换关
+    // 动画，轮播换页不闪色。未缓存时不异步改色（图到齐
+    // 后下轮轮到才生效），避免加载完成瞬间前景跳变。
+    private func heroForeground(_ item: TMDBItem)
+        -> (title: Color, sub: Color, gradient: Color) {
+        if let tint = PosterImage.cachedTint(
+            urlString: item.backdropURL(), module: nil) {
+            var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+            tint.getRed(&r, green: &g, blue: &b, alpha: &a)
+            let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+            if lum > 0.72 {
+                return (.black, .black.opacity(0.75), .white.opacity(0.82))
+            }
+        }
+        return (.white, .white.opacity(0.85), .black.opacity(0.75))
+    }
     @ViewBuilder private var homeHero: some View {
         let items = heroItems
         if !items.isEmpty {
@@ -875,27 +940,32 @@ struct TMDBHomeView: View {
                 TabView(selection: $heroIndex) {
                     ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
                         NavigationLink(value: item) {
+                            let fg = heroForeground(item)
                             ZStack(alignment: .bottomLeading) {
                                 Color.clear.frame(height: 220)
                                     .overlay { PosterImage(urlString: item.backdropURL()) }
                                     .clipped()
                                 LinearGradient(stops: [.init(color: .clear, location: 0.35),
-                                                       .init(color: .black.opacity(0.75), location: 1)],
+                                                       .init(color: fg.gradient, location: 1)],
                                                startPoint: .top, endPoint: .bottom)
                                 VStack(alignment: .leading, spacing: 4) {
                                     Text(item.displayTitle).font(.title3.bold())
-                                        .foregroundStyle(.white).lineLimit(2)
+                                        .foregroundStyle(fg.title).lineLimit(2)
                                     if let v = item.vote_average, v > 0 {
                                         Text(String(format: "★ %.1f  %@", v, item.year))
-                                            .font(.caption).foregroundStyle(.white.opacity(0.85))
+                                            .font(.caption).foregroundStyle(fg.sub)
                                     }
                                 }.padding(16)
+                                // 前景色不参与轮播动画，换页不闪
+                                .animation(nil, value: heroIndex)
                             }
                             .frame(maxWidth: .infinity)
                             .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.xl))
                             .clipped()
                         }
                         .buttonStyle(.plain)
+                        .contextMenu { AddToMenuItems(tmdbItem: item) }
+                        .longPressHaptic()
                         .tag(idx)
                     }
                 }
@@ -978,8 +1048,10 @@ struct TMDBHomeView: View {
                                 }
                             }
                             Spacer()
-                        }.padding(.horizontal, 16)
+                            }.padding(.horizontal, 16)
                     }.buttonStyle(.plain)
+                    .contextMenu { AddToMenuItems(tmdbItem: item) }
+                    .longPressHaptic()
                 }
             }
         case .poster, .landscape, .large:
@@ -1002,6 +1074,8 @@ struct TMDBHomeView: View {
                                 }
                             }
                         }.buttonStyle(.plain)
+                        .contextMenu { AddToMenuItems(tmdbItem: item) }
+                        .longPressHaptic()
                     }
                 }
                 .horizontalScrollSnapLayout()
@@ -1053,11 +1127,15 @@ struct TMDBHomeView: View {
         NavigationStack {
             ZStack {
                 Theme.bg.ignoresSafeArea()
+                ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 22) {
-                        homeHero
+                        homeHero.id("__hero")
                         ForEach(orderedBlocks, id: \.self) { block in
                             homeBlock(block)
+                                .id(block)
+                                .onAppear { visibleBlocks.insert(block) }
+                                .onDisappear { visibleBlocks.remove(block) }
                         }
                         tmdbStatusRow
                     }
@@ -1067,6 +1145,33 @@ struct TMDBHomeView: View {
                 // 编排/Key 重读（旧版只刷 TMDB，模块分区下拉
                 // 纹丝不动是假刷新）
                 .refreshable { await refreshHome() }
+                .onDisappear {
+                    // 快照最靠前可见分区（orderedBlocks 序）
+                    restoreBlock = orderedBlocks
+                        .first { visibleBlocks.contains($0) }
+                }
+                .onAppear {
+                    guard let target = restoreBlock,
+                          target != orderedBlocks.first,
+                          orderedBlocks.contains(target) else { return }
+                    restoreBlock = nil
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 60_000_000)
+                        proxy.scrollTo(target, anchor: .top)
+                    }
+                }
+                // 继续观看封面预热（播放返回后新条目海报先入缓存）
+                .task(id: continueEntries.map(\.id).joined(separator: ",")) {
+                    PosterImage.preheat(continueEntries.prefix(12).map { e in
+                        PosterImage.PreheatTarget(
+                            urlString: e.poster,
+                            module: e.moduleId.flatMap { mid in
+                                store.modules.first { $0.id == mid } },
+                            baseURL: (e.moduleId?.hasPrefix("cat|") == true)
+                                ? catBase : nil)
+                    })
+                }
+                }
             }
             .navigationTitle("Merlin 播放器")
             .toolbar {
@@ -1171,6 +1276,20 @@ struct TMDBHomeView: View {
     }
 
     private struct CachedSection: Codable { var name: String; var items: [TMDBItem] }
+    // 片3-5 首页缓存预热：头图 backdrop + 前三分区海报
+    // 提前入缓存，快滚到时直接命中；单批封顶在 preheat 内
+    private func preheatHomeCovers() {
+        var targets: [PosterImage.PreheatTarget] = []
+        targets += heroItems.map {
+            PosterImage.PreheatTarget(urlString: $0.backdropURL())
+        }
+        for section in orderedSections.prefix(3) {
+            targets += section.1.prefix(6).map {
+                PosterImage.PreheatTarget(urlString: $0.posterURL)
+            }
+        }
+        PosterImage.preheat(targets)
+    }
     private func load(force: Bool = false) async {
         // 短时缓存 + stale-while-revalidate（P1-1）：先显缓存，30 分钟内不重复拉 18 分区
         // v2：平台分区新增，旧缓存无此五区须重拉
@@ -1188,6 +1307,7 @@ struct TMDBHomeView: View {
            let cached = try? JSONDecoder().decode([CachedSection].self, from: data),
            !cached.isEmpty {
             sections = cached.map { ($0.name, $0.items) }
+            preheatHomeCovers()
         }
         if !force, !sections.isEmpty,
            let at = UserDefaults.standard.object(forKey: cacheDateKey) as? Date,
@@ -1218,6 +1338,7 @@ struct TMDBHomeView: View {
             if sections.isEmpty { error = "TMDB 分区全部加载失败，检查 Key 与网络后重试" }
         } else {
             sections = result
+            preheatHomeCovers()
             if let data = try? JSONEncoder().encode(
                 result.map { CachedSection(name: $0.0, items: $0.1) }) {
                 UserDefaults.standard.set(data, forKey: cacheKey)
@@ -1242,10 +1363,13 @@ struct TMDBGridView: View {
     @State private var loadGen = 0
     @State private var loadingGen = -1
     @State private var hasMore = true
+    @State private var filterPicker: FilterPickerRequest? = nil
     private let genres: [(String, Int)] = [("全部",0),("动作",28),("喜剧",35),("爱情",10749),("科幻",878),("悬疑",9648),("恐怖",27),("剧情",18),("动画",16),("犯罪",80),("战争",10752)]
     // run351:430 type-check 超时拆分：body 只组装，筛选栏/网格/格子各单独 type-check，逻辑零改动
+    // 片3-6 年份改长列表（全部+近 36 年）：旧版只给近 9 年，
+    // 老片年份选不到；长列表走可滚动选择器跳选中项
     private var yearOptions: [Int] {
-        [0] + (0...8).map { Calendar.current.component(.year, from: Date()) - $0 }
+        [0] + (0...35).map { Calendar.current.component(.year, from: Date()) - $0 }
     }
     var body: some View {
         VStack(spacing: 0) {
@@ -1253,31 +1377,65 @@ struct TMDBGridView: View {
             genreFilterBar
             gridScroll
         }
+        .filterPickerSheet($filterPicker)
     }
     @ViewBuilder private var yearFilterBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(yearOptions, id: \.self) { y in
-                    filterChip(label: y == 0 ? "全部年份" : "\(y)", selected: year == y) {
-                        year = y; Task { await reload() }
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    FilterPickerButton(count: yearOptions.count) {
+                        filterPicker = FilterPickerRequest(
+                            title: "年份",
+                            options: yearOptions.map {
+                                (id: String($0),
+                                 label: $0 == 0 ? "全部年份" : "\($0)") },
+                            selectedId: String(year),
+                            onSelect: { id in
+                                guard let y = Int(id), y != year else { return }
+                                year = y; Task { await reload() }
+                            })
+                    }
+                    ForEach(yearOptions, id: \.self) { y in
+                        filterChip(label: y == 0 ? "全部年份" : "\(y)", selected: year == y) {
+                            year = y; Task { await reload() }
+                        }
+                        .id("year|\(y)")
+                    }
+                }.padding(.vertical, 8)
+            }
+            // chip 行不套吸附（横滚吸附口径），边距走 contentMargins
+            .contentMargins(.horizontal, 16, for: .scrollContent)
+            .onChange(of: year) { _, newYear in
+                if let idx = yearOptions.firstIndex(of: newYear), idx >= 4 {
+                    withAnimation(Theme.Motion.scroll) {
+                        proxy.scrollTo("year|\(newYear)", anchor: .center)
                     }
                 }
-            }.padding(.vertical, 8)
+            }
         }
-        // chip 行不套吸附（横滚吸附口径），边距走 contentMargins
-        .contentMargins(.horizontal, 16, for: .scrollContent)
     }
     @ViewBuilder private var genreFilterBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(genres, id: \.1) { g in
-                    filterChip(label: g.0, selected: genre == g.1) {
-                        genre = g.1; Task { await reload() }
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(genres, id: \.1) { g in
+                        filterChip(label: g.0, selected: genre == g.1) {
+                            genre = g.1; Task { await reload() }
+                        }
+                        .id("genre|\(g.1)")
+                    }
+                }.padding(.bottom, 8)
+            }
+            .contentMargins(.horizontal, 16, for: .scrollContent)
+            .onChange(of: genre) { _, newGenre in
+                if let idx = genres.firstIndex(where: { $0.1 == newGenre }),
+                   idx >= 4 {
+                    withAnimation(Theme.Motion.scroll) {
+                        proxy.scrollTo("genre|\(newGenre)", anchor: .center)
                     }
                 }
-            }.padding(.bottom, 8)
+            }
         }
-        .contentMargins(.horizontal, 16, for: .scrollContent)
     }
     private func filterChip(label: String, selected: Bool, action: @escaping () -> Void) -> some View {
         Button(label, action: action)
@@ -1322,6 +1480,8 @@ struct TMDBGridView: View {
                 Text(item.year).font(.caption2).foregroundStyle(.secondary)
             }
         }.buttonStyle(PressableButtonStyle())
+        .contextMenu { AddToMenuItems(tmdbItem: item) }
+        .longPressHaptic()
         .onAppear { if idx >= items.count - 9 { Task { await loadMore() } } }
     }
     private func reload() async {
@@ -1903,6 +2063,67 @@ struct QualityTabBar: View {
     }
 }
 
+// 片3-7 选源按源筛选条：多来源才显（单来源不挂假筛选），
+// 选中源过滤资源卡，计数与卡同源。TMDB 详情（按模块）与
+// 模块详情（按线路）共用，selected="全部" 为不过滤。
+struct SourceFilterBar: View {
+    var sources: [String]
+    var counts: [String: Int]
+    @Binding var selected: String
+    var body: some View {
+        if sources.count > 1 {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    chip(label: "全部来源 \(counts.values.reduce(0, +))",
+                         active: selected == "全部") { selected = "全部" }
+                    ForEach(sources, id: \.self) { src in
+                        chip(label: "\(src) \(counts[src] ?? 0)",
+                             active: selected == src) { selected = src }
+                    }
+                }
+                .padding(.trailing, 4)
+            }
+            .detailHorizontalBleed()
+        }
+    }
+    private func chip(label: String, active: Bool,
+                      action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(label)
+                .font(.subheadline.weight(active ? .bold : .regular))
+                .padding(.horizontal, 14).padding(.vertical, 7)
+                .background(active ? AnyShapeStyle(Theme.accent)
+                                   : AnyShapeStyle(Theme.accentSoft),
+                            in: Capsule())
+                .overlay(Capsule().stroke(
+                    active ? Color.clear : Theme.chipBorder, lineWidth: 1))
+                .foregroundStyle(active ? .white : .primary)
+        }
+        .buttonStyle(PressableButtonStyle())
+        .accessibilityAddTraits(active ? .isSelected : [])
+    }
+}
+
+// 片3-7 选源本机状态：只报真实落盘状态（续播位置），
+// 无分片缓存仓不编造「已缓存」；无记录回 nil 不显。
+enum ResourceCacheNote {
+    static func module(moduleId: String, detailId: String,
+                       sourceId: String, episodeId: String,
+                       episodeName: String) -> String? {
+        let key = "\(moduleId)|\(detailId)|\(sourceId)|\(episodeId)|\(episodeName)"
+        guard let dict = UserDefaults.standard
+            .dictionary(forKey: SettingsKey.progress) as? [String: Int],
+              let pos = dict[key], pos > 0 else { return nil }
+        return "续播 \(pos / 60):\(String(format: "%02d", pos % 60))"
+    }
+    static func emby(_ item: EmbyItem) -> String? {
+        if item.UserData?.Played == true { return "已看完" }
+        let pos = Int(item.serverResumeSeconds)
+        guard pos > 0 else { return nil }
+        return "续播 \(pos / 60):\(String(format: "%02d", pos % 60))"
+    }
+}
+
 // 四详情共用评分行：左卡数据源评分（TMDB/站方/Emby），右卡豆瓣。
 // 无分数明说暂无评分/暂无数据源，不编造；四详情同壳同位（简介后）
 struct DetailRatingRow: View {
@@ -2376,6 +2597,9 @@ struct ResourceLineOption: Identifiable {
     var source: String     // 来源（模块/站源/服务器名）
     var desc: String       // 说明（画质 · 集名等）
     var badgeText: String  // 编码徽标认字文本
+    // 片3-7 本机状态（续播/已看完等真实落盘状态）：无分片
+    // 缓存仓，不编造「已缓存」；调用方有真实状态才传
+    var cacheNote: String? = nil
     // 路径展示：URL/路径只留尾部两段加省略号、剥 query/fragment；
     // 非路径形态（纯 id/集名）回退 fallback，不把令牌类 id 整串露出
     /// desc 上屏清洗：内部桶名/策略话（其他·/全量/精选）剥掉，
@@ -2429,9 +2653,12 @@ struct ResourceLineCard: View {
             let cardMeta = cardParts.joined(separator: " · ")
             // meta 全空不留空白行：desc/path/title 依次兜底，
             // 纯空白等同空（旧版 Text("") 在定高卡里占一行空）
-            let cardMetaText = LiveClassifier.firstNonEmpty(
+                        let cardMetaBase = LiveClassifier.firstNonEmpty(
                 [cardMeta, ResourceLineOption.displayDesc(option.desc),
                  ResourceLineOption.displayDesc(option.path), option.title]) ?? ""
+            // 本机状态拼进 meta 行（卡定高 150×70 不加行挤爆）
+            let cardMetaText = [cardMetaBase, option.cacheNote ?? ""]
+                .filter { !$0.isEmpty }.joined(separator: " · ")
             if !cardMetaText.isEmpty {
                 Text(cardMetaText)
                     .font(.caption2).foregroundStyle(.secondary)
@@ -2484,6 +2711,8 @@ struct ResourceLineListSheet: View {
     var onPlay: ((ResourceLineOption) -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
     @State private var selectedId: String?
+    // 片3-7 按源筛选：多来源才显筛选行，单来源不挂假筛选
+    @State private var sourceFilter: String? = nil
     init(data: ResourceLineSheetData,
          onPlay: ((ResourceLineOption) -> Void)? = nil) {
         self.data = data
@@ -2494,7 +2723,10 @@ struct ResourceLineListSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 12) {
-                    ForEach(dedupedOptions) { option in
+                    if distinctSources.count > 1 {
+                        sourceFilterBar
+                    }
+                    ForEach(filteredOptions) { option in
                         Button {
                             selectedId = option.id
                             data.onSelect(option)
@@ -2514,7 +2746,7 @@ struct ResourceLineListSheet: View {
                 .padding(16)
             }
             .background(Theme.bg.ignoresSafeArea())
-            .navigationTitle("\(data.title) (\(dedupedOptions.count))")
+            .navigationTitle("\(data.title) (\(filteredOptions.count))")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -2529,6 +2761,50 @@ struct ResourceLineListSheet: View {
         // 补-12 detents 按条目数自适应：少条目矮 sheet 不留大片
         // 空白，多条目近全屏；始终保留 .large 可手动拉满
         .presentationDetents(detents)
+    }
+    private var distinctSources: [String] {
+        var seen = Set<String>()
+        return dedupedOptions.map(\.source)
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
+    }
+    private var filteredOptions: [ResourceLineOption] {
+        guard let sourceFilter else { return dedupedOptions }
+        return dedupedOptions.filter { $0.source == sourceFilter }
+    }
+    @ViewBuilder private var sourceFilterBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                sourceChip(label: "全部来源 \(dedupedOptions.count)",
+                           active: sourceFilter == nil) {
+                    sourceFilter = nil
+                }
+                ForEach(distinctSources, id: \.self) { src in
+                    sourceChip(
+                        label: "\(src) \(dedupedOptions.filter { $0.source == src }.count)",
+                        active: sourceFilter == src) {
+                        sourceFilter = src
+                    }
+                }
+            }
+            .padding(.trailing, 4)
+        }
+        .detailHorizontalBleed()
+    }
+    private func sourceChip(label: String, active: Bool,
+                            action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(label)
+                .font(.subheadline.weight(active ? .bold : .regular))
+                .padding(.horizontal, 14).padding(.vertical, 7)
+                .background(active ? AnyShapeStyle(Theme.accent)
+                                   : AnyShapeStyle(Theme.accentSoft),
+                            in: Capsule())
+                .overlay(Capsule().stroke(
+                    active ? Color.clear : Theme.chipBorder, lineWidth: 1))
+                .foregroundStyle(active ? .white : .primary)
+        }
+        .buttonStyle(PressableButtonStyle())
+        .accessibilityAddTraits(active ? .isSelected : [])
     }
     // 面板去重：同标题+同说明+同来源只留一行（点资源弹重复面板）
     private var dedupedOptions: [ResourceLineOption] {
@@ -2569,6 +2845,28 @@ struct ResourceLineListSheet: View {
                         }
                     }
                 }
+                // 片3-7 多行描述保留：路径/来源/本机状态各一行，
+                // 有哪行显哪行（旧版 sheet 只显标题+desc，
+                // path/source/cache 状态全丢）
+                let pathText = ResourceLineOption.displayDesc(option.path)
+                if !pathText.isEmpty, pathText != ResourceLineOption.displayDesc(option.desc) {
+                    Text(pathText)
+                        .font(.caption).foregroundStyle(.secondary)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                HStack(spacing: 6) {
+                    if let sourceText = LiveClassifier.firstNonEmpty([option.source]) {
+                        InitialIcon(name: sourceText, size: 14)
+                        Text(sourceText).font(.caption)
+                            .foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    if let cacheNote = option.cacheNote, !cacheNote.isEmpty {
+                        Label(cacheNote, systemImage: "internaldrive")
+                            .font(.caption.bold()).foregroundStyle(Theme.accent)
+                            .lineLimit(1)
+                    }
+                }
             }
             Spacer(minLength: 0)
             // 选中态与资源卡/选集卡同 accent，未选空圆（旧版
@@ -2584,7 +2882,8 @@ struct ResourceLineListSheet: View {
         .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.Radius.l))
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
-        .accessibilityLabel([option.title, option.desc,
+        .accessibilityLabel([option.title, option.desc, option.source,
+                             option.cacheNote ?? "",
                              selectedId == option.id ? "已选" : ""]
             .filter { !$0.isEmpty }.joined(separator: "，"))
     }
@@ -2831,6 +3130,8 @@ struct TMDBDetailView: View {
     @State private var lineSheet: ResourceLineSheetData?
     @State private var selectedResourceId: String?
     @State private var qualityTab = "全部"
+    @State private var sourceFilter = "全部"
+    @State private var filterPicker: FilterPickerRequest? = nil
     @State private var cast: [TMDBCastMember] = []
     @State private var stills: [String] = []
     @State private var similar: [TMDBItem] = []
@@ -2881,12 +3182,8 @@ struct TMDBDetailView: View {
                                 .background(Color.gray.opacity(0.35), in: RoundedRectangle(cornerRadius: Theme.Radius.xl))
                                 .foregroundStyle(.white)
                         }
-                        Button { watchlist.toggleItem(item) } label: {
-                            Image(systemName: watchlist.containsItem(item) ? "bookmark.fill" : "bookmark")
-                                .font(.title3)
-                                .frame(width: 48, height: 48)
-                        }
-                        .buttonStyle(PressableButtonStyle())
+                        // 片3-7 待看/播放列表拆开双钮带确认
+                        AddToGlassButtons(tmdbItem: item)
                     }
                     if let overview = DetailIntroCleaner.clean(item.overview, title: item.displayTitle) {
                         ExpandableText(text: overview)
@@ -2901,8 +3198,32 @@ struct TMDBDetailView: View {
                             }
                         }
                         if !seasons.isEmpty {
+                            ScrollViewReader { seasonProxy in
                             ScrollView(.horizontal, showsIndicators: false) {
                                 LazyHStack(spacing: 8) {
+                                    if seasons.count > 8 {
+                                        FilterPickerButton(count: seasons.count) {
+                                            filterPicker = FilterPickerRequest(
+                                                title: "选季",
+                                                options: seasons.map {
+                                                    (id: String($0.season_number),
+                                                     label: $0.name ?? "第\($0.season_number)季") },
+                                                selectedId: String(selectedSeason),
+                                                onSelect: { id in
+                                                    guard let n = Int(id),
+                                                          n != selectedSeason
+                                                    else { return }
+                                                    selectedSeason = n
+                                                    selectedEpisode = nil
+                                                    qualityTab = "全部"
+                                                    sourceFilter = "全部"
+                                                    selectedResourceId = nil
+                                                    episodes = []
+                                                    episodesLoaded = false
+                                                    Task { await loadEpisodes() }
+                                                })
+                                        }
+                                    }
                                     ForEach(seasons) { s in
                                         Button(s.name ?? "第\(s.season_number)季") {
                                             guard selectedSeason != s.season_number else { return }
@@ -2910,7 +3231,7 @@ struct TMDBDetailView: View {
                                             selectedEpisode = nil
                                             // 切季真重置：旧 tab 档位/旧选中在新季
                                             // 可能不存在，残留会空列表/绿勾分叉
-                                            qualityTab = "全部"; selectedResourceId = nil
+                                            qualityTab = "全部"; sourceFilter = "全部"; selectedResourceId = nil
                                             episodes = []; episodesLoaded = false
                                             Task { await loadEpisodes() }
                                         }
@@ -2920,11 +3241,31 @@ struct TMDBDetailView: View {
                                         .foregroundStyle(selectedSeason == s.season_number ? .white : .primary)
                                         .overlay(Capsule().stroke(selectedSeason == s.season_number ? Color.clear : Theme.chipBorder, lineWidth: 1))
                                         .buttonStyle(PressableButtonStyle())
+                                        .id("season|\(s.season_number)")
                                     }
                                 }
                                 .padding(.trailing, 4)
                             }
                             .detailHorizontalBleed()
+                            .onAppear {
+                                if let idx = seasons.firstIndex(
+                                    where: { $0.season_number == selectedSeason }),
+                                   idx >= 4 {
+                                    seasonProxy.scrollTo(
+                                        "season|\(selectedSeason)", anchor: .center)
+                                }
+                            }
+                            .onChange(of: selectedSeason) { _, newSeason in
+                                if let idx = seasons.firstIndex(
+                                    where: { $0.season_number == newSeason }),
+                                   idx >= 4 {
+                                    withAnimation(Theme.Motion.scroll) {
+                                        seasonProxy.scrollTo(
+                                            "season|\(newSeason)", anchor: .center)
+                                    }
+                                }
+                            }
+                            }
                         }
                         if episodes.isEmpty {
                             if episodesLoaded {
@@ -3035,6 +3376,7 @@ struct TMDBDetailView: View {
             .detailPageWidth()
         }
         }
+        .filterPickerSheet($filterPicker)
         .task {
             // 进页即匹配（Emby 与模块并行），点集只定位不再重搜
             async let c: Void = loadExtras()
@@ -3054,7 +3396,7 @@ struct TMDBDetailView: View {
         expandedResourceGroups = []
         // 切集真重置 tab/选中（同模块/猫源口径）：旧档位在本集
         // 消失时旧版高亮旧档、列表按旧档过滤成空，绿勾与播放键分叉
-        qualityTab = "全部"; selectedResourceId = nil
+        qualityTab = "全部"; sourceFilter = "全部"; selectedResourceId = nil
         UserDefaults.standard.set(ep.episode_number,
                                   forKey: "tmdb.selectedEp.\(item.tmdbId).\(selectedSeason)")
     }
@@ -3197,7 +3539,8 @@ struct TMDBDetailView: View {
                                             path: em.0.name,
                                             source: em.0.name,
                                             desc: em.1.Name,
-                                            badgeText: em.1.Name),
+                                            badgeText: em.1.Name,
+                                            cacheNote: ResourceCacheNote.emby(em.1)),
                                         selected: false,
                                         icon: "server.rack")
                                 }
@@ -3216,14 +3559,28 @@ struct TMDBDetailView: View {
             let pickedStrategy = selectedEpisode != nil || !item.isTV
             // 高亮认生效值不认旧 state；切 tab 清显式选中，绿勾/
             // 播放键改认新 tab 最优（同模块/猫源口径）
-            let effectiveQualityTab = resolvedQualityTab(entries: resourceEntries)
+            // 片3-7 按源（模块）筛选：生效值认现存来源，源消失
+            // 回全部不空列表；切源清显式选中同切 tab 口径
+            let sourceNames = Array(Set(resourceEntries.map { $0.module.name })).sorted()
+            let effectiveSource = sourceNames.contains(sourceFilter)
+                ? sourceFilter : "全部"
+            let sourceEntries = effectiveSource == "全部" ? resourceEntries
+                : resourceEntries.filter { $0.module.name == effectiveSource }
+            SourceFilterBar(
+                sources: sourceNames,
+                counts: Dictionary(grouping: resourceEntries,
+                                   by: { $0.module.name }).mapValues(\.count),
+                selected: Binding(
+                    get: { effectiveSource },
+                    set: { sourceFilter = $0; selectedResourceId = nil }))
+            let effectiveQualityTab = resolvedQualityTab(entries: sourceEntries)
             QualityTabBar(selected: Binding(
                 get: { effectiveQualityTab },
                 set: { qualityTab = $0; selectedResourceId = nil }),
-                          counts: Dictionary(grouping: resourceEntries, by: \.bucket)
+                          counts: Dictionary(grouping: sourceEntries, by: \.bucket)
                               .mapValues(\.count))
-            let tabEntries = effectiveQualityTab == "全部" ? resourceEntries
-                : resourceEntries.filter { $0.bucket == effectiveQualityTab }
+            let tabEntries = effectiveQualityTab == "全部" ? sourceEntries
+                : sourceEntries.filter { $0.bucket == effectiveQualityTab }
             // 绿勾只认大播放键将播目标一张（旧版每子组首卡各一张）
             let effectiveSelectedResourceId = playTargetEntry?.id
             let driveGroups: [(major: String, subs: [(sub: String, entries: [ResourceEntry])])] =
@@ -3316,7 +3673,13 @@ struct TMDBDetailView: View {
                                                     fallback: "\(entry.bucket) · \(entry.episode.name)"),
                                                 source: entry.module.name,
                                                 desc: "\(entry.bucket) · \(entry.episode.name)",
-                                                badgeText: entry.source.name + " " + entry.episode.name)
+                                                badgeText: entry.source.name + " " + entry.episode.name,
+                                                cacheNote: ResourceCacheNote.module(
+                                                    moduleId: entry.module.id,
+                                                    detailId: entry.detail.id,
+                                                    sourceId: entry.source.id,
+                                                    episodeId: entry.episode.id,
+                                                    episodeName: entry.episode.name))
                                             Button {
                                                 selectedResourceId = entry.id
                                                 let all = subGroup.entries
@@ -3334,7 +3697,13 @@ struct TMDBDetailView: View {
                                                                 fallback: "\(e.bucket) · \(e.episode.name)"),
                                                             source: e.module.name,
                                                             desc: "\(e.bucket) · \(e.episode.name)",
-                                                            badgeText: e.source.name + " " + e.episode.name)
+                                                            badgeText: e.source.name + " " + e.episode.name,
+                                                            cacheNote: ResourceCacheNote.module(
+                                                                moduleId: e.module.id,
+                                                                detailId: e.detail.id,
+                                                                sourceId: e.source.id,
+                                                                episodeId: e.episode.id,
+                                                                episodeName: e.episode.name))
                                                     },
                                                     selectedId: entry.id,
                                                     onSelect: { selectedResourceId = $0.id },
@@ -3464,6 +3833,8 @@ struct TMDBDetailView: View {
                                     .frame(width: 110, alignment: .leading)
                                 }
                                 .buttonStyle(PressableButtonStyle())
+                                .contextMenu { AddToMenuItems(tmdbItem: sim) }
+                                .longPressHaptic()
                             }
                         }
                         .padding(.trailing, 4)
@@ -3749,13 +4120,279 @@ final class WatchlistStore: ObservableObject {
     }
 }
 
+
+// MARK: - Rex1.3靠齐片3：添加到（待看/播放列表拆分）
+// Watchlist=想看收藏（bookmark），Playlist=播放列表（list），
+// 两仓独立落盘互不串：旧版只有待看一仓，详情/首页无「添加到」
+// 菜单。增删一律触感+Toast 确认（MerlinToast 根层单源）。
+enum AddToFeedback {
+    static func confirm(_ text: String) {
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        NotificationCenter.default.post(
+            name: Notification.Name("MerlinToast"), object: text)
+    }
+    static func tap() {
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+    }
+}
+
+/// 长按出菜单时的触感（contextMenu 无打开回调）：与菜单同
+/// 时长量级的同时手势，只震不拦截点击/滚动。
+struct LongPressHaptic: ViewModifier {
+    func body(content: Content) -> some View {
+        content.simultaneousGesture(
+            LongPressGesture(minimumDuration: 0.45)
+                .onEnded { _ in AddToFeedback.tap() })
+    }
+}
+extension View {
+    func longPressHaptic() -> some View { modifier(LongPressHaptic()) }
+}
+
+/// 播放列表仓：与待看同形态（TMDB 整存+模块/Emby/猫源条目），
+/// 独立 key playlist.*，删待看不动播放列表、反之亦然。
+final class PlaylistStore: ObservableObject {
+    static let shared = PlaylistStore()
+    @Published var tmdbItems: [TMDBItem] = []
+    struct Entry: Codable, Identifiable {
+        var moduleId: String
+        var item: Item
+        var id: String { moduleId + "|" + item.id }
+    }
+    @Published var entries: [Entry] = []
+    init() {
+        if let data = UserDefaults.standard.data(forKey: "playlist.tmdb.v1"),
+           let decoded = try? JSONDecoder().decode([TMDBItem].self, from: data) {
+            tmdbItems = decoded.map { $0.canonicalized }.dedupedById()
+        }
+        if let data = UserDefaults.standard.data(forKey: "playlist.module.v1"),
+           let decoded = try? JSONDecoder().decode([Entry].self, from: data) {
+            entries = decoded
+        }
+    }
+    var isEmpty: Bool { tmdbItems.isEmpty && entries.isEmpty }
+    var count: Int { tmdbItems.count + entries.count }
+    func containsTMDB(_ item: TMDBItem) -> Bool {
+        tmdbItems.contains { $0.id == item.id }
+    }
+    /// 返回 true=已加入，false=已移除
+    @discardableResult
+    func toggleTMDB(_ item: TMDBItem) -> Bool {
+        let added = !containsTMDB(item)
+        if added { tmdbItems.insert(item.canonicalized, at: 0) }
+        else { tmdbItems.removeAll { $0.id == item.id } }
+        if let data = try? JSONEncoder().encode(tmdbItems) {
+            UserDefaults.standard.set(data, forKey: "playlist.tmdb.v1")
+        }
+        return added
+    }
+    func contains(moduleId: String, item: Item) -> Bool {
+        entries.contains { $0.moduleId == moduleId && $0.item.id == item.id }
+    }
+    @discardableResult
+    func toggle(moduleId: String, item: Item) -> Bool {
+        let added = !contains(moduleId: moduleId, item: item)
+        if added {
+            entries.insert(Entry(moduleId: moduleId, item: item), at: 0)
+        } else {
+            entries.removeAll { $0.moduleId == moduleId && $0.item.id == item.id }
+        }
+        saveEntries()
+        return added
+    }
+    func removeTMDB(at offsets: IndexSet) {
+        tmdbItems.remove(atOffsets: offsets)
+        if let data = try? JSONEncoder().encode(tmdbItems) {
+            UserDefaults.standard.set(data, forKey: "playlist.tmdb.v1")
+        }
+    }
+    func removeEntries(at offsets: IndexSet) {
+        entries.remove(atOffsets: offsets)
+        saveEntries()
+    }
+    func clearAll() {
+        tmdbItems = []; entries = []
+        UserDefaults.standard.removeObject(forKey: "playlist.tmdb.v1")
+        UserDefaults.standard.removeObject(forKey: "playlist.module.v1")
+    }
+    private func saveEntries() {
+        if let data = try? JSONEncoder().encode(entries) {
+            UserDefaults.standard.set(data, forKey: "playlist.module.v1")
+        }
+    }
+}
+
+/// 「添加到」菜单内容单源：首页卡/详情/搜索/继续观看共用。
+/// TMDB 条目走 tmdbItem，模块/Emby/猫源走 moduleId+item
+/// （moduleId 口径与待看/历史一致：模块 id / emby|serverId /
+/// cat|base|key|api|name，点回详情不丢来源）。
+struct AddToMenuItems: View {
+    var tmdbItem: TMDBItem? = nil
+    var moduleId: String? = nil
+    var item: Item? = nil
+    @ObservedObject private var watchlist = WatchlistStore.shared
+    @ObservedObject private var playlist = PlaylistStore.shared
+    private var inWatchlist: Bool {
+        if let tmdbItem { return watchlist.containsItem(tmdbItem) }
+        if let moduleId, let item {
+            return watchlist.containsModule(moduleId: moduleId, item: item)
+        }
+        return false
+    }
+    private var inPlaylist: Bool {
+        if let tmdbItem { return playlist.containsTMDB(tmdbItem) }
+        if let moduleId, let item {
+            return playlist.contains(moduleId: moduleId, item: item)
+        }
+        return false
+    }
+    var body: some View {
+        Section("添加到") {
+            Button {
+                let was = inWatchlist
+                if let tmdbItem { watchlist.toggleItem(tmdbItem) }
+                else if let moduleId, let item {
+                    watchlist.toggleModule(moduleId: moduleId, item: item)
+                }
+                AddToFeedback.confirm(was ? "已从待看移除" : "已加入待看")
+            } label: {
+                Label(inWatchlist ? "待看（已加入）" : "待看",
+                      systemImage: inWatchlist ? "bookmark.fill" : "bookmark")
+            }
+            Button {
+                let added: Bool
+                if let tmdbItem { added = playlist.toggleTMDB(tmdbItem) }
+                else if let moduleId, let item {
+                    added = playlist.toggle(moduleId: moduleId, item: item)
+                } else { added = false }
+                AddToFeedback.confirm(added ? "已加入播放列表" : "已从播放列表移除")
+            } label: {
+                Label(inPlaylist ? "播放列表（已加入）" : "播放列表",
+                      systemImage: inPlaylist
+                          ? "list.bullet.rectangle.fill" : "list.bullet.rectangle")
+            }
+        }
+    }
+}
+
+/// 详情玻璃条双钮（待看+播放列表拆开、图标同族带确认）：
+/// TMDB/模块详情共用；Emby 待看钮带服务端双写不走此组件的
+/// 待看半边，只借播放列表钮（见 EmbyDetailView）。
+struct AddToGlassButtons: View {
+    var tmdbItem: TMDBItem? = nil
+    var moduleId: String? = nil
+    var item: Item? = nil
+    @ObservedObject private var watchlist = WatchlistStore.shared
+    @ObservedObject private var playlist = PlaylistStore.shared
+    private var inWatchlist: Bool {
+        if let tmdbItem { return watchlist.containsItem(tmdbItem) }
+        if let moduleId, let item {
+            return watchlist.containsModule(moduleId: moduleId, item: item)
+        }
+        return false
+    }
+    private var inPlaylist: Bool {
+        if let tmdbItem { return playlist.containsTMDB(tmdbItem) }
+        if let moduleId, let item {
+            return playlist.contains(moduleId: moduleId, item: item)
+        }
+        return false
+    }
+    var body: some View {
+        Button {
+            let was = inWatchlist
+            if let tmdbItem { watchlist.toggleItem(tmdbItem) }
+            else if let moduleId, let item {
+                watchlist.toggleModule(moduleId: moduleId, item: item)
+            }
+            AddToFeedback.confirm(was ? "已从待看移除" : "已加入待看")
+        } label: {
+            Image(systemName: inWatchlist ? "bookmark.fill" : "bookmark")
+                .font(.title3).frame(width: 48, height: 48)
+        }
+        .buttonStyle(PressableButtonStyle())
+        .accessibilityLabel(inWatchlist ? "从待看移除" : "加入待看")
+        Button {
+            let added: Bool
+            if let tmdbItem { added = playlist.toggleTMDB(tmdbItem) }
+            else if let moduleId, let item {
+                added = playlist.toggle(moduleId: moduleId, item: item)
+            } else { added = false }
+            AddToFeedback.confirm(added ? "已加入播放列表" : "已从播放列表移除")
+        } label: {
+            Image(systemName: inPlaylist
+                  ? "list.bullet.rectangle.fill" : "list.bullet.rectangle")
+                .font(.title3).frame(width: 48, height: 48)
+        }
+        .buttonStyle(PressableButtonStyle())
+        .accessibilityLabel(inPlaylist ? "从播放列表移除" : "加入播放列表")
+    }
+}
+
+// 继续观看续播信息（片3-4）：总时长与进度同 key 查
+// progressDuration，口径与 HistoryStore.progressFraction 一致
+// （精确 key 优先、剧级 key 取集序最大下级）；清进度只清
+// 本条 progressKey 前缀，不动历史条目本身。
+extension HistoryStore {
+    func progressDurationSeconds(_ e: HistoryEntry) -> Int? {
+        guard let dict = UserDefaults.standard
+            .dictionary(forKey: SettingsKey.progressDuration) as? [String: Int]
+        else { return nil }
+        if let k = e.progressKey {
+            if let exact = dict[k], exact > 0 { return exact }
+            return dict.filter { $0.key.hasPrefix(k + "|") }
+                .max(by: { (Int($0.key.split(separator: "|").last ?? "") ?? -1)
+                    < (Int($1.key.split(separator: "|").last ?? "") ?? -1) })?
+                .value
+        }
+        return nil
+    }
+    /// 「看到 12:34 / 共 45:00 · 已看 28%」；无进度回 nil 不编造
+    func resumeInfoText(_ e: HistoryEntry) -> String? {
+        guard let pos = progressSeconds(e), pos > 0 else { return nil }
+        func fmt(_ s: Int) -> String {
+            s >= 3600
+                ? String(format: "%d:%02d:%02d", s / 3600, (s / 60) % 60, s % 60)
+                : String(format: "%d:%02d", s / 60, s % 60)
+        }
+        if let dur = progressDurationSeconds(e), dur > pos {
+            let pct = Int((Double(pos) / Double(dur) * 100).rounded())
+            return "看到 \(fmt(pos)) / 共 \(fmt(dur)) · 已看 \(pct)%"
+        }
+        return "看到 \(fmt(pos))"
+    }
+    /// 清本条续播进度（位置+时长同前缀），历史条目保留
+    func clearProgress(_ e: HistoryEntry) {
+        guard let k = e.progressKey, !k.isEmpty else { return }
+        for key in [SettingsKey.progress, SettingsKey.progressDuration] {
+            guard var dict = UserDefaults.standard
+                .dictionary(forKey: key) as? [String: Int] else { continue }
+            let before = dict.count
+            dict = dict.filter { $0.key != k && !$0.key.hasPrefix(k + "|") }
+            if dict.count != before {
+                UserDefaults.standard.set(dict, forKey: key)
+            }
+        }
+        objectWillChange.send()
+    }
+}
+
 struct WatchlistView: View {
     @ObservedObject var watchlist = WatchlistStore.shared
+    @ObservedObject var playlist = PlaylistStore.shared
     @EnvironmentObject var store: ModuleStore
     @EnvironmentObject var embyStore: EmbyStore
     @State private var selection: Set<String> = []
     @State private var editMode: EditMode = .inactive
     @State private var confirmBatchDelete = false
+    // 片3-7 Watchlist/Playlist 拆分：0=待看 1=播放列表，
+    // 两仓独立列表/删除，互不影响
+    @State private var segment = 0
+    @State private var confirmClearPlaylist = false
+    private var watchlistCount: Int {
+        watchlist.items.count + watchlist.moduleEntries.count
+            + watchlist.titles.count
+    }
     private var allTags: Set<String> {
         Set(watchlist.items.map { "tmdb|" + $0.id }
             + watchlist.moduleEntries.map { "module|" + $0.id }
@@ -3765,7 +4402,9 @@ struct WatchlistView: View {
         NavigationStack {
             ZStack {
                 Theme.bg.ignoresSafeArea()
-                if watchlist.titles.isEmpty && watchlist.items.isEmpty && watchlist.moduleEntries.isEmpty {
+                if segment == 1 {
+                    playlistContent
+                } else if watchlist.titles.isEmpty && watchlist.items.isEmpty && watchlist.moduleEntries.isEmpty {
                     VStack(spacing: 12) {
                         Image(systemName: "bookmark").font(.system(size: 44))
                             .foregroundStyle(Theme.accent)
@@ -3867,12 +4506,28 @@ struct WatchlistView: View {
                 }
             }
             .environment(\.editMode, $editMode)
-            .navigationTitle("待看")
+            .navigationTitle(segment == 1 ? "播放列表" : "待看")
+            .safeAreaInset(edge: .top) {
+                Picker("列表", selection: $segment) {
+                    Text("待看 \(watchlistCount)").tag(0)
+                    Text("播放列表 \(playlist.count)").tag(1)
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 16).padding(.vertical, 8)
+                .background(Theme.bg)
+                .onChange(of: segment) { _, _ in
+                    editMode = .inactive; selection = []
+                    AddToFeedback.tap()
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    if !allTags.isEmpty { EditButton() }
+                    if segment == 0, !allTags.isEmpty { EditButton() }
+                    if segment == 1, !playlist.isEmpty {
+                        Button("清空") { confirmClearPlaylist = true }
+                    }
                 }
-                if editMode == .active {
+                if segment == 0, editMode == .active {
                     ToolbarItem(placement: .bottomBar) {
                         HStack {
                             Button(selection == allTags && !allTags.isEmpty ? "取消全选" : "全选") {
@@ -3894,6 +4549,123 @@ struct WatchlistView: View {
                 }
                 Button("取消", role: .cancel) {}
             }
+            .confirmationDialog("清空播放列表 \(playlist.count) 条？待看不受影响",
+                                isPresented: $confirmClearPlaylist, titleVisibility: .visible) {
+                Button("清空", role: .destructive) {
+                    playlist.clearAll()
+                    AddToFeedback.confirm("播放列表已清空")
+                }
+                Button("取消", role: .cancel) {}
+            }
+        }
+    }
+
+    // 播放列表段：与待看同行形态（TMDB/Emby/猫源/模块点回
+    // 详情），左滑删除只删播放列表仓
+    @ViewBuilder private var playlistContent: some View {
+        if playlist.isEmpty {
+            VStack(spacing: 12) {
+                Image(systemName: "list.bullet.rectangle")
+                    .font(.system(size: 44)).foregroundStyle(Theme.accent)
+                Text("播放列表是空的").font(.title3.bold())
+                Text("长按首页卡片或在详情点列表钮加入")
+                    .font(.subheadline).foregroundStyle(.secondary)
+            }
+        } else {
+            List {
+                ForEach(playlist.tmdbItems) { item in
+                    NavigationLink { TMDBDetailView(item: item) } label: {
+                        HStack(spacing: 12) {
+                            PosterImage(urlString: item.posterURL)
+                                .frame(width: 44, height: 62)
+                                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.s))
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(item.displayTitle).font(.headline).lineLimit(2)
+                                Text(item.year).font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    .listRowBackground(Color.clear)
+                }
+                .onDelete { playlist.removeTMDB(at: $0) }
+                ForEach(playlist.entries) { entry in
+                    playlistEntryRow(entry)
+                }
+                .onDelete { playlist.removeEntries(at: $0) }
+            }
+            .scrollContentBackground(.hidden)
+        }
+    }
+    @ViewBuilder private func playlistEntryRow(
+        _ entry: PlaylistStore.Entry) -> some View {
+        if entry.moduleId.hasPrefix("emby|"),
+           let server = embyStore.servers.first(
+               where: { "emby|" + $0.id == entry.moduleId }) {
+            NavigationLink {
+                EmbyDetailView(
+                    server: server,
+                    item: EmbyItem(
+                        Id: entry.item.id, Name: entry.item.title,
+                        type: { if case .string(let t)? = entry.item.ref {
+                            return t }; return nil }()))
+            } label: {
+                HStack(spacing: 12) {
+                    PosterImage(urlString: "\(EmbyClient(server: server).normalizedBase)/Items/\(entry.item.id)/Images/Primary?maxWidth=200")
+                        .frame(width: 44, height: 62)
+                        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.s))
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(entry.item.title).font(.headline).lineLimit(2)
+                        Text(server.name).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .listRowBackground(Color.clear)
+        } else if entry.moduleId.hasPrefix("cat|"),
+                  let parsed = CatSite.fromHistory(
+                      moduleId: entry.moduleId, currentBase: "") {
+            NavigationLink {
+                CatDetailView(
+                    base: parsed.base, site: parsed.site,
+                    item: CatItem(vod_id: entry.item.id,
+                                  vod_name: entry.item.title,
+                                  vod_pic: entry.item.poster,
+                                  vod_remarks: nil, vod_year: nil,
+                                  vod_content: nil, vod_play_from: nil,
+                                  vod_play_url: nil))
+            } label: {
+                HStack(spacing: 12) {
+                    PosterImage(urlString: entry.item.poster, baseURL: parsed.base)
+                        .frame(width: 44, height: 62)
+                        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.s))
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(entry.item.title).font(.headline).lineLimit(2)
+                        Text(parsed.site.name).font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .listRowBackground(Color.clear)
+        } else if let module = store.modules.first(
+            where: { $0.id == entry.moduleId }) {
+            NavigationLink {
+                ModuleItemDestination(module: module, item: entry.item)
+            } label: {
+                HStack(spacing: 12) {
+                    PosterImage(urlString: entry.item.poster, module: module,
+                                baseURL: PosterURLResolver.moduleBase(
+                                    module, itemTypes: [entry.item.type]),
+                                headers: entry.item.customHeaders)
+                        .frame(width: 44, height: 62)
+                        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.s))
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(entry.item.title).font(.headline).lineLimit(2)
+                        Text(module.name).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .listRowBackground(Color.clear)
+        } else {
+            Text(entry.item.title).listRowBackground(Color.clear)
         }
     }
 }
@@ -4558,6 +5330,12 @@ struct EmbyHomeView: View {
                                                 }
                                             }
                                             .buttonStyle(.plain)
+                                            .contextMenu {
+                                                AddToMenuItems(
+                                                    moduleId: "emby|\(server.id)",
+                                                    item: { var it = Item(id: item.SeriesId ?? item.Id, title: item.SeriesName ?? item.Name); it.ref = .string(item.type ?? "Movie"); return it }())
+                                            }
+                                            .longPressHaptic()
                                         }
                                     }
                                     .horizontalScrollSnapLayout()
@@ -4644,6 +5422,13 @@ struct EmbyHomeView: View {
                     var seen = Set<String>()
                     return (section.0, section.1.filter { seen.insert($0.Id).inserted })
                 }
+                // 片3-5 Emby 分区海报预热（前两区各 8 张）
+                PosterImage.preheat(sections.prefix(2).flatMap { section in
+                    section.1.prefix(8).map {
+                        PosterImage.PreheatTarget(
+                            urlString: client.imageURL(item: $0))
+                    }
+                })
             }
             if let resume = try? await client.resume(), !resume.isEmpty {
                 result.append((EmbyItem(Id: "__resume", Name: "继续观看", type: "Section"), resume))
@@ -4744,6 +5529,12 @@ struct EmbyGridView: View {
                         }
                     }
                     .buttonStyle(.plain)
+                    .contextMenu {
+                        AddToMenuItems(
+                            moduleId: "emby|\(server.id)",
+                            item: { var it = Item(id: item.SeriesId ?? item.Id, title: item.SeriesName ?? item.Name); it.ref = .string(item.type ?? "Movie"); return it }())
+                    }
+                    .longPressHaptic()
                     .onAppear { if filterText.isEmpty && typeFilter == "全部"
                                     && idx >= items.count - 9 { Task { await loadMore() } } }
                 }
@@ -4881,6 +5672,7 @@ struct EmbyDetailView: View {
         favoriteOverride ?? item.UserData?.IsFavorite
             ?? watchlist.containsModule(moduleId: favoriteModuleId, item: favoriteItem)
     }
+    @ObservedObject private var playlist = PlaylistStore.shared
     private func toggleFavorite() {
         let target = !isFavorite
         favoriteOverride = target
@@ -4890,6 +5682,9 @@ struct EmbyDetailView: View {
         Task {
             do {
                 try await client.setFavorite(itemId: favoriteItemId, favorite: target)
+                await MainActor.run {
+                    AddToFeedback.confirm(target ? "已加入待看" : "已从待看移除")
+                }
             } catch {
                 // 服务端失败回滚双边，不留假收藏态
                 await MainActor.run {
@@ -4897,6 +5692,7 @@ struct EmbyDetailView: View {
                     if watchlist.containsModule(moduleId: favoriteModuleId, item: favoriteItem) == target {
                         watchlist.toggleModule(moduleId: favoriteModuleId, item: favoriteItem)
                     }
+                    AddToFeedback.confirm("待看同步失败，已回滚")
                 }
             }
         }
@@ -4939,7 +5735,24 @@ struct EmbyDetailView: View {
                                 .frame(width: 48, height: 48)
                         }
                         .buttonStyle(PressableButtonStyle())
-                        .accessibilityLabel("收藏")
+                        .accessibilityLabel(isFavorite ? "从待看移除" : "加入待看")
+                        // 片3-7 播放列表独立钮（本地仓，不动
+                        // Emby 服务端收藏双写口径）
+                        Button {
+                            let added = playlist.toggle(
+                                moduleId: favoriteModuleId, item: favoriteItem)
+                            AddToFeedback.confirm(
+                                added ? "已加入播放列表" : "已从播放列表移除")
+                        } label: {
+                            Image(systemName: playlist.contains(
+                                moduleId: favoriteModuleId, item: favoriteItem)
+                                ? "list.bullet.rectangle.fill"
+                                : "list.bullet.rectangle")
+                                .font(.title3)
+                                .frame(width: 48, height: 48)
+                        }
+                        .buttonStyle(PressableButtonStyle())
+                        .accessibilityLabel("播放列表")
                     }
                     // 段3 简介
                     if let overview = DetailIntroCleaner.clean(item.Overview, title: item.Name) {
@@ -5246,6 +6059,12 @@ struct EmbyDetailView: View {
                                     .frame(width: 110, alignment: .leading)
                                 }
                                 .buttonStyle(PressableButtonStyle())
+                                .contextMenu {
+                                    AddToMenuItems(
+                                        moduleId: "emby|\(server.id)",
+                                        item: { var it = Item(id: sim.SeriesId ?? sim.Id, title: sim.SeriesName ?? sim.Name); it.ref = .string(sim.type ?? "Movie"); return it }())
+                                }
+                                .longPressHaptic()
                             }
                         }
                         .padding(.trailing, 4)
@@ -5299,7 +6118,8 @@ struct EmbyDetailView: View {
             desc: variant.map {
                 $0.detailText
             } ?? episodeLabel(ep),
-            badgeText: variant?.bucketText ?? ep.Name)
+            badgeText: variant?.bucketText ?? ep.Name,
+            cacheNote: ResourceCacheNote.emby(ep))
         Button {
             selectedVariantId = option.id
             let all = sortedVariants
@@ -5311,7 +6131,8 @@ struct EmbyDetailView: View {
                         path: "\(v.qualityBucket) · \(ep.Name)",
                         source: server.name,
                         desc: v.detailText,
-                        badgeText: v.bucketText)
+                        badgeText: v.bucketText,
+                        cacheNote: ResourceCacheNote.emby(ep))
                 },
                 selectedId: option.id,
                 // sheet 全量版本可跨 tab 选：选中后 tab 回全部，
@@ -8219,6 +9040,11 @@ struct GlobalSearchView: View {
     // 模块结果条目 actions 长按 running（监工FAIL覆盖面），
     // 跨模块共用串行；refresh 重跑 startSearch 全源重搜
     @State private var runningItemActionId: String? = nil
+    @ObservedObject private var historyStore = HistoryStore.shared
+    // 片3-8 最近搜索词（提交才记，去重封顶 10，可清空）
+    @State private var recentKeywords: [String] =
+        UserDefaults.standard.stringArray(
+            forKey: "search.recentKeywords.v1") ?? []
     private var hasAnyResult: Bool {
         !tmdbResults.isEmpty || !embyResults.isEmpty || !catResults.isEmpty || !results.isEmpty
     }
@@ -8228,6 +9054,11 @@ struct GlobalSearchView: View {
                 Theme.bg.ignoresSafeArea()
                 ScrollView {
                     VStack(alignment: .leading, spacing: 18) {
+                        // 片3-8 无关键词直达最近打开（按媒体
+                        // 类型分组）+最近搜索词，不再空白页
+                        if submittedKeyword.isEmpty && !searching {
+                            recentSection
+                        }
                         if searching {
                             HStack(spacing: 10) {
                                 ProgressView()
@@ -8248,19 +9079,16 @@ struct GlobalSearchView: View {
                         if !tmdbResults.isEmpty {
                             VStack(alignment: .leading, spacing: 10) {
                                 Text("TMDB").font(.headline)
-                                LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 12)], spacing: 14) {
-                                    ForEach(tmdbResults) { item in
-                                        NavigationLink { TMDBDetailView(item: item) } label: {
-                                            VStack(alignment: .leading, spacing: 6) {
-                                                PosterImage(urlString: item.posterURL)
-                                                    .aspectRatio(0.72, contentMode: .fit)
-                                                    .frame(maxWidth: .infinity)
-                                                    .clipped()
-                                                    .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.m))
-                                                Text(item.displayTitle).font(.footnote.weight(.medium)).lineLimit(2)
-                                                Text(item.year).font(.caption2).foregroundStyle(.secondary)
-                                            }
-                                        }.buttonStyle(.plain)
+                                // 片3-8 按媒体类型分组：电影/剧集
+                                ForEach(tmdbGroups, id: \.0) { group in
+                                    if tmdbGroups.count > 1 {
+                                        Text(group.0).font(.subheadline.bold())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 12)], spacing: 14) {
+                                        ForEach(group.1) { item in
+                                            tmdbCell(item)
+                                        }
                                     }
                                 }
                             }
@@ -8268,9 +9096,35 @@ struct GlobalSearchView: View {
                         ForEach(embyResults, id: \.0.id) { pair in
                             VStack(alignment: .leading, spacing: 8) {
                                 Text("Emby · \(pair.0.name)").font(.headline)
-                                ForEach(pair.1) { item in
-                                    NavigationLink { EmbyDetailView(server: pair.0, item: item) } label: {
-                                        Text(item.Name).foregroundStyle(.primary)
+                                ForEach(embyGroups(pair.1), id: \.0) { group in
+                                    if embyGroups(pair.1).count > 1 {
+                                        Text(group.0).font(.subheadline.bold())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    ForEach(group.1) { item in
+                                        NavigationLink { EmbyDetailView(server: pair.0, item: item) } label: {
+                                            HStack(spacing: 10) {
+                                                PosterImage(urlString: EmbyClient(server: pair.0).imageURL(item: item))
+                                                    .frame(width: 36, height: 50)
+                                                    .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.s))
+                                                VStack(alignment: .leading, spacing: 2) {
+                                                    Text(item.Name).foregroundStyle(.primary)
+                                                        .lineLimit(2)
+                                                    if let y = item.ProductionYear {
+                                                        Text(String(y)).font(.caption)
+                                                            .foregroundStyle(.secondary)
+                                                    }
+                                                }
+                                                Spacer(minLength: 0)
+                                            }
+                                        }
+                                        .buttonStyle(.plain)
+                                        .contextMenu {
+                                            AddToMenuItems(
+                                                moduleId: "emby|\(pair.0.id)",
+                                                item: { var it = Item(id: item.SeriesId ?? item.Id, title: item.SeriesName ?? item.Name); it.ref = .string(item.type ?? "Movie"); return it }())
+                                        }
+                                        .longPressHaptic()
                                     }
                                 }
                             }
@@ -8278,20 +9132,32 @@ struct GlobalSearchView: View {
                         ForEach(catResults, id: \.0.id) { pair in
                             VStack(alignment: .leading, spacing: 10) {
                                 Text("猫源 · \(pair.0.name)").font(.headline)
-                                LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 12)], spacing: 14) {
-                                    ForEach(pair.1) { item in
-                                        NavigationLink {
-                                            CatDetailView(base: catBase, site: pair.0, item: item)
-                                        } label: {
-                                            VStack(alignment: .leading, spacing: 6) {
-                                                PosterImage(urlString: item.vod_pic, baseURL: catBase)
-                                                    .aspectRatio(0.72, contentMode: .fit)
-                                                    .frame(maxWidth: .infinity)
-                                                    .clipped()
-                                                    .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.m))
-                                                Text(item.vod_name).font(.footnote.weight(.medium)).lineLimit(2)
+                                ForEach(catGroups(pair.1), id: \.0) { group in
+                                    if catGroups(pair.1).count > 1 {
+                                        Text(group.0).font(.subheadline.bold())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 12)], spacing: 14) {
+                                        ForEach(group.1) { item in
+                                            NavigationLink {
+                                                CatDetailView(base: catBase, site: pair.0, item: item)
+                                            } label: {
+                                                VStack(alignment: .leading, spacing: 6) {
+                                                    PosterImage(urlString: item.vod_pic, baseURL: catBase)
+                                                        .aspectRatio(0.72, contentMode: .fit)
+                                                        .frame(maxWidth: .infinity)
+                                                        .clipped()
+                                                        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.m))
+                                                    Text(item.vod_name).font(.footnote.weight(.medium)).lineLimit(2)
+                                                }
+                                            }.buttonStyle(.plain)
+                                            .contextMenu {
+                                                AddToMenuItems(
+                                                    moduleId: pair.0.historyModuleId(base: catBase),
+                                                    item: Item(id: item.vod_id, title: item.vod_name, poster: item.vod_pic))
                                             }
-                                        }.buttonStyle(.plain)
+                                            .longPressHaptic()
+                                        }
                                     }
                                 }
                             }
@@ -8308,15 +9174,21 @@ struct GlobalSearchView: View {
                                     }
                                     .font(.subheadline)
                                 }
-                                LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 12)], spacing: 14) {
-                                    ForEach(pair.1) { item in
-                                        NavigationLink { ModuleItemDestination(module: pair.0, item: item) } label: {
-                                            ItemCard(item: item, module: pair.0,
-                                                     baseURL: pair.0.imageBaseURL)
-                                        }.buttonStyle(.plain)
-                                        .modifier(ItemActionsMenu(module: pair.0, item: item,
-                                                                  runningId: $runningItemActionId,
-                                                                  onRefresh: { startSearch() }))
+                                ForEach(moduleGroups(pair.1), id: \.0) { group in
+                                    if moduleGroups(pair.1).count > 1 {
+                                        Text(group.0).font(.subheadline.bold())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 12)], spacing: 14) {
+                                        ForEach(group.1) { item in
+                                            NavigationLink { ModuleItemDestination(module: pair.0, item: item) } label: {
+                                                ItemCard(item: item, module: pair.0,
+                                                         baseURL: pair.0.imageBaseURL)
+                                            }.buttonStyle(.plain)
+                                            .modifier(ItemActionsMenu(module: pair.0, item: item,
+                                                                      runningId: $runningItemActionId,
+                                                                      onRefresh: { startSearch() }))
+                                        }
                                     }
                                 }
                             }
@@ -8339,6 +9211,237 @@ struct GlobalSearchView: View {
             }
         }
     }
+    // MARK: 片3-8 最近打开/媒体类型分组
+    private var tmdbGroups: [(String, [TMDBItem])] {
+        let movies = tmdbResults.filter { !$0.isTV }
+        let tvs = tmdbResults.filter { $0.isTV }
+        return [("电影", movies), ("剧集", tvs)].filter { !$0.1.isEmpty }
+    }
+    private func embyGroups(_ items: [EmbyItem]) -> [(String, [EmbyItem])] {
+        func label(_ item: EmbyItem) -> String {
+            switch item.type {
+            case "Movie": return "电影"
+            case "Series": return "剧集"
+            case "Episode": return "单集"
+            default: return item.type ?? "未分类"
+            }
+        }
+        return grouped(items, by: label)
+    }
+    private func catGroups(_ items: [CatItem]) -> [(String, [CatItem])] {
+        func label(_ item: CatItem) -> String {
+            let c = item.vod_class ?? ""
+            if c.contains("电影") { return "电影" }
+            if c.contains("电视剧") || c.contains("剧集") { return "剧集" }
+            if c.contains("综艺") { return "综艺" }
+            if c.contains("动漫") || c.contains("动画") { return "动漫" }
+            return "未分类"
+        }
+        return grouped(items, by: label)
+    }
+    private func moduleGroups(_ items: [Item]) -> [(String, [Item])] {
+        func label(_ item: Item) -> String {
+            if item.isLive == true || item.isLiveContent { return "直播" }
+            let t = (item.mediaType ?? item.type ?? "").lowercased()
+            if t.contains("tv") || t.contains("series") || t.contains("剧") {
+                return "剧集"
+            }
+            if t.contains("movie") || t.contains("电影") { return "电影" }
+            if t.contains("live") || t.contains("直播") { return "直播" }
+            return "未分类"
+        }
+        return grouped(items, by: label)
+    }
+    /// 按媒体类型分组：固定序 电影/剧集/单集/综艺/动漫/直播/
+    /// 其余/未分类，组内保原序，空组不显
+    private func grouped<T>(_ items: [T],
+                            by label: (T) -> String) -> [(String, [T])] {
+        let order = ["电影", "剧集", "单集", "综艺", "动漫", "直播"]
+        var buckets: [String: [T]] = [:]
+        var extra: [String] = []
+        for item in items {
+            let key = label(item)
+            if buckets[key] == nil, !order.contains(key), key != "未分类" {
+                extra.append(key)
+            }
+            buckets[key, default: []].append(item)
+        }
+        return (order + extra + ["未分类"]).compactMap { key in
+            buckets[key].map { (key, $0) }
+        }
+    }
+    private func tmdbCell(_ item: TMDBItem) -> some View {
+        NavigationLink { TMDBDetailView(item: item) } label: {
+            VStack(alignment: .leading, spacing: 6) {
+                PosterImage(urlString: item.posterURL)
+                    .aspectRatio(0.72, contentMode: .fit)
+                    .frame(maxWidth: .infinity)
+                    .clipped()
+                    .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.m))
+                Text(item.displayTitle).font(.footnote.weight(.medium)).lineLimit(2)
+                Text(item.year).font(.caption2).foregroundStyle(.secondary)
+            }
+        }.buttonStyle(.plain)
+        .contextMenu { AddToMenuItems(tmdbItem: item) }
+        .longPressHaptic()
+    }
+    /// 最近打开：历史去重保最新 24 条，按媒体类型分组；
+    /// 类型只认记录里真实字段（ref mediaType/type、Emby
+    /// ref 类型串、直播标记），认不出落未分类不编造
+    private var recentGroups: [(String, [HistoryEntry])] {
+        var seen = Set<String>()
+        let entries = historyStore.entries.filter { e in
+            seen.insert((e.moduleId ?? "") + "|" + (e.itemId ?? e.title))
+                .inserted
+        }.prefix(24).map { $0 }
+        func label(_ e: HistoryEntry) -> String {
+            if case .string(let t)? = e.itemRef {
+                if t == "Series" { return "剧集" }
+                if t == "Movie" { return "电影" }
+                if t == "Episode" { return "单集" }
+            }
+            if case .object(let obj)? = e.itemRef {
+                if let v = obj["isLive"]?.stringValue,
+                   LiveClassifier.boolValue(v) == true { return "直播" }
+                let t = (obj["mediaType"]?.stringValue
+                    ?? obj["type"]?.stringValue ?? "").lowercased()
+                if t.contains("tv") || t.contains("series") || t.contains("剧") {
+                    return "剧集"
+                }
+                if t.contains("movie") || t.contains("电影") { return "电影" }
+                if t.contains("live") || t.contains("直播") { return "直播" }
+            }
+            if let mid = e.moduleId,
+               let m = store.modules.first(where: { $0.id == mid }),
+               let ct = m.contentType,
+               LiveClassifier.typeIndicatesLive(ct) == true { return "直播" }
+            return "未分类"
+        }
+        return grouped(entries, by: label)
+    }
+    @ViewBuilder private var recentSection: some View {
+        if !recentKeywords.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("最近搜索").font(.headline)
+                    Spacer()
+                    Button("清空") {
+                        recentKeywords = []
+                        UserDefaults.standard.removeObject(
+                            forKey: "search.recentKeywords.v1")
+                    }.font(.caption.bold())
+                }
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(recentKeywords, id: \.self) { kw in
+                            Button(kw) {
+                                keyword = kw
+                                startSearch()
+                            }
+                            .font(.subheadline)
+                            .padding(.horizontal, 14).padding(.vertical, 7)
+                            .background(Theme.accentSoft, in: Capsule())
+                            .overlay(Capsule().stroke(
+                                Theme.chipBorder, lineWidth: 1))
+                            .foregroundStyle(.primary)
+                            .buttonStyle(PressableButtonStyle())
+                        }
+                    }
+                }
+            }
+        }
+        if recentGroups.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("最近打开").font(.headline)
+                Text("还没有打开记录，搜点什么或先去首页逛逛")
+                    .font(.subheadline).foregroundStyle(.secondary)
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("最近打开").font(.headline)
+                ForEach(recentGroups, id: \.0) { group in
+                    if recentGroups.count > 1 {
+                        Text(group.0).font(.subheadline.bold())
+                            .foregroundStyle(.secondary)
+                    }
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 12)],
+                              spacing: 14) {
+                        ForEach(group.1) { e in
+                            recentCell(e)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    @ViewBuilder private func recentDestination(_ e: HistoryEntry) -> some View {
+        if let mid = e.moduleId, mid.hasPrefix("cat|"), let iid = e.itemId {
+            if let rec = CatSite.fromHistory(moduleId: mid, currentBase: catBase) {
+                CatDetailView(
+                    base: rec.base, site: rec.site,
+                    item: CatItem(vod_id: iid, vod_name: e.title,
+                                  vod_pic: e.poster, vod_remarks: nil,
+                                  vod_year: nil, vod_content: nil,
+                                  vod_play_from: nil, vod_play_url: nil))
+            } else {
+                Text("旧记录无来源，重新播放一次即可续播")
+                    .foregroundStyle(.secondary)
+            }
+        } else if let mid = e.moduleId, mid.hasPrefix("emby|"),
+                  let iid = e.itemId,
+                  let server = embyStore.servers.first(
+                      where: { "emby|" + $0.id == mid }) {
+            EmbyDetailView(
+                server: server,
+                item: EmbyItem(Id: iid, Name: e.title,
+                               type: { if case .string(let t)? = e.itemRef {
+                                   return t }; return nil }()))
+        } else if let mid = e.moduleId, let iid = e.itemId,
+                  let m = store.modules.first(where: { $0.id == mid }) {
+            DetailView(module: m, item: { var it = Item(id: iid, title: e.title, poster: e.poster); it.ref = e.itemRef; return it }())
+        } else {
+            Text("旧记录无来源，重新播放一次即可续播")
+                .foregroundStyle(.secondary)
+        }
+    }
+    private func recentCell(_ e: HistoryEntry) -> some View {
+        NavigationLink { recentDestination(e) } label: {
+            VStack(alignment: .leading, spacing: 6) {
+                PosterImage(
+                    urlString: e.poster,
+                    module: e.moduleId.flatMap { mid in
+                        store.modules.first { $0.id == mid } },
+                    baseURL: (e.moduleId?.hasPrefix("cat|") == true)
+                        ? catBase : nil)
+                    .aspectRatio(0.72, contentMode: .fit)
+                    .frame(maxWidth: .infinity)
+                    .clipped()
+                    .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.m))
+                Text(e.title).font(.footnote.weight(.medium)).lineLimit(2)
+                if let resume = historyStore.resumeInfoText(e) {
+                    Text(resume).font(.caption2).foregroundStyle(Theme.accent)
+                        .lineLimit(1)
+                } else {
+                    Text(e.date, style: .relative)
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+            }
+        }.buttonStyle(.plain)
+        .contextMenu {
+            if let mid = e.moduleId, let iid = e.itemId {
+                AddToMenuItems(
+                    moduleId: mid,
+                    item: { var it = Item(id: iid, title: e.title, poster: e.poster); it.ref = e.itemRef; return it }())
+            }
+            Button(role: .destructive) {
+                historyStore.remove(ids: [e.id])
+                AddToFeedback.confirm("已从最近打开移除")
+            } label: {
+                Label("从最近打开移除", systemImage: "trash")
+            }
+        }
+        .longPressHaptic()
+    }
     private func cancelSearch() {
         searchGen += 1
         searchTask?.cancel(); searchTask = nil
@@ -8354,6 +9457,10 @@ struct GlobalSearchView: View {
             catResults = []; results = []; searched = 0; failedSources = []
             return
         }
+        recentKeywords = [kw] + recentKeywords.filter { $0 != kw }
+        recentKeywords = Array(recentKeywords.prefix(10))
+        UserDefaults.standard.set(recentKeywords,
+                                  forKey: "search.recentKeywords.v1")
         searchTask = Task { await search(kw: kw, gen: gen) }
     }
     private enum Outcome {
@@ -9617,9 +10724,10 @@ struct ModuleConfigView: View {
 // Rex 分区模块化：单个模块入口=首页一分区，滚到才懒拉 home
 // （HomeCache 先显），横滚卡点进详情、标题点进模块首页；
 // 拉不到/空分区整段不占位，不在首页留空墙。
-/// 条目 actions 长按菜单（R-65）：条目声明 actions 才挂菜单，
-/// 无声明不挂（长按无空菜单）；回调收全局参数+actionId+itemId，
-/// refresh 重拉分区。
+/// 条目长按菜单（R-65 + Rex1.3靠齐片3-4）：恒挂「添加到」
+/// （待看/播放列表，与详情同款），条目声明 actions 时再叠
+/// 模块动作段；回调收全局参数+actionId+itemId，refresh
+/// 重拉分区。旧版无 actions 不挂菜单，首页卡长按无反应。
 struct ItemActionsMenu: ViewModifier {
     let module: JSModule
     let item: Item
@@ -9627,26 +10735,28 @@ struct ItemActionsMenu: ViewModifier {
     var onRefresh: () -> Void
     func body(content: Content) -> some View {
         let actions = RexDeclParser.itemActions(item: item)
-        if actions.isEmpty {
-            content
-        } else {
-            content.contextMenu {
-                ForEach(actions) { action in
-                    Button(action.title) {
-                        guard runningId == nil else { return }
-                        runningId = action.id
-                        Task {
-                            await RexActionRunner.run(
-                                module: module, action: action,
-                                extra: ["itemId": item.id],
-                                onRefresh: onRefresh)
-                            runningId = nil
+        content.contextMenu {
+            AddToMenuItems(moduleId: module.id, item: item)
+            if !actions.isEmpty {
+                Section(module.name) {
+                    ForEach(actions) { action in
+                        Button(action.title) {
+                            guard runningId == nil else { return }
+                            runningId = action.id
+                            Task {
+                                await RexActionRunner.run(
+                                    module: module, action: action,
+                                    extra: ["itemId": item.id],
+                                    onRefresh: onRefresh)
+                                runningId = nil
+                            }
                         }
+                        .disabled(runningId != nil)
                     }
-                    .disabled(runningId != nil)
                 }
             }
         }
+        .longPressHaptic()
     }
 }
 struct ModuleHomeSectionView: View {
@@ -9917,6 +11027,15 @@ struct ModuleHomeSectionView: View {
             // 空结果也替换：刷新后分区变空须真变空（整段不占位），
             // 旧版空结果保留旧条目是假刷新；重复 id 去重保首条
             items = r.items.dedupedItems()
+            // 片3-5 首页缓存预热：分区前 12 张封面提前入内存/
+            // 磁盘缓存，横滚/快滚到时直接命中不现拉
+            PosterImage.preheat(items.prefix(12).map {
+                PosterImage.PreheatTarget(urlString: $0.poster,
+                                          module: module,
+                                          baseURL: PosterURLResolver.moduleBase(
+                                              module, itemTypes: [$0.type]),
+                                          headers: $0.customHeaders)
+            })
         } catch {
             // 旧代次失败不记账：配置已变，报 stale 以新
             // 配置重拉，不拿旧失败标 loadFailed/进诊断

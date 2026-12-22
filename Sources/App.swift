@@ -175,6 +175,120 @@ struct FilterCollapseBar: View {
     }
 }
 
+// Rex1.3靠齐片3-6 长筛选可滚动选择器：选项多时横滚 chip
+// 找不到选中项，改竖向可滚动列表并打开即跳到当前选中项
+// （居中），>20 项带搜索过滤。模块分类/筛选、TMDB 年份/
+// 类型、详情选季共用；选中回调走调用方原接线，不另造状态。
+struct FilterPickerRequest: Identifiable {
+    let id = UUID()
+    var title: String
+    var options: [(id: String, label: String)]
+    var selectedId: String?
+    var onSelect: (String) -> Void
+}
+struct LongFilterPickerSheet: View {
+    let request: FilterPickerRequest
+    @Environment(\.dismiss) private var dismiss
+    @State private var query = ""
+    private var shown: [(id: String, label: String)] {
+        let q = query.trimmingCharacters(in: .whitespaces)
+        guard !q.isEmpty else { return request.options }
+        return request.options.filter {
+            $0.label.localizedCaseInsensitiveContains(q)
+        }
+    }
+    var body: some View {
+        NavigationStack {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(shown, id: \.id) { opt in
+                            Button {
+                                AddToFeedback.tap()
+                                request.onSelect(opt.id)
+                                dismiss()
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Text(opt.label)
+                                        .font(.body.weight(
+                                            opt.id == request.selectedId
+                                                ? .bold : .regular))
+                                        .foregroundStyle(.primary)
+                                        .multilineTextAlignment(.leading)
+                                    Spacer(minLength: 8)
+                                    if opt.id == request.selectedId {
+                                        Image(systemName: "checkmark")
+                                            .font(.body.bold())
+                                            .foregroundStyle(Theme.accent)
+                                    }
+                                }
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 13)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .id(opt.id)
+                            Divider().padding(.leading, 16)
+                        }
+                        if shown.isEmpty {
+                            Text("没有匹配的选项")
+                                .font(.subheadline).foregroundStyle(.secondary)
+                                .padding(.vertical, 32)
+                        }
+                    }
+                }
+                .background(Theme.bg.ignoresSafeArea())
+                // 打开即跳当前选中项（无动画首跳，不从顶部滚过去）
+                .onAppear {
+                    if let sel = request.selectedId,
+                       request.options.contains(where: { $0.id == sel }) {
+                        proxy.scrollTo(sel, anchor: .center)
+                    }
+                }
+            }
+            .navigationTitle(request.title)
+            .navigationBarTitleDisplayMode(.inline)
+            .searchable(text: $query, prompt: "筛选选项")
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button { dismiss() } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .accessibilityLabel("关闭")
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+}
+extension View {
+    func filterPickerSheet(
+        _ request: Binding<FilterPickerRequest?>
+    ) -> some View {
+        sheet(item: request) { LongFilterPickerSheet(request: $0) }
+    }
+}
+/// chip 行尾「全部（n）」入口：长列表才显，点开选择器
+struct FilterPickerButton: View {
+    var count: Int
+    var action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 3) {
+                Text("全部 \(count)")
+                Image(systemName: "chevron.down")
+            }
+            .font(.subheadline.bold())
+            .padding(.horizontal, 12).padding(.vertical, 7)
+            .background(Theme.accent.opacity(0.14), in: Capsule())
+            .foregroundStyle(Theme.accent)
+        }
+        .buttonStyle(PressableButtonStyle())
+        .accessibilityLabel("打开全部 \(count) 个选项")
+    }
+}
+
 // MARK: - 即时反馈（BUG-22）：骨架屏与阶段加载
 extension Theme {
     // 骨架灰：与 bg 有区分、与卡片同位替换不跳版
@@ -912,6 +1026,8 @@ struct ModuleHomeView: View {
     // 条目 actions 长按（监工FAIL覆盖面）：与首页分区同口径，
     // running 串行防连点，refresh 认当前态 retryCurrent 重拉
     @State private var runningItemActionId: String? = nil
+    // 片3-6 长分类/长筛选选择器（>12 项出「全部」入口）
+    @State private var filterPicker: FilterPickerRequest? = nil
     @Namespace private var chipNS
 
     private var host: JSModuleHost { JSModuleHost(module: module) }
@@ -923,51 +1039,7 @@ struct ModuleHomeView: View {
                 // 搜索期保留 chip 行（旧版整行消失、内容上跳，取消搜索又顶下）；
                 // 点 chip 走 loadCategory 并清 searching，与猫源同口径
                 if !categories.isEmpty || !effectiveFilters.isEmpty {
-                    if !categories.isEmpty {
-                    // 分类+子分类合并一行横滚（补-10）：旧版双 chip 行
-                    // 占两行高、子分类出现/消失整页跳版；子分类接在
-                    // 分类后以分隔线分段，选中滑动/点击接线不变。
-                    // chip 行不套横滚吸附（变宽 chip 吸附停位半截）
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(categories) { c in
-                                chip(c.name, active: selected?.id == c.id, slideId: "chip-cat",
-                                     select: { selected = c }) {
-                                    switching = true; pendingScrollTop = true
-                                    selectedChild = nil
-                                    filters = [:]
-                                    filterExpanded = false
-                                    Task { await loadCategory(reset: true) }
-                                }
-                            }
-                            if let kids = selected?.children, !kids.isEmpty {
-                                Rectangle().fill(Theme.separator)
-                                    .frame(width: 1, height: 18)
-                                Group {
-                                    chip("全部", active: selectedChild == nil, slideId: "chip-subcat",
-                                         select: { selectedChild = nil }) {
-                                        switching = true; pendingScrollTop = true
-                                        filters = [:]
-                                        filterExpanded = false
-                                        Task { await loadCategory(reset: true) }
-                                    }
-                                    ForEach(kids) { c in
-                                        chip(c.name, active: selectedChild?.id == c.id, slideId: "chip-subcat",
-                                             select: { selectedChild = c }) {
-                                            switching = true; pendingScrollTop = true
-                                            filters = [:]
-                                            filterExpanded = false
-                                            Task { await loadCategory(reset: true) }
-                                        }
-                                    }
-                                }
-                                .animation(nil, value: selected?.id)
-                            }
-                        }
-                        .padding(.horizontal, 16).padding(.vertical, 10)
-                    }
-                    .background(Theme.card)
-                    }
+                    categoryRow
                     let f = effectiveFilters
                     if !f.isEmpty {
                         VStack(spacing: 0) {
@@ -982,25 +1054,7 @@ struct ModuleHomeView: View {
                                     .font(.caption).foregroundStyle(.secondary)
                             }
                             ForEach(f) { filter in
-                                HStack(alignment: .center, spacing: 8) {
-                                    Text(filter.name).font(.caption.bold())
-                                        .foregroundStyle(.secondary)
-                                        .frame(width: 44, alignment: .leading)
-                                    ScrollView(.horizontal, showsIndicators: false) {
-                                        HStack(spacing: 8) {
-                                            ForEach(filter.options) { opt in
-                                                chip(opt.name, active: (filters[filter.key] ?? "") == opt.value, slideId: "chip-\(filter.key)",
-                                                     select: { if effectiveCategory != nil { filters[filter.key] = opt.value } }) {
-                                                    guard effectiveCategory != nil else { return }
-                                                    switching = true; pendingScrollTop = true
-                                                    Task { await loadCategory(reset: true) }
-                                                }
-                                                .disabled(effectiveCategory == nil)
-                                                .opacity(effectiveCategory == nil ? 0.45 : 1)
-                                            }
-                                        }
-                                    }
-                                }
+                                filterRow(filter)
                             }
                         }
                         .padding(.horizontal, 16).padding(.bottom, 10)
@@ -1139,6 +1193,7 @@ struct ModuleHomeView: View {
         }
         .navigationTitle(module.name)
         .navigationBarTitleDisplayMode(.inline)
+        .filterPickerSheet($filterPicker)
         .searchable(text: $keyword, prompt: "搜索")
         .onChange(of: keyword) { newValue in
             if newValue.isEmpty && searching {
@@ -1161,6 +1216,185 @@ struct ModuleHomeView: View {
                 searching = true
                 await loadSearch(reset: true)
             } else if items.isEmpty { await loadHome() }
+        }
+    }
+
+    // 分类行抽出 body（type-check 跨度门禁）：逻辑零改动
+    @ViewBuilder private var categoryRow: some View {
+                    if !categories.isEmpty {
+                    // 分类+子分类合并一行横滚（补-10）：旧版双 chip 行
+                    // 占两行高、子分类出现/消失整页跳版；子分类接在
+                    // 分类后以分隔线分段，选中滑动/点击接线不变。
+                    // chip 行不套横滚吸附（变宽 chip 吸附停位半截）
+                    ScrollViewReader { catProxy in
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            if categories.count > 12 {
+                                FilterPickerButton(count: categories.count) {
+                                    filterPicker = FilterPickerRequest(
+                                        title: "分类",
+                                        options: categories.map {
+                                            (id: $0.id, label: $0.name) },
+                                        selectedId: selected?.id,
+                                        onSelect: { id in
+                                            guard let c = categories.first(
+                                                where: { $0.id == id }),
+                                                  selected?.id != c.id
+                                            else { return }
+                                            selected = c
+                                            switching = true
+                                            pendingScrollTop = true
+                                            selectedChild = nil
+                                            filters = [:]
+                                            filterExpanded = false
+                                            Task { await loadCategory(reset: true) }
+                                        })
+                                }
+                            }
+                            ForEach(categories) { c in
+                                chip(c.name, active: selected?.id == c.id, slideId: "chip-cat",
+                                     select: { selected = c }) {
+                                    switching = true; pendingScrollTop = true
+                                    selectedChild = nil
+                                    filters = [:]
+                                    filterExpanded = false
+                                    Task { await loadCategory(reset: true) }
+                                }
+                                .id("cat|" + c.id)
+                            }
+                            if let kids = selected?.children, !kids.isEmpty {
+                                Rectangle().fill(Theme.separator)
+                                    .frame(width: 1, height: 18)
+                                Group {
+                                    chip("全部", active: selectedChild == nil, slideId: "chip-subcat",
+                                         select: { selectedChild = nil }) {
+                                        switching = true; pendingScrollTop = true
+                                        filters = [:]
+                                        filterExpanded = false
+                                        Task { await loadCategory(reset: true) }
+                                    }
+                                    if kids.count > 12 {
+                                        FilterPickerButton(count: kids.count) {
+                                            filterPicker = FilterPickerRequest(
+                                                title: "子分类",
+                                                options: kids.map {
+                                                    (id: $0.id, label: $0.name) },
+                                                selectedId: selectedChild?.id,
+                                                onSelect: { id in
+                                                    guard let c = kids.first(
+                                                        where: { $0.id == id }),
+                                                          selectedChild?.id != c.id
+                                                    else { return }
+                                                    selectedChild = c
+                                                    switching = true
+                                                    pendingScrollTop = true
+                                                    filters = [:]
+                                                    filterExpanded = false
+                                                    Task { await loadCategory(reset: true) }
+                                                })
+                                        }
+                                    }
+                                    ForEach(kids) { c in
+                                        chip(c.name, active: selectedChild?.id == c.id, slideId: "chip-subcat",
+                                             select: { selectedChild = c }) {
+                                            switching = true; pendingScrollTop = true
+                                            filters = [:]
+                                            filterExpanded = false
+                                            Task { await loadCategory(reset: true) }
+                                        }
+                                        .id("sub|" + c.id)
+                                    }
+                                }
+                                .animation(nil, value: selected?.id)
+                            }
+                        }
+                        .padding(.horizontal, 16).padding(.vertical, 10)
+                    }
+                    .background(Theme.card)
+                    // 片3-6 选中分类跳入可见区（长列表选中在
+                    // 屏外时打开/切换都滚到选中 chip 居中）
+                    .onAppear {
+                        if let sel = selected,
+                           let idx = categories.firstIndex(
+                               where: { $0.id == sel.id }), idx >= 4 {
+                            catProxy.scrollTo("cat|" + sel.id, anchor: .center)
+                        }
+                    }
+                    .onChange(of: selected?.id) { _, newId in
+                        guard let newId,
+                              let idx = categories.firstIndex(
+                                  where: { $0.id == newId }), idx >= 4
+                        else { return }
+                        withAnimation(Theme.Motion.scroll) {
+                            catProxy.scrollTo("cat|" + newId, anchor: .center)
+                        }
+                    }
+                    }
+                    }
+    }
+
+    // 片3-6 单行筛选：>12 项出「全部」选择器入口，选中
+    // chip 打开/切换时滚入可见区；选择接线与旧 chip 一致
+    @ViewBuilder private func filterRow(_ filter: Category.Filter) -> some View {
+        HStack(alignment: .center, spacing: 8) {
+            Text(filter.name).font(.caption.bold())
+                .foregroundStyle(.secondary)
+                .frame(width: 44, alignment: .leading)
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        if filter.options.count > 12 {
+                            FilterPickerButton(count: filter.options.count) {
+                                filterPicker = FilterPickerRequest(
+                                    title: filter.name,
+                                    options: filter.options.map {
+                                        (id: $0.value, label: $0.name) },
+                                    selectedId: filters[filter.key] ?? "",
+                                    onSelect: { value in
+                                        guard effectiveCategory != nil,
+                                              filters[filter.key] != value
+                                        else { return }
+                                        filters[filter.key] = value
+                                        switching = true
+                                        pendingScrollTop = true
+                                        Task { await loadCategory(reset: true) }
+                                    })
+                            }
+                            .disabled(effectiveCategory == nil)
+                            .opacity(effectiveCategory == nil ? 0.45 : 1)
+                        }
+                        ForEach(filter.options) { opt in
+                            chip(opt.name, active: (filters[filter.key] ?? "") == opt.value, slideId: "chip-\(filter.key)",
+                                 select: { if effectiveCategory != nil { filters[filter.key] = opt.value } }) {
+                                guard effectiveCategory != nil else { return }
+                                switching = true; pendingScrollTop = true
+                                Task { await loadCategory(reset: true) }
+                            }
+                            .disabled(effectiveCategory == nil)
+                            .opacity(effectiveCategory == nil ? 0.45 : 1)
+                            .id("f|" + filter.key + "|" + opt.value)
+                        }
+                    }
+                }
+                .onAppear {
+                    let sel = filters[filter.key] ?? ""
+                    if let idx = filter.options.firstIndex(
+                        where: { $0.value == sel }), idx >= 4 {
+                        proxy.scrollTo("f|" + filter.key + "|" + sel,
+                                       anchor: .center)
+                    }
+                }
+                .onChange(of: filters[filter.key]) { _, newValue in
+                    guard let sel = newValue,
+                          let idx = filter.options.firstIndex(
+                              where: { $0.value == sel }), idx >= 4
+                    else { return }
+                    withAnimation(Theme.Motion.scroll) {
+                        proxy.scrollTo("f|" + filter.key + "|" + sel,
+                                       anchor: .center)
+                    }
+                }
+            }
         }
     }
 
@@ -1952,6 +2186,90 @@ struct PosterImage: View {
     static func clearDiskCache() {
         try? FileManager.default.removeItem(at: diskDir)
     }
+    // Rex1.3靠齐片3-5 首页缓存预热：列表到齐后把将滚到的
+    // 封面提前拉进内存/磁盘缓存（与 PosterImage 本体同
+    // cacheKey/同并发门/同负缓存，不另开拉图通道）。
+    // 边界：只预热普通 http(s) 图；image:// lazy 图走 JS
+    // 解密专用池、预热会挤可见图，不预热；data: 图无缓存
+    // 意义。已在内存/磁盘的跳过；单批封顶 24 张，新一批
+    // 作废上一批未跑完的（快滚换批不堆积）。
+    struct PreheatTarget {
+        var urlString: String?
+        var module: JSModule? = nil
+        var baseURL: String? = nil
+        var headers: [String: String]? = nil
+    }
+    private static var preheatGen = 0
+    static func preheat(_ targets: [PreheatTarget]) {
+        Self.flightLock.lock(); Self.preheatGen += 1; let gen = Self.preheatGen
+        Self.flightLock.unlock()
+        let batch = Array(targets.prefix(24))
+        guard !batch.isEmpty else { return }
+        Task.detached(priority: .utility) {
+            for target in batch {
+                Self.flightLock.lock(); let stale = gen != Self.preheatGen
+                Self.flightLock.unlock()
+                if stale || Task.isCancelled { return }
+                let t = target.urlString?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                guard !t.isEmpty, !t.hasPrefix("image://"),
+                      !t.hasPrefix("data:image"),
+                      let parsed = Self.parse(t, baseURL: target.baseURL)
+                else { continue }
+                let ck = Self.cacheKey(t, baseURL: target.baseURL,
+                                  headers: target.headers)
+                if Self.imageCache.object(forKey: ck as NSString) != nil {
+                    continue
+                }
+                if FileManager.default.fileExists(
+                    atPath: Self.diskFile(ck).path) { continue }
+                _ = await Self.sharedFetch(key: ck) {
+                    var req = URLRequest(url: parsed.url)
+                    req.cachePolicy = .reloadIgnoringLocalCacheData
+                    req.timeoutInterval = 15
+                    ImageHeaderPolicy.merged(custom: target.headers,
+                                             embedded: parsed.headers)
+                        .forEach {
+                            req.setValue($0.value,
+                                         forHTTPHeaderField: $0.key)
+                        }
+                    // Emby 图片 token 走头（与本体同口径，origin
+                    // 精确匹配防前缀骗 token）
+                    if parsed.url.path.contains("/Items/"),
+                       parsed.url.path.contains("/Images/"),
+                       let data = UserDefaults.standard
+                           .data(forKey: "emby.servers.v1"),
+                       let servers = try? JSONDecoder()
+                           .decode([EmbyServer].self, from: data),
+                       let srv = servers.first(where: {
+                           EmbyClient.isSameOrigin(
+                               parsed.url.absoluteString,
+                               EmbyClient(server: $0).normalizedBase)
+                       }),
+                       let tok = CredentialStore
+                           .get("emby.token.\(srv.id)"), !tok.isEmpty {
+                        req.setValue(tok,
+                                     forHTTPHeaderField: "X-Emby-Token")
+                    }
+                    if req.value(forHTTPHeaderField: "User-Agent") == nil {
+                        req.setValue(
+                            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
+                            forHTTPHeaderField: "User-Agent")
+                    }
+                    guard let (data, resp) = try? await URLSession
+                        .shared.data(for: req),
+                          (resp as? HTTPURLResponse)
+                              .map({ $0.statusCode < 400 }) ?? true,
+                          let ui = Self.decodeDownsampled(data)
+                    else { return nil }
+                    Self.imageCache.setObject(ui, forKey: ck as NSString,
+                                         cost: Self.cacheCost(ui))
+                    Self.storeDisk(ck, data)
+                    return ui
+                }
+            }
+        }
+    }
     let urlString: String?
     var module: JSModule? = nil
     // 猫源相对封面（/proxy?…、pic/…）的解析基准（猫源 base）；Hamo/TMDB 不传
@@ -2431,6 +2749,7 @@ struct DetailView: View {
     @State private var lineSheet: ResourceLineSheetData?
     @State private var selectedResourceId: String?
     @State private var qualityTab = "全部"
+    @State private var sourceFilter = "全部"
     // 子条目/相似推荐条目 actions 长按 running（监工FAIL覆盖面）
     @State private var runningItemActionId: String? = nil
     @ObservedObject var watchlist = WatchlistStore.shared
@@ -2703,13 +3022,8 @@ struct DetailView: View {
                                 in: RoundedRectangle(cornerRadius: Theme.Radius.xl))
                     .foregroundStyle(.white)
             }
-            Button { watchlist.toggleModule(moduleId: module.id, item: item) } label: {
-                Image(systemName: watchlist.containsModule(moduleId: module.id, item: item) ? "bookmark.fill" : "bookmark")
-                    .font(.title3)
-                    .frame(width: 48, height: 48)
-                    .shadow(color: .black.opacity(0.08), radius: 6, y: 2)
-            }
-            .buttonStyle(PressableButtonStyle())
+            // 片3-7 待看/播放列表拆开双钮带确认（与 TMDB 同款）
+            AddToGlassButtons(moduleId: module.id, item: item)
         }
     }
 
@@ -2914,20 +3228,34 @@ struct DetailView: View {
                 // 计数与列表同源（去重后条目）：旧版计数单独遍历，
                 // 与去重后 tab 列表口径可分叉，tab 数字对不上卡数
                 let resourceEntries = detailResourceEntries(d)
+                // 片3-7 按源（线路名）筛选：生效值认现存线路，
+                // 线路消失回全部；切源清显式选中同切 tab 口径
+                let sourceNames = Array(Set(resourceEntries.map { $0.2.name })).sorted()
+                let effectiveSource = sourceNames.contains(sourceFilter)
+                    ? sourceFilter : "全部"
+                let sourceEntries = effectiveSource == "全部" ? resourceEntries
+                    : resourceEntries.filter { $0.2.name == effectiveSource }
+                SourceFilterBar(
+                    sources: sourceNames,
+                    counts: Dictionary(grouping: resourceEntries,
+                                       by: { $0.2.name }).mapValues(\.count),
+                    selected: Binding(
+                        get: { effectiveSource },
+                        set: { sourceFilter = $0; selectedResourceId = nil }))
                 let qualityCounts = Dictionary(
-                    grouping: resourceEntries,
+                    grouping: sourceEntries,
                     by: { QualityBucket.bucket($0.2.name + " " + $0.3.name) }
                 ).mapValues(\.count)
                 // 高亮认生效值不认旧 state：旧档消失时全部高亮，与过滤
                 // 同口径；切 tab 清显式选中，绿勾/播放键改认新 tab 最优
-                let effectiveQualityTab = resolvedQualityTab(entries: resourceEntries)
+                let effectiveQualityTab = resolvedQualityTab(entries: sourceEntries)
                 QualityTabBar(selected: Binding(
                     get: { effectiveQualityTab },
                     set: { qualityTab = $0; selectedResourceId = nil }),
                     counts: qualityCounts)
                 let driveGroups: [(major: String, subs: [(sub: String, entries: [(String, Int, DetailResult.Source, DetailResult.Episode)])])] = {
-                    let tabOut = effectiveQualityTab == "全部" ? resourceEntries
-                        : resourceEntries.filter { QualityBucket.bucket($0.2.name + " " + $0.3.name) == effectiveQualityTab }
+                    let tabOut = effectiveQualityTab == "全部" ? sourceEntries
+                        : sourceEntries.filter { QualityBucket.bucket($0.2.name + " " + $0.3.name) == effectiveQualityTab }
                     return DriveGroup.groupTwoLevel(tabOut,
                         line: { $0.2.name },
                         bucket: { QualityBucket.bucket($0.2.name + " " + $0.3.name) },
@@ -3023,7 +3351,13 @@ struct DetailView: View {
                                                         ep.id, fallback: "\(bucket) · \(ep.name)"),
                                                     source: module.name,
                                                     desc: "\(bucket) · \(ep.name)",
-                                                    badgeText: source.name + " " + ep.name)
+                                                    badgeText: source.name + " " + ep.name,
+                                                    cacheNote: ResourceCacheNote.module(
+                                                        moduleId: module.id,
+                                                        detailId: d.id,
+                                                        sourceId: source.id,
+                                                        episodeId: ep.id,
+                                                        episodeName: ep.name))
                                                 Button {
                                                     selectedResourceId = entryId
                                                     let all = subGroup.entries
@@ -3041,7 +3375,13 @@ struct DetailView: View {
                                                                     e.3.id, fallback: "\(b) · \(e.3.name)"),
                                                                 source: module.name,
                                                                 desc: "\(b) · \(e.3.name)",
-                                                                badgeText: e.2.name + " " + e.3.name)
+                                                                badgeText: e.2.name + " " + e.3.name,
+                                                                cacheNote: ResourceCacheNote.module(
+                                                                    moduleId: module.id,
+                                                                    detailId: d.id,
+                                                                    sourceId: e.2.id,
+                                                                    episodeId: e.3.id,
+                                                                    episodeName: e.3.name))
                                                         },
                                                         selectedId: entryId,
                                                         onSelect: {
