@@ -5787,7 +5787,7 @@ struct DirectPlayerPage: View {
         // 各 setter 清 remuxFailedURL，手动重试仍可进。杜比身份禁重封装
         // （DV 被拆流丢配置）、HDR10 转 SDR 时 FS 优先于重封装，
         // 均只让本集显性手动选择
-        (kernel ?? effectiveStartKernel) == "remux" && remuxFailedURL != activeURL
+        return (kernel ?? effectiveStartKernel) == "remux" && remuxFailedURL != activeURL
             && (explicitManualSelection
                 || (!isDolbyContent && !hdrRoutedFS))
     }
