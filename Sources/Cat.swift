@@ -850,7 +850,7 @@ struct CatHomeView: View {
                                         ? "猫源站" : "猫源站 · \(site.key)") {
                                     ZStack {
                                         // 猫源站图标走 catGradient 橙（BUG-43），
-                                        // 旧版误用模块紫与 Hamo 来源卡撞色
+                                        // 旧版误用模块色与 Hamo 来源卡撞色
                                         Theme.catGradient
                                         Text(siteInitial(site))
                                             .font(.title3.bold()).foregroundStyle(.white)
@@ -2092,7 +2092,7 @@ struct CatDetailView: View {
                                 // 猫源只有名字串无头像数据：首字圆
                                 // 不编造头像，点入人物页查 TMDB
                                 // 头像/作品（同 TMDB/Emby 演员入口）
-                                NavigationLink { PersonView(name: name) } label: {
+                                NavigationLink { PersonView(name: name, knownForTitle: LiveClassifier.firstNonEmpty([detail?.vod_name, item.vod_name])) } label: {
                                 VStack(spacing: 8) {
                                     ZStack {
                                         Circle().fill(Theme.accentSoft)

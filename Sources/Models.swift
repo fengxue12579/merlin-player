@@ -3621,3 +3621,49 @@ enum CatDetailPlay {
         return String(flat.prefix(400))
     }
 }
+/// TMDB 演员按名匹配单源（错配修）：旧版搜索只回 1 条就无条件
+/// 直达（模糊搜索回的同名/近名陌生人冒充）、多条把模糊候选
+/// 全列给用户猜。现口径：归一精确名（name/original/also_known_as）
+/// 唯一才直达；多位精确先用来源作品名对 known_for 消歧、仍多
+/// 位只列精确候选；零精确永不自动直达、列全部候选明示选人。
+enum PersonNameMatch {
+    struct Candidate: Equatable {
+        var id: Int
+        var names: [String]
+        var knownForTitles: [String]
+    }
+    enum Decision: Equatable {
+        case direct(Int)
+        case choose([Int])
+        case none
+    }
+    /// 归一：去空白/标点/间隔号、大小写与全半角折叠，只留字母数字
+    static func normalize(_ raw: String) -> String {
+        let folded = raw.folding(options: [.caseInsensitive, .widthInsensitive],
+                                 locale: nil)
+        return String(folded.unicodeScalars.filter {
+            CharacterSet.alphanumerics.contains($0)
+        }).lowercased()
+    }
+    static func decide(query: String, workTitle: String?,
+                       candidates: [Candidate]) -> Decision {
+        guard !candidates.isEmpty else { return .none }
+        let q = normalize(query)
+        guard !q.isEmpty else { return .choose(candidates.map { $0.id }) }
+        let exact = candidates.filter {
+            $0.names.contains { normalize($0) == q }
+        }
+        if exact.count == 1 { return .direct(exact[0].id) }
+        if exact.count > 1 {
+            if let work = workTitle.map(normalize), !work.isEmpty {
+                let inWork = exact.filter {
+                    $0.knownForTitles.contains { normalize($0) == work }
+                }
+                if inWork.count == 1 { return .direct(inWork[0].id) }
+                if inWork.count > 1 { return .choose(inWork.map { $0.id }) }
+            }
+            return .choose(exact.map { $0.id })
+        }
+        return .choose(candidates.map { $0.id })
+    }
+}

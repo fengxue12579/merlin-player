@@ -8,14 +8,13 @@ import UIKit
 // 自家 controlsOverlay/controlsLayer/topBar/bottomBar 已删，禁止
 // 复刻第二套 UI（negative-gate G56 旧符号清零断言）。
 // 状态经 RexChromeState 注入，动作经闭包回各内核，UI 只此一份。
+// 令牌单源 DesignTokens.swift（同编三 target），此处只别名引用
 enum RexChromeTheme {
-    static let accent = Color(red: 0.45, green: 0.35, blue: 0.95)
-    static let accentSoft = Color(red: 0.45, green: 0.35, blue: 0.95).opacity(0.12)
-    static let live = Color(red: 1, green: 0.23, blue: 0.19)
-    enum Radius { static let m: CGFloat = 12; static let l: CGFloat = 16; static let xl: CGFloat = 20 }
-    enum Motion {
-        static let base = Animation.spring(response: 0.34, dampingFraction: 0.86)
-    }
+    static let accent = MerlinDesignTokens.accent
+    static let accentSoft = MerlinDesignTokens.accentSoft
+    static let live = MerlinDesignTokens.live
+    typealias Radius = MerlinDesignTokens.Radius
+    typealias Motion = MerlinDesignTokens.Motion
 }
 struct RexPressableButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
@@ -485,7 +484,7 @@ struct RexOverlay: View {
                 }
                 if showCastBtn { KernelAirPlayButton().frame(width: 44, height: 44).accessibilityLabel("AirPlay 投屏") }
                 Button { onInteract(); onPanel("danmaku") } label: {
-                    // 真机：紫色大圆突兀。去填色，与顶栏同套 38 小毛玻璃圆，
+                    // 真机：主色大圆突兀。去填色，与顶栏同套 38 小毛玻璃圆，
                     // 开只 accent 字+描边（44 热区不变）
                     Text("弹").font(.subheadline.bold())
                         .foregroundStyle(danmakuOn ? RexChromeTheme.accent : .white)

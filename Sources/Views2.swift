@@ -7,10 +7,10 @@ import AVFoundation
 import AuthenticationServices
 
 // MARK: - 动效令牌表（P3 单源，1.2.0 片C）
-// Theme.Motion 本体在 App.swift（fast/base/drawer 三档），本片不改
+// Theme.Motion 本体在 DesignTokens.swift（fast/base/drawer 三档）
 // 该文件，故语义令牌以 extension 收口在此：新代码只认语义名
 // （fade/panel/control/toast；scroll/detailEnter/hero/shimmer
-// 令牌本体在 App.swift Theme.Motion，此处不重复定义），不再散写
+// 令牌本体在 DesignTokens.swift，此处不重复定义），不再散写
 // withAnimation{} 裸默认动画或自创时长。令牌值全部复用现行三档
 // （Merlin 自有口径），Rex 动效时长/曲线无公开证据，不编造对齐。
 extension Theme.Motion {
@@ -1801,7 +1801,7 @@ enum EpisodeMatcher {
 // 同壳不同策共享组头：模块精选 / 猫源全量共用同一组头与徽标，
 // 策略差异只在条目截取与折叠，不另起一套排版。组题必标精选/全量
 /// 首字多色图标：模块/来源/演员无图时按名哈希取色，
-/// 不再全员同款紫（真机模块图标同款紫、头像灰人头）
+/// 不再全员同款主色（真机模块图标同款色、头像灰人头）
 struct InitialIcon: View {
     var name: String
     var size: CGFloat = 28
@@ -1812,7 +1812,7 @@ struct InitialIcon: View {
             Color(red: 0.95, green: 0.55, blue: 0.20),
             Color(red: 0.20, green: 0.65, blue: 0.45),
             Color(red: 0.15, green: 0.55, blue: 0.85),
-            Color(red: 0.55, green: 0.35, blue: 0.90),
+            Color(red: 0.15, green: 0.45, blue: 0.80),
             Color(red: 0.90, green: 0.35, blue: 0.60),
             Color(red: 0.10, green: 0.65, blue: 0.70),
             Color(red: 0.60, green: 0.50, blue: 0.15),
@@ -3444,9 +3444,14 @@ struct TMDBDetailView: View {
                             ForEach(similar) { sim in
                                 NavigationLink { TMDBDetailView(item: sim) } label: {
                                     VStack(alignment: .leading, spacing: 6) {
-                                        PosterImage(urlString: sim.posterURL)
-                                            .frame(width: 110, height: 165)
-                                            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.l))
+                                        ZStack {
+                                            InitialIcon(name: sim.displayTitle, size: 72)
+                                            PosterImage(urlString: sim.posterURL,
+                                                        transparentPlaceholder: true)
+                                                .frame(width: 110, height: 165)
+                                                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.l))
+                                        }
+                                        .frame(width: 110, height: 165)
                                         Text(sim.displayTitle)
                                             .font(.caption.weight(.medium))
                                             .foregroundStyle(.primary)
@@ -3476,6 +3481,7 @@ struct TMDBDetailView: View {
         async let credits: TMDBCreditsResponse? = tmdbGet("\(kind)/\(item.tmdbId)/credits")
         async let images: TMDBImagesResponse? = tmdbGet("\(kind)/\(item.tmdbId)/images")
         async let similarResp: TMDBResponse? = tmdbGet("\(kind)/\(item.tmdbId)/similar")
+        async let recommendResp: TMDBResponse? = tmdbGet("\(kind)/\(item.tmdbId)/recommendations")
         // 类型名走详情接口 genres（列表条目只有 genre_ids 无名字，
         // 不硬编码 id→名映射表冒充数据）；无 Key/空整段不显
         struct TMDBGenreDetail: Decodable {
@@ -3488,12 +3494,18 @@ struct TMDBDetailView: View {
         let im = await images
         stills = (im?.backdrops ?? [])
             .compactMap { TMDBItem.imageURL($0.file_path, size: "w780") }
-        // 相似作品：TMDB similar 接口与 credits/images 同 key 同路；
-        // 无 Key/接口空整段隐藏不占位；剔除自身、补 media_type 保身份
+        // 相似作品空白修：similar 接口对剧集/冷门片常回空，
+        // recommendations 兜底合并；剔除自身/无标题空白卡/重复
+        // 身份（重复 id 进 ForEach 出空白格），补 media_type
         let selfId = item.id
-        similar = (await similarResp)?.results
+        var seenSim = Set<String>()
+        similar = ((await similarResp)?.results ?? [])
+            + ((await recommendResp)?.results ?? [])
+        similar = similar
             .map { var it = $0; if it.media_type == nil { it.media_type = kind }; return it }
-            .filter { $0.id != selfId } ?? []
+            .filter { $0.id != selfId
+                && !$0.displayTitle.trimmingCharacters(in: .whitespaces).isEmpty
+                && seenSim.insert($0.id).inserted }
         tmdbGenres = ((await genreResp)?.genres ?? [])
             .compactMap { LiveClassifier.firstNonEmpty([$0.name]) }
     }
@@ -5138,7 +5150,7 @@ struct EmbyDetailView: View {
                     ScrollView(.horizontal, showsIndicators: false) {
                         LazyHStack(alignment: .top, spacing: 18) {
                             ForEach(embyPeople) { person in
-                                NavigationLink { PersonView(name: person.Name) } label: {
+                                NavigationLink { PersonView(name: person.Name, knownForTitle: item.Name) } label: {
                                     VStack(spacing: 8) {
                                         ZStack {
                                             Circle().fill(Color.gray.opacity(0.15))
@@ -5214,9 +5226,14 @@ struct EmbyDetailView: View {
                                     EmbyDetailView(server: server, item: sim)
                                 } label: {
                                     VStack(alignment: .leading, spacing: 6) {
-                                        PosterImage(urlString: client.imageURL(item: sim))
-                                            .frame(width: 110, height: 165)
-                                            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.l))
+                                        ZStack {
+                                            InitialIcon(name: sim.Name, size: 72)
+                                            PosterImage(urlString: client.imageURL(item: sim),
+                                                        transparentPlaceholder: true)
+                                                .frame(width: 110, height: 165)
+                                                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.l))
+                                        }
+                                        .frame(width: 110, height: 165)
                                         Text(sim.Name)
                                             .font(.caption.weight(.medium))
                                             .foregroundStyle(.primary)
@@ -6097,9 +6114,9 @@ struct DirectPlayerPage: View {
         .background(Color.black.ignoresSafeArea())
         .presentationBackground(.black)
         .ignoresSafeArea()
-        .scaleEffect(exitingPlayer ? 0.96 : 1)
+        // 斜转修：退出只淡出不缩放/收圆角（同 App 路口径），
+        // 缩放与随后转竖叠加即斜转拉伸
         .opacity(exitingPlayer ? 0 : 1)
-        .clipShape(RoundedRectangle(cornerRadius: exitingPlayer ? 16 : 0))
         .animation(Theme.Motion.drawer, value: showDanmakuPanel)
         // 弹幕面板信号给 PlayerLockOverlay 撤边缘条/锁定钮；独立
         // source="danmaku" 不与 av 共用防互相覆盖。onAppear 补发当前态
@@ -7188,7 +7205,6 @@ struct MerlinPlayerView: View {
         // 重建，切集消失/出现不得触发方向退出转竖（退修：切集方向宿主层）
         playerContent
             .ignoresSafeArea()
-            .scaleEffect(nativeExiting ? 0.94 : 1)
             .opacity(nativeExiting ? 0 : 1)
             // 不要灵动岛波纹：清掉 Now Playing 信息，只留画中画小窗
             .task {
@@ -7564,12 +7580,15 @@ struct MerlinPlayerView: View {
         manualOrientationOverride = true
         coordinator.pause()
         if let onCloseHost { onCloseHost(); return }
-        // 无宿主兜底同口径：先缩回淡出，方向与退页同帧（旧版先转竖
-        // 再等 0.4 秒关页＝退出旁路，监工 FAIL）
+        // 无宿主兜底同三路口径：先淡出（方向仍锁横屏），淡完
+        // 才转竖+无动画退页；旧版缩放动画与 exitPlayer 同帧，
+        // 旋转落在缩放中的画面上斜转拉伸
         guard !nativeExiting else { return }
-        withAnimation(Theme.Motion.base) { nativeExiting = true }
-        OrientationResolver.exitPlayer()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) {
+        withAnimation(.easeOut(duration: 0.18),
+                      completionCriteria: .logicallyComplete) {
+            nativeExiting = true
+        } completion: {
+            OrientationResolver.exitPlayer()
             var tx = Transaction(); tx.disablesAnimations = true
             withTransaction(tx) { dismiss() }
         }

@@ -4,6 +4,8 @@ import SwiftUI
 struct PersonView: View {
     let name: String
     var personId: Int? = nil
+    // 来源作品名：同名多位精确候选时对 known_for 消歧（错配修）
+    var knownForTitle: String? = nil
     @State private var tmdbKey = CredentialStore.get(SettingsKey.tmdbKey) ?? ""
     @State private var person: TMDBPerson?
     // P1-12：无 id 按名搜多候选先选人，不再取第一个同名误配
@@ -40,9 +42,14 @@ struct PersonView: View {
                             Task { await loadPerson(c, gen: gen) }
                         } label: {
                             HStack(spacing: 12) {
-                                PosterImage(urlString: TMDBItem.imageURL(c.profile_path, size: "w185"))
-                                    .frame(width: 46, height: 64)
-                                    .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.s))
+                                ZStack {
+                                    InitialIcon(name: c.name, size: 46)
+                                    PosterImage(urlString: TMDBItem.imageURL(c.profile_path, size: "w185"),
+                                                transparentPlaceholder: true)
+                                        .frame(width: 46, height: 64)
+                                        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.s))
+                                }
+                                .frame(width: 46, height: 64)
                                 VStack(alignment: .leading, spacing: 4) {
                                     Text(c.name).font(.headline).foregroundStyle(.primary)
                                     if let known = c.known_for_department {
@@ -67,9 +74,14 @@ struct PersonView: View {
                 }
                 if let person {
                     HStack(alignment: .top, spacing: 16) {
-                        PosterImage(urlString: TMDBItem.imageURL(person.profile_path, size: "w185"))
-                            .frame(width: 110, height: 150)
-                            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.l))
+                        ZStack {
+                            InitialIcon(name: person.name, size: 110)
+                            PosterImage(urlString: TMDBItem.imageURL(person.profile_path, size: "w185"),
+                                        transparentPlaceholder: true)
+                                .frame(width: 110, height: 150)
+                                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.l))
+                        }
+                        .frame(width: 110, height: 150)
                         VStack(alignment: .leading, spacing: 8) {
                             Text(person.name).font(.title2.bold())
                             if let known = person.known_for_department {
@@ -131,9 +143,13 @@ struct PersonView: View {
                 ForEach(items, id: \.personCreditKey) { item in
                     NavigationLink { TMDBDetailView(item: item) } label: {
                         VStack(alignment: .leading, spacing: 6) {
-                            PosterImage(urlString: item.posterURL)
-                                .aspectRatio(2 / 3, contentMode: .fit)
-                                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.m))
+                            ZStack {
+                                InitialIcon(name: item.displayTitle, size: 72)
+                                PosterImage(urlString: item.posterURL,
+                                            transparentPlaceholder: true)
+                                    .aspectRatio(2 / 3, contentMode: .fit)
+                                    .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.m))
+                            }
                             Text(item.displayTitle).font(.caption.bold())
                                 .lineLimit(1).foregroundStyle(.primary)
                             // 补-02 副行：有角色名显「饰 X · 年」，无则只年
@@ -168,8 +184,13 @@ struct PersonView: View {
                              gen: gen)
             return
         }
-        let q = name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? name
-        guard let url = URL(string: "https://api.themoviedb.org/3/search/person?api_key=\(tmdbKey)&language=zh-CN&query=\(q)") else {
+        // query 走 URLComponents：urlQueryAllowed 不编 &/+/=，
+        // 名字带符号时旧版把 query 截断搜错人（错配一源）
+        var comps = URLComponents(string: "https://api.themoviedb.org/3/search/person")!
+        comps.queryItems = [URLQueryItem(name: "api_key", value: tmdbKey),
+                            URLQueryItem(name: "language", value: "zh-CN"),
+                            URLQueryItem(name: "query", value: name)]
+        guard let url = comps.url else {
             loading = false; loadError = "演员搜索地址无效"; return
         }
         let search: TMDBSearchPerson
@@ -190,13 +211,29 @@ struct PersonView: View {
         }
         guard gen == loadGen else { return }
         guard !search.results.isEmpty else { loading = false; return }
-        if search.results.count == 1 {
-            await loadPerson(search.results[0], gen: gen)
-        } else {
-            // 多候选先选人：同名精确匹配排前，其余按搜索原序
-            candidates = search.results.sorted {
-                ($0.name == name) && ($1.name != name)
-            }
+        // 错配修：唯一精确名（或作品消歧唯一）才直达；单条模糊
+        // 结果不再冒充本人，多位只列精确候选（PersonNameMatch）
+        let decision = PersonNameMatch.decide(
+            query: name, workTitle: knownForTitle,
+            candidates: search.results.map {
+                PersonNameMatch.Candidate(
+                    id: $0.id,
+                    names: [$0.name, $0.original_name ?? ""]
+                        + ($0.also_known_as ?? []),
+                    knownForTitles: ($0.known_for ?? [])
+                        .map { $0.displayTitle })
+            })
+        switch decision {
+        case .direct(let pid):
+            if let hit = search.results.first(where: { $0.id == pid }) {
+                await loadPerson(hit, gen: gen)
+            } else { loading = false }
+        case .choose(let ids):
+            let byId = Dictionary(search.results.map { ($0.id, $0) },
+                                  uniquingKeysWith: { first, _ in first })
+            candidates = ids.compactMap { byId[$0] }
+            loading = false
+        case .none:
             loading = false
         }
     }
@@ -205,7 +242,8 @@ struct PersonView: View {
         defer { if gen == loadGen { loading = false } }
         if let detailURL = URL(string: "https://api.themoviedb.org/3/person/\(first.id)?api_key=\(tmdbKey)&language=zh-CN"),
            let (d, _) = try? await URLSession.shared.data(from: detailURL),
-           let decoded = try? JSONDecoder().decode(TMDBPerson.self, from: d) {
+           let decoded = try? JSONDecoder().decode(TMDBPerson.self, from: d),
+           decoded.id == first.id {
             guard gen == loadGen else { return }
             person = decoded
         } else {
@@ -258,6 +296,8 @@ struct TMDBPerson: Codable, Identifiable {
     var place_of_birth: String?
     var biography: String?
     var known_for: [TMDBItem]?
+    var original_name: String? = nil
+    var also_known_as: [String]? = nil
 }
 /// combined_credits 单条：TMDBItem 字段 + crew 的 job/department。
 /// 不往 TMDBItem 本体加字段，免得待看落盘格式跟着变。

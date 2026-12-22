@@ -27,44 +27,20 @@ enum Theme {
         ? UIColor(red: 0.13, green: 0.13, blue: 0.16, alpha: 1) : .white })
     static let separator = Color(UIColor { $0.userInterfaceStyle == .dark
         ? UIColor.white.withAlphaComponent(0.12) : UIColor.black.withAlphaComponent(0.08) })
-    static let accent = Color(red: 0.45, green: 0.35, blue: 0.95)
-    static let accentSoft = Color(red: 0.45, green: 0.35, blue: 0.95).opacity(0.12)
-    static let live = Color(red: 1, green: 0.23, blue: 0.19)
+    // 主色/三方色/圆角/间距/动效单源 DesignTokens.swift（模块蓝/
+    // Emby绿/猫源橙），此处只引用不重定义（gate G117）
+    static let accent = MerlinDesignTokens.accent
+    static let accentSoft = MerlinDesignTokens.accentSoft
+    static let live = MerlinDesignTokens.live
     // chip 未选描边：与 bg 边界对比 ≥3:1（旧未选白底对 bg 仅约 1.09:1）
     static let chipBorder = Color(UIColor { $0.userInterfaceStyle == .dark
         ? UIColor.white.withAlphaComponent(0.45) : UIColor.black.withAlphaComponent(0.45) })
-    // 圆角四档：8 小标签 / 12 按钮·海报 / 16 面板·浮层 / 20 大卡片（胶囊只给 chip/pill/LIVE）
-    enum Radius { static let s: CGFloat = 8; static let m: CGFloat = 12; static let l: CGFloat = 16; static let xl: CGFloat = 20 }
-    // 间距档：4/8/12/16/24，页面边距 16，分区间距 24
-    enum Space { static let xs: CGFloat = 4; static let s: CGFloat = 8; static let m: CGFloat = 12; static let l: CGFloat = 16; static let xl: CGFloat = 24 }
-    // 动效三档：fast 0.16（hint/气泡）/ base spring（控制层/chip/按压）/ drawer 0.28（面板）
-    enum Motion {
-        static let fast = Animation.easeOut(duration: 0.16)
-        static let base = Animation.spring(response: 0.34, dampingFraction: 0.86)
-        static let drawer = Animation.easeOut(duration: 0.28)
-        // 1.2.0 动效令牌表收口：横滚定位/详情入场/头图入场/骨架微光单源，
-        // 各页只引用令牌不再散写时长曲线（Views2/Cat 已按此名引用）
-        static let scroll = Animation.easeOut(duration: 0.3)
-        static let detailEnter = Animation.easeOut(duration: 0.32)
-        static let hero = Animation.easeOut(duration: 0.45)
-        static let shimmer = Animation.linear(duration: 1.2)
-            .repeatForever(autoreverses: false)
-    }
-    // Emby 来源卡图标渐变（渐变只许来源卡图标容器）
-    static let embyGradient = LinearGradient(
-        colors: [Color(red: 0.2, green: 0.75, blue: 0.45),
-                 Color(red: 0.1, green: 0.5, blue: 0.85)],
-        startPoint: .topLeading, endPoint: .bottomTrailing)
-    // 渐变只留来源卡图标容器一处品牌识别，选中态/按钮/控制层一律纯色（impeccable 收敛）
-    // 猫源来源卡图标渐变（橙，与模块紫/Emby绿蓝三方一眼区分，靠齐Rex分组卡）
-    static let catGradient = LinearGradient(
-        colors: [Color(red: 0.98, green: 0.55, blue: 0.2),
-                 Color(red: 0.92, green: 0.3, blue: 0.35)],
-        startPoint: .topLeading, endPoint: .bottomTrailing)
-    static let gradient = LinearGradient(
-        colors: [Color(red: 0.55, green: 0.35, blue: 0.98),
-                 Color(red: 0.25, green: 0.55, blue: 0.98)],
-        startPoint: .topLeading, endPoint: .bottomTrailing)
+    typealias Radius = MerlinDesignTokens.Radius
+    typealias Space = MerlinDesignTokens.Space
+    typealias Motion = MerlinDesignTokens.Motion
+    static let embyGradient = MerlinDesignTokens.embyGradient
+    static let catGradient = MerlinDesignTokens.catGradient
+    static let gradient = MerlinDesignTokens.moduleGradient
 }
 
 // 错误契约单源（Rex：空/失败给可读错误、不返 null、不静默错结构）：
@@ -565,7 +541,7 @@ struct PlayerLoadingView: View {
             Color.black.ignoresSafeArea()
             // 无海报/海报拉不到时不纯黑干等(f7黑屏):深色渐变底无条件垫,
             // 海报只作增强叠加
-            LinearGradient(colors: [Color(red:0.10,green:0.09,blue:0.16),
+            LinearGradient(colors: [Color(red:0.07,green:0.09,blue:0.14),
                                     Color.black],
                            startPoint: .top, endPoint: .bottom)
                 .ignoresSafeArea().allowsHitTesting(false)
@@ -3128,25 +3104,26 @@ struct DetailView: View {
                                            || members[idx].isPersonMember {
                                         ModulePersonView(module: module, cast: members[idx])
                                     } else {
-                                        PersonView(name: name)
+                                        PersonView(name: name,
+                                                   knownForTitle: LiveClassifier.firstNonEmpty([d.title, item.title]))
                                     }
                                 } label: {
                                 VStack(spacing: 8) {
                                     ZStack {
-                                        Circle().fill(Color.gray.opacity(0.15))
-                                            .frame(width: 76, height: 76)
+                                        // 占位统一首字圆（同 TMDB/Emby/猫源）：
+                                        // 旧版无图灰 person 图标、有图拉失败
+                                        // 灰占位盖首字，四详情四种占位
+                                        InitialIcon(name: name, size: 76, circle: true)
                                         if idx < members.count,
                                            let avatar = LiveClassifier.firstNonEmpty([members[idx].avatar]) {
                                             PosterImage(urlString: avatar, module: module,
                                                         baseURL: module.imageBaseURL,
                                                         headers: members[idx].customHeaders
                                                             ?? d.customHeaders
-                                                            ?? item.customHeaders)
+                                                            ?? item.customHeaders,
+                                                        transparentPlaceholder: true)
                                                 .frame(width: 76, height: 76)
                                                 .clipShape(Circle())
-                                        } else {
-                                            Image(systemName: "person.fill")
-                                                .font(.title2).foregroundStyle(.gray.opacity(0.5))
                                         }
                                     }
                                     Text(name).font(.caption).foregroundStyle(.primary)
