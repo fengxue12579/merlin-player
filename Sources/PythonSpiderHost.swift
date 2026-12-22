@@ -3,6 +3,14 @@ import Darwin
 import Network
 import SwiftUI
 import UniformTypeIdentifiers
+// AetherExternalSubtitle 真定义在 AetherKit(主 App 依赖);
+// 本文件同时编入 MerlinPlayerTests,该 target 不依赖
+// AetherKit、由 Tests/SupportStubs.swift 桩定义同名类型,
+// 故条件导入:无条件 import 会让测试 target 找不到模块,
+// 完全不 import 则主 App 编译报 cannot find type(run#487)。
+#if canImport(AetherKit)
+import AetherKit
+#endif
 
 // Hawk py 入 App 最小试验（2026-12-22）：内嵌 CPython 跑 TVBox/FongMi
 // Python 源，与 CatNode（NodeMobile）同级的新运行时。
@@ -1011,6 +1019,7 @@ class Spider:
         # TVBox 约定形态：宿主 Swift 侧识别回环 /proxy 地址并
         # 改写到 PyLocalProxyServer 本地端点，再以 query params
         # 调本源 localProxy；9978 本身没有服务在听，不要直连。
+        # （2026-12-22 与 PythonSpiderHost 内嵌垫片同步）
         return "http://127.0.0.1:9978/proxy?do=py"
 
     def setExtendInfo(self, extend):
