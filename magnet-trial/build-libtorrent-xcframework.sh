@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # CI 自建 libtorrent xcframework（1.2.4 片B）
 # 产物：Vendor/MagnetBridge.xcframework（ios-arm64 +
-# ios-arm64-simulator），内含 libtorrent v2.0.11 静态库 +
-# MagnetBridge C ABI 桥（bridge/MagnetBridge.mm）。
+# ios-arm64-simulator），内含 libtorrent v2.0.11 +
+# MagnetBridge C ABI 桥（bridge/MagnetBridge.mm）的
+# 动态 framework。静态 .a 形态 Xcode embed 不拷入
+# App Frameworks/（Package IPA 缺 MagnetBridge 实锤），
+# dlopen 也加载不了 .a，故必须 dynamiclib framework。
 # Swift 侧 dlopen 加载，project.yml 按 NodeMobile 同形态
 # embed（父级加，见片B报告）。macos-15 runner 实跑为准，
 # 沙箱无 macOS 工具链未实编，首次 CI 日志定版。
@@ -93,7 +96,57 @@ build_slice() {
     grep -q " T _$sym" "$WORK/slice-$name/symbols.txt" \
       || { echo "缺符号 $sym ($name)"; exit 1; }
   done
-  echo "slice $name ok: $(du -h "$WORK/slice-$name/libMagnetBridge.a" | cut -f1)"
+  # 动态 framework：force_load 静态合并库 + 只导出 C ABI，
+  # install_name 对齐 dlopen 路径 Frameworks/MagnetBridge。
+  local fw="$WORK/slice-$name/MagnetBridge.framework"
+  rm -rf "$fw"
+  mkdir -p "$fw/Headers"
+  cp "$ROOT/magnet-trial/bridge/MagnetBridge.h" "$fw/Headers/"
+  printf '%s\n' _mb_session_create _mb_session_destroy \
+    _mb_add_magnet _mb_wait_metadata _mb_file_count \
+    _mb_file_info _mb_piece_length _mb_set_file_priority \
+    _mb_set_piece_deadline _mb_clear_piece_deadlines \
+    _mb_read_file_range _mb_progress _mb_remove \
+    _mb_last_error > "$WORK/slice-$name/exports.txt"
+  cat > "$fw/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key><string>en</string>
+  <key>CFBundleExecutable</key><string>MagnetBridge</string>
+  <key>CFBundleIdentifier</key><string>com.merlin.magnetbridge</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleName</key><string>MagnetBridge</string>
+  <key>CFBundlePackageType</key><string>FMWK</string>
+  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>MinimumOSVersion</key><string>$DEPLOY</string>
+</dict>
+</plist>
+PLIST
+  xcrun --sdk "$sdk" clang++ -dynamiclib \
+    -arch "$arch" -isysroot "$sysroot" "$min_flag" \
+    -install_name @rpath/MagnetBridge.framework/MagnetBridge \
+    -Wl,-force_load,"$WORK/slice-$name/libMagnetBridge.a" \
+    -Wl,-exported_symbols_list,"$WORK/slice-$name/exports.txt" \
+    -framework Foundation -framework SystemConfiguration \
+    -framework Security -framework CFNetwork \
+    -liconv -lz \
+    -o "$fw/MagnetBridge"
+  chmod 755 "$fw/MagnetBridge"
+  test -f "$fw/MagnetBridge"
+  nm -gU "$fw/MagnetBridge" > "$WORK/slice-$name/fw-symbols.txt"
+  for s in mb_session_create mb_session_destroy mb_add_magnet \
+           mb_wait_metadata mb_file_count mb_file_info \
+           mb_piece_length mb_set_file_priority \
+           mb_set_piece_deadline mb_clear_piece_deadlines \
+           mb_read_file_range mb_progress mb_remove \
+           mb_last_error; do
+    grep -q " T _$s" "$WORK/slice-$name/fw-symbols.txt" \
+      || { echo "framework 缺导出符号 $s ($name)"; exit 1; }
+  done
+  echo "slice $name ok: $(du -h "$fw/MagnetBridge" | cut -f1)"
 }
 
 build_slice iphoneos arm64 ios-arm64
@@ -101,11 +154,10 @@ build_slice iphonesimulator arm64 ios-arm64-simulator
 
 rm -rf "$OUT"
 xcodebuild -create-xcframework \
-  -library "$WORK/slice-ios-arm64/libMagnetBridge.a" \
-  -headers "$ROOT/magnet-trial/bridge" \
-  -library "$WORK/slice-ios-arm64-simulator/libMagnetBridge.a" \
-  -headers "$ROOT/magnet-trial/bridge" \
+  -framework "$WORK/slice-ios-arm64/MagnetBridge.framework" \
+  -framework "$WORK/slice-ios-arm64-simulator/MagnetBridge.framework" \
   -output "$OUT"
-test -d "$OUT/ios-arm64"
+test -f "$OUT/ios-arm64/MagnetBridge.framework/MagnetBridge"
+test -f "$OUT/ios-arm64-simulator/MagnetBridge.framework/MagnetBridge"
 du -sh "$OUT"
 echo "MagnetBridge.xcframework 就绪：$OUT"
