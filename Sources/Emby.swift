@@ -879,12 +879,16 @@ final class EmbyClient {
                     let directURL = absolutize(direct, addApiKey: (src["AddApiKeyToDirectStreamUrl"] as? Bool) ?? true)
                     out.append(("DirectStreamUrl", directURL, 0))
                     noteCandidate(url: directURL, raw: direct)
-                    let repaired = Self.repairEmptyQuery(directURL, values: [
+                    let addKey = (src["AddApiKeyToDirectStreamUrl"] as? Bool) ?? true
+                    let repaired = (Self.isSameOrigin(directURL, base) && addKey)
+                        ? Self.repairEmptyQuery(directURL, values: [
                         "MediaSourceId": msId, "PlaySessionId": playSession,
                         "DeviceId": Self.deviceId, "api_key": server.token,
                         "Static": "true", "static": "true"])
+                        : directURL
                     if repaired != directURL {
                         out.append(("DirectStreamUrl-repaired", repaired, 0))
+                        noteCandidate(url: repaired, raw: direct)
                     }
                 }
                 if let openTrans = plan.openTrans {
@@ -926,9 +930,6 @@ final class EmbyClient {
             out.append(("stream-itemId", constructed(ext: "", sourceId: itemId), 1))
             out.append(("stream-msId", "\(normalizedBase)/Videos/\(enc(msId))/stream?static=true&MediaSourceId=\(enc(msId))&PlaySessionId=\(enc(playSession))&DeviceId=\(enc(Self.deviceId))&api_key=\(enc(server.token))", 1))
             out.append(("stream-nostatic", "\(normalizedBase)/Videos/\(enc(itemId))/stream?MediaSourceId=\(enc(msId))&PlaySessionId=\(enc(playSession))&DeviceId=\(enc(Self.deviceId))&api_key=\(enc(server.token))", 1))
-            if let etag = clean(src["ETag"]) {
-                out.append(("stream-tag", constructed(ext: plan.container.isEmpty ? "" : ".\(plan.container)", sourceId: msId) + "&Tag=\(enc(etag))", 1))
-            }
             out.append(("Download", "\(normalizedBase)/Items/\(enc(itemId))/Download?api_key=\(enc(server.token))", 1))
             // 官方客户端大小写形态:/emby/videos小写+Static大写
             // (社区日志实锤),聚合层路由大小写敏感时自拼全404

@@ -1102,10 +1102,10 @@ final class JSRunLimiter {
     private let lock = NSLock()
     private var running = 0
     private var perModule: [String: Int] = [:]
-    private var waiters: [(id: UUID, moduleId: String, cont: CheckedContinuation<Bool, Never>)] = []
+    private var waiters: [(moduleId: String, cont: CheckedContinuation<Void, Never>)] = []
     private var poisoned: [String: Date] = [:]   // "runKey|entry" -> 解毒时刻
-    private let maxGlobal = 2
-    private let maxPerModule = 3
+    private let maxGlobal = 24
+    private let maxPerModule = 8
     private let poisonSeconds: TimeInterval = 120
 
     func poisonRemaining(moduleId: String, entry: String) -> TimeInterval? {
@@ -1121,28 +1121,17 @@ final class JSRunLimiter {
         poisoned[moduleId + "|" + entry] = Date().addingTimeInterval(poisonSeconds)
         lock.unlock()
     }
-    func acquire(moduleId: String, timeout: TimeInterval = 30) async -> Bool {
-        let wid = UUID()
-        return await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+    func acquire(moduleId: String) async {
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             lock.lock()
             if waiters.isEmpty && running < maxGlobal && (perModule[moduleId] ?? 0) < maxPerModule {
                 running += 1
                 perModule[moduleId, default: 0] += 1
                 lock.unlock()
-                cont.resume(returning: true)
+                cont.resume()
             } else {
-                waiters.append((wid, moduleId, cont))
+                waiters.append((moduleId, cont))
                 lock.unlock()
-                // 排队超时摘除续体快速失败（2026-12-23 首页卡死：
-                // acquire 无超时，僵尸占满后 home/lazy 无限等）
-                DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [weak self] in
-                    guard let self else { return }
-                    self.lock.lock()
-                    if let i = self.waiters.firstIndex(where: { $0.id == wid }) {
-                        let c = self.waiters.remove(at: i).cont
-                        self.lock.unlock(); c.resume(returning: false)
-                    } else { self.lock.unlock() }
-                }
             }
         }
     }
@@ -1150,7 +1139,7 @@ final class JSRunLimiter {
         lock.lock()
         running -= 1
         perModule[moduleId, default: 1] -= 1
-        var wake: [CheckedContinuation<Bool, Never>] = []
+        var wake: [CheckedContinuation<Void, Never>] = []
         var i = 0
         while i < waiters.count && running < maxGlobal {
             let w = waiters[i]
@@ -1164,7 +1153,7 @@ final class JSRunLimiter {
             }
         }
         lock.unlock()
-        wake.forEach { $0.resume(returning: true) }
+        wake.forEach { $0.resume() }
     }
 }
 
@@ -1708,162 +1697,11 @@ final class JSModuleHost {
             + HamoFile.sha256(material)
     }
 
-    /// 归一后处理单源（片C 三修，内层归一形态不变）：
-    /// ①AVDB 图默认走 img-proxy/裁图代理，代理不可达整屏
-    /// 等待重试：图字段改直连原图，代理原址留 coverUrl 作
-    /// 备图链尾（poster→detailPoster→coverUrl→backdrop），
-    /// 同 dict 注入 customHeaders Referer（已有不覆盖），
-    /// 封面/演员 avatar/剧照 backdropPaths 同链；
-    /// ②海角爱 loadResource 回 data:…;base64,<清单>=.m3u8，
-    /// 宿主 MemoryPlaylist 只认 =/index.m3u8 尾剥离，=.m3u8
-    /// 尾使 base64 严格解码失败、data: 址被 playURL 拒
-    /// （详情合成线路后取流播不了）；归一改尾为宿主认形态；
-    /// ③resolve 数组归一顶层只派生首档 url/name/headers，
-    /// type/isLive/duration 丢弃后点播无 ENDLIST 被误判
-    /// 直播锁定：首档形态字段提升顶层（已有不覆盖）。
-    static func normalizeResult(resolved: ResolvedEntry,
-                                params: [String: Any],
-                                contract: RexModuleContract?,
-                                json: String,
-                                resultIsArray: Bool = false,
-                                capabilities: [String]? = nil) throws -> String {
-        let inner = try normalizeResultInner(
-            resolved: resolved, params: params, contract: contract,
-            json: json, resultIsArray: resultIsArray,
-            capabilities: capabilities)
-        guard let data = inner.data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(
-                with: data, options: [.fragmentsAllowed])
-        else { return inner }
-        var changed = false
-        var out = Self.postProcessResult(obj, changed: &changed)
-        let isResolve = resolved.decl?.type == "stream"
-            || ["resolve", "loadResource"].contains(resolved.raw)
-        if isResolve, var dict = out as? [String: Any],
-           let variants = dict["variants"] as? [[String: Any]],
-           let first = variants.first(where: {
-               !(($0["url"] as? String) ?? "").isEmpty
-           }) {
-            for k in ["type", "streamType", "isLive", "is_live",
-                      "live", "duration", "durationSeconds",
-                      "kernel", "format"]
-            where dict[k] == nil && first[k] != nil {
-                dict[k] = first[k]
-                changed = true
-            }
-            out = dict
-        }
-        guard changed,
-              let encoded = try? JSONSerialization.data(
-                withJSONObject: out),
-              let s = String(data: encoded, encoding: .utf8)
-        else { return inner }
-        return s
-    }
-
-    /// AVDB 图代理原址拆直连：img-proxy ?url= 与裁图代理
-    /// ?u= 两形态，解出 http(s) 原图才认，其余原样。
-    private static func directImageURL(_ s: String) -> String? {
-        let prefixes = [
-            "https://avdb.5569999.xyz/api/v1/img-proxy/?url=",
-            "http://avdb.5569999.xyz/api/v1/img-proxy/?url=",
-            "http://23.238.54.221/avdb/poster?u=",
-            "https://23.238.54.221/avdb/poster?u=",
-        ]
-        for p in prefixes where s.hasPrefix(p) {
-            let raw = String(s.dropFirst(p.count))
-            guard let direct = raw.removingPercentEncoding,
-                  direct.hasPrefix("http://")
-                    || direct.hasPrefix("https://")
-            else { return nil }
-            return direct
-        }
-        return nil
-    }
-
-    private static func postProcessResult(
-        _ v: Any, changed: inout Bool) -> Any {
-        if let arr = v as? [Any] {
-            return arr.map { postProcessResult($0, changed: &changed) }
-        }
-        guard var dict = v as? [String: Any] else {
-            if let s = v as? String {
-                // 海角爱内存清单尾形态归一（见上②）
-                let lower = s.lowercased()
-                if lower.hasPrefix("data:"),
-                   lower.contains("mpegurl") || lower.contains("m3u8"),
-                   !s.contains("=/"), s.hasSuffix(".m3u8") {
-                    changed = true
-                    // 剥 .m3u8 尾与全部 base64 padding 再补宿主
-                    // 尾：宿主按首个 =/ 截断后自补 padding，
-                    // 留 padding 会截出多余 = 使严格解码失败
-                    var core = String(s.dropLast(".m3u8".count))
-                    while core.hasSuffix("=") { core.removeLast() }
-                    return core + "=/index.m3u8"
-                }
-            }
-            return v
-        }
-        let imageKeys: Set<String> = [
-            "posterPath", "backdropPath", "detailPoster",
-            "coverUrl", "poster", "backdrop", "previewPoster",
-            "avatar", "avatarUrl", "still", "thumbnail",
-            "image", "cover_url", "thumb_url",
-        ]
-        var proxyOriginal: String? = nil
-        for (k, rawField) in dict {
-            if imageKeys.contains(k), let s = rawField as? String,
-               let direct = directImageURL(s) {
-                dict[k] = direct
-                if proxyOriginal == nil { proxyOriginal = s }
-                changed = true
-            } else if k == "backdropPaths",
-                      let list = rawField as? [Any] {
-                var unwrapped = false
-                let mapped: [Any] = list.map { el in
-                    if let s = el as? String,
-                       let direct = directImageURL(s) {
-                        unwrapped = true
-                        if proxyOriginal == nil { proxyOriginal = s }
-                        return direct
-                    }
-                    return el
-                }
-                if unwrapped {
-                    dict[k] = mapped
-                    changed = true
-                }
-            } else {
-                dict[k] = postProcessResult(rawField, changed: &changed)
-            }
-        }
-        if let proxyOriginal {
-            // 备图链尾：coverUrl 空缺时留代理原址，直连全
-            // 失败后 PosterImage 链尾仍可试代理；已有
-            // coverUrl（自身已改直连）不覆盖。
-            if dict["coverUrl"] == nil,
-               dict["posterPath"] != nil || dict["detailPoster"] != nil
-                || dict["backdropPath"] != nil {
-                dict["coverUrl"] = proxyOriginal
-            }
-            // customHeaders 透传：直连原图带 Referer 防盗链，
-            // 模块自带头优先不覆盖同名键
-            var headers = dict["customHeaders"] as? [String: Any]
-                ?? dict["headers"] as? [String: Any] ?? [:]
-            if headers["Referer"] == nil && headers["referer"] == nil {
-                headers["Referer"] = "https://javdb.com/"
-                dict["customHeaders"] = headers
-                changed = true
-            }
-        }
-        return dict
-    }
-
     /// 数组返回归一（run 层，配合 Models 数组解码）：Rex 入口回
     /// [条目]/[详情]/[资源]，宿主模型认对象形态。home 另合成
     /// categories=video 入口声明（分区切换靠 categoryId=入口 id
     /// 映射回任意 functionName，F1）。
-    private static func normalizeResultInner(resolved: ResolvedEntry,
+    static func normalizeResult(resolved: ResolvedEntry,
                                 params: [String: Any],
                                 contract: RexModuleContract?,
                                 json: String,
@@ -1885,6 +1723,41 @@ final class JSModuleHost {
                     : "{\"items\":[],\"page\":\(max(1, page))}"
             }
             throw JSError.message("\(resolved.functionName) 返回 null（无结果应返回 [] 或空对象，不返 null）")
+        }
+        // 1.2.8 海角爱内存清单尾归一：data:…;base64,<清单>=.m3u8
+        // 改宿主认的 =/index.m3u8 尾，否则严格解码失败播不了
+        var tailChanged = false
+        func fixTail(_ v: Any) -> Any {
+            if let arr = v as? [Any] { return arr.map(fixTail) }
+            if let dict = v as? [String: Any] {
+                return dict.mapValues(fixTail)
+            }
+            if let str = v as? String {
+                let lower = str.lowercased()
+                if lower.hasPrefix("data:"),
+                   lower.contains("mpegurl") || lower.contains("m3u8"),
+                   !str.contains("=/"), str.hasSuffix(".m3u8") {
+                    tailChanged = true
+                    var core = String(str.dropLast(".m3u8".count))
+                    while core.hasSuffix("=") { core.removeLast() }
+                    return core + "=/index.m3u8"
+                }
+            }
+            return v
+        }
+        if json.range(of: "data:", options: .caseInsensitive) != nil {
+        let fixedObj = fixTail(obj)
+        if tailChanged,
+           let fixedData = try? JSONSerialization.data(
+            withJSONObject: fixedObj),
+           let fixedJSON = String(data: fixedData, encoding: .utf8),
+           fixedJSON != json {
+            return try normalizeResult(
+                resolved: resolved, params: params,
+                contract: contract, json: fixedJSON,
+                resultIsArray: resultIsArray,
+                capabilities: capabilities)
+        }
         }
         // 归一键认 resolved 种类（decl type/id/functionName/isSearch），
         // 不只认 raw 固定名：直调入口 id/functionName（如 loadHome、
@@ -2470,19 +2343,6 @@ final class JSModuleHost {
                                            params: effectiveParams,
                                            forceRefresh: forceRefresh,
                                            contract: contract)
-            // 返回结果内存上限（Rex 1.3 靠齐片1）：模块回
-            // 超大 JSON 时在解码/归一前截断报错并记超限，
-            // 不让后续多份拷贝继续放大内存。32MiB 对列表/
-            // 详情/弹幕均宽裕，lazyImage 封面不记异常。
-            if rawJSON.utf8.count > 32 * 1024 * 1024 {
-                if resolved.functionName != "lazyImage" {
-                    ModulePauseStore.shared.recordAnomaly(
-                        moduleId: module.id, kind: .overLimit,
-                        entry: resolved.functionName)
-                }
-                throw JSError.message(
-                    "返回结果超过 32MiB 上限，已取消处理")
-            }
         } catch {
             let msg = Self.sanitizeError(error.localizedDescription)
             Self.recordDiagError(moduleId: module.id, message: "\(entry): \(msg)")
@@ -2926,32 +2786,10 @@ final class JSModuleHost {
         let runKey = module.id == "probe" ? "probe:" + HamoFile.sha256(module.code) : module.id
         // lazyImage 不毒化：一张封面超时不能连坐整屏封面，靠并发上限+30 秒分档 bound
         let poisonable = entry != "lazyImage"
-        // 异常自动暂停门禁（Rex 1.3 靠齐片1）：已暂停模块
-        // 入口快速失败明示原因，不起 JS 线程、不发请求；
-        // meta 探针（导入）与 lazyImage（封面）不拦不记，
-        // 恢复只认媒体库一键恢复/模块更新/删除清状态。
-        let pauseTracked = poisonable && !isMeta && module.id != "probe"
-        if pauseTracked,
-           let paused = ModulePauseStore.shared.pausedState(
-               moduleId: module.id),
-           let message = ModulePausePolicy.pausedMessage(paused) {
-            throw JSError.message(message)
-        }
         if poisonable, let left = JSRunLimiter.shared.poisonRemaining(moduleId: runKey, entry: entry) {
             throw JSError.message("模块上次执行超时仍未恢复，已暂停重试（约 \(Int(left.rounded())) 秒后再试）")
         }
-        guard await JSRunLimiter.shared.acquire(moduleId: runKey) else {
-            throw JSError.message("模块执行排队超时，已快速失败防卡死")
-        }
-        // 排队期间可能刚达异常阈值被暂停，拿到名额后再查
-        // 一次（与毒化复查同口径），已暂停释放名额快速失败
-        if pauseTracked,
-           let paused = ModulePauseStore.shared.pausedState(
-               moduleId: module.id),
-           let message = ModulePausePolicy.pausedMessage(paused) {
-            JSRunLimiter.shared.release(moduleId: runKey)
-            throw JSError.message(message)
-        }
+        await JSRunLimiter.shared.acquire(moduleId: runKey)
         // 排队期间同入口可能刚超时被毒化，拿到名额后再查一次（P0-9）
         if poisonable, let left = JSRunLimiter.shared.poisonRemaining(moduleId: runKey, entry: entry) {
             JSRunLimiter.shared.release(moduleId: runKey)
@@ -2966,54 +2804,19 @@ final class JSModuleHost {
             : ["getDetail", "getComments",
                "getCommentsWithSegmentTime"].contains(entry) ? 20 : 90
         return try await withCheckedThrowingContinuation { cont in
-            let queue: DispatchQueue = DispatchQueue(label: "js.host.\(module.id)", qos: .utility)
+            let queue: DispatchQueue = DispatchQueue(label: "js.host.\(module.id)")
             queue.async(execute: DispatchWorkItem {
                 let lock = NSLock()
                 var finished = false
-                var released = false
                 let finish2: (Result<String, Error>, Bool) -> Void = { r, timedOut in
                     lock.lock()
-                    if finished {
-                        // 超时后 JS 真结束才释放名额（2026-12-23
-                        // 首页卡死主因：超时即 release，僵尸续跑
-                        // 新调用继续起线程无上限烧 CPU 饿死主线程）
-                        let doRelease = !released; released = true
-                        lock.unlock()
-                        if doRelease { JSRunLimiter.shared.release(moduleId: runKey) }
-                        return
-                    }
+                    if finished { lock.unlock(); return }
                     finished = true
-                    let doRelease = !timedOut
-                    if doRelease { released = true }
                     lock.unlock()
                     // 结束/超时即取消令牌：迟到桥调用与回调投递全被拦（P0-9）
                     token.cancel()
                     if timedOut && poisonable { JSRunLimiter.shared.poison(moduleId: runKey, entry: entry) }
-                    // 异常自动暂停上报（Rex 1.3 靠齐片1）：finish2
-                    // 是全部成功/失败路径单点收口，在此记不漏；
-                    // 超限已在 http 源头记 overLimit，分类器对
-                    // 超限文案回 nil 防一次失败计两次；成功清零
-                    // 未暂停计数。meta/lazyImage 不记（pauseTracked）。
-                    if pauseTracked {
-                        switch r {
-                        case .success:
-                            ModulePauseStore.shared.recordSuccess(
-                                moduleId: module.id)
-                        case .failure(let error):
-                            if timedOut {
-                                ModulePauseStore.shared.recordAnomaly(
-                                    moduleId: module.id, kind: .timeout,
-                                    entry: entry)
-                            } else if let kind = ModulePausePolicy
-                                .classifyFailure(
-                                    message: error.localizedDescription) {
-                                ModulePauseStore.shared.recordAnomaly(
-                                    moduleId: module.id, kind: kind,
-                                    entry: entry)
-                            }
-                        }
-                    }
-                    if doRelease { JSRunLimiter.shared.release(moduleId: runKey) }
+                    JSRunLimiter.shared.release(moduleId: runKey)
                     cont.resume(with: r)
                 }
                 let finish: (Result<String, Error>) -> Void = { r in finish2(r, false) }
@@ -3036,8 +2839,7 @@ final class JSModuleHost {
                 self.installBridges(ctx: ctx, queue: queue, token: token,
                                     allowNetwork: !isMeta,
                                     actionContext: actionContext,
-                                    globalActionNames: Set(contract?.globalActions.map { $0.functionName } ?? []),
-                                    isLazyImage: entry == "lazyImage")
+                                    globalActionNames: Set(contract?.globalActions.map { $0.functionName } ?? []))
                 ctx.evaluateScript(Self.shim)
                 // i18n 查找 locale 注入（词典在模块 WidgetMetadata/
                 // hawk.i18n，shim Widget.i18n 按查找链取，F6）
@@ -3645,7 +3447,7 @@ final class JSModuleHost {
     """#
 
     // MARK: - 原生桥
-    private func installBridges(ctx: JSContext, queue: DispatchQueue, token: JSCallToken, allowNetwork: Bool, actionContext: Bool = false, globalActionNames: Set<String> = [], isLazyImage: Bool = false) {
+    private func installBridges(ctx: JSContext, queue: DispatchQueue, token: JSCallToken, allowNetwork: Bool, actionContext: Bool = false, globalActionNames: Set<String> = []) {
         let moduleId = module.id
         let moduleVersion = module.version
         // __native(name, payloadJSON, callback) callback(errString, resultJSON)
@@ -3725,18 +3527,7 @@ final class JSModuleHost {
             case "http":
                 // P0-1：__meta 探针阶段 $http 直接拒绝，顶层代码无法借探针外发任何数据
                 guard allowNetwork else { done("__meta 阶段禁止 $http 网络访问", nil); break }
-                // lazyImage 总预算:入口 30 秒含 evaluate+DNS
-                // 预检(封顶6)+取图+纯JS解密/base64,模块自报
-                // 20 秒取图超时与前项叠加必被入口先杀且无
-                // 可重试错误。封面取图封顶 15 秒 fail-fast,
-                // 失败走宿主退避重试换新连接。
-                var httpObj = obj
-                if isLazyImage {
-                    let t = (obj["timeout"] as? NSNumber)?.doubleValue ?? 15000
-                    httpObj["timeout"] = min(t, 15000)
-                }
-                Self.http(httpObj, moduleId: moduleId,
-                          recordAnomaly: !isLazyImage) { err, res in
+                Self.http(obj, moduleId: moduleId) { err, res in
                     // 诊断请求日志只记方法+host+状态（不记 query/token）
                     let host = URL(string: obj["url"] as? String ?? "")?.host ?? "?"
                     let method = (obj["method"] as? String ?? "GET").uppercased()
@@ -3838,8 +3629,7 @@ final class JSModuleHost {
                 var dl = obj
                 dl["responseType"] = "base64"
                 dl["maxBytes"] = HamoFile.maxBytes
-                Self.http(dl, moduleId: moduleId,
-                          recordAnomaly: !isLazyImage) { err, res in
+                Self.http(dl, moduleId: moduleId) { err, res in
                     if token.isCancelled { return }
                     if let err { done(err, nil); return }
                     let r = res as? [String: Any] ?? [:]
@@ -4188,9 +3978,7 @@ final class JSModuleHost {
         return pairs.map { "\(enc($0.0))=\(enc($0.1))" }
             .joined(separator: "&")
     }
-    private static func http(_ o: [String: Any], moduleId: String,
-                             recordAnomaly: Bool = true,
-                             completion: @escaping (String?, Any?) -> Void) {
+    private static func http(_ o: [String: Any], moduleId: String, completion: @escaping (String?, Any?) -> Void) {
         guard let urlStr = o["url"] as? String, var comps = URLComponents(string: urlStr) else {
             completion("URL 无效", nil); return
         }
@@ -4257,17 +4045,6 @@ final class JSModuleHost {
                 }
             }
         }
-        // 请求体内存上限（Rex 1.3 靠齐片1）：模块拼超大
-        // body（base64/JSON）时发送前截断并记超限，不让
-        // 请求体与响应缓冲叠加撑爆内存。32MiB 与响应默认
-        // 上限同档，正常表单/JSON 请求远达不到。
-        if let body = req.httpBody, body.count > 32 * 1024 * 1024 {
-            if recordAnomaly {
-                ModulePauseStore.shared.recordAnomaly(
-                    moduleId: moduleId, kind: .overLimit, entry: "http")
-            }
-            completion("请求体超过 32MiB 上限", nil); return
-        }
         // P1-宿5：默认启用本模块 cookie jar（登录态跨请求保留）；opts.cookies=false 可关。
         // 系统 cookie 处理全关，存/发走手动 jar，防 shared 存储跨模块串
         let useCookies = (o["cookies"] as? Bool) != false
@@ -4288,25 +4065,11 @@ final class JSModuleHost {
             limitError = "响应超过 32MiB 上限"
         }
         let start = {
-            let cumulativeError = "模块请求累计响应超限，已取消"
-                + "（并发合计上限 \(max(64, limit / 1024 / 1024))MiB）"
             let delegate = HTTPStreamDelegate(limit: limit, limitError: limitError,
-                                              cumulativeError: cumulativeError,
                                               timeout: req.timeoutInterval,
                                               moduleId: moduleId, useCookies: useCookies,
                                               followRedirects: (o["allowRedirects"] as? Bool) != false) { err, http, body in
-                if let err {
-                    // 超限源头记异常（Rex 1.3 靠齐片1）：单请求
-                    // 超限与并发累计超限同记 overLimit；入口
-                    // 失败分类对超限文案回 nil，一次只计一次。
-                    if recordAnomaly,
-                       err == limitError || err == cumulativeError {
-                        ModulePauseStore.shared.recordAnomaly(
-                            moduleId: moduleId, kind: .overLimit,
-                            entry: "http")
-                    }
-                    completion(err, nil); return
-                }
+                if let err { completion(err, nil); return }
                 let status = http?.statusCode ?? 0
                 var headers: [String: Any] = [:]
                 http?.allHeaderFields.forEach { headers["\($0.key)"] = "\($0.value)" }
@@ -4543,28 +4306,10 @@ final class JSModuleHost {
         return false
     }
 
-    // DNS 预检成功缓存(2026-12-22 录屏封面整屏等待重试):
-    // 整屏 20 张同 CDN host 封面旧版每张 getaddrinfo 预检,
-    // 代理/fake-ip 下解析慢且系统解析器串行,预检 deadline
-    // 原等于请求 timeout(20 秒)+请求再 20 秒,超 lazyImage
-    // 入口 30 秒先被宿主杀,每张必失败重试。同 host 校验
-    // 成功缓存 300 秒(rebinding 窗口由秒级扩到 300 秒,
-    // 字面量/重定向逐跳校验不变,边界明示),预检封顶
-    // 6 秒 fail-fast 不吃请求预算。
-    private static let dnsCacheLock = NSLock()
-    private static var dnsOKUntil: [String: Date] = [:]
     /// 域名解析后校验：全部 A/AAAA 任一落内网/回环即拒绝；解析失败/超时失败关闭
     /// （与 URLSession 自身解析失败同口径，不放行未校验域名）。
     static func resolveAndCheck(host: String, deadline: TimeInterval,
                                 completion: @escaping (String?) -> Void) {
-        dnsCacheLock.lock()
-        let cached = dnsOKUntil[host].map { $0 > Date() } ?? false
-        if dnsOKUntil.count > 512 {
-            let now = Date()
-            dnsOKUntil = dnsOKUntil.filter { $0.value > now }
-        }
-        dnsCacheLock.unlock()
-        if cached { completion(nil); return }
         let lock = NSLock()
         var done = false
         let finish: (String?) -> Void = { err in
@@ -4572,14 +4317,9 @@ final class JSModuleHost {
             if done { lock.unlock(); return }
             done = true
             lock.unlock()
-            if err == nil {
-                dnsCacheLock.lock()
-                dnsOKUntil[host] = Date().addingTimeInterval(300)
-                dnsCacheLock.unlock()
-            }
             completion(err)
         }
-        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + max(min(deadline, 6), 1)) {
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + max(deadline, 1)) {
             finish("域名解析超时: \(host)")
         }
         DispatchQueue.global(qos: .userInitiated).async {
@@ -4627,7 +4367,6 @@ final class JSModuleHost {
     private final class HTTPStreamDelegate: NSObject, URLSessionDataDelegate {
         private let limit: Int
         private let limitError: String
-        private let cumulativeError: String
         private let timeout: TimeInterval
         private let completion: (String?, HTTPURLResponse?, Data) -> Void
         private var session: URLSession?
@@ -4636,23 +4375,17 @@ final class JSModuleHost {
         private var storedError: String?
         private var redirectCount = 0
         private var finished = false
-        // 本请求已向模块累计预算预留的字节（与 buffer 同步
-        // 增减，完成/重定向时归还，见 ModuleByteBudget）
-        private var reservedBytes = 0
         private let lock = NSLock()
 
         private let moduleId: String
         private let useCookies: Bool
         private let followRedirects: Bool
-        init(limit: Int, limitError: String,
-             cumulativeError: String = "模块请求累计响应超限，已取消",
-             timeout: TimeInterval,
+        init(limit: Int, limitError: String, timeout: TimeInterval,
              moduleId: String = "", useCookies: Bool = false,
              followRedirects: Bool = true,
              completion: @escaping (String?, HTTPURLResponse?, Data) -> Void) {
             self.limit = limit
             self.limitError = limitError
-            self.cumulativeError = cumulativeError
             self.timeout = timeout
             self.moduleId = moduleId
             self.useCookies = useCookies
@@ -4692,16 +4425,7 @@ final class JSModuleHost {
             lock.lock()
             redirectCount += 1
             let count = redirectCount
-            // 跳转前已收的响应体不属于最终结果：清缓冲并
-            // 归还累计预留，最终响应重新累计（Rex 1.3 片1）
-            let staleReserved = reservedBytes
-            reservedBytes = 0
-            buffer = Data()
             lock.unlock()
-            if staleReserved > 0 {
-                ModuleByteBudgetStore.shared.release(
-                    moduleId: moduleId, bytes: staleReserved)
-            }
             func reject(_ msg: String) {
                 setStoredError(msg)
                 completionHandler(nil)
@@ -4754,18 +4478,6 @@ final class JSModuleHost {
                 dataTask.cancel()
                 return
             }
-            // 并发累计上限（Rex 1.3 靠齐片1）：同模块多请求
-            // 合计在途缓冲封顶，超限取消本请求不整包入内存；
-            // 预留成功才追加，额度在完成/重定向时归还。
-            if !ModuleByteBudgetStore.shared.tryReserve(
-                moduleId: moduleId, bytes: data.count,
-                requestLimit: limit) {
-                storedError = cumulativeError
-                lock.unlock()
-                dataTask.cancel()
-                return
-            }
-            reservedBytes += data.count
             buffer.append(data)
             lock.unlock()
         }
@@ -4778,13 +4490,7 @@ final class JSModuleHost {
             let resp = response ?? (task.response as? HTTPURLResponse)
             let body = buffer
             buffer = Data()
-            let reserved = reservedBytes
-            reservedBytes = 0
             lock.unlock()
-            if reserved > 0 {
-                ModuleByteBudgetStore.shared.release(
-                    moduleId: moduleId, bytes: reserved)
-            }
             session.finishTasksAndInvalidate()
             self.session = nil
             if let stored { completion(stored, nil, Data()); return }

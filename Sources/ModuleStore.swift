@@ -85,324 +85,6 @@ struct ModuleUpdateCheckResult {
     }
 }
 
-// MARK: - Rex 1.3 靠齐片1：模块异常自动暂停 + 流式内存累计保护
-// 纯逻辑落本文件：测试 target 只编 ModuleStore.swift 不编
-// JSModuleHost.swift（project.yml 口径），暂停策略/累计预算/
-// 限长累加器在此才有单测覆盖；JSModuleHost 只做接线
-// （入口门禁、异常上报、http 流式预留），不另写一份判定。
-
-/// 行为异常分型：入口超时 / 响应或请求超限 / 入口抛错。
-/// 业务性抛错（如站方 404 后模块 throw）与真异常在宿主层
-/// 无法可靠区分，同记 exception；靠「短时多次 + 成功清零」
-/// 避免偶发失败误停，暂停后角标明示、一键恢复（Rex 口径）。
-enum ModuleAnomalyKind: String, Codable, Equatable {
-    case timeout
-    case overLimit
-    case exception
-    var label: String {
-        switch self {
-        case .timeout: return "超时"
-        case .overLimit: return "超限"
-        case .exception: return "异常"
-        }
-    }
-}
-
-struct ModuleAnomalyEvent: Codable, Equatable {
-    var kind: ModuleAnomalyKind
-    var entry: String
-    var at: Date
-}
-
-/// 单模块暂停状态：events 为窗口内异常流水（暂停原因据此
-/// 生成），pausedAt 非空即已暂停、只认用户一键恢复或模块
-/// 更新/删除清掉，不随时间自动解停（用户须看见并确认）。
-struct ModulePauseState: Codable, Equatable {
-    var events: [ModuleAnomalyEvent] = []
-    var pausedAt: Date?
-    var pauseReason: String?
-    var isPaused: Bool { pausedAt != nil }
-}
-
-enum ModulePausePolicy {
-    /// 短时窗口与触发阈值：10 分钟内累计 3 次异常即暂停。
-    /// 单入口超时另有 JSRunLimiter 120 秒毒化先行拦截，
-    /// 这里管跨入口/跨类型的整模块暂停。
-    static let windowSeconds: TimeInterval = 600
-    static let threshold = 3
-
-    /// 非暂停态只留窗口内事件（恰在窗口边缘的旧事件过期）；
-    /// 已暂停态原样保留，原因流水不随时间消失。
-    static func pruned(_ state: ModulePauseState,
-                       now: Date) -> ModulePauseState {
-        if state.isPaused { return state }
-        var next = state
-        next.events = state.events.filter {
-            now.timeIntervalSince($0.at) < windowSeconds
-        }
-        return next
-    }
-
-    /// 记一次异常：已暂停时不追加（在途并行调用的迟到失败
-    /// 不改写首次暂停原因）；达阈值当场置暂停并生成原因。
-    static func recording(_ state: ModulePauseState,
-                          kind: ModuleAnomalyKind, entry: String,
-                          now: Date) -> ModulePauseState {
-        if state.isPaused { return state }
-        var next = pruned(state, now: now)
-        next.events.append(ModuleAnomalyEvent(kind: kind,
-                                              entry: entry, at: now))
-        if next.events.count >= threshold {
-            next.pausedAt = now
-            next.pauseReason = reasonText(events: next.events)
-        }
-        return next
-    }
-
-    /// 入口成功清零未暂停计数：间歇性站方故障不累积误停。
-    /// 已暂停态成功（暂停前在途调用迟到成功）不自动解停，
-    /// 只认一键恢复，避免角标刚出现就被迟到成功抹掉。
-    static func recordingSuccess(_ state: ModulePauseState)
-        -> ModulePauseState {
-        if state.isPaused { return state }
-        var next = state
-        next.events = []
-        return next
-    }
-
-    /// 暂停原因人话：按分型计数，如「10 分钟内超时 2 次、异常 1 次」。
-    static func reasonText(events: [ModuleAnomalyEvent]) -> String {
-        let order: [ModuleAnomalyKind] = [.timeout, .overLimit, .exception]
-        let parts = order.compactMap { kind -> String? in
-            let count = events.filter { $0.kind == kind }.count
-            return count > 0 ? "\(kind.label) \(count) 次" : nil
-        }
-        let minutes = Int(windowSeconds / 60)
-        return "\(minutes) 分钟内" + parts.joined(separator: "、")
-    }
-
-    /// 暂停时入口快速失败文案：明示原因与恢复路径，
-    /// 不冒充无源/超时让用户猜（Rex 角标+一键恢复口径）。
-    static func pausedMessage(_ state: ModulePauseState) -> String? {
-        guard state.isPaused else { return nil }
-        let reason = state.pauseReason ?? "行为异常"
-        return "模块已自动暂停（\(reason)），未执行本次调用；"
-            + "在媒体库长按该模块点「恢复模块」后重试"
-    }
-
-    /// 入口失败分类：回 nil 表示不记异常——超限已在 http
-    /// 源头按 overLimit 记过（此处再记会一次失败计两次），
-    /// 宿主侧错误（配置序列化/引擎初始化/取消/暂停与毒化
-    /// 快速失败）不是模块行为异常。超时走 timedOut 标记
-    /// 单独记，不经此分类。其余入口抛错记 exception。
-    static func classifyFailure(message: String) -> ModuleAnomalyKind? {
-        let hostPrefixes = [
-            "moduleConfig", "params 序列化失败", "JS 引擎初始化失败",
-            "执行已取消", "模块已自动暂停", "模块上次执行超时",
-            "loadDetail 缺 link",
-        ]
-        if hostPrefixes.contains(where: { message.hasPrefix($0) }) {
-            return nil
-        }
-        if message.contains("MiB 上限")
-            || message.contains("累计响应超限")
-            || message.contains("返回结果超过") {
-            return nil
-        }
-        return .exception
-    }
-}
-
-extension Notification.Name {
-    /// 暂停状态变更（暂停/恢复/清除）：ModuleStore 监听后
-    /// 刷新 @Published pausedModules，媒体库角标随之更新。
-    static var modulePauseDidChange: Notification.Name {
-        Notification.Name("MerlinModulePauseDidChange")
-    }
-}
-
-/// 暂停状态持久化（UserDefaults JSON，重启后仍暂停+角标）：
-/// 线程安全单例，JS 入口在任意队列上报/查询，UI 在主线程
-/// 读 ModuleStore.pausedModules 快照。defaults/key 可注入
-/// 供单测隔离，不污染真实数据。
-final class ModulePauseStore {
-    static let shared = ModulePauseStore()
-    private let lock = NSLock()
-    private let defaults: UserDefaults
-    private let key: String
-    private var states: [String: ModulePauseState]
-
-    init(defaults: UserDefaults = .standard,
-         key: String = "modulePause.v1") {
-        self.defaults = defaults
-        self.key = key
-        if let data = defaults.data(forKey: key),
-           let decoded = try? JSONDecoder().decode(
-               [String: ModulePauseState].self, from: data) {
-            states = decoded
-        } else {
-            // 无记录或旧数据损坏：空表起步不崩；损坏原值在
-            // 下次写入时覆盖（暂停状态可由异常重新触发，
-            // 不值得为它进恢复模式挡住模块库）
-            states = [:]
-        }
-    }
-
-    private func persistLocked() {
-        if states.isEmpty {
-            defaults.removeObject(forKey: key)
-        } else if let data = try? JSONEncoder().encode(states) {
-            defaults.set(data, forKey: key)
-        }
-    }
-
-    private func notifyChanged() {
-        NotificationCenter.default.post(
-            name: .modulePauseDidChange, object: nil)
-    }
-
-    /// 当前状态（非暂停态窗口外事件已修剪视图）；无记录回 nil。
-    func state(moduleId: String,
-               now: Date = Date()) -> ModulePauseState? {
-        lock.lock(); defer { lock.unlock() }
-        guard let raw = states[moduleId] else { return nil }
-        return ModulePausePolicy.pruned(raw, now: now)
-    }
-
-    func pausedState(moduleId: String) -> ModulePauseState? {
-        lock.lock(); defer { lock.unlock() }
-        guard let raw = states[moduleId], raw.isPaused else { return nil }
-        return raw
-    }
-
-    /// 全部已暂停模块（媒体库角标/横幅数据源）。
-    func pausedStates() -> [String: ModulePauseState] {
-        lock.lock(); defer { lock.unlock() }
-        return states.filter { $0.value.isPaused }
-    }
-
-    /// 上报一次异常并持久化；probe/空 id 不记（导入探针
-    /// 失败不连坐正式模块）。回更新后状态供接线层判暂停。
-    @discardableResult
-    func recordAnomaly(moduleId: String, kind: ModuleAnomalyKind,
-                       entry: String,
-                       now: Date = Date()) -> ModulePauseState {
-        guard !moduleId.isEmpty, moduleId != "probe" else {
-            return ModulePauseState()
-        }
-        lock.lock()
-        let before = states[moduleId] ?? ModulePauseState()
-        let after = ModulePausePolicy.recording(
-            before, kind: kind, entry: entry, now: now)
-        if after != before {
-            states[moduleId] = after
-            persistLocked()
-        }
-        lock.unlock()
-        if after != before { notifyChanged() }
-        return after
-    }
-
-    /// 入口成功清零计数（已暂停不解停，见策略注释）。
-    func recordSuccess(moduleId: String) {
-        guard !moduleId.isEmpty, moduleId != "probe" else { return }
-        lock.lock()
-        var changed = false
-        if let before = states[moduleId] {
-            let after = ModulePausePolicy.recordingSuccess(before)
-            if after != before {
-                if after.events.isEmpty && !after.isPaused {
-                    states[moduleId] = nil
-                } else {
-                    states[moduleId] = after
-                }
-                persistLocked()
-                changed = true
-            }
-        }
-        lock.unlock()
-        if changed { notifyChanged() }
-    }
-
-    /// 一键恢复：清暂停与计数，入口调用立即放行。
-    func resume(moduleId: String) { clear(moduleId: moduleId) }
-
-    /// 清除全部状态（恢复/删模块/模块更新换新代码共用）。
-    func clear(moduleId: String) {
-        lock.lock()
-        let existed = states.removeValue(forKey: moduleId) != nil
-        if existed { persistLocked() }
-        lock.unlock()
-        if existed { notifyChanged() }
-    }
-}
-
-/// 单模块并发响应累计预算（流式内存保护补缺口）：单请求
-/// 已有 32MiB 默认限长，但同模块并行多请求各自缓冲可
-/// 累计撑爆内存；此处按模块合计在途字节封顶 64MiB，
-/// 超限取消该请求。显式 maxBytes 大于 64MiB 的单请求
-/// （模块明示需要）按其自身上限放行，合计仍以该上限
-/// 为界，不因累计预算误杀合法大文件下载。
-struct ModuleByteBudget: Equatable {
-    static let aggregateLimit = 64 * 1024 * 1024
-    private(set) var inFlightBytes = 0
-
-    mutating func tryReserve(_ bytes: Int, requestLimit: Int) -> Bool {
-        if bytes <= 0 { return true }
-        let cap = max(Self.aggregateLimit, requestLimit)
-        if inFlightBytes + bytes > cap { return false }
-        inFlightBytes += bytes
-        return true
-    }
-
-    mutating func release(_ bytes: Int) {
-        inFlightBytes = max(0, inFlightBytes - bytes)
-    }
-}
-
-/// 累计预算线程安全登记表：http 流式 delegate 在各自队列
-/// 预留/释放，请求完成/取消/重定向时归还，不泄漏额度。
-final class ModuleByteBudgetStore {
-    static let shared = ModuleByteBudgetStore()
-    private let lock = NSLock()
-    private var budgets: [String: ModuleByteBudget] = [:]
-
-    func tryReserve(moduleId: String, bytes: Int,
-                    requestLimit: Int) -> Bool {
-        lock.lock(); defer { lock.unlock() }
-        var budget = budgets[moduleId] ?? ModuleByteBudget()
-        let ok = budget.tryReserve(bytes, requestLimit: requestLimit)
-        if ok { budgets[moduleId] = budget }
-        return ok
-    }
-
-    func release(moduleId: String, bytes: Int) {
-        lock.lock(); defer { lock.unlock() }
-        guard var budget = budgets[moduleId] else { return }
-        budget.release(bytes)
-        budgets[moduleId] = budget.inFlightBytes > 0 ? budget : nil
-    }
-
-    func inFlightBytes(moduleId: String) -> Int {
-        lock.lock(); defer { lock.unlock() }
-        return budgets[moduleId]?.inFlightBytes ?? 0
-    }
-}
-
-/// 限长累加器：流式下载逐块追加，累计超限即拒（已收
-/// 数据不被超限块污染），供模块导入下载替代整包入内存
-/// 后再查大小（服务端发超大响应时内存先被撑爆）。
-struct CappedDataAccumulator: Equatable {
-    let limit: Int
-    private(set) var data = Data()
-
-    mutating func append(_ chunk: Data) -> Bool {
-        if data.count + chunk.count > limit { return false }
-        data.append(chunk)
-        return true
-    }
-}
-
 @MainActor
 final class ModuleStore: ObservableObject {
     @Published var modules: [JSModule] = []
@@ -417,45 +99,11 @@ final class ModuleStore: ObservableObject {
     @Published private(set) var availableUpdates: [ModuleUpdateInfo] = []
     @Published private(set) var checkingUpdates = false
     @Published private(set) var lastUpdateCheck: Date?
-    /// 异常自动暂停快照（Rex 1.3 靠齐片1）：媒体库角标/
-    /// 横幅认它；ModulePauseStore 变更通知驱动刷新，
-    /// 入口真拦截在 JSModuleHost 查同一 store，不认快照。
-    @Published private(set) var pausedModules: [String: ModulePauseState] = [:]
-    private var pauseObserver: NSObjectProtocol?
     private var importing = false
     private let key = "modules.v1"
     private let guarded = GuardedFileStore<[JSModule]>(name: "模块库", fileName: "modules.json")
 
-    init() {
-        load()
-        pausedModules = ModulePauseStore.shared.pausedStates()
-        pauseObserver = NotificationCenter.default.addObserver(
-            forName: .modulePauseDidChange, object: nil,
-            queue: .main) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.refreshPausedModules()
-            }
-        }
-    }
-
-    func refreshPausedModules() {
-        pausedModules = ModulePauseStore.shared.pausedStates()
-    }
-
-    /// 一键恢复被自动暂停的模块：清暂停与异常计数，
-    /// 入口调用立即放行（JSModuleHost 查同一 store）。
-    func resumeModule(moduleId: String) {
-        ModulePauseStore.shared.resume(moduleId: moduleId)
-        refreshPausedModules()
-    }
-
-    /// 一键恢复全部已暂停模块（媒体库横幅）。
-    func resumeAllPausedModules() {
-        for moduleId in Array(pausedModules.keys) {
-            ModulePauseStore.shared.resume(moduleId: moduleId)
-        }
-        refreshPausedModules()
-    }
+    init() { load() }
 
     func load() {
         switch guarded.load() {
@@ -463,14 +111,9 @@ final class ModuleStore: ObservableObject {
             modules = list
             dataRecoveryBlocked = false
             dataError = nil
-            // 已装 icon 为空当场派生回填落盘（G114）：清单与
-            // 多数模块代码都不带 icon，只等刷新订阅永远补不上
-            backfillDerivedIcons(persist: true)
         case .recoveredFromBackup(let list, let primaryError):
             // 恢复上一版到内存；损坏主文件保留未覆盖，下次保存时隔离留档
             modules = list
-            // 只回填内存不落盘：不抢在用户确认前触发损坏文件隔离
-            backfillDerivedIcons(persist: false)
             dataRecoveryBlocked = false
             dataError = "modules.json 无法读取（\(primaryError)），已恢复上一版备份（\(list.count) 个模块）；损坏文件已保留，下次保存时隔离留档。"
         case .empty:
@@ -479,7 +122,6 @@ final class ModuleStore: ObservableObject {
             guard let data = UserDefaults.standard.data(forKey: key) else { return }
             do {
                 modules = try JSONDecoder().decode([JSModule].self, from: data)
-                backfillDerivedIcons(persist: false)
                 if save() {
                     // 已落双槽文件，删旧 UD 副本防日后文件被删时古董数据复活
                     UserDefaults.standard.removeObject(forKey: key)
@@ -495,26 +137,6 @@ final class ModuleStore: ObservableObject {
             dataRecoveryBlocked = true
             dataError = "modules.json 与备份均无法读取（主文件：\(primaryError)；备份：\(backupError ?? "无")）。原文件已保留并暂停自动保存以防覆盖，确认放弃后可隔离损坏文件恢复保存。"
         }
-    }
-
-    /// 已装模块 icon 回填（G114）：空 icon 按候选链首档派生
-    /// （代码字面量 icon 优先、site favicon 兜底），空串清成
-    /// nil 不堵后续回填；emoji/短文本 icon 原样保留。persist
-    /// 只在正常载入时落盘，恢复/迁移路只改内存。
-    private func backfillDerivedIcons(persist: Bool) {
-        var changed = false
-        for i in modules.indices
-        where modules[i].libraryIconText == nil
-            && JSModule.normalizedIcon(modules[i].icon) == nil {
-            if let derived = modules[i].libraryIconURLs.first {
-                modules[i].icon = derived
-                changed = true
-            } else if modules[i].icon != nil {
-                modules[i].icon = nil
-                changed = true
-            }
-        }
-        if changed && persist { save() }
     }
 
     /// 保存失败可见：返回 false 并置 dataError + 日志，磁盘保留上一版。
@@ -608,14 +230,6 @@ final class ModuleStore: ObservableObject {
     /// 同版同码只补订阅归属；旧版不覆盖。effectiveVersion 为实际比较口径（订阅取清单/脚本两者较低者）。
     @discardableResult
     func upsertVersioned(_ m: JSModule, effectiveVersion: String? = nil) -> UpsertOutcome {
-        var m = m
-        // 落盘前派生 icon 首档（G114）：meta/清单都无 icon 时认
-        // 代码字面量与 site favicon，相对路径 icon 解析成绝对；
-        // emoji/短文本 icon 不覆盖。skipped 两路回填认此 m.icon，
-        // 已装空 icon 刷新订阅即补上、不必删重装
-        if m.libraryIconText == nil, let first = m.libraryIconURLs.first {
-            m.icon = first
-        }
         let incoming = effectiveVersion ?? m.version
         if let i = modules.firstIndex(where: { $0.id == m.id }) {
             let existing = modules[i]
@@ -695,15 +309,12 @@ final class ModuleStore: ObservableObject {
             modules[i] = next
             save()
             commitContract(next)
-            // 换了新代码给重新机会：旧版异常暂停不连坐新版
-            ModulePauseStore.shared.clear(moduleId: next.id)
             JSModuleHost.clearResultCache(moduleId: next.id)
             return cmp == 0 ? .replacedSameVersion : .updated
         }
         modules.append(m)
         save()
         commitContract(m)
-        ModulePauseStore.shared.clear(moduleId: m.id)
         return .installed
     }
     /// 导入成功后提交 Rex 契约（meta 探针不 persist，监工 F4）：
@@ -771,8 +382,6 @@ final class ModuleStore: ObservableObject {
         HistoryStore.shared.removeModule(m.id)
         // 删模块同步清新版提示，角标/横幅不留已删模块（片⑤）
         availableUpdates.removeAll { $0.moduleId == m.id }
-        // 删模块同步清暂停状态，同 id 重装不继承旧暂停
-        ModulePauseStore.shared.clear(moduleId: m.id)
     }
 
     // MARK: - 订阅来源绑定（P0-10：订阅 id 绑首次来源，异源同 id 清单拒绝）
@@ -805,7 +414,7 @@ final class ModuleStore: ObservableObject {
         let probe = JSModule(id: "probe", name: "probe", version: "0", icon: nil, code: code, sourceURL: sourceURL)
         let meta = try await JSModuleHost(module: probe).meta()
         return JSModule(id: meta.id, name: meta.name, version: meta.version,
-                        icon: JSModule.normalizedIcon(meta.icon), code: code, sourceURL: sourceURL, configSchemaJSON: meta.configSchemaJSON,
+                        icon: meta.icon, code: code, sourceURL: sourceURL, configSchemaJSON: meta.configSchemaJSON,
                         capabilities: meta.capabilities, envPaths: meta.envPaths, readme: meta.readme,
                         subscriptionId: subscriptionId, subscriptionName: subscriptionName,
                         subscriptionURL: subscriptionURL,
@@ -846,35 +455,15 @@ final class ModuleStore: ObservableObject {
         req.timeoutInterval = 30
         // Rex 式刷新：更新检查/导入绕过缓存，否则清单被 CDN/本地缓存钉死查不到新版
         if fresh { req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData }
-        // 流式限长（Rex 1.3 靠齐片1）：逐块累计、超限即停，
-        // 不再整包入内存后才查大小（超大响应先撑爆内存）
-        let (bytes, response) = try await URLSession.shared.bytes(for: req)
+        let (data, response) = try await URLSession.shared.data(for: req)
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             throw JSError.message("下载失败 HTTP \(http.statusCode)")
         }
-        var accumulator = CappedDataAccumulator(limit: maxBytes)
-        var chunk: [UInt8] = []
-        chunk.reserveCapacity(65536)
-        for try await byte in bytes {
-            chunk.append(byte)
-            if chunk.count >= 65536 {
-                guard accumulator.append(Data(chunk)) else {
-                    throw JSError.message(
-                        "文件过大（超过上限 \(maxBytes) 字节，已取消下载）")
-                }
-                chunk.removeAll(keepingCapacity: true)
-            }
+        guard !data.isEmpty else { throw JSError.message("下载内容为空") }
+        guard data.count <= maxBytes else {
+            throw JSError.message("文件过大（\(data.count) 字节，上限 \(maxBytes)）")
         }
-        if !chunk.isEmpty {
-            guard accumulator.append(Data(chunk)) else {
-                throw JSError.message(
-                    "文件过大（超过上限 \(maxBytes) 字节，已取消下载）")
-            }
-        }
-        guard !accumulator.data.isEmpty else {
-            throw JSError.message("下载内容为空")
-        }
-        return accumulator.data
+        return data
     }
 
     /// 直链导入：按内容识别单模块JS与订阅清单（.rex/.hawk/数组/包裹形态）。
@@ -1067,8 +656,7 @@ final class ModuleStore: ObservableObject {
                 SubscriptionManifest.Entry(id: $0.id, name: $0.title, type: "source",
                                            version: $0.version, url: $0.url,
                                            apiVersion: nil, category: nil,
-                                           icon: [$0.icon, $0.iconurl, $0.iconUrl, $0.iconURL]
-                                               .compactMap(JSModule.normalizedIcon).first)
+                                           icon: $0.icon ?? $0.iconurl ?? $0.iconUrl ?? $0.iconURL)
             })
     }
 

@@ -61,11 +61,6 @@ struct StreamProbeResult {
     // 清单截断探不到 = nil 不定性。宿主据此翻 isLive，不靠标题/集数猜。
     var isLiveHLS: Bool? = nil
     var liveBasis = "unknown"
-    // VOD 总时长（media 清单 EXTINF 求和，完整清单且 ENDLIST/VOD 才记）：
-    // demuxer 对 HLS/TS 常报 duration=0，旧版进度分母只能拿已产出
-    // 兜底、一段段往上涨（真机「进度条一小段一小段加」）。探针已
-    // 整拉 media 清单，顺手求和零额外请求；直播/截断恒 0 不编造。
-    var totalDuration: Double = 0
     // HLS master 真档位（清晰度面板用）：标签/地址等长、按画质降序，
     // currentVariantIndex 对齐 pickVariant 选定档；单档/非 master 为空，
     // 宿主无档不显按钮（旧版档位只在预探内部选最高档、面板恒灰）
@@ -592,11 +587,6 @@ enum StreamProbe {
                 result.liveBasis = text.contains("#EXT-X-PLAYLIST-TYPE:EVENT")
                     ? "playlist-type-event" : "no-endlist"
             }
-        }
-        if complete, parsed.isEndList
-            || text.contains("#EXT-X-PLAYLIST-TYPE:VOD") {
-            let sum = parsed.segments.reduce(0) { $0 + $1.duration }
-            if sum > 0 { result.totalDuration = sum }
         }
         // SAMPLE-AES/DRM 解不了，重封装也救不了，维持原内核
         if let method = parsed.keyMethod, method != "NONE", method != "AES-128" {
@@ -2343,14 +2333,6 @@ final class RemuxSession {
     private(set) var playlistURL: URL?
     private(set) var infoText = ""
     private(set) var duration: Double = 0
-    // 宿主已知总时长（Emby runtime/直链探得）：demuxer 与探针都
-    // 探不到时固定进度分母用。视图每次渲染写入、stateProvider
-    // 实时读（类引用），宿主晚到值不被 onAppear 捕获的旧闭包吞掉。
-    private var _hostKnownTotalDuration: Double = 0
-    var hostKnownTotalDuration: Double {
-        get { lock.lock(); defer { lock.unlock() }; return _hostKnownTotalDuration }
-        set { lock.lock(); _hostKnownTotalDuration = newValue; lock.unlock() }
-    }
     var isFinished: Bool { lock.lock(); defer { lock.unlock() }; return finished }
     private var writeFailed = false
     var pumpFailed: Bool {
@@ -2452,7 +2434,6 @@ final class RemuxSession {
         self.audioProbe = audioProbe
         self.isLive = isLive
         self.prerollSeconds = prerollSeconds
-        self.duration = probe.totalDuration
         self.tmpDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("merlin-remux-" + UUID().uuidString, isDirectory: true)
         Self.registryLock.lock()
@@ -2548,7 +2529,7 @@ final class RemuxSession {
         lock.lock()
         mrSession = opened.0
         infoText = opened.1
-        duration = max(opened.2, probe.totalDuration)
+        duration = opened.2
         let wasStopped = stopped
         lock.unlock()
         if wasStopped {
@@ -3093,9 +3074,6 @@ struct RemuxPlayerView: View {
     var audioURL: URL? = nil
     var audioHeaders: [String: String] = [:]
     let title: String
-    // 宿主已知总时长（Emby runtime/直链探得，0=未知）：固定进度
-    // 分母，demuxer/探针探不到时不让分母随产出一段段涨
-    var knownTotalDuration: Double = 0
     // 弹幕在宿主 controller，本页只透传入口/信息/时钟
     var danmakuInfoText: String = "关"
     var onOpenDanmakuPanel: (() -> Void)? = nil
@@ -3146,9 +3124,6 @@ struct RemuxPlayerView: View {
     // 才算首帧后真播起来，清零重建计数。nil=本轮尚未起播。
     @State private var rebuildResetBaseline: Double? = nil
     @State private var expiredHandledForURL: String? = nil
-    // 贴边缘/产出追赶等待提示（拖越已产出、续播追赶、产出慢）：
-    // watchPump 每秒按 RemuxStallLogic 刷新，无等待即 nil 不常驻
-    @State private var edgeHint: String? = nil
 
     // 过期链处理：有宿主回调且本 URL 未处理过 -> 触发重新取链并返回 true
     // （调用方不再降档/弹错）；否则 false，错误文案带 403/410 明示。
@@ -3172,22 +3147,6 @@ struct RemuxPlayerView: View {
             : ""
     }
 
-    // 卡住原地重建续播（2026-12-22 真机「重封装卡住就续播不了」）：
-    // 旧版产出停滞/泵死/内层卡死一律直接降 Aether 或弹错误页，
-    // 重建只在断网恢复/回前台时触发，卡住即出局、续播位丢失。
-    // 现三路卡死先同 URL 重建会话（上限 3 次，lastPlayerTime 不动，
-    // 内层 resumeAt 续回原位、pending 等产出追上），重建耗尽才
-    // 降档/弹错；过期链优先走宿主重新取链，不拿旧链重建空转。
-    // 真播起来（推进越过基线+1s）计数清零，见 onTime。
-    private func rebuildAfterStall(_ s: RemuxSession?) -> Bool {
-        if handleExpiredLinkIfNeeded(s) { return true }
-        guard RemuxStallLogic.canRebuild(attempts: rebuildAttempts) else { return false }
-        rebuildAttempts += 1
-        statusText = "播放卡住，正在恢复…（第 \(rebuildAttempts) 次）"
-        attempt += 1
-        return true
-    }
-
     // body 拆小：原先三分支+MerlinPlayerView 21 参数+双 task 挤在一个表达式，
     // Swift type-check 超时（1360 行报错）。子视图/闭包全部拆出并显式标注类型。
     var body: some View {
@@ -3209,7 +3168,7 @@ struct RemuxPlayerView: View {
                 let dead = session?.pumpFailed == true
                     || (session != nil && session?.isFinished == false
                         && (session?.producedDuration ?? 0) - lastPlayerTime < 2)
-                if dead && RemuxStallLogic.canRebuild(attempts: rebuildAttempts) {
+                if dead && rebuildAttempts < 3 {
                     rebuildAttempts += 1
                     attempt += 1
                 }
@@ -3218,8 +3177,7 @@ struct RemuxPlayerView: View {
         }
         .onChange(of: scenePhase) { phase in
             // 回前台泵已死（后台被系统杀供流）：重建续原位置，不冻最后一帧
-            if phase == .active, session?.pumpFailed == true,
-               RemuxStallLogic.canRebuild(attempts: rebuildAttempts) {
+            if phase == .active, session?.pumpFailed == true, rebuildAttempts < 3 {
                 rebuildAttempts += 1
                 attempt += 1
             }
@@ -3243,16 +3201,6 @@ struct RemuxPlayerView: View {
     private var content: some View {
         if let localURL {
             playerView(localURL)
-                .overlay(alignment: .top) {
-                    if let edgeHint {
-                        Text(edgeHint)
-                            .font(.caption.bold()).foregroundStyle(.white)
-                            .padding(.horizontal, 14).padding(.vertical, 8)
-                            .background(.ultraThinMaterial, in: Capsule())
-                            .padding(.top, 64)
-                            .allowsHitTesting(false)
-                    }
-                }
         } else if let errorText {
             errorView(errorText)
         } else {
@@ -3260,38 +3208,24 @@ struct RemuxPlayerView: View {
         }
     }
 
-    // 参数改名 playerURL：旧名 localURL 影子 @State，failureHandler
-    // 里 localURL=nil 赋到参数常量编译不过（syntax gate 实锤）
-    private func playerView(_ playerURL: URL) -> some View {
+    private func playerView(_ localURL: URL) -> some View {
         let remuxSession = session
         let kernelBinding: Binding<String> = Binding(
             get: { "remux" },
             set: { onKernelChange($0) }
         )
-        // 内层卡死（进度冻结看门狗/item 失败）同样先原地重建续播，
-        // 不分自动/手动路由；旧版自动路由直接降 Aether、手动无回调
-        // 只剩内层错误页，卡住都续不回来。重建耗尽才降档/弹错。
-        let failureHandler: () -> Void = {
-            if rebuildAfterStall(session) { return }
-            if autoRouted {
-                onFallback()
-            } else {
-                localURL = nil
-                errorText = (session?.pumpFailureText ?? "播放卡住") + expiredHint(session)
-            }
+        var failureHandler: (() -> Void)? = nil
+        if autoRouted {
+            failureHandler = { onFallback() }
         }
-        // 总时长口径（RemuxStallLogic.displayTotal）：demuxer/
-        // 探针 EXTINF/宿主任一探到真总长就固定分母，不随产出
-        // 一段段涨；全探不到才以已产出兜底（G101，旧版恒回 0
-        // 进度条空转 --:--、拖动被守卫挡死）。未 finished 时
-        // autonext/跳片尾有 remuxUnfinished 守卫，不误触发播完。
-        remuxSession?.hostKnownTotalDuration = knownTotalDuration
+        // demuxer 探不到总时长（HLS/TS duration=0）时以已产出时长
+        // 兜底：旧版恒回 0，内层 totalTime=0、进度条空转 --:--、
+        // 拖动被 knownTotal>0 守卫挡死，真机报「重封装没进度条」。
+        // 未 finished 时 autonext/跳片尾有 remuxUnfinished 守卫，
+        // 产出时长冒充总长不会误触发播完。
         let stateProvider: () -> (duration: Double, finished: Bool) = {
-            (duration: RemuxStallLogic.displayTotal(
-                knownTotal: max(remuxSession?.duration ?? 0,
-                                remuxSession?.hostKnownTotalDuration ?? 0),
-                produced: remuxSession?.producedDuration ?? 0,
-                finished: remuxSession?.isFinished ?? false),
+            (duration: max(remuxSession?.duration ?? 0,
+                           remuxSession?.producedDuration ?? 0),
              finished: remuxSession?.isFinished ?? false)
         }
         var noticeText: String? = nil
@@ -3303,7 +3237,7 @@ struct RemuxPlayerView: View {
         // 不许内层写死切 Aether 被强制路由顶回
         let errorFallback: () -> Void = { onFallback() }
         return MerlinPlayerView(
-            url: playerURL,
+            url: localURL,
             headers: [:],
             title: title,
             danmakuInfoText: danmakuInfoText,
@@ -3315,17 +3249,6 @@ struct RemuxPlayerView: View {
                 if let baseline = rebuildResetBaseline, t > baseline + 1 {
                     rebuildResetBaseline = nil
                     rebuildAttempts = 0
-                }
-                // 重建/续播追赶期防冲位：新会话从 0 产出、内层先从
-                // 边缘播、pending 等产出追上续播位才 seek 落点，期间
-                // onTime 回的是边缘小值。旧版无条件覆盖 lastPlayerTime
-                // 并上抛宿主，续播位被冲回片头、再卡住只能从头续。
-                // 产出追过基线+10s 后 seek 应已落点，此时仍远低于
-                // 基线认现实（seek 失败/用户拖回），恢复正常记账。
-                if let baseline = rebuildResetBaseline, baseline > 5,
-                   t < baseline - 2,
-                   (session?.producedDuration ?? 0) < baseline + 10 {
-                    return
                 }
                 lastPlayerTime = t; onTime?(t)
             },
@@ -3353,7 +3276,7 @@ struct RemuxPlayerView: View {
             skipOutro: skipOutro
         )
         .ignoresSafeArea()
-        .id(playerURL.absoluteString)
+        .id(localURL.absoluteString)
     }
 
     private func errorView(_ message: String) -> some View {
@@ -3387,97 +3310,64 @@ struct RemuxPlayerView: View {
             .background(.ultraThinMaterial, in: Capsule())
     }
 
-    // 中途泵死/卡住信号：截断不当播完；卡住先原地重建续播
-    // （rebuildAfterStall 封顶 3 次），耗尽自动路由降档、手动显
-    // 错误页（可切内核/重试），不冻在最后一帧续播不了。
+    // 中途泵死信号：截断不当播完，自动路由降 Aether，手动显错误
     private func watchPump() async {
         guard localURL != nil else { return }
         var lastProduced: Double = -1
         var producedStall = 0
-        var lastHead: Double = -1
-        var headStall = 0
         while !Task.isCancelled {
             try? await Task.sleep(nanoseconds: 1_000_000_000)
             // BUG-21 抑制：切后台/锁屏/中断/断网期间供流停滞是预期，
             // 不判供流中断、不降档；恢复由 onResume/scenePhase 重建或自愈。
-            // P1-播2：手动暂停（含小窗里暂停）期间贴边缘停滞同理预期，
-            // 清零双判计数，恢复播放后重新计时（真死了仍会触发）。
             if interruptionMonitor.suppressesWatchdog
-                || UIApplication.shared.applicationState != .active
-                || playerPaused {
+                || UIApplication.shared.applicationState != .active {
                 producedStall = 0
-                headStall = 0
                 lastProduced = session?.producedDuration ?? lastProduced
-                lastHead = lastPlayerTime
-                edgeHint = nil
                 continue
             }
-            // 双判看门狗（RemuxStallLogic.verdict）：产出停滞 10s
-            // （泵/供字节挂住，含 produced==0 首片迟迟不出——旧版
-            // produced>0 守卫把这类卡死永久放行）或播放头停滞
-            // 12s/直播 8s（产出在涨/数据在前但 AVPlayer 不续播，
-            // 旧版只判产出、只能等内层 15s 冻结看门狗且自动路由
-            // 直接降档丢续播位）。产出追赶续播位期间播放头不动
-            // 只显等待提示不重建；背压产出领先远不触发；finished
-            // 不触发。拖越已产出贴边缘等待同样显提示，超时由
-            // 双判重建/耗尽降档作出口，不无限死等。
+            // P1-播2：手动暂停（含小窗里暂停，coordinator 同步真实状态）
+            // 期间产出贴边缘停滞是预期：清零停滞计数且不判 pumpFailed，
+            // 恢复播放后看门狗重新计时（真死了恢复后仍会触发回退）。
+            if playerPaused {
+                producedStall = 0
+                lastProduced = session?.producedDuration ?? lastProduced
+                continue
+            }
+            // 产出停滞看门狗：泵没死但不出新片（供字节挂住/直播源断流），
+            // 播放贴产出边缘 10 秒走回退/错误页，不冻在最后一帧点不动。
+            // 背压暂停产出时产出领先播放远，不触发；已 finished 不触发。
             if let session, !session.isFinished {
                 let produced = session.producedDuration
                 if produced > lastProduced + 0.1 {
                     lastProduced = produced
                     producedStall = 0
-                } else {
+                } else if produced > 0 && produced - lastPlayerTime < 2 {
                     producedStall += 1
-                }
-                if abs(lastPlayerTime - lastHead) > 0.1 {
-                    lastHead = lastPlayerTime
-                    headStall = 0
-                } else {
-                    headStall += 1
-                }
-                let verdict = RemuxStallLogic.verdict(
-                    headStallSeconds: headStall,
-                    producedStallSeconds: producedStall,
-                    produced: produced, head: lastPlayerTime,
-                    finished: false, paused: false, suppressed: false,
-                    isLive: isLive)
-                switch verdict {
-                case .ok:
-                    edgeHint = nil
-                case .waitEdge:
-                    edgeHint = RemuxStallLogic.edgeWaitHint(
-                        produced: produced, head: lastPlayerTime,
-                        knownTotal: max(session.duration,
-                                        session.hostKnownTotalDuration))
-                case .rebuildProducedStall, .rebuildHeadStall:
-                    let diag = session.pumpFailureText
-                    let hint = expiredHint(session)
-                    let reason = verdict == .rebuildProducedStall
-                        ? "产出停滞 \(producedStall)s" : "播放头停滞 \(headStall)s"
-                    NSLog("[Remux] stall verdict=%@ produced=%.1f head=%.1f attempts=%d",
-                          reason, produced, lastPlayerTime, rebuildAttempts)
-                    edgeHint = nil
-                    session.stop()
-                    if rebuildAfterStall(session) {
-                            // 原地重建续原位（过期链则宿主重新取链）
-                    } else if autoRouted {
-                        onFallback()
-                    } else {
-                        localURL = nil
-                        errorText = diag + "，" + reason
-                            + " 播放位 \(String(format: "%.1f", lastPlayerTime))s" + hint
+                    if producedStall >= 10 {
+                        let diag = session.pumpFailureText
+                        let hint = expiredHint(session)
+                        session.stop()
+                        if handleExpiredLinkIfNeeded(session) {
+                            // 宿主重新取链中，不降档不弹错
+                        } else if autoRouted {
+                            onFallback()
+                        } else {
+                            localURL = nil
+                            errorText = diag + "，产出停滞 10s 播放位 \(String(format: "%.1f", lastPlayerTime))s" + hint
+                        }
+                        return
                     }
-                    return
+                } else {
+                    producedStall = 0
                 }
             }
             if session?.pumpFailed == true {
                 let diag = session?.pumpFailureText ?? "重封装供流中断"
                 let hint = expiredHint(session)
                 let dead = session
-                edgeHint = nil
                 session?.stop()
-                if rebuildAfterStall(dead) {
-                    // 原地重建续原位（过期链则宿主重新取链）
+                if handleExpiredLinkIfNeeded(dead) {
+                    // 宿主重新取链中，不降档不弹错
                 } else if autoRouted {
                     onFallback()
                 } else {
@@ -3486,7 +3376,7 @@ struct RemuxPlayerView: View {
                 }
                 return
             }
-            if session?.isFinished == true { edgeHint = nil; return }
+            if session?.isFinished == true { return }
         }
     }
 
@@ -3532,7 +3422,6 @@ struct RemuxPlayerView: View {
                 }
             }
         }
-        s.hostKnownTotalDuration = knownTotalDuration
         session = s
         do {
             // 脱离主线程：建目录/起服务/等首片都在后台，主线程只收结果刷 UI
@@ -3551,13 +3440,6 @@ struct RemuxPlayerView: View {
             if Task.isCancelled { return }
             if handleExpiredLinkIfNeeded(s) {
                 // 宿主重新取链中，不降档不弹错
-            } else if rebuildAttempts > 0 && RemuxStallLogic.canRebuild(attempts: rebuildAttempts) {
-                // 卡住重建途中会话起不来：继续下一轮重建（计数封顶
-                // 3 不空转），不一失败就降档丢续播位。首轮起播失败
-                // （rebuildAttempts==0）不走这里，自动路由照旧快降。
-                rebuildAttempts += 1
-                statusText = "播放卡住，正在恢复…（第 \(rebuildAttempts) 次）"
-                attempt += 1
             } else if autoRouted {
                 // 自动路由失败不困死：降 Aether（能播优先），手动选才显错误
                 onFallback()

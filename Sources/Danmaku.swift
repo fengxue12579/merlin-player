@@ -29,32 +29,16 @@ enum DanmakuLoader {
 
     static func load(urlString: String,
                      timeout: TimeInterval = 15) async -> [DanmakuItem] {
-        // 正文端点同回环优先口径（自带/导入的私网地址多半是
-        // 机内服务下发的局域网 IP，发夹连不上先等满超时）：
-        // 127.0.0.1 同端口同路径先试（拒绝即刻返回），原址兜底；
-        // 公网/域名 commentURLVariants 原样单址不改写。
-        let variants = DanmakuSearch.commentURLVariants(urlString)
-        for (idx, candidate) in variants.enumerated() {
-            guard let url = URL(string: candidate),
-            let scheme = url.scheme?.lowercased(),
-            scheme == "http" || scheme == "https" else { continue }
-            // 回环变体封顶 5 秒：本机服务拒绝/回包都快，挂死
-            // 不拖满原址预算；原址（末位）用满调用方 timeout。
-            let budget = idx == variants.count - 1
-                ? timeout : min(timeout, 5)
-            var req = URLRequest(url: url, timeoutInterval: budget)
-            req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
-            forHTTPHeaderField: "User-Agent")
-            guard let (data, resp) = try? await URLSession.shared.data(for: req),
-            let http = resp as? HTTPURLResponse,
-            (200...299).contains(http.statusCode),
-            data.count <= maxBytes else { continue }
-            let items = parse(data)
-            if !items.isEmpty || idx == variants.count - 1 {
-                return items
-            }
-        }
-        return []
+        let trimmed = urlString.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+        let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return []}
+        var req = URLRequest(url: url, timeoutInterval: timeout)
+        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
+        forHTTPHeaderField: "User-Agent")
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+        let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+        data.count <= maxBytes else { return []}
+        return parse(data)
     }
 
     // 崩溃钳制（监工 F7）：源回 1e30/NaN/负数时 Int() 强转 trap 崩
@@ -265,9 +249,6 @@ struct DanmakuAnime: Identifiable {
 enum DanmakuSearch {
     /// 最近一次基址来源诊断（面板明说，不静默）。
     private(set) static var lastSourceDescription = "未探测"
-    /// 最近一次真拿到有效回包的基址（回环变体成功时记
-    /// 127.0.0.1 址，面板明示实际用的基址，不拿下发原址冒充）。
-    private(set) static var lastUsedBase: String? = nil
 
     /// 搜索基址缓存：loadChain 多变体逐个 search、每次都重探
     /// 猫源 setting/config（ensureReady+两路 GET），一轮匹配
@@ -283,12 +264,6 @@ enum DanmakuSearch {
         // 只折叠同一轮匹配的重复探测；「重新匹配」/手动搜索
         // 先 resetBasesCache，用户显式重试仍立即重探自愈。
         var negativeUntil: Date = .distantPast
-        // 来源描述随缓存走：旧版缓存命中不回写描述，面板
-        // 显示的是上一轮/未探测的旧话，与实际基址对不上。
-        // 缓存只存下发原址，回环展开在用时现算（见
-        // withLoopbackFallbacks），回环成功不进缓存也不会
-        // 被负缓存误伤：负缓存只在 setting/config 全空时写。
-        var sourceDescription: String = ""
         func valid(now: Date) -> Bool { !bases.isEmpty && now < expiresAt }
         func negativeValid(now: Date) -> Bool { now < negativeUntil }
     }
@@ -341,41 +316,27 @@ enum DanmakuSearch {
     }
 
     /// 设置页连通测试：真打一次搜索接口，区分连不上/HTTP 错/回包不对。
-    /// 私网基址同搜索口径回环优先试，结论明示实际连通的基址
-    /// （旧版只测原址：机内服务下发局域网 IP 时设置页报连不上，
-    /// 实际回环能通，误导用户改址）。
     static func probe(base raw: String) async -> String {
         guard let base = normalizeBase(raw) else {
             return "地址不合法：须 http(s):// 开头的 danmu_api 基址（不要填 /website/danmu/fe 前端页）"
         }
-        var lastNote = "连不上"
-        for candidate in withLoopbackFallbacks([base]) {
-            var comps = URLComponents(string: "\(candidate)/api/v2/search/anime")
-            comps?.queryItems = [URLQueryItem(name: "keyword", value: "test")]
-            guard let url = comps?.url else { return "地址不合法：拼不出搜索接口" }
-            var req = URLRequest(url: url)
-            req.timeoutInterval = candidate == base ? 8 : 5
-            do {
-                let (data, resp) = try await URLSession.shared.data(for: req)
-                let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
-                guard code == 200 else {
-                    lastNote = "连通但接口返回 HTTP \(code)，基址可能不对"
-                    continue
-                }
-                guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      obj["animes"] is [Any] else {
-                    lastNote = "连通但回包不是 danmu_api 搜索格式，基址可能不对"
-                    continue
-                }
-                lastUsedBase = candidate
-                return candidate == base
-                    ? "连通正常（\(candidate)）"
-                    : "连通正常（实际走回环 \(candidate)，原址 \(base) 未用）"
-            } catch {
-                lastNote = "连不上：\(error.localizedDescription)"
+        var comps = URLComponents(string: "\(base)/api/v2/search/anime")
+        comps?.queryItems = [URLQueryItem(name: "keyword", value: "test")]
+        guard let url = comps?.url else { return "地址不合法：拼不出搜索接口" }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 8
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
+            guard code == 200 else { return "连通但接口返回 HTTP \(code)，基址可能不对" }
+            guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  obj["animes"] is [Any] else {
+                return "连通但回包不是 danmu_api 搜索格式，基址可能不对"
             }
+            return "连通正常（\(base)）"
+        } catch {
+            return "连不上：\(error.localizedDescription)"
         }
-        return lastNote
     }
 
     /// 全部弹幕 API 基址（面板顺序：用户 API 在前、内置弹幕在后），去重。
@@ -389,18 +350,8 @@ enum DanmakuSearch {
         basesLock.lock()
         let cached = basesCache
         basesLock.unlock()
-        if cached.valid(now: Date()) {
-            if !cached.sourceDescription.isEmpty {
-                lastSourceDescription = cached.sourceDescription
-            }
-            return cached.bases
-        }
-        if cached.negativeValid(now: Date()) {
-            if !cached.sourceDescription.isEmpty {
-                lastSourceDescription = cached.sourceDescription
-            }
-            return []
-        }
+        if cached.valid(now: Date()) { return cached.bases }
+        if cached.negativeValid(now: Date()) { return [] }
         // 冷启动竞态：猫 Node 未就绪先等（实际端口可能已自愈改听），
         // 没装猫源时 ensureReady 立即返回不拖慢弹幕搜索
         _ = await CatNode.shared.ensureReady(timeout: 20)
@@ -435,8 +386,7 @@ enum DanmakuSearch {
                 basesLock.lock()
                 basesCache = BasesCache(
                     bases: found,
-                    expiresAt: Date().addingTimeInterval(basesCacheTTL),
-                    sourceDescription: lastSourceDescription)
+                    expiresAt: Date().addingTimeInterval(basesCacheTTL))
                 basesLock.unlock()
                 return found
             }
@@ -445,80 +395,9 @@ enum DanmakuSearch {
         }
         basesLock.lock()
         basesCache = BasesCache(
-            negativeUntil: Date().addingTimeInterval(basesNegativeTTL),
-            sourceDescription: lastSourceDescription
-                + "（失败负缓存 \(Int(basesNegativeTTL)) 秒，重新匹配/手动搜索立即重探）")
+            negativeUntil: Date().addingTimeInterval(basesNegativeTTL))
         basesLock.unlock()
         return []
-    }
-
-    /// 局域网基址回环变体:猫源setting下发内置弹幕为手机局域网
-    /// IP(真机192.168.31.77:9999),服务实际在机内Node监听,
-    /// 局域网发夹/本地网络权限下连不上恒0条;同端口127.0.0.1
-    /// 变体优先试、原址兜底(旧版变体排原址之后,每轮搜索先
-    /// 在发夹原址等满8秒超时才轮到回环,多标题变体逐个放大)。
-    /// 本机无服务时回环拒绝即刻返回,不拖慢真局域网服务(NAS等);
-    /// 回环回包形态不对/为空仍继续试原址,不劫持。公网/域名不改写。
-    static func loopbackVariant(_ base: String) -> String? {
-        guard var comps = URLComponents(string: base),
-              let host = comps.host else { return nil }
-        let parts = host.split(separator: ".").compactMap { Int($0) }
-        guard parts.count == 4 else { return nil }
-        let isPrivate = parts[0] == 10
-            || (parts[0] == 172 && (16...31).contains(parts[1]))
-            || (parts[0] == 192 && parts[1] == 168)
-        guard isPrivate else { return nil }
-        comps.host = "127.0.0.1"
-        return comps.string
-    }
-    static func withLoopbackFallbacks(_ bases: [String]) -> [String] {
-        // 逐基址「回环变体→原址」成对展开:面板顺序(用户API
-        // 在前、内置在后)不变,每址先试本机回环再试原址。
-        var out: [String] = []
-        for b in bases {
-            if let v = loopbackVariant(b), !out.contains(v) {
-                out.append(v)
-            }
-            if !out.contains(b) { out.append(b) }
-        }
-        return out
-    }
-
-    /// 猫源内置弹幕本机基址(setting urls 下发的内置项同址):
-    /// setting/config 探测全失败时搜索/取集仍直试回环,不被
-    /// 基址负缓存一并堵死(服务可能已起、只是setting端点坏)。
-    /// 手填基址时不用:用户填了就只用手填的,不擅自加源。
-    static let builtinLoopbackBase = "http://127.0.0.1:9999"
-    static func searchTargets(bases: [String],
-                              userConfigured: Bool) -> [String] {
-        let expanded = withLoopbackFallbacks(bases)
-        if expanded.isEmpty, !userConfigured {
-            return [builtinLoopbackBase]
-        }
-        return expanded
-    }
-    /// 取集目标:带命中源只查该源的回环/原址对(同服务两址,
-    /// 不跨源试同 animeId 串台);无源信息走全部基址展开。
-    static func episodeTargets(base: String?,
-                               bases: [String],
-                               userConfigured: Bool) -> [String] {
-        if let base {
-            return normalizeBase(base).map {
-                withLoopbackFallbacks([$0])
-            } ?? []
-        }
-        return searchTargets(bases: bases,
-                             userConfigured: userConfigured)
-    }
-    /// 正文 URL 变体:私网 host 改 127.0.0.1 同端口同路径
-    /// 优先、原址兜底;公网/域名/已回环原样单址。
-    static func commentURLVariants(_ urlString: String) -> [String] {
-        let trimmed = urlString
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let v = loopbackVariant(trimmed), v != trimmed else {
-            return trimmed.isEmpty ? [] : [trimmed]
-        }
-        return [v, trimmed]
     }
 
     static func baseURL() async -> String? { await bases().first }
@@ -526,8 +405,7 @@ enum DanmakuSearch {
     /// 返回 nil = 基址不可用；空数组 = 搜了没结果。两者面板文案不同，不许混。
     /// 多源按面板顺序逐个试（用户 API 死/空再试内置弹幕），首个非空结果为准。
     static func search(keyword: String) async -> [DanmakuAnime]? {
-        let all = searchTargets(bases: await bases(),
-                                userConfigured: !userBases().isEmpty)
+        let all = await bases()
         guard !all.isEmpty else { return nil }
         var anyValidResponse = false
         for base in all {
@@ -540,7 +418,6 @@ enum DanmakuSearch {
             let obj = await getJSON(url.absoluteString, timeout: 8),
             let arr = obj["animes"] as? [[String: Any]] else { continue }
             anyValidResponse = true
-            lastUsedBase = base
             let hits = arr.compactMap { o -> DanmakuAnime? in
                 // danmu_api 恒用 animeId 取集；bangumiId 另存不顶替
                 // （监工 F2 串命名空间）。无 animeId 的条目取不了集，
@@ -564,30 +441,23 @@ enum DanmakuSearch {
     /// 不回退第 1 集（旧版越界播第 1 集弹幕，错集静默上屏）。
     /// 只查命中源：animeId 跨源不通用，逐源试同一 id 会取到别源同 id 的番（串台）。
     /// base 为 nil 仅旧版落盘记忆无源信息时兼容逐源试，新路径恒带 base。
-    static func episodeCommentURL(animeId: Int, episode: Int, season: Int? = nil, base: String? = nil) async -> (url: String, episodeId: Int, episodeTitle: String, base: String)? {
-        // 取集同搜索回环优先:旧版只查命中源原址,搜索靠回环
-        // 命中后记住的是回环址还好,旧落盘记忆/手动选番存的
-        // 局域网原址取集恒超时,弹幕取不到。带源只查该源的
-        // 回环/原址对,不跨源试同 id 串台;回包带实际基址。
+    static func episodeCommentURL(animeId: Int, episode: Int, season: Int? = nil, base: String? = nil) async -> (url: String, episodeId: Int, episodeTitle: String)? {
         let targets: [String]
-        if base != nil {
-            targets = episodeTargets(base: base, bases: [],
-                                     userConfigured: true)
+        if let base {
+            // 带了命中源就只查它，基址非法也不逐源试同 id 串台
+            targets = normalizeBase(base).map { [$0] } ?? []
         } else {
-            targets = episodeTargets(
-                base: nil, bases: await bases(),
-                userConfigured: !userBases().isEmpty)
+            targets = await bases()
         }
-        for target in targets {
-            if let hit = await episodeCommentURL(base: target, animeId: animeId, episode: episode, season: season) {
-                lastUsedBase = target
+        for base in targets {
+            if let hit = await episodeCommentURL(base: base, animeId: animeId, episode: episode, season: season) {
                 return hit
             }
         }
         return nil
     }
 
-    private static func episodeCommentURL(base: String, animeId: Int, episode: Int, season: Int?) async -> (url: String, episodeId: Int, episodeTitle: String, base: String)? {
+    private static func episodeCommentURL(base: String, animeId: Int, episode: Int, season: Int?) async -> (url: String, episodeId: Int, episodeTitle: String)? {
         guard let obj = await getJSON("\(base)/api/v2/bangumi/\(animeId)", timeout: 8),
         let bangumi = obj["bangumi"] as? [String: Any],
         let eps = bangumi["episodes"] as? [[String: Any]], !eps.isEmpty else { return nil }
@@ -597,7 +467,7 @@ enum DanmakuSearch {
             titles: titles, declared: declared,
             episode: episode, season: season),
               let eid = safeInt(eps[idx]["episodeId"]) else { return nil }
-        return ("\(base)/api/v2/comment/\(eid)?format=xml", eid, titles[idx], base)
+        return ("\(base)/api/v2/comment/\(eid)?format=xml", eid, titles[idx])
     }
 
     /// 分段加载（R-55 getCommentsWithSegmentTime 口径）：长片按
@@ -607,100 +477,7 @@ enum DanmakuSearch {
                                   segmentTime: Double) -> String {
         let t = segmentTime.isFinite
             ? Int(min(max(segmentTime, 0), 604_800)) : 0
-        // 分段正文同回环口径:私网基址改本机回环拼址,
-        // 公网/域名原样(取正文 load 另有原址兜底变体链)。
-        let effective = loopbackVariant(base) ?? base
-        return "\(effective)/api/v2/comment/\(episodeId)?format=xml&segmentTime=\(t)"
-    }
-}
-
-// MARK: - 演员相关作品来源判定（纯逻辑，Person.swift 调用）
-//
-// 放置说明：Person.swift 不在单测 target 闭包内（project.yml
-// MerlinPlayerTests 只编 Models/Danmaku 等），纯逻辑暂置本文件
-// 才有单测覆盖；迁 Models.swift 时整段原样搬走即可（同
-// PersonNameMatch 先例），调用方与单测不改。
-// 口径：点演员必须出该演员相关作品，优先模块 person 入口的
-// 本源作品，其次模块站内搜索演员名的本源作品，TMDB 作品
-// 只作资料补充并明示来源，永不冒充本源相关作品；只有简介/
-// 没查到不算修好。
-enum PersonRelatedWorks {
-    enum Source: Equatable {
-        case modulePerson   // 模块 person/personCredits 本源作品
-        case moduleSearch   // 模块站内搜索演员名本源作品
-        case tmdbSupplement // TMDB 资料补充（非本源）
-        case none
-    }
-    static func source(personCreditsCount: Int,
-                       searchCount: Int,
-                       tmdbCount: Int) -> Source {
-        if personCreditsCount > 0 { return .modulePerson }
-        if searchCount > 0 { return .moduleSearch }
-        if tmdbCount > 0 { return .tmdbSupplement }
-        return .none
-    }
-    /// 名字变体（有序去重封顶 5）：原名→去空白→繁转简→简转繁
-    /// →第 2/3 字互换（桃木乃香奈→桃乃木香奈：站方把日文名
-    /// 字序写反的实况，只作搜索变体试探、不作身份断言，命中
-    /// 时 UI 明示用了变体）。2 字名不互换（玫瑰换序无意义且
-    /// 易误搜），非 CJK 名不互换。
-    static func nameVariants(_ raw: String) -> [String] {
-        let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty else { return [] }
-        var out: [String] = []
-        func add(_ v: String) {
-            let t = v.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !t.isEmpty, !out.contains(t) { out.append(t) }
-        }
-        add(name)
-        add(name.filter { !$0.isWhitespace })
-        add(DanmakuTitle.converted(name, traditionalToSimplified: true))
-        add(DanmakuTitle.converted(name, traditionalToSimplified: false))
-        let chars = Array(name.filter { !$0.isWhitespace })
-        if chars.count >= 3, chars[1] != chars[2],
-           chars.allSatisfy({ $0.unicodeScalars.allSatisfy {
-               $0.value > 0x2E7F } }) {
-            var swapped = chars
-            swapped.swapAt(1, 2)
-            add(String(swapped))
-        }
-        return Array(out.prefix(5))
-    }
-    static func isExactName(_ a: String, _ b: String) -> Bool {
-        let na = PersonNameMatch.normalize(a)
-        return !na.isEmpty && na == PersonNameMatch.normalize(b)
-    }
-    /// 用了变体才给说明串（UI 明示，不静默换名搜）。
-    static func variantNote(original: String, used: String) -> String? {
-        isExactName(original, used)
-            ? nil
-            : "按名字变体「\(used)」搜索（原名「\(original)」）"
-    }
-    /// 站内搜索结果归一为相关作品：剔人物条目（作品段不混
-    /// 人物卡、也防点回同一人物页死循环；人物条目下钻由
-    /// 调用方先试 personCredits）、按 id 去重；条目带演职
-    /// (peoples) 且有精确命中演员名（含变体）时只留命中集，
-    /// 无演职信息时信站内搜索相关性整表保留（作品名通常
-    /// 不含演员名，按标题含名过滤会把真作品全滤掉）。
-    static func works(from items: [Item],
-                      actorName: String,
-                      preferCastMatched: Bool = true) -> [Item] {
-        var seen = Set<String>()
-        let deduped = items.filter { item in
-            guard !item.isPersonItem else { return false }
-            let key = item.id.isEmpty ? "title:" + item.title : item.id
-            return seen.insert(key).inserted
-        }
-        let variants = nameVariants(actorName)
-        let castMatched = deduped.filter { item in
-            (item.peoples ?? []).contains { member in
-                variants.contains { isExactName(member.name, $0) }
-            }
-        }
-        // personCredits 下钻是权威作品表（preferCastMatched
-        // =false）：只去重剔人物，不按演职子集裁剪误丢作品
-        return Array((!preferCastMatched || castMatched.isEmpty
-                      ? deduped : castMatched).prefix(60))
+        return "\(base)/api/v2/comment/\(episodeId)?format=xml&segmentTime=\(t)"
     }
 }
 
@@ -1827,10 +1604,7 @@ final class DanmakuController: ObservableObject {
         matchedAnimeId = anime.animeId
         matchedBase = anime.base
         candidates = []
-        // 面板明示实际用的基址(回环成功显127.0.0.1址,
-        // 不拿下发局域网原址冒充,便于真机核回环是否生效)
-        sourceText = (manual ? "手动匹配" : "自动匹配")
-            + " · \(hit.base)"
+        sourceText = manual ? "手动匹配" : "自动匹配"
         statusText = "已匹配《\(anime.title)》第 \(episodeNumber) 集（源集名：\(hit.episodeTitle)）· \(loaded.count) 条"
         return true
     }
@@ -3039,12 +2813,10 @@ struct DanmakuPanel: View {
                         Button("导入弹幕") { controller.importURL(importText)}
                         .foregroundStyle(.white)
                     }
-                    .frame(maxWidth:.infinity, alignment:.leading)
                 }
             }
             .padding(18)
-            .frame(width: UIScreen.main.bounds.width > UIScreen.main.bounds.height ? 280 : min(320, UIScreen.main.bounds.width - 48), alignment:.leading)
-            .clipped()
+            .frame(width: UIScreen.main.bounds.width > UIScreen.main.bounds.height ? 280 : min(320, UIScreen.main.bounds.width - 48))
             .frame(maxHeight:.infinity)
             // 恒深色：regularMaterial 在浅色模式是白罩子、白字压白底
             // （2026-12-21 录屏弹幕面板整片发白实锤），与播放面板同深色

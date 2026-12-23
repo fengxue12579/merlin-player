@@ -5,7 +5,6 @@ import FSKit
 import UniformTypeIdentifiers
 import ImageIO
 import WebKit
-import CommonCrypto
 
 // 集号单源（退修片4二轮）：声明 episodeNumber 优先、集名解析次之，
 // 下标/集序不冒充集号。详情选集/资源匹配/播放上下文/弹幕共用，
@@ -27,20 +26,44 @@ enum Theme {
         ? UIColor(red: 0.13, green: 0.13, blue: 0.16, alpha: 1) : .white })
     static let separator = Color(UIColor { $0.userInterfaceStyle == .dark
         ? UIColor.white.withAlphaComponent(0.12) : UIColor.black.withAlphaComponent(0.08) })
-    // 主色/三方色/圆角/间距/动效单源 DesignTokens.swift（模块蓝/
-    // Emby绿/猫源橙），此处只引用不重定义（gate G117）
-    static let accent = MerlinDesignTokens.accent
-    static let accentSoft = MerlinDesignTokens.accentSoft
-    static let live = MerlinDesignTokens.live
+    static let accent = Color(red: 0.45, green: 0.35, blue: 0.95)
+    static let accentSoft = Color(red: 0.45, green: 0.35, blue: 0.95).opacity(0.12)
+    static let live = Color(red: 1, green: 0.23, blue: 0.19)
     // chip 未选描边：与 bg 边界对比 ≥3:1（旧未选白底对 bg 仅约 1.09:1）
     static let chipBorder = Color(UIColor { $0.userInterfaceStyle == .dark
         ? UIColor.white.withAlphaComponent(0.45) : UIColor.black.withAlphaComponent(0.45) })
-    typealias Radius = MerlinDesignTokens.Radius
-    typealias Space = MerlinDesignTokens.Space
-    typealias Motion = MerlinDesignTokens.Motion
-    static let embyGradient = MerlinDesignTokens.embyGradient
-    static let catGradient = MerlinDesignTokens.catGradient
-    static let gradient = MerlinDesignTokens.moduleGradient
+    // 圆角四档：8 小标签 / 12 按钮·海报 / 16 面板·浮层 / 20 大卡片（胶囊只给 chip/pill/LIVE）
+    enum Radius { static let s: CGFloat = 8; static let m: CGFloat = 12; static let l: CGFloat = 16; static let xl: CGFloat = 20 }
+    // 间距档：4/8/12/16/24，页面边距 16，分区间距 24
+    enum Space { static let xs: CGFloat = 4; static let s: CGFloat = 8; static let m: CGFloat = 12; static let l: CGFloat = 16; static let xl: CGFloat = 24 }
+    // 动效三档：fast 0.16（hint/气泡）/ base spring（控制层/chip/按压）/ drawer 0.28（面板）
+    enum Motion {
+        static let fast = Animation.easeOut(duration: 0.16)
+        static let base = Animation.spring(response: 0.34, dampingFraction: 0.86)
+        static let drawer = Animation.easeOut(duration: 0.28)
+        // 1.2.0 动效令牌表收口：横滚定位/详情入场/头图入场/骨架微光单源，
+        // 各页只引用令牌不再散写时长曲线（Views2/Cat 已按此名引用）
+        static let scroll = Animation.easeOut(duration: 0.3)
+        static let detailEnter = Animation.easeOut(duration: 0.32)
+        static let hero = Animation.easeOut(duration: 0.45)
+        static let shimmer = Animation.linear(duration: 1.2)
+            .repeatForever(autoreverses: false)
+    }
+    // Emby 来源卡图标渐变（渐变只许来源卡图标容器）
+    static let embyGradient = LinearGradient(
+        colors: [Color(red: 0.2, green: 0.75, blue: 0.45),
+                 Color(red: 0.1, green: 0.5, blue: 0.85)],
+        startPoint: .topLeading, endPoint: .bottomTrailing)
+    // 渐变只留来源卡图标容器一处品牌识别，选中态/按钮/控制层一律纯色（impeccable 收敛）
+    // 猫源来源卡图标渐变（橙，与模块紫/Emby绿蓝三方一眼区分，靠齐Rex分组卡）
+    static let catGradient = LinearGradient(
+        colors: [Color(red: 0.98, green: 0.55, blue: 0.2),
+                 Color(red: 0.92, green: 0.3, blue: 0.35)],
+        startPoint: .topLeading, endPoint: .bottomTrailing)
+    static let gradient = LinearGradient(
+        colors: [Color(red: 0.55, green: 0.35, blue: 0.98),
+                 Color(red: 0.25, green: 0.55, blue: 0.98)],
+        startPoint: .topLeading, endPoint: .bottomTrailing)
 }
 
 // 错误契约单源（Rex：空/失败给可读错误、不返 null、不静默错结构）：
@@ -68,37 +91,9 @@ enum HostErrorText {
             head = "\(action)失败"
         }
         // 内部诊断只进日志不上屏（真机：服务端未返回/字段格式类
-        // 原文外漏）；屏上只留人话+可重试。例外：模块自带
-        // 版本/主机链的脱敏诊断走 diagnostic() 次行上屏定点
-        // （SupJav 1.4.6 真机仍失败、错误页只有泛话无法区分
-        // 设备未更新/末跳 CF，2026-12-22）
+        // 原文外漏）；屏上只留人话+可重试
         if !r.isEmpty { NSLog("[HostError] action=%@ raw=%@", action, r) }
         return head + "，可重试"
-    }
-
-    /// 错误页诊断次行：模块名+设备现行版本恒显（先证设备装的
-    /// 是哪版）；原文含「已试 …→…」主机链时脱敏上屏（剥 URL
-    /// 查询串与长 token，只留 host/状态/形态），无链不编造。
-    static func diagnostic(_ raw: String, moduleName: String,
-                           moduleVersion: String) -> String {
-        var line = "模块 \(moduleName) v\(moduleVersion)"
-        let r = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let range = r.range(of: "已试 ") {
-            var chain = String(r[range.lowerBound...])
-            if let end = chain.firstIndex(of: "）") {
-                chain = String(chain[...end])
-            }
-            chain = chain.replacingOccurrences(
-                of: #"https?://([^/\s）]+)[^\s）]*"#,
-                with: "$1", options: .regularExpression)
-            chain = chain.replacingOccurrences(
-                of: #"[A-Za-z0-9_\-]{32,}"#,
-                with: "…", options: .regularExpression)
-            line += " · " + String(chain.prefix(220))
-        } else if r.contains("PLAYER_CONFIG") {
-            line += " · 播放页未返回 PLAYER_CONFIG（模块未带主机链，疑旧版）"
-        }
-        return line
     }
 }
 
@@ -172,120 +167,6 @@ struct FilterCollapseBar: View {
         .buttonStyle(PressableButtonStyle())
         .accessibilityLabel(expanded ? "收起筛选" : "展开筛选")
         .accessibilityValue(summary.isEmpty ? "全部" : summary)
-    }
-}
-
-// Rex1.3靠齐片3-6 长筛选可滚动选择器：选项多时横滚 chip
-// 找不到选中项，改竖向可滚动列表并打开即跳到当前选中项
-// （居中），>20 项带搜索过滤。模块分类/筛选、TMDB 年份/
-// 类型、详情选季共用；选中回调走调用方原接线，不另造状态。
-struct FilterPickerRequest: Identifiable {
-    let id = UUID()
-    var title: String
-    var options: [(id: String, label: String)]
-    var selectedId: String?
-    var onSelect: (String) -> Void
-}
-struct LongFilterPickerSheet: View {
-    let request: FilterPickerRequest
-    @Environment(\.dismiss) private var dismiss
-    @State private var query = ""
-    private var shown: [(id: String, label: String)] {
-        let q = query.trimmingCharacters(in: .whitespaces)
-        guard !q.isEmpty else { return request.options }
-        return request.options.filter {
-            $0.label.localizedCaseInsensitiveContains(q)
-        }
-    }
-    var body: some View {
-        NavigationStack {
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(spacing: 0) {
-                        ForEach(shown, id: \.id) { opt in
-                            Button {
-                                AddToFeedback.tap()
-                                request.onSelect(opt.id)
-                                dismiss()
-                            } label: {
-                                HStack(spacing: 10) {
-                                    Text(opt.label)
-                                        .font(.body.weight(
-                                            opt.id == request.selectedId
-                                                ? .bold : .regular))
-                                        .foregroundStyle(.primary)
-                                        .multilineTextAlignment(.leading)
-                                    Spacer(minLength: 8)
-                                    if opt.id == request.selectedId {
-                                        Image(systemName: "checkmark")
-                                            .font(.body.bold())
-                                            .foregroundStyle(Theme.accent)
-                                    }
-                                }
-                                .padding(.horizontal, 16)
-                                .padding(.vertical, 13)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .id(opt.id)
-                            Divider().padding(.leading, 16)
-                        }
-                        if shown.isEmpty {
-                            Text("没有匹配的选项")
-                                .font(.subheadline).foregroundStyle(.secondary)
-                                .padding(.vertical, 32)
-                        }
-                    }
-                }
-                .background(Theme.bg.ignoresSafeArea())
-                // 打开即跳当前选中项（无动画首跳，不从顶部滚过去）
-                .onAppear {
-                    if let sel = request.selectedId,
-                       request.options.contains(where: { $0.id == sel }) {
-                        proxy.scrollTo(sel, anchor: .center)
-                    }
-                }
-            }
-            .navigationTitle(request.title)
-            .navigationBarTitleDisplayMode(.inline)
-            .searchable(text: $query, prompt: "筛选选项")
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button { dismiss() } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
-                    }
-                    .accessibilityLabel("关闭")
-                }
-            }
-        }
-        .presentationDetents([.medium, .large])
-    }
-}
-extension View {
-    func filterPickerSheet(
-        _ request: Binding<FilterPickerRequest?>
-    ) -> some View {
-        sheet(item: request) { LongFilterPickerSheet(request: $0) }
-    }
-}
-/// chip 行尾「全部（n）」入口：长列表才显，点开选择器
-struct FilterPickerButton: View {
-    var count: Int
-    var action: () -> Void
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 3) {
-                Text("全部 \(count)")
-                Image(systemName: "chevron.down")
-            }
-            .font(.subheadline.bold())
-            .padding(.horizontal, 12).padding(.vertical, 7)
-            .background(Theme.accent.opacity(0.14), in: Capsule())
-            .foregroundStyle(Theme.accent)
-        }
-        .buttonStyle(PressableButtonStyle())
-        .accessibilityLabel("打开全部 \(count) 个选项")
     }
 }
 
@@ -683,7 +564,7 @@ struct PlayerLoadingView: View {
             Color.black.ignoresSafeArea()
             // 无海报/海报拉不到时不纯黑干等(f7黑屏):深色渐变底无条件垫,
             // 海报只作增强叠加
-            LinearGradient(colors: [Color(red:0.07,green:0.09,blue:0.14),
+            LinearGradient(colors: [Color(red:0.10,green:0.09,blue:0.16),
                                     Color.black],
                            startPoint: .top, endPoint: .bottom)
                 .ignoresSafeArea().allowsHitTesting(false)
@@ -1026,8 +907,6 @@ struct ModuleHomeView: View {
     // 条目 actions 长按（监工FAIL覆盖面）：与首页分区同口径，
     // running 串行防连点，refresh 认当前态 retryCurrent 重拉
     @State private var runningItemActionId: String? = nil
-    // 片3-6 长分类/长筛选选择器（>12 项出「全部」入口）
-    @State private var filterPicker: FilterPickerRequest? = nil
     @Namespace private var chipNS
 
     private var host: JSModuleHost { JSModuleHost(module: module) }
@@ -1039,7 +918,51 @@ struct ModuleHomeView: View {
                 // 搜索期保留 chip 行（旧版整行消失、内容上跳，取消搜索又顶下）；
                 // 点 chip 走 loadCategory 并清 searching，与猫源同口径
                 if !categories.isEmpty || !effectiveFilters.isEmpty {
-                    categoryRow
+                    if !categories.isEmpty {
+                    // 分类+子分类合并一行横滚（补-10）：旧版双 chip 行
+                    // 占两行高、子分类出现/消失整页跳版；子分类接在
+                    // 分类后以分隔线分段，选中滑动/点击接线不变。
+                    // chip 行不套横滚吸附（变宽 chip 吸附停位半截）
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(categories) { c in
+                                chip(c.name, active: selected?.id == c.id, slideId: "chip-cat",
+                                     select: { selected = c }) {
+                                    switching = true; pendingScrollTop = true
+                                    selectedChild = nil
+                                    filters = [:]
+                                    filterExpanded = false
+                                    Task { await loadCategory(reset: true) }
+                                }
+                            }
+                            if let kids = selected?.children, !kids.isEmpty {
+                                Rectangle().fill(Theme.separator)
+                                    .frame(width: 1, height: 18)
+                                Group {
+                                    chip("全部", active: selectedChild == nil, slideId: "chip-subcat",
+                                         select: { selectedChild = nil }) {
+                                        switching = true; pendingScrollTop = true
+                                        filters = [:]
+                                        filterExpanded = false
+                                        Task { await loadCategory(reset: true) }
+                                    }
+                                    ForEach(kids) { c in
+                                        chip(c.name, active: selectedChild?.id == c.id, slideId: "chip-subcat",
+                                             select: { selectedChild = c }) {
+                                            switching = true; pendingScrollTop = true
+                                            filters = [:]
+                                            filterExpanded = false
+                                            Task { await loadCategory(reset: true) }
+                                        }
+                                    }
+                                }
+                                .animation(nil, value: selected?.id)
+                            }
+                        }
+                        .padding(.horizontal, 16).padding(.vertical, 10)
+                    }
+                    .background(Theme.card)
+                    }
                     let f = effectiveFilters
                     if !f.isEmpty {
                         VStack(spacing: 0) {
@@ -1054,7 +977,25 @@ struct ModuleHomeView: View {
                                     .font(.caption).foregroundStyle(.secondary)
                             }
                             ForEach(f) { filter in
-                                filterRow(filter)
+                                HStack(alignment: .center, spacing: 8) {
+                                    Text(filter.name).font(.caption.bold())
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 44, alignment: .leading)
+                                    ScrollView(.horizontal, showsIndicators: false) {
+                                        HStack(spacing: 8) {
+                                            ForEach(filter.options) { opt in
+                                                chip(opt.name, active: (filters[filter.key] ?? "") == opt.value, slideId: "chip-\(filter.key)",
+                                                     select: { if effectiveCategory != nil { filters[filter.key] = opt.value } }) {
+                                                    guard effectiveCategory != nil else { return }
+                                                    switching = true; pendingScrollTop = true
+                                                    Task { await loadCategory(reset: true) }
+                                                }
+                                                .disabled(effectiveCategory == nil)
+                                                .opacity(effectiveCategory == nil ? 0.45 : 1)
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                         .padding(.horizontal, 16).padding(.bottom, 10)
@@ -1193,7 +1134,6 @@ struct ModuleHomeView: View {
         }
         .navigationTitle(module.name)
         .navigationBarTitleDisplayMode(.inline)
-        .filterPickerSheet($filterPicker)
         .searchable(text: $keyword, prompt: "搜索")
         .onChange(of: keyword) { newValue in
             if newValue.isEmpty && searching {
@@ -1216,185 +1156,6 @@ struct ModuleHomeView: View {
                 searching = true
                 await loadSearch(reset: true)
             } else if items.isEmpty { await loadHome() }
-        }
-    }
-
-    // 分类行抽出 body（type-check 跨度门禁）：逻辑零改动
-    @ViewBuilder private var categoryRow: some View {
-                    if !categories.isEmpty {
-                    // 分类+子分类合并一行横滚（补-10）：旧版双 chip 行
-                    // 占两行高、子分类出现/消失整页跳版；子分类接在
-                    // 分类后以分隔线分段，选中滑动/点击接线不变。
-                    // chip 行不套横滚吸附（变宽 chip 吸附停位半截）
-                    ScrollViewReader { catProxy in
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            if categories.count > 12 {
-                                FilterPickerButton(count: categories.count) {
-                                    filterPicker = FilterPickerRequest(
-                                        title: "分类",
-                                        options: categories.map {
-                                            (id: $0.id, label: $0.name) },
-                                        selectedId: selected?.id,
-                                        onSelect: { id in
-                                            guard let c = categories.first(
-                                                where: { $0.id == id }),
-                                                  selected?.id != c.id
-                                            else { return }
-                                            selected = c
-                                            switching = true
-                                            pendingScrollTop = true
-                                            selectedChild = nil
-                                            filters = [:]
-                                            filterExpanded = false
-                                            Task { await loadCategory(reset: true) }
-                                        })
-                                }
-                            }
-                            ForEach(categories) { c in
-                                chip(c.name, active: selected?.id == c.id, slideId: "chip-cat",
-                                     select: { selected = c }) {
-                                    switching = true; pendingScrollTop = true
-                                    selectedChild = nil
-                                    filters = [:]
-                                    filterExpanded = false
-                                    Task { await loadCategory(reset: true) }
-                                }
-                                .id("cat|" + c.id)
-                            }
-                            if let kids = selected?.children, !kids.isEmpty {
-                                Rectangle().fill(Theme.separator)
-                                    .frame(width: 1, height: 18)
-                                Group {
-                                    chip("全部", active: selectedChild == nil, slideId: "chip-subcat",
-                                         select: { selectedChild = nil }) {
-                                        switching = true; pendingScrollTop = true
-                                        filters = [:]
-                                        filterExpanded = false
-                                        Task { await loadCategory(reset: true) }
-                                    }
-                                    if kids.count > 12 {
-                                        FilterPickerButton(count: kids.count) {
-                                            filterPicker = FilterPickerRequest(
-                                                title: "子分类",
-                                                options: kids.map {
-                                                    (id: $0.id, label: $0.name) },
-                                                selectedId: selectedChild?.id,
-                                                onSelect: { id in
-                                                    guard let c = kids.first(
-                                                        where: { $0.id == id }),
-                                                          selectedChild?.id != c.id
-                                                    else { return }
-                                                    selectedChild = c
-                                                    switching = true
-                                                    pendingScrollTop = true
-                                                    filters = [:]
-                                                    filterExpanded = false
-                                                    Task { await loadCategory(reset: true) }
-                                                })
-                                        }
-                                    }
-                                    ForEach(kids) { c in
-                                        chip(c.name, active: selectedChild?.id == c.id, slideId: "chip-subcat",
-                                             select: { selectedChild = c }) {
-                                            switching = true; pendingScrollTop = true
-                                            filters = [:]
-                                            filterExpanded = false
-                                            Task { await loadCategory(reset: true) }
-                                        }
-                                        .id("sub|" + c.id)
-                                    }
-                                }
-                                .animation(nil, value: selected?.id)
-                            }
-                        }
-                        .padding(.horizontal, 16).padding(.vertical, 10)
-                    }
-                    .background(Theme.card)
-                    // 片3-6 选中分类跳入可见区（长列表选中在
-                    // 屏外时打开/切换都滚到选中 chip 居中）
-                    .onAppear {
-                        if let sel = selected,
-                           let idx = categories.firstIndex(
-                               where: { $0.id == sel.id }), idx >= 4 {
-                            catProxy.scrollTo("cat|" + sel.id, anchor: .center)
-                        }
-                    }
-                    .onChange(of: selected?.id) { _, newId in
-                        guard let newId,
-                              let idx = categories.firstIndex(
-                                  where: { $0.id == newId }), idx >= 4
-                        else { return }
-                        withAnimation(Theme.Motion.scroll) {
-                            catProxy.scrollTo("cat|" + newId, anchor: .center)
-                        }
-                    }
-                    }
-                    }
-    }
-
-    // 片3-6 单行筛选：>12 项出「全部」选择器入口，选中
-    // chip 打开/切换时滚入可见区；选择接线与旧 chip 一致
-    @ViewBuilder private func filterRow(_ filter: Category.Filter) -> some View {
-        HStack(alignment: .center, spacing: 8) {
-            Text(filter.name).font(.caption.bold())
-                .foregroundStyle(.secondary)
-                .frame(width: 44, alignment: .leading)
-            ScrollViewReader { proxy in
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        if filter.options.count > 12 {
-                            FilterPickerButton(count: filter.options.count) {
-                                filterPicker = FilterPickerRequest(
-                                    title: filter.name,
-                                    options: filter.options.map {
-                                        (id: $0.value, label: $0.name) },
-                                    selectedId: filters[filter.key] ?? "",
-                                    onSelect: { value in
-                                        guard effectiveCategory != nil,
-                                              filters[filter.key] != value
-                                        else { return }
-                                        filters[filter.key] = value
-                                        switching = true
-                                        pendingScrollTop = true
-                                        Task { await loadCategory(reset: true) }
-                                    })
-                            }
-                            .disabled(effectiveCategory == nil)
-                            .opacity(effectiveCategory == nil ? 0.45 : 1)
-                        }
-                        ForEach(filter.options) { opt in
-                            chip(opt.name, active: (filters[filter.key] ?? "") == opt.value, slideId: "chip-\(filter.key)",
-                                 select: { if effectiveCategory != nil { filters[filter.key] = opt.value } }) {
-                                guard effectiveCategory != nil else { return }
-                                switching = true; pendingScrollTop = true
-                                Task { await loadCategory(reset: true) }
-                            }
-                            .disabled(effectiveCategory == nil)
-                            .opacity(effectiveCategory == nil ? 0.45 : 1)
-                            .id("f|" + filter.key + "|" + opt.value)
-                        }
-                    }
-                }
-                .onAppear {
-                    let sel = filters[filter.key] ?? ""
-                    if let idx = filter.options.firstIndex(
-                        where: { $0.value == sel }), idx >= 4 {
-                        proxy.scrollTo("f|" + filter.key + "|" + sel,
-                                       anchor: .center)
-                    }
-                }
-                .onChange(of: filters[filter.key]) { _, newValue in
-                    guard let sel = newValue,
-                          let idx = filter.options.firstIndex(
-                              where: { $0.value == sel }), idx >= 4
-                    else { return }
-                    withAnimation(Theme.Motion.scroll) {
-                        proxy.scrollTo("f|" + filter.key + "|" + sel,
-                                       anchor: .center)
-                    }
-                }
-            }
         }
     }
 
@@ -1777,11 +1538,7 @@ struct PosterImage: View {
         if lazy {
             lazyRunning -= 1
             if !lazyWaiters.isEmpty && lazyRunning < 4 {
-                // lazy 池 FIFO(2026-12-22 录屏整屏等待重试):旧
-                // LIFO+失败2秒重试重入队头,先入队的可见图被
-                // 重试流反复插队饿死,整屏无一完成。先到先跑,
-                // 离屏排队仍由取消摘除不占位。普通图池 LIFO 不变。
-                wake = lazyWaiters.removeFirst().1; lazyRunning += 1
+                wake = lazyWaiters.removeLast().1; lazyRunning += 1
             }
         } else {
             fetchRunning -= 1
@@ -1856,140 +1613,6 @@ struct PosterImage: View {
             flightLock.unlock()
         }
         return ui
-    }
-    // 原生封面快路(2026-12-22 录屏黄果/麻豆整屏等待重试):
-    // 已知两模块的 image:// 封面方案(aggdrama v0.6.18
-    // aggcov/mdgw v1.1.12 mdgwcov,密钥/还原序与模块
-    // lazyImage 逐字同)由宿主 URLSession 直拉+CommonCrypto
-    // 本机还原,不再每张新起 JSContext evaluate 整模块
-    // (aggdrama 722KB)+JS http DNS预检+纯JS AES/base64
-    // 三趟 175KB 级 base64 JSON 过桥。任一步失败/形态
-    // 不符一律回落模块 lazyImage 原路,方案漂移不回归。
-    // 只认两模块 id+自家 scheme,其他模块 lazyImage 不动。
-    static func nativeLazyCover(module: JSModule,
-                                address: String) async -> Data? {
-        let isAgg = module.id == "forward.aggdrama"
-            && address.hasPrefix("image://aggcov?")
-        let isMdgw = module.id == "forward.mdgw"
-            && address.hasPrefix("image://mdgwcov?")
-        guard isAgg || isMdgw,
-              let comps = URLComponents(string: address) else {
-            return nil
-        }
-        var q: [String: String] = [:]
-        for item in comps.queryItems ?? [] {
-            if let v = item.value { q[item.name] = v }
-        }
-        guard let raw = q["u"], let url = URL(string: raw),
-              let scheme = url.scheme?.lowercased(),
-              scheme == "http" || scheme == "https",
-              url.host?.isEmpty == false else { return nil }
-        var req = URLRequest(url: url)
-        req.cachePolicy = .reloadIgnoringLocalCacheData
-        req.timeoutInterval = 15
-        req.setValue("image/*,*/*;q=0.8",
-                     forHTTPHeaderField: "Accept")
-        if isMdgw {
-            req.setValue("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
-                         forHTTPHeaderField: "User-Agent")
-            req.setValue("https://mdgw.com/",
-                         forHTTPHeaderField: "Referer")
-        } else {
-            switch q["e"] {
-            case "hguo":
-                req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
-                             forHTTPHeaderField: "User-Agent")
-                req.setValue("https://huangguoai.com/",
-                             forHTTPHeaderField: "Referer")
-                req.setValue("https://huangguoai.com",
-                             forHTTPHeaderField: "Origin")
-            case "yg":
-                req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
-                             forHTTPHeaderField: "User-Agent")
-                req.setValue("https://yeguodj.com/",
-                             forHTTPHeaderField: "Referer")
-                req.setValue("https://yeguodj.com",
-                             forHTTPHeaderField: "Origin")
-            case "md":
-                req.setValue("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-                             forHTTPHeaderField: "User-Agent")
-                req.setValue("https://madouai.xyz/",
-                             forHTTPHeaderField: "Referer")
-                req.setValue("https://madouai.xyz",
-                             forHTTPHeaderField: "Origin")
-            default:
-                req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
-                             forHTTPHeaderField: "User-Agent")
-            }
-        }
-        let fetched: Data
-        do {
-            let (data, resp) = try await URLSession.shared.data(for: req)
-            let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
-            guard (200...299).contains(status),
-                  data.count >= 100,
-                  data.count <= 8 * 1024 * 1024 else { return nil }
-            fetched = data
-        } catch { return nil }
-        func isImage(_ d: Data) -> Bool {
-            let b = [UInt8](d.prefix(12))
-            guard b.count >= 3 else { return false }
-            if b[0] == 0xff, b[1] == 0xd8, b[2] == 0xff { return true }
-            if b.count >= 4, b[0] == 0x89, b[1] == 0x50,
-               b[2] == 0x4e, b[3] == 0x47 { return true }
-            if b.count >= 12, b[0] == 0x52, b[1] == 0x49,
-               b[2] == 0x46, b[3] == 0x46, b[8] == 0x57,
-               b[9] == 0x45, b[10] == 0x42, b[11] == 0x50 {
-                return true
-            }
-            return b[0] == 0x47 && b[1] == 0x49 && b[2] == 0x46
-        }
-        func xor100(_ d: Data, _ key: String) -> Data {
-            var out = d
-            let kb = [UInt8](key.utf8)
-            for i in 0..<min(100, out.count) {
-                out[i] ^= kb[i % kb.count]
-            }
-            return out
-        }
-        func aesDecrypt(_ d: Data) -> Data? {
-            guard d.count >= 16, d.count % 16 == 0 else { return nil }
-            let key = [UInt8]("f5d965df75336270".utf8)
-            let iv = [UInt8]("97b60394abc2fbe1".utf8)
-            var out = Data(count: d.count + 16)
-            var moved = 0
-            let status = out.withUnsafeMutableBytes { outBuf in
-                d.withUnsafeBytes { inBuf in
-                    CCCrypt(CCOperation(kCCDecrypt),
-                            CCAlgorithm(kCCAlgorithmAES),
-                            CCOptions(kCCOptionPKCS7Padding),
-                            key, key.count, iv,
-                            inBuf.baseAddress, d.count,
-                            outBuf.baseAddress, outBuf.count,
-                            &moved)
-                }
-            }
-            guard status == CCCryptorStatus(kCCSuccess),
-                  moved > 0 else { return nil }
-            return out.prefix(moved)
-        }
-        if isImage(fetched) { return fetched }
-        // 还原序与模块 lazyImage 同:agg AES→XOR(2020-zq3-888);
-        // mdgw AES→AES+XOR(2019ysapp7527)→XOR。每路验魔数。
-        let dec = aesDecrypt(fetched)
-        if let dec, isImage(dec) { return dec }
-        if isMdgw {
-            if let dec {
-                let dx = xor100(dec, "2019ysapp7527")
-                if isImage(dx) { return dx }
-            }
-            let x = xor100(fetched, "2019ysapp7527")
-            if isImage(x) { return x }
-        } else {
-            let x = xor100(fetched, "2020-zq3-888")
-            if isImage(x) { return x }
-        }
-        return nil
     }
     /// 缓存键归一：同图不同防盗链头顺序/相对绝对形态只存一份；
     /// 头指纹进键防同 URL 不同头串图
@@ -2077,8 +1700,7 @@ struct PosterImage: View {
     // 旧版共用一键串色。
     static func cachedTint(urlString: String?, module: JSModule?,
                            baseURL: String? = nil,
-                           headers: [String: String]? = nil,
-                           memoryOnly: Bool = false) -> UIColor? {
+                           headers: [String: String]? = nil) -> UIColor? {
         let t = urlString?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard !t.isEmpty else { return nil }
         let key = (module?.id ?? baseURL ?? "") + "|" + t
@@ -2097,7 +1719,7 @@ struct PosterImage: View {
            let data = Data(base64Encoded: String(t[t.index(after: comma)...])) {
             ui = decodeDownsampled(data)
         }
-        if ui == nil, !memoryOnly, !t.hasPrefix("image://"), !t.hasPrefix("data:image"),
+        if ui == nil, !t.hasPrefix("image://"), !t.hasPrefix("data:image"),
            let disk = diskData(ck) { ui = decodeDownsampled(disk) }
         guard let ui, let tint = averageColor(of: ui) else { return nil }
         tintCache.setObject(tint, forKey: key as NSString)
@@ -2187,90 +1809,6 @@ struct PosterImage: View {
     static func clearDiskCache() {
         try? FileManager.default.removeItem(at: diskDir)
     }
-    // Rex1.3靠齐片3-5 首页缓存预热：列表到齐后把将滚到的
-    // 封面提前拉进内存/磁盘缓存（与 PosterImage 本体同
-    // cacheKey/同并发门/同负缓存，不另开拉图通道）。
-    // 边界：只预热普通 http(s) 图；image:// lazy 图走 JS
-    // 解密专用池、预热会挤可见图，不预热；data: 图无缓存
-    // 意义。已在内存/磁盘的跳过；单批封顶 24 张，新一批
-    // 作废上一批未跑完的（快滚换批不堆积）。
-    struct PreheatTarget {
-        var urlString: String?
-        var module: JSModule? = nil
-        var baseURL: String? = nil
-        var headers: [String: String]? = nil
-    }
-    private static var preheatGen = 0
-    static func preheat(_ targets: [PreheatTarget]) {
-        Self.flightLock.lock(); Self.preheatGen += 1; let gen = Self.preheatGen
-        Self.flightLock.unlock()
-        let batch = Array(targets.prefix(24))
-        guard !batch.isEmpty else { return }
-        Task.detached(priority: .utility) {
-            for target in batch {
-                Self.flightLock.lock(); let stale = gen != Self.preheatGen
-                Self.flightLock.unlock()
-                if stale || Task.isCancelled { return }
-                let t = target.urlString?
-                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                guard !t.isEmpty, !t.hasPrefix("image://"),
-                      !t.hasPrefix("data:image"),
-                      let parsed = Self.parse(t, baseURL: target.baseURL)
-                else { continue }
-                let ck = Self.cacheKey(t, baseURL: target.baseURL,
-                                  headers: target.headers)
-                if Self.imageCache.object(forKey: ck as NSString) != nil {
-                    continue
-                }
-                if FileManager.default.fileExists(
-                    atPath: Self.diskFile(ck).path) { continue }
-                _ = await Self.sharedFetch(key: ck) {
-                    var req = URLRequest(url: parsed.url)
-                    req.cachePolicy = .reloadIgnoringLocalCacheData
-                    req.timeoutInterval = 15
-                    ImageHeaderPolicy.merged(custom: target.headers,
-                                             embedded: parsed.headers)
-                        .forEach {
-                            req.setValue($0.value,
-                                         forHTTPHeaderField: $0.key)
-                        }
-                    // Emby 图片 token 走头（与本体同口径，origin
-                    // 精确匹配防前缀骗 token）
-                    if parsed.url.path.contains("/Items/"),
-                       parsed.url.path.contains("/Images/"),
-                       let data = UserDefaults.standard
-                           .data(forKey: "emby.servers.v1"),
-                       let servers = try? JSONDecoder()
-                           .decode([EmbyServer].self, from: data),
-                       let srv = servers.first(where: {
-                           EmbyClient.isSameOrigin(
-                               parsed.url.absoluteString,
-                               EmbyClient(server: $0).normalizedBase)
-                       }),
-                       let tok = CredentialStore
-                           .get("emby.token.\(srv.id)"), !tok.isEmpty {
-                        req.setValue(tok,
-                                     forHTTPHeaderField: "X-Emby-Token")
-                    }
-                    if req.value(forHTTPHeaderField: "User-Agent") == nil {
-                        req.setValue(
-                            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
-                            forHTTPHeaderField: "User-Agent")
-                    }
-                    guard let (data, resp) = try? await URLSession
-                        .shared.data(for: req),
-                          (resp as? HTTPURLResponse)
-                              .map({ $0.statusCode < 400 }) ?? true,
-                          let ui = Self.decodeDownsampled(data)
-                    else { return nil }
-                    Self.imageCache.setObject(ui, forKey: ck as NSString,
-                                         cost: Self.cacheCost(ui))
-                    Self.storeDisk(ck, data)
-                    return ui
-                }
-            }
-        }
-    }
     let urlString: String?
     var module: JSModule? = nil
     // 猫源相对封面（/proxy?…、pic/…）的解析基准（猫源 base）；Hamo/TMDB 不传
@@ -2315,7 +1853,7 @@ struct PosterImage: View {
     @State private var retryPending = false
     @State private var retryToken = UUID() // 换图作废旧重试任务（A→B→A不串）
     @State private var retryTask: Task<Void, Never>? = nil // 可取消，离屏不抢并发位
-    private func scheduleRetry(key: String, maxAttempts: Int = 4) {
+    private func scheduleRetry(key: String) {
         // 四视频片A：旧版 remaining>7 直接 failedURL 落空白占位且无后续
         // 重试；更甚自身拉取失败时 sharedFetch 先写 30 秒负缓存，
         // remaining 恒≈30>7，自动重试主路径是死代码，封面一失败就钉死。
@@ -2326,17 +1864,9 @@ struct PosterImage: View {
         if retryGen >= 1, fallbackURLStrings.contains(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty && $0 != normalized }) {
             retryPending = false; failedURL = identity; return
         }
-        guard retryGen < maxAttempts else { retryPending = false; failedURL = identity; return }
+        guard retryGen < 4 else { retryPending = false; failedURL = identity; return }
         let remaining = Self.negativeRemaining(key)
-        // lazy(maxAttempts 6)短退避 1.5/3/6/12/20:首轮冷失败
-        // 多为并发/DNS/连接未预热,等 15 秒级只显等待重试;
-        // 普通图原退避不变
-        let delay = (maxAttempts > 4
-            ? (retryGen == 0 ? 1.5 : retryGen == 1 ? 3.0
-               : retryGen == 2 ? 6.0 : retryGen == 3 ? 12.0
-               : max(remaining, 20.0))
-            : (retryGen == 0 ? 2.0 : retryGen == 1 ? 5.0
-               : max(remaining, 15.0)))
+        let delay = (retryGen == 0 ? 2.0 : retryGen == 1 ? 5.0 : max(remaining, 15.0))
             + Double.random(in: 0...(retryGen < 2 ? 1.5 : 0.8))
         let scheduledFor = identity
         let token = UUID(); retryToken = token
@@ -2458,45 +1988,17 @@ struct PosterImage: View {
                 // 在途去重+负缓存同网络路：同图多 cell 只调一次 lazyImage
                 let fetched = await Self.sharedFetch(key: lazyKey, lazy: true) {
                     struct LazyResult: Codable { var mimeType: String?; var base64: String }
-                    let startedAt = Date()
-                    // 原生快路优先(已知两方案),失败回落 JS 原路
-                    var data = await Self.nativeLazyCover(
-                        module: module, address: s)
-                    let viaNative = data != nil
-                    if data == nil {
-                        do {
-                            // address+url 双送:两模块认 address,
-                            // 部分 Rex lazyImage 认 url,只送一键
-                            // 另一类整屏引用无效(沙箱变体实测)
-                            let r: LazyResult = try await JSModuleHost(
-                                module: module).call(
-                                    "lazyImage",
-                                    params: ["address": s, "url": s])
-                            var b64 = r.base64.trimmingCharacters(
-                                in: .whitespacesAndNewlines)
-                            if b64.hasPrefix("data:"),
-                               let comma = b64.firstIndex(of: ",") {
-                                b64 = String(
-                                    b64[b64.index(after: comma)...])
-                            }
-                            data = Data(base64Encoded: b64,
-                                        options: .ignoreUnknownCharacters)
-                        } catch {
-                            NSLog("[Cover] lazyImage failed module=%@ ms=%d err=%@",
-                                  module.id,
-                                  Int(Date().timeIntervalSince(startedAt) * 1000),
-                                  String(describing: error))
-                            data = nil
-                        }
+                    let lazyResult: LazyResult?
+                    do {
+                        lazyResult = try await JSModuleHost(module: module)
+                            .call("lazyImage", params: ["address": s])
+                    } catch {
+                        NSLog("[Cover] lazyImage failed module=%@ err=%@",
+                              module.id, String(describing: error))
+                        lazyResult = nil
                     }
-                    guard let data else { return nil }
-                    let elapsedMs = Int(
-                        Date().timeIntervalSince(startedAt) * 1000)
-                    if elapsedMs > 4000 {
-                        NSLog("[Cover] lazyImage slow module=%@ ms=%d native=%@",
-                              module.id, elapsedMs,
-                              viaNative ? "yes" : "no")
-                    }
+                    guard let r = lazyResult,
+                          let data = Data(base64Encoded: r.base64) else { return nil }
                     // 先解码后入缓存（全量自查1）：旧版未验解码先
                     // setObject+落盘，模块返坏 base64/非图数据即
                     // 毒化内存+磁盘两层，后续恒命中坏图钉死失败
@@ -2516,11 +2018,7 @@ struct PosterImage: View {
                 }
                 if let fetched, !Task.isCancelled, normalized == s { decodedImage = (identity, fetched) }
                 else if fetched == nil, !Task.isCancelled, normalized == s {
-                    // lazy 重试预算 6 次(普通图 4 次不变):冷启动
-                    // 整屏并发首轮批量失败后,4 次在 91 秒录屏内
-                    // 耗尽/未耗尽都整屏等待重试;6 次短退避给
-                    // 连接池/DNS 预热后真恢复机会,耗尽仍落兜底
-                    scheduleRetry(key: lazyKey, maxAttempts: 6)
+                    scheduleRetry(key: lazyKey) // 耗尽由 scheduleRetry 落 failedURL 走兜底链
                 }
             }
         } else if let s = normalized, s.hasPrefix("data:image") {
@@ -2750,7 +2248,6 @@ struct DetailView: View {
     @State private var lineSheet: ResourceLineSheetData?
     @State private var selectedResourceId: String?
     @State private var qualityTab = "全部"
-    @State private var sourceFilter = "全部"
     // 子条目/相似推荐条目 actions 长按 running（监工FAIL覆盖面）
     @State private var runningItemActionId: String? = nil
     @ObservedObject var watchlist = WatchlistStore.shared
@@ -3023,8 +2520,13 @@ struct DetailView: View {
                                 in: RoundedRectangle(cornerRadius: Theme.Radius.xl))
                     .foregroundStyle(.white)
             }
-            // 片3-7 待看/播放列表拆开双钮带确认（与 TMDB 同款）
-            AddToGlassButtons(moduleId: module.id, item: item)
+            Button { watchlist.toggleModule(moduleId: module.id, item: item) } label: {
+                Image(systemName: watchlist.containsModule(moduleId: module.id, item: item) ? "bookmark.fill" : "bookmark")
+                    .font(.title3)
+                    .frame(width: 48, height: 48)
+                    .shadow(color: .black.opacity(0.08), radius: 6, y: 2)
+            }
+            .buttonStyle(PressableButtonStyle())
         }
     }
 
@@ -3229,34 +2731,20 @@ struct DetailView: View {
                 // 计数与列表同源（去重后条目）：旧版计数单独遍历，
                 // 与去重后 tab 列表口径可分叉，tab 数字对不上卡数
                 let resourceEntries = detailResourceEntries(d)
-                // 片3-7 按源（线路名）筛选：生效值认现存线路，
-                // 线路消失回全部；切源清显式选中同切 tab 口径
-                let sourceNames = Array(Set(resourceEntries.map { $0.2.name })).sorted()
-                let effectiveSource = sourceNames.contains(sourceFilter)
-                    ? sourceFilter : "全部"
-                let sourceEntries = effectiveSource == "全部" ? resourceEntries
-                    : resourceEntries.filter { $0.2.name == effectiveSource }
-                SourceFilterBar(
-                    sources: sourceNames,
-                    counts: Dictionary(grouping: resourceEntries,
-                                       by: { $0.2.name }).mapValues(\.count),
-                    selected: Binding(
-                        get: { effectiveSource },
-                        set: { sourceFilter = $0; selectedResourceId = nil }))
                 let qualityCounts = Dictionary(
-                    grouping: sourceEntries,
+                    grouping: resourceEntries,
                     by: { QualityBucket.bucket($0.2.name + " " + $0.3.name) }
                 ).mapValues(\.count)
                 // 高亮认生效值不认旧 state：旧档消失时全部高亮，与过滤
                 // 同口径；切 tab 清显式选中，绿勾/播放键改认新 tab 最优
-                let effectiveQualityTab = resolvedQualityTab(entries: sourceEntries)
+                let effectiveQualityTab = resolvedQualityTab(entries: resourceEntries)
                 QualityTabBar(selected: Binding(
                     get: { effectiveQualityTab },
                     set: { qualityTab = $0; selectedResourceId = nil }),
                     counts: qualityCounts)
                 let driveGroups: [(major: String, subs: [(sub: String, entries: [(String, Int, DetailResult.Source, DetailResult.Episode)])])] = {
-                    let tabOut = effectiveQualityTab == "全部" ? sourceEntries
-                        : sourceEntries.filter { QualityBucket.bucket($0.2.name + " " + $0.3.name) == effectiveQualityTab }
+                    let tabOut = effectiveQualityTab == "全部" ? resourceEntries
+                        : resourceEntries.filter { QualityBucket.bucket($0.2.name + " " + $0.3.name) == effectiveQualityTab }
                     return DriveGroup.groupTwoLevel(tabOut,
                         line: { $0.2.name },
                         bucket: { QualityBucket.bucket($0.2.name + " " + $0.3.name) },
@@ -3352,13 +2840,7 @@ struct DetailView: View {
                                                         ep.id, fallback: "\(bucket) · \(ep.name)"),
                                                     source: module.name,
                                                     desc: "\(bucket) · \(ep.name)",
-                                                    badgeText: source.name + " " + ep.name,
-                                                    cacheNote: ResourceCacheNote.module(
-                                                        moduleId: module.id,
-                                                        detailId: d.id,
-                                                        sourceId: source.id,
-                                                        episodeId: ep.id,
-                                                        episodeName: ep.name))
+                                                    badgeText: source.name + " " + ep.name)
                                                 Button {
                                                     selectedResourceId = entryId
                                                     let all = subGroup.entries
@@ -3376,13 +2858,7 @@ struct DetailView: View {
                                                                     e.3.id, fallback: "\(b) · \(e.3.name)"),
                                                                 source: module.name,
                                                                 desc: "\(b) · \(e.3.name)",
-                                                                badgeText: e.2.name + " " + e.3.name,
-                                                                cacheNote: ResourceCacheNote.module(
-                                                                    moduleId: module.id,
-                                                                    detailId: d.id,
-                                                                    sourceId: e.2.id,
-                                                                    episodeId: e.3.id,
-                                                                    episodeName: e.3.name))
+                                                                badgeText: e.2.name + " " + e.3.name)
                                                         },
                                                         selectedId: entryId,
                                                         onSelect: {
@@ -3473,27 +2949,25 @@ struct DetailView: View {
                                            || members[idx].isPersonMember {
                                         ModulePersonView(module: module, cast: members[idx])
                                     } else {
-                                        PersonView(name: name,
-                                                   knownForTitle: LiveClassifier.firstNonEmpty([d.title, item.title]),
-                                                   module: module)
+                                        PersonView(name: name)
                                     }
                                 } label: {
                                 VStack(spacing: 8) {
                                     ZStack {
-                                        // 占位统一首字圆（同 TMDB/Emby/猫源）：
-                                        // 旧版无图灰 person 图标、有图拉失败
-                                        // 灰占位盖首字，四详情四种占位
-                                        InitialIcon(name: name, size: 76, circle: true)
+                                        Circle().fill(Color.gray.opacity(0.15))
+                                            .frame(width: 76, height: 76)
                                         if idx < members.count,
                                            let avatar = LiveClassifier.firstNonEmpty([members[idx].avatar]) {
                                             PosterImage(urlString: avatar, module: module,
                                                         baseURL: module.imageBaseURL,
                                                         headers: members[idx].customHeaders
                                                             ?? d.customHeaders
-                                                            ?? item.customHeaders,
-                                                        transparentPlaceholder: true)
+                                                            ?? item.customHeaders)
                                                 .frame(width: 76, height: 76)
                                                 .clipShape(Circle())
+                                        } else {
+                                            Image(systemName: "person.fill")
+                                                .font(.title2).foregroundStyle(.gray.opacity(0.5))
                                         }
                                     }
                                     Text(name).font(.caption).foregroundStyle(.primary)
@@ -3872,13 +3346,6 @@ struct PlayerPage: View {
     // Aether 的防环凭据。旧版拿 kernel != "avplayer" 当防环，
     // 粘性/模块钉/默认选的 AV 也被当失败终点，身份压不过粘性
     @State private var aetherFailedURL: String? = nil
-    // 直播 FLV 宿主首帧看门狗记账（半糖连接中 App 镜像）：真首帧
-    // URL（onVideoSize 尺寸>0 / 位置真推进实锤，不认 loading 期
-    // playing=true）；liveRetryGeneration 进 FS/Aether 分支 .id，
-    // 重取同址（半糖 sid 固定拼址恒同 URL）/手动重试强制重挂，
-    // 旧版同 URL 不重挂、内层 fellBack 已置连接中无限。
-    @State private var liveFrameURL: String? = nil
-    @State private var liveRetryGeneration = 0
     // 已起播证据（本 URL 位置真推进过）：起播后不自动换内核、
     // 预探身份不中途重路由。旧守卫认 aetherTime<=2+成功粘性
     // 记录，直播/抑制粘性永不记成功、长播后失败仍自动切走，
@@ -4048,9 +3515,6 @@ struct PlayerPage: View {
         detectedLiveURL = nil; detectedVODURL = nil
         fsFailedURL = nil; remuxFailedURL = nil; nativeFallbackURL = nil
         aetherFailedURL = nil; currentDuration = nil; durationProbeURL = nil
-        // 切档清首帧账+强制重挂：同址档位头不同也重挂，旧档首帧
-        // 不遮蔽新档直播看门狗
-        liveFrameURL = nil; liveRetryGeneration += 1
         resetSuccessTracking()
         resetAutoFallbackRound()
     }
@@ -4260,11 +3724,10 @@ struct PlayerPage: View {
     private var subtitleDroppedNotice: String? {
         guard currentURL != nil, !probePending,
               !effectiveSubtitles.isEmpty else { return nil }
-        // 认 actualKernel 单源（与分支序同口径，含直播 FLV
-        // 分离音轨进 FS/Aether 例外，旧拼布尔会误报丢弃）
-        if actualKernel == "fsplayer" || actualKernel == "aether" {
-            return nil
-        }
+        let aetherBranch = (dolbyRoutedAether || hdrOriginalRoutedAether
+            || kernel == "aether" || kernel == "auto")
+            && !hasSeparateAudio
+        if !useRemux && (useFS || aetherBranch) { return nil }
         return "外挂字幕在当前内核不支持，已忽略（切 FS/Aether 可用）"
     }
     // 自动路由资格：选了「自动」，或没手动切、模块没钉内核且默认 Aether 时预探怪流
@@ -4355,72 +3818,18 @@ struct PlayerPage: View {
         }
         return []
     }
-    // 直播 FLV/RTMP 判定（半糖连接中 App 镜像，共享单源
-    // LiveFLVRoute，同 Views2 liveFLV）：起始/失败去向/首帧看门狗
-    // 全认此口径，自动链只许 FS<->Aether，永不 AV/重封装。
-    private var liveFLV: Bool {
-        LiveFLVRoute.isLiveFLV(isLive: isLiveStream,
-                               url: currentURL?.absoluteString ?? "")
-    }
-    // 当前实际在播内核（直播看门狗记账，与 fullscreen 分支序同
-    // 口径：重封装 > FS > Aether 分支 > AV；分离音轨直播 FLV
-    // 例外进 FS/Aether 无声有画面，不落不认 FLV 的 AV 死路）
-    private var actualKernel: String {
-        if useRemux { return "remux" }
-        if useFS { return "fsplayer" }
-        if (dolbyRoutedAether || hdrOriginalRoutedAether
-            || liveRemuxBlocked || kernel == "aether" || kernel == "auto")
-            && (!hasSeparateAudio || liveFLV) { return "aether" }
-        return "avplayer"
-    }
-    // 直播 FLV 宿主首帧看门狗触发（同 Views2）：12 秒无首帧实锤
-    // 即记坏当前内核换另一路，双坏落错误页明示重试；不等内层
-    // 30 秒看门狗（录屏连接中），也不落 AV/重封装。显性手动与
-    // 杜比身份不抢（杜比回 Aether/AV 终点既有口径不变）。
-    private func liveFLVFirstFrameTimeout(kernelAtStart: String,
-                                          urlAtStart: String) {
-        guard liveFLV, !explicitManualSelection, !isDolbyContent,
-              error == nil, currentURL?.absoluteString == urlAtStart,
-              actualKernel == kernelAtStart,
-              liveFrameURL != urlAtStart,
-              kernelAtStart == "fsplayer" || kernelAtStart == "aether"
-        else { return }
-        NSLog("[LiveFLV] first-frame timeout %.0fs kernel=%@ -> switch",
-              LiveFLVRoute.firstFrameTimeout, kernelAtStart)
-        if kernelAtStart == "fsplayer" { fsFailedURL = urlAtStart }
-        else { aetherFailedURL = urlAtStart }
-        StallMemory.record(line: stallLine, badKernel: kernelAtStart)
-        KernelStickiness.recordBad(line: stickyLine, kernel: kernelAtStart)
-        manualKernelChosenURL = nil; userManuallyChoseKernel = false
-        kernelManuallySet = true
-        resetSuccessTracking()
-        if let dest = LiveFLVRoute.afterFailure(
-            from: kernelAtStart, isLive: isLiveStream, url: urlAtStart,
-            fsFailed: fsFailedURL == urlAtStart,
-            aetherFailed: aetherFailedURL == urlAtStart) {
-            kernel = dest
-        } else {
-            error = "直播连接失败，FSPlayer 与 Aether 均无首帧，房间可能已下线或网络不通"
-            currentURL = nil
-        }
-    }
     private var useFS: Bool {
         // 同 Views2：杜比永不自动进 FS、FS 已失败本 URL 不再自动进，
         // 均只让本集显性手动（旧版 !isDolbyContent 在显性手动外层，
         // 手动选 FS 杜比落 AV、allowDolbyVision 成死接线）。
         // HDR10 设置原样时粘性/模块钉/卡顿选的 FS 不进（原样回 Aether，
         // 怪流搭车 probeRoutedFS 的 FS 直出除外，同 Views2 autoFS 口径）。
-        // 直播 FLV 自动链 FS 优先（半糖连接中 App 镜像）：kernel
-        // 残留 aether/avplayer/remux 自动值也不落 AV/重封装死路，
-        // 只让本集显性手动与杜比（外层守卫）；FS 已失败本 URL 后
-        // 外层挡回、落 Aether 分支不抢回成环。分离音轨直播 FLV
-        // 同例外：FS 无声有画面，AV 不认 FLV 是死路。
-        (!hasSeparateAudio || liveFLV)
+        !hasSeparateAudio
             && (explicitManualSelection
                 || (!isDolbyContent && fsFailedURL != currentURL?.absoluteString))
             && (explicitManualSelection
                 ? kernel == "fsplayer"
-                : hdrRoutedFS || probeRoutedFS || liveFLV
+                : hdrRoutedFS || probeRoutedFS
                     || (kernel == "fsplayer"
                         && !(isHDR10Content && !hdrToSDRSetting)))
     }
@@ -4466,18 +3875,10 @@ struct PlayerPage: View {
         // 名称判据（点播误判直播）、detail/item 自报被丢弃、线路名
         // hasPrefix 直播把「直播回放线路」误判，均在此收口。
         let cur = currentURL?.absoluteString
-        // 1.2.4 红果误判直播锁定：显式 isLive=false/type=vod/
-        // duration>0 点播实锤压无 ENDLIST 探针（EVENT 清单点播
-        // 完整清单也无 ENDLIST）；显式 true 仍直播。
+        if detectedLiveURL != nil && detectedLiveURL == cur { return true }
         if let v = resolved?.isLive ?? detail.isLive ?? sourceItem?.isLive {
             return v
         }
-        if LiveClassifier.typeIndicatesLive(
-            resolved?.type ?? detail.type ?? sourceItem?.type) == false {
-            return false
-        }
-        if let d = resolved?.duration, d > 0 { return false }
-        if detectedLiveURL != nil && detectedLiveURL == cur { return true }
         // ENDLIST 点播实锤压 type 形态：resolve 解码会把 m3u8+
         // duration<=0 哨兵折成 type=live，旧序 type 在纠回之前，
         // 清单实锤点播仍被合成 type 钉死直播（藏进度/选集/倍速）。
@@ -4658,10 +4059,6 @@ struct PlayerPage: View {
                                     .font(.footnote)
                                     .foregroundStyle(.white.opacity(0.8))
                                     .multilineTextAlignment(.center).padding(.horizontal)
-                                Text(HostErrorText.diagnostic(error, moduleName: module.name, moduleVersion: module.version))
-                                    .font(.caption2.monospaced())
-                                    .foregroundStyle(.white.opacity(0.65))
-                                    .multilineTextAlignment(.center).padding(.horizontal)
                                 Button("重试") { Task { await resolve() } }
                             }
                         }
@@ -4765,31 +4162,14 @@ struct PlayerPage: View {
                                             remuxFailedURL = url.absoluteString
                                             manualKernelChosenURL = nil; userManuallyChoseKernel = false // 自动降档不冒充显性手动，身份路由恢复
                                             KernelStickiness.recordBad(line: stickyLine, kernel: "remux")
-                                            liveFrameURL = nil
                                             resetSuccessTracking()
                                             StallMemory.record(line: stallLine, badKernel: "remux")
                                             kernelManuallySet = true
-                                            // 直播 FLV（显性手动重封装失败）：自动降档
-                                            // 只去 FS/Aether 未失败路，双坏错误页，
-                                            // 永不落不认 FLV 的 AV（半糖 App 镜像）
-                                            if liveFLV && !isDolbyContent {
-                                                if let dest = LiveFLVRoute.afterFailure(
-                                                    from: "remux", isLive: isLiveStream,
-                                                    url: url.absoluteString,
-                                                    fsFailed: fsFailedURL == url.absoluteString,
-                                                    aetherFailed: aetherFailedURL == url.absoluteString) {
-                                                    kernel = dest
-                                                } else {
-                                                    error = "直播连接失败，FSPlayer 与 Aether 均无首帧，房间可能已下线或网络不通"
-                                                    currentURL = nil
-                                                }
-                                            } else {
-                                                // 自动链 Aether→FS→重封装→AV：FS 已失败过不再回 Aether 互踢
-                                                kernel = hasSeparateAudio ? "avplayer"
-                                                    : hdrRoutedFS ? "fsplayer"
-                                                    : (fsFailedURL == url.absoluteString && !isDolbyContent && !isHDR10Content
-                                                       ? "avplayer" : "aether")
-                                            }
+                                            // 自动链 Aether→FS→重封装→AV：FS 已失败过不再回 Aether 互踢
+                                            kernel = hasSeparateAudio ? "avplayer"
+                                                : hdrRoutedFS ? "fsplayer"
+                                                : (fsFailedURL == url.absoluteString && !isDolbyContent && !isHDR10Content
+                                                   ? "avplayer" : "aether")
                                         },
                                         onExpiredLink: {
                                             // 过期重取同集封顶 1 次（半糖录屏循环）：
@@ -4816,7 +4196,7 @@ struct PlayerPage: View {
                                         autoNextEnabled: !continuousPlayDeclaredFalse,
                                         skipOutro: (isLiveStream || continuousPlayDeclaredFalse) ? 0 : Double(UserDefaults.standard.integer(forKey: "skipOutro." + detail.title)))
                             .ignoresSafeArea()
-                            .id("remux" + url.absoluteString + "\(episodeIndex)|" + episode.id + "|\(liveRetryGeneration)")
+                            .id("remux" + url.absoluteString + "\(episodeIndex)|" + episode.id)
                     } else if useFS {
                         makeFSPlayerTrialView(
                             url: url, headers: currentHeaders,
@@ -4866,7 +4246,6 @@ struct PlayerPage: View {
                             onPlayingChange: { if $0 { OrientationResolver.reassertOnFirstFrame() }; danmakuPlaying = $0 },
                             onRateChange: { playbackRate = $0 },
                             onVideoSize: { size in
-                                if size.width > 0 { liveFrameURL = url.absoluteString }
                                 OrientationResolver.autoRotateIfEnabled(videoSize: size, isLive: isLiveStream)
                             },
                             startAt: aetherStartAt,
@@ -4889,40 +4268,27 @@ struct PlayerPage: View {
                                     probeDolbyURL = url.absoluteString; probeHDRURL = nil
                                 }
                                 let wasHDR = isHDR10Content
-                                // 直播 FLV：FS 失败只去 Aether，Aether 也
-                                // 失败过落错误页（dest=nil），不落 AV/重封装
-                                // （旧链落 AV 又被挡回 Aether 不重挂连接中无限）
-                                let dest: String? = liveFLV && !isDolbyContent
-                                    ? LiveFLVRoute.afterFailure(
-                                        from: "fsplayer", isLive: isLiveStream,
-                                        url: url.absoluteString, fsFailed: true,
-                                        aetherFailed: aetherFailedURL == url.absoluteString)
-                                    : (isDolbyContent ? "avplayer"
-                                       : (wasHDR || remuxFailedURL == url.absoluteString
-                                          || liveRemuxBlocked)
-                                           ? "aether" : "remux")
+                                let dest = isDolbyContent ? "avplayer"
+                                    : (wasHDR || remuxFailedURL == url.absoluteString
+                                       || liveRemuxBlocked)
+                                        ? "aether" : "remux"
                                 fsFailedURL = url.absoluteString
                                 manualKernelChosenURL = nil; userManuallyChoseKernel = false
                                 KernelStickiness.recordBad(line: stickyLine, kernel: "fsplayer")
-                                liveFrameURL = nil
                                 resetSuccessTracking()
                                 StallMemory.record(line: stallLine, badKernel: "fsplayer")
                                 kernelManuallySet = true
                                 // HDR 路由进 FS 失败直接回 Aether（退修6），不经重封装再亮/黑一轮
                                 NSLog("[HDR] FS fail ep=%@ hdrRouted=%@ reason=%@ -> %@",
-                                      episode.id, wasHDR ? "yes" : "no", reason,
-                                      dest ?? "error-page")
-                                if let dest { kernel = dest } else {
-                                    error = "直播连接失败，FSPlayer 与 Aether 均无首帧，房间可能已下线或网络不通"
-                                    currentURL = nil
-                                }
+                                      episode.id, wasHDR ? "yes" : "no", reason, dest)
+                                kernel = dest
                             },
                             progressKey: progressKey,
                             allowDolbyVision: explicitManualSelection)
                             .ignoresSafeArea()
-                            .id("fsplayer" + url.absoluteString + "\(episodeIndex)|" + episode.id + "|\(liveRetryGeneration)")
+                            .id("fsplayer" + url.absoluteString + "\(episodeIndex)|" + episode.id)
                             .onAppear { NativePiPSession.shared.takeover(except: nil) }
-                    } else if (dolbyRoutedAether || hdrOriginalRoutedAether || liveRemuxBlocked || kernel == "aether" || kernel == "auto") && (!hasSeparateAudio || liveFLV) {
+                    } else if (dolbyRoutedAether || hdrOriginalRoutedAether || liveRemuxBlocked || kernel == "aether" || kernel == "auto") && !hasSeparateAudio {
                         makeAetherTrialView(url: url, headers: currentHeaders,
                                             onClose: { closeFullscreen() },
                                             onFullscreen: { OrientationResolver.toggleFullscreen() },
@@ -4973,35 +4339,17 @@ struct PlayerPage: View {
                                                 // 不进 FS 转 SDR；转 SDR 才进 FS，FS 已失败落 AV；
                                                 // 其余 FS 失败降重封装、重封装也失败落 AV 防互踢
                                                 KernelStickiness.recordBad(line: stickyLine, kernel: "aether")
-                                                liveFrameURL = nil
                                                 resetSuccessTracking()
                                                 StallMemory.record(line: stallLine, badKernel: "aether")
                                                 kernelManuallySet = true
                                                 aetherFailedURL = url.absoluteString
                                                 manualKernelChosenURL = nil; userManuallyChoseKernel = false
-                                                // 直播 FLV：Aether 失败只去 FS，FS 也
-                                                // 失败过落错误页，绝不落 AV（旧链落
-                                                // AV 又被挡回 Aether 不重挂、内层
-                                                // fellBack 已置连接中无限，半糖录屏）
-                                                if liveFLV && !isDolbyContent {
-                                                    if let dest = LiveFLVRoute.afterFailure(
-                                                        from: "aether", isLive: isLiveStream,
-                                                        url: url.absoluteString,
-                                                        fsFailed: fsFailedURL == url.absoluteString,
-                                                        aetherFailed: true) {
-                                                        kernel = dest
-                                                    } else {
-                                                        error = "直播连接失败，FSPlayer 与 Aether 均无首帧，房间可能已下线或网络不通"
-                                                        currentURL = nil
-                                                    }
-                                                } else {
-                                                    kernel = isDolbyContent ? "avplayer"
-                                                        : (isHDR10Content && !QualityBucket.hdrRouteFSEnabled
-                                                           ? "avplayer"
-                                                           : (fsFailedURL != url.absoluteString ? "fsplayer"
-                                                              : (isHDR10Content ? "avplayer"
-                                                                 : (remuxFailedURL != url.absoluteString && !liveRemuxBlocked ? "remux" : "avplayer"))))
-                                                }
+                                                kernel = isDolbyContent ? "avplayer"
+                                                    : (isHDR10Content && !QualityBucket.hdrRouteFSEnabled
+                                                       ? "avplayer"
+                                                       : (fsFailedURL != url.absoluteString ? "fsplayer"
+                                                          : (isHDR10Content ? "avplayer"
+                                                             : (remuxFailedURL != url.absoluteString && !liveRemuxBlocked ? "remux" : "avplayer"))))
                                             },
                                             // 粘性手动选的 Aether 黑屏不自动切走（同 Views2
                                             // autoRouteEligible 口径）；身份路由进的 Aether
@@ -5021,7 +4369,6 @@ struct PlayerPage: View {
                                             },
                                             onPlayingChange: { if $0 { OrientationResolver.reassertOnFirstFrame() }; danmakuPlaying = $0 },
                                             onVideoSize: { size in
-                                                if size.width > 0 { liveFrameURL = url.absoluteString }
                                                 OrientationResolver.autoRotateIfEnabled(videoSize: size, isLive: isLiveStream)
                                             },
                                             startAt: aetherStartAt,
@@ -5038,7 +4385,7 @@ struct PlayerPage: View {
                                             skipOutro: (isLiveStream || continuousPlayDeclaredFalse) ? 0 : Double(UserDefaults.standard.integer(forKey: "skipOutro." + detail.title)),
                                             progressKey: progressKey)
                             .ignoresSafeArea()
-                            .id("aether" + url.absoluteString + kernel + "\(episodeIndex)|" + episode.id + "|\(liveRetryGeneration)")
+                            .id("aether" + url.absoluteString + kernel + "\(episodeIndex)|" + episode.id)
                             // Aether 页接管：停旧 Native 小窗，防跨内核双播
                             .onAppear { NativePiPSession.shared.takeover(except: nil) }
                     } else {
@@ -5063,7 +4410,6 @@ struct PlayerPage: View {
                                           guard nativeFallbackURL != url.absoluteString else { return }
                                           nativeFallbackURL = url.absoluteString
                                           KernelStickiness.recordBad(line: stickyLine, kernel: "avplayer")
-                                          liveFrameURL = nil
                                           resetSuccessTracking()
                                           StallMemory.record(line: stallLine, badKernel: "avplayer")
                                           kernelManuallySet = true
@@ -5072,22 +4418,7 @@ struct PlayerPage: View {
                                           // 才成立，旧版手动 AV 的 HDR 集降 Aether 过亮）；分离音轨
                                           // 降重封装合流（已失败过不重进）；FS/重封装都失败过停
                                           // 错误页手动选，不回 Aether 互踢（同 Views2）。直播不进重封装。
-                                          // 直播 FLV（显性手动 AV 失败）：自动降档
-                                          // 只去 FS/Aether 未失败路，双坏错误页，
-                                          // 不回 AV/重封装死路（半糖 App 镜像）
-                                          if liveFLV && !isDolbyContent {
-                                              if let dest = LiveFLVRoute.afterFailure(
-                                                  from: "avplayer", isLive: isLiveStream,
-                                                  url: url.absoluteString,
-                                                  fsFailed: fsFailedURL == url.absoluteString,
-                                                  aetherFailed: aetherFailedURL == url.absoluteString) {
-                                                  NSLog("[Kernel] avplayer failure -> %@ pos=%.1f", dest, aetherTime)
-                                                  kernel = dest
-                                              } else {
-                                                  error = "直播连接失败，FSPlayer 与 Aether 均无首帧，房间可能已下线或网络不通"
-                                                  currentURL = nil
-                                              }
-                                          } else if let dest = KernelFallbackRoute.afterAVFailure(
+                                          if let dest = KernelFallbackRoute.afterAVFailure(
                                               isLive: isLiveStream,
                                               hasSeparateAudio: hasSeparateAudio,
                                               hdrRoutedFS: hdrRoutedFS,
@@ -5128,7 +4459,7 @@ struct PlayerPage: View {
                                       onCloseHost: { closeFullscreen() }, resumeAt: aetherTime,
                                       skipOutro: (isLiveStream || continuousPlayDeclaredFalse) ? 0 : Double(UserDefaults.standard.integer(forKey: "skipOutro." + detail.title)))
                         .ignoresSafeArea()
-                        .id("fs" + url.absoluteString + kernel + "\(episodeIndex)|" + episode.id + "|\(liveRetryGeneration)")
+                        .id("fs" + url.absoluteString + kernel + "\(episodeIndex)|" + episode.id)
                     }
                 } else if let error {
                     VStack(spacing: 16) {
@@ -5136,10 +4467,6 @@ struct PlayerPage: View {
                         Text(HostErrorText.human(error, action: "播放解析"))
                             .font(.footnote)
                             .foregroundStyle(.white.opacity(0.85))
-                            .multilineTextAlignment(.center).padding(.horizontal, 32)
-                        Text(HostErrorText.diagnostic(error, moduleName: module.name, moduleVersion: module.version))
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(.white.opacity(0.65))
                             .multilineTextAlignment(.center).padding(.horizontal, 32)
                         HStack(spacing: 14) {
                             Button("重试") { Task { await resolve() } }
@@ -5195,23 +4522,6 @@ struct PlayerPage: View {
             // 不触发 begin/end，横屏切集不转竖再转回
             .playerOrientation(isLive: isLiveStream)
             .statusBarHidden(true)
-            // 直播 FLV 首帧看门狗（半糖连接中 App 镜像）：按
-            // URL+内核+重试代次+集序起表，换内核/重取/切集自动
-            // 重起；首帧实锤后到期自检放行。显性手动/杜比不抢。
-            .task(id: liveFLV && !explicitManualSelection && !isDolbyContent
-                  && error == nil
-                  ? "\(currentURL?.absoluteString ?? "")|\(actualKernel)|\(liveRetryGeneration)|\(episodeIndex)"
-                  : "liveflv-off|\(liveRetryGeneration)") {
-                guard liveFLV, !explicitManualSelection, !isDolbyContent,
-                      error == nil, let urlAtStart = currentURL?.absoluteString,
-                      liveFrameURL != urlAtStart else { return }
-                let kernelAtStart = actualKernel
-                try? await Task.sleep(nanoseconds: UInt64(
-                    LiveFLVRoute.firstFrameTimeout * 1_000_000_000))
-                guard !Task.isCancelled else { return }
-                liveFLVFirstFrameTimeout(kernelAtStart: kernelAtStart,
-                                         urlAtStart: urlAtStart)
-            }
             .task(id: danmakuTaskID) {
                 // resolved 到位才 prepare：自带源与自动匹配一次定案，不先搜后被自带覆盖。
                 // 集号优先集名解析，解析不到用集序（废弃标题末数字组猜集）
@@ -5411,9 +4721,7 @@ struct PlayerPage: View {
     // 跨集/重进保持；选「自动」清粘性并抑制成功记录（自动路由结果不钉死）。
     // 直播不记粘性：直播守卫优先，手动重封装等选择不带进下一间/下一集。
     private func manualKernelChosen(_ k: String) {
-        // 手动选内核重开一轮：新内核未起播前失败可自动回退一次；
-        // 首帧账清零，旧内核帧不遮蔽新内核/回自动后看门狗
-        liveFrameURL = nil
+        // 手动选内核重开一轮：新内核未起播前失败可自动回退一次
         resetAutoFallbackRound()
         kernelManuallySet = true
         playerTypeKernelApplied = false
@@ -5486,7 +4794,6 @@ struct PlayerPage: View {
     // 预加载的健康判定（推进间隔正常且在播才算缓冲健康，卡顿/暂停不预载）。
     private func notePlaybackTime(actualKernel: String, time t: Double, urlString: String) {
         guard currentURL?.absoluteString == urlString, t.isFinite, t > 0 else { return }
-        liveFrameURL = urlString  // 位置真推进=首帧实锤（直播看门狗）
         let now = Date()
         // 回拖基线回落（退修片4二轮）：旧版 lastNoteTime 只增不减，
         // 回拖后 healthy 恒假，预载/成功判定停滞到播回原位；
@@ -5704,25 +5011,6 @@ struct PlayerPage: View {
         return (direct.trimmingCharacters(in: .whitespacesAndNewlines), hint)
     }
     private func fetchResolve(for ep: DetailResult.Episode) async throws -> ResolveResult {
-        // 1.2.4 AVDB 点磁力：磁力集直走本地 libtorrent 引擎，
-        // 不调模块 loadResource（不走 115）；ed2k 明示不支持。
-        if let route = ep.magnetRoute {
-            switch route {
-            case .magnet(let uri, _):
-                let pb = try await MagnetPlaybackService.shared
-                    .prepare(link: uri)
-                var r = ResolveResult(url: pb.url.absoluteString)
-                r.isLive = false
-                r.type = "vod"
-                NSLog("[Magnet] AVDB local play file=%@ url=%@",
-                      pb.file.fileName, pb.url.absoluteString)
-                return r
-            case .ed2kUnsupported:
-                throw NSError(domain: "MerlinMagnet", code: 1,
-                    userInfo: [NSLocalizedDescriptionKey:
-                        "ed2k 链接不支持，请选磁力线路"])
-            }
-        }
         var params: [String: Any] = [
             "itemId": detail.id, "sourceId": source.id, "episodeId": ep.id,
             "mediaTitle": detail.title, "episodeName": ep.name, "extra": [:]]
@@ -5861,10 +5149,7 @@ struct PlayerPage: View {
         resolved = r
         hlsVariantLabels = []; hlsVariantURLs = []; hlsVariantMaster = nil
         // 新一轮 resolve（切集/重试）：上集显性手动选择不带入本集，
-        // 杜比守卫对粘性/模块钉 FS 重新生效。入口 userManually
-        // 为真只可能是 resolve preserveLiveManual 保住的直播手动
-        // （其余路 resolve 已清），粘性手动在下方才置位不冒充。
-        let preservedLiveManual = userManuallyChoseKernel
+        // 杜比守卫对粘性/模块钉 FS 重新生效
         manualKernelChosenURL = nil
         // 同剧同线路粘性优先：已验证能播的内核挡模块自报 kernel 与预探
         // 直达 FS（kernelManuallySet 置位后 autoRouteEligible 为 false，
@@ -5981,28 +5266,6 @@ struct PlayerPage: View {
                   episode.id, r.type ?? "nil")
             error = "这个地址播不了，换一条线路试试"
         }
-        // 直播显性手动跨重取保留（同 Views2 reResolve 更新手动
-        // 作用域到新 URL）：resolve preserveLiveManual 保住 kernel
-        // 与 userManuallyChoseKernel，此处恢复显性作用域，起始/
-        // 看门狗不抢手动；双坏/失败清手动后重试不经此路。
-        if isLiveStream && preservedLiveManual {
-            manualKernelChosenURL = currentURL?.absoluteString
-        }
-        // 直播 FLV 默认 FS 起始（半糖连接中 App 镜像，共享单源
-        // startKernel）：压粘性/模块钉/卡顿/playerType/设置默认
-        // 选的 Aether/AV/重封装，只让显性手动与杜比；FS 已失败
-        // 本 URL 才 Aether 起始。currentURL 定案后判，档位/嗅探
-        // 选出的真 URL 与 isLiveStream 同口径，不拿 r.url 猜。
-        if let liveStart = LiveFLVRoute.startKernel(
-            isLive: isLiveStream, url: currentURL?.absoluteString ?? "",
-            fsFailed: fsFailedURL == currentURL?.absoluteString,
-            explicitManual: explicitManualSelection, dolby: isDolbyContent) {
-            if kernel != liveStart {
-                NSLog("[LiveFLV] start kernel %@ -> %@", kernel, liveStart)
-            }
-            kernel = liveStart
-            kernelManuallySet = true
-        }
     }
     private func resolve(expiredRefetch: Bool = false) async {
         resolveGen += 1; let gen = resolveGen
@@ -6022,12 +5285,6 @@ struct PlayerPage: View {
         // 与重取双循环）；切集/手动重试（非过期路）才清
         if !expiredRefetch { expiredRefetchCount = 0 }
         autoFSURL = nil; probeDoneURL = nil; probeGeneration += 1; probeDolbyURL = nil; probeHDRURL = nil; hdrNameRefutedURL = nil; detectedLiveURL = nil; detectedVODURL = nil; fsFailedURL = nil; if !expiredRefetch { remuxFailedURL = nil }; nativeFallbackURL = nil; aetherFailedURL = nil; currentDuration = nil; durationProbeURL = nil; resetSuccessTracking(); resetAutoFallbackRound()
-        // 重取/重试清账强制重挂（半糖连接中 App 镜像）：上方已清
-        // fs/aether/native 失败账，此处清首帧账并 bump 代次进
-        // FS/Aether 分支 .id，重取同址也重挂新内核实例；手动
-        // 重试（错误页/等待页 resolve）与过期重取同走此单入口，
-        // 非过期路另清过期计数（上方），回 FS 起始不残留双坏账。
-        liveFrameURL = nil; liveRetryGeneration += 1
         // 回退/模块钉残留不带入下一集：旧版 kernel+kernelManuallySet
         // 跨集残留，无粘性时上集回退落的 AV/重封装、模块钉的 FS
         // 直接成下一集起始且挡新模块钉。手动粘性由 applyResolved

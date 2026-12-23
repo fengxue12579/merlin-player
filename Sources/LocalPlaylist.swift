@@ -92,6 +92,9 @@ enum MouflonLocal {
         return out.count >= 4 ? out : nil
     }
 
+    static let mouflonRE = try! NSRegularExpression(
+        pattern: "_(\\d+)_([^_]+)_(\\d+)")
+
     /// 同 Worker decodeMouflonPlaylist：全有全无，占位 media.mp4
     /// 行换解密真址，剥全部 MOUFLON 标签。任一环失败回 nil。
     static func decode(_ text: String, pdkey: String) -> String? {
@@ -105,9 +108,7 @@ enum MouflonLocal {
             let uri = String(s.dropFirst("#EXT-X-MOUFLON:URI:".count))
                 .trimmingCharacters(in: .whitespaces)
             // 形态同 JS /_(\d+)_([^_]+)_(\d+)/
-            guard let re = try? NSRegularExpression(
-                      pattern: "_(\\d+)_([^_]+)_(\\d+)"),
-                  let m = re.firstMatch(
+            guard let m = Self.mouflonRE.firstMatch(
                       in: uri, range: NSRange(uri.startIndex..., in: uri)),
                   let r = Range(m.range(at: 2), in: uri)
             else { return nil }
@@ -150,7 +151,8 @@ enum MouflonLocal {
         for k in keys.keys.sorted() {
             if let v = keys[k], !tried.contains(v) { tried.append(v) }
         }
-        for pdkey in tried {
+        guard text.utf8.count <= 2_000_000 else { return nil }
+        for pdkey in tried.prefix(64) {
             if let decoded = decode(text, pdkey: pdkey) { return decoded }
         }
         return nil
@@ -336,7 +338,9 @@ final class LocalPlaylistServer {
 
     private func waitPort() -> Bool {
         // 首次注册同步等端口就绪（通常毫秒级），封顶 1.5 秒
-        for _ in 0..<150 {
+        if Thread.isMainThread { return false }
+        let cap = 150
+        for _ in 0..<cap {
             lock.lock(); let p = port; lock.unlock()
             if p > 0 { return true }
             Thread.sleep(forTimeInterval: 0.01)
@@ -502,7 +506,9 @@ final class LocalPlaylistServer {
                let map = try? JSONDecoder().decode(
                    [String: String].self, from: data), !map.isEmpty {
                 self.lock.lock()
-                for (k, v) in map { self.keys[k] = v }
+                for (k, v) in map where self.keys.count < 64 || self.keys[k] != nil {
+                    self.keys[k] = v
+                }
                 self.keysFetchedAt = Date()
                 self.lock.unlock()
             }

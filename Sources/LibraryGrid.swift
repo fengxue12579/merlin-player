@@ -353,28 +353,18 @@ struct LibraryEntryIcon: View {
     let entry: LibraryEntry
     let size: CGFloat
 
-    private var candidates: [String] {
-        entry.module?.libraryIconURLs ?? []
-    }
-
     var body: some View {
         ZStack {
             RoundedRectangle(cornerRadius: size * 0.22)
                 .fill(iconGradient)
-            if let text = entry.module?.libraryIconText {
-                // emoji/短文本形态 icon 直接显字，不当图片 URL 拉
-                Text(text)
-                    .font(.system(size: size * 0.5))
-            } else if let first = candidates.first {
-                // 候选链（落盘 icon→代码字面量→site favicon 三档）
-                // 走 PosterImage 三级缓存+兜底链逐档试；透明占位
-                // 露出底下符号，全档失败不留破图（G114）
+            if let icon = entry.module?.icon, !icon.isEmpty {
+                // 改走 PosterImage 三级缓存+命中计数（旧 AsyncImage 绕过缓存）；
+                // 透明占位露出底下符号，加载失败不留破图
                 Image(systemName: symbolName)
                     .font(.system(size: size * 0.42))
                     .foregroundStyle(.white)
-                PosterImage(urlString: first, module: entry.module,
+                PosterImage(urlString: icon, module: entry.module,
                             baseURL: entry.module?.imageBaseURL,
-                            fallbackURLStrings: Array(candidates.dropFirst()),
                             transparentPlaceholder: true)
                 .frame(width: size, height: size)
                 .clipShape(RoundedRectangle(cornerRadius: size * 0.22))
@@ -767,7 +757,6 @@ struct LibraryView: View {
                     GeometryReader { geo in
                         ScrollView {
                             VStack(alignment: .leading, spacing: 16) {
-                                if !store.pausedModules.isEmpty { modulePausedBanner }
                                 if !store.availableUpdates.isEmpty { moduleUpdateBanner }
                                 if editing { editBar }
                                 if searchQuery.isEmpty {
@@ -912,44 +901,6 @@ struct LibraryView: View {
                 }
             }
     ) }
-
-    /// 异常自动暂停横幅（Rex 1.3 靠齐片1）：明示哪个模块
-    /// 为何被暂停，一键恢复全部；单模块恢复走长按菜单。
-    private var modulePausedBanner: some View {
-        let paused = store.modules.filter {
-            store.pausedModules[$0.id] != nil
-        }
-        return HStack(spacing: 12) {
-            Image(systemName: "pause.circle.fill")
-                .foregroundStyle(Theme.accent)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("\(store.pausedModules.count) 个模块已自动暂停")
-                    .font(.subheadline.bold())
-                Text(paused.prefix(3).map { module in
-                    let reason = store.pausedModules[module.id]?
-                        .pauseReason ?? "行为异常"
-                    return "\(module.name)：\(reason)"
-                }.joined(separator: "；"))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-            }
-            Spacer(minLength: 8)
-            Button("一键恢复") { store.resumeAllPausedModules() }
-                .font(.subheadline.bold())
-                .buttonStyle(.borderedProminent)
-        }
-        .padding(12)
-        .background(Theme.accentSoft,
-                    in: RoundedRectangle(cornerRadius: Theme.Radius.m))
-    }
-
-    /// 条目暂停态（仅模块条目）：角标/菜单/无障碍共用
-    private func pausedState(_ entry: LibraryEntry)
-        -> ModulePauseState? {
-        guard let module = entry.module else { return nil }
-        return store.pausedModules[module.id]
-    }
 
     /// Rex 式更新横幅：查到新版常驻提示，一键更新全部
     private var moduleUpdateBanner: some View {
@@ -1158,9 +1109,7 @@ struct LibraryView: View {
             hoverZone == .center && draggingToken != entry.id
         let cellColumns: Int? = { if case .folder = context { return 3 }; return nil }()
         let cell = LibraryCell(title: entry.title, subtitle: entry.subtitle,
-                               badge: pausedState(entry) != nil
-                                   ? "已暂停"
-                                   : searchBadge(entry, context: context),
+                               badge: searchBadge(entry, context: context),
                                iconSize: iconSize(width: width, columns: cellColumns),
                                highlighted: highlighted) {
             LibraryEntryIcon(entry: entry, size: iconSize(width: width, columns: cellColumns))
@@ -1201,9 +1150,7 @@ struct LibraryView: View {
             }
         }
         .contextMenu { entryMenu(entry, context: context) }
-        .accessibilityLabel(pausedState(entry) != nil
-            ? "\(entry.title)，已自动暂停，\(entry.subtitle)"
-            : "\(entry.title)，\(entry.subtitle)")
+        .accessibilityLabel("\(entry.title)，\(entry.subtitle)")
     }
 
     @ViewBuilder
@@ -1214,12 +1161,8 @@ struct LibraryView: View {
         let highlighted = editing && hoverToken == token &&
             hoverZone == .center && draggingToken != token &&
             !(draggingToken.map { LibraryLayoutStore.isFolderToken($0) } ?? false)
-        let hasPausedMember = folder.memberIds.contains { memberId in
-            byId[memberId].flatMap { pausedState($0) } != nil
-        }
         let cell = LibraryCell(title: folder.name,
                                subtitle: "\(folder.memberIds.count) 个条目",
-                               badge: hasPausedMember ? "含已暂停模块" : nil,
                                iconSize: iconSize(width: width),
                                highlighted: highlighted) {
             LibraryFolderIcon(folder: folder, entriesById: byId,
@@ -1421,19 +1364,6 @@ struct LibraryView: View {
 
     @ViewBuilder
     private func entryMenu(_ entry: LibraryEntry, context: CellContext) -> some View {
-        // 已暂停模块一键恢复（Rex 1.3 靠齐片1）：原因明示，
-        // 恢复清计数、入口立即放行
-        if let module = entry.module,
-           let paused = store.pausedModules[module.id] {
-            Label("已自动暂停：\(paused.pauseReason ?? "行为异常")",
-                  systemImage: "pause.circle.fill")
-            Button {
-                store.resumeModule(moduleId: module.id)
-            } label: {
-                Label("恢复模块", systemImage: "play.circle.fill")
-            }
-            Divider()
-        }
         // Rex-only 模块（params/actions 声明、无
         // configSchemaJSON）也要配置入口；无任何声明不挂
         if let m = entry.module, RexDeclParser.hasConfigUI(module: m) {

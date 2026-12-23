@@ -1184,180 +1184,6 @@ struct JSModule: Codable, Identifiable, Hashable {
     }
 }
 
-// 媒体库图标候选链（2026-12-22 录屏片2，G114）：真因不是别名
-// 没认——合集清单 53 条 widgets 无一带 icon、模块代码 53 个仅
-// 10 个写了 icon/iconurl 字面量（花猫写了 iconurl 故独有图），
-// 其余 metadata 只有 site。刷新订阅无米下锅、已装 icon 落盘
-// 为空永远补不上。候选链：落盘 icon → 代码 metadata 字面量
-// icon/iconurl（已装未刷新也认）→ site/baseUrl 源站 favicon
-// 三档（ico/apple-touch/png，PosterImage 兜底链逐档试，HTML
-// 兜底页/403 解码失败自动落下一档）。纯派生不改落盘结构，
-// 结果按 id+代码长+icon+baseUrl 缓存，列表逐格不重扫代码。
-extension JSModule {
-    /// 空串/纯空白 icon 归 nil：清单 icon:"" 落盘成空串会堵死
-    /// 一切 `icon == nil` 回填判定（ASMRHoney icon:"" 实况）。
-    static func normalizedIcon(_ raw: String?) -> String? {
-        guard let t = raw?.trimmingCharacters(
-            in: .whitespacesAndNewlines), !t.isEmpty else { return nil }
-        return t
-    }
-
-    /// emoji/短文本形态 icon（非 URL 非 data 非相对路径）：
-    /// 渲染走 Text，不进图片候选链也不被 favicon 覆盖。
-    var libraryIconText: String? {
-        guard let t = Self.normalizedIcon(icon), t.count <= 4,
-              !t.contains("/"), !t.contains("."),
-              !t.contains(":") else { return nil }
-        return t
-    }
-
-    private enum IconCandidateCache {
-        static var map: [String: [String]] = [:]
-        static let lock = NSLock()
-    }
-
-    var libraryIconURLs: [String] {
-        let key = [id, String(code.count), icon ?? "", baseUrl ?? ""]
-            .joined(separator: "\u{1}")
-        IconCandidateCache.lock.lock()
-        if let hit = IconCandidateCache.map[key] {
-            IconCandidateCache.lock.unlock()
-            return hit
-        }
-        IconCandidateCache.lock.unlock()
-        let derived = Self.deriveIconCandidates(
-            icon: icon, code: code, baseUrl: baseUrl)
-        IconCandidateCache.lock.lock()
-        if IconCandidateCache.map.count > 512 {
-            IconCandidateCache.map = [:]
-        }
-        IconCandidateCache.map[key] = derived
-        IconCandidateCache.lock.unlock()
-        return derived
-    }
-
-    static func deriveIconCandidates(icon: String?, code: String,
-                                     baseUrl: String?) -> [String] {
-        let segment = metadataSegment(code)
-        let siteLiteral = literalValue(
-            in: segment,
-            keys: ["site", "baseUrl", "baseURL",
-                   "imageBaseUrl", "imageBaseURL"])
-        let codeIcon = literalValue(
-            in: segment,
-            keys: ["iconurl", "iconUrl", "iconURL", "icon"])
-        let base = [siteLiteral, baseUrl]
-            .compactMap { validatedOrigin($0) }.first
-        var out: [String] = []
-        func append(_ candidate: String?) {
-            guard let candidate, !out.contains(candidate) else { return }
-            out.append(candidate)
-        }
-        append(resolvedIcon(icon, base: base))
-        append(resolvedIcon(codeIcon, base: base))
-        if let base, !isMisbrandHost(base) {
-            for path in ["/favicon.ico", "/apple-touch-icon.png",
-                         "/favicon.png"] {
-                append(base + path)
-            }
-        }
-        return out
-    }
-
-    /// metadata 区：WidgetMetadata 起 6000 字、截到 modules 数组
-    /// 前（入口级 iconurl/site 不冒充模块图标）；无 WidgetMetadata
-    /// 的 hawk 形态认代码头 6000 字同口径截断。
-    private static func metadataSegment(_ code: String) -> String {
-        var start = code.startIndex
-        if let re = RegexCache.regex("WidgetMetadata\\s*="),
-           let m = re.firstMatch(
-               in: code,
-               range: NSRange(code.startIndex..., in: code)),
-           let r = Range(m.range, in: code) {
-            start = r.lowerBound
-        }
-        let end = code.index(start, offsetBy: 6000,
-                             limitedBy: code.endIndex) ?? code.endIndex
-        var segment = String(code[start..<end])
-        if let re = RegexCache.regex(
-               "[\"']?modules[\"']?\\s*:\\s*\\["),
-           let m = re.firstMatch(
-               in: segment,
-               range: NSRange(segment.startIndex..., in: segment)),
-           let r = Range(m.range, in: segment) {
-            segment = String(segment[..<r.lowerBound])
-        }
-        return segment
-    }
-
-    /// metadata 字面量字段：键可带引号（JSON 式 "site":）、值须
-    /// 引号字符串；变量形态（site: HOST）不认、不猜。键名前不
-    /// 许粘标识符字符，防 myicon/siteKey 误命中。
-    private static func literalValue(in segment: String,
-                                     keys: [String]) -> String? {
-        for key in keys {
-            let pattern = "(?<![A-Za-z0-9_$])[\"']?" + key
-                + "[\"']?\\s*:\\s*[\"']([^\"']+)[\"']"
-            guard let re = RegexCache.regex(pattern),
-                  let m = re.firstMatch(
-                      in: segment,
-                      range: NSRange(segment.startIndex...,
-                                     in: segment)),
-                  m.numberOfRanges > 1,
-                  let r = Range(m.range(at: 1), in: segment)
-            else { continue }
-            if let v = normalizedIcon(String(segment[r])) {
-                return v
-            }
-        }
-        return nil
-    }
-
-    /// icon 形态归一：data/image 直通、绝对 http(s) 直通、协议
-    /// 相对补 https、相对路径按 site/baseUrl 源站解析；emoji/
-    /// 短文本与异 scheme 回 nil 不进图片链。
-    private static func resolvedIcon(_ raw: String?,
-                                     base: String?) -> String? {
-        guard let t = normalizedIcon(raw) else { return nil }
-        if t.hasPrefix("data:image") || t.hasPrefix("image://") {
-            return t
-        }
-        if t.hasPrefix("//") { return "https:" + t }
-        if let u = URL(string: t), let scheme = u.scheme?.lowercased(),
-           scheme == "http" || scheme == "https", u.host != nil {
-            return t
-        }
-        guard t.contains("/") || t.contains("."),
-              !t.contains(":"), let base,
-              let baseURL = URL(string: base),
-              let joined = URL(string: t, relativeTo: baseURL)?
-                  .absoluteURL,
-              joined.host != nil else { return nil }
-        return joined.absoluteString
-    }
-
-    private static func validatedOrigin(_ raw: String?) -> String? {
-        guard let t = normalizedIcon(raw),
-              let comps = URLComponents(string: t),
-              let scheme = comps.scheme?.lowercased(),
-              scheme == "http" || scheme == "https",
-              let host = comps.host, !host.isEmpty else { return nil }
-        var origin = scheme + "://" + host
-        if let port = comps.port { origin += ":\(port)" }
-        return origin
-    }
-
-    /// site 指向代码仓/网盘而非站方本身时不拼 favicon，
-    /// 免媒体库挂 GitHub/Drive 标志冒充模块图标（聚合弹幕/
-    /// 다현/ONE 实况）；这类模块维持默认符号或等模块补 iconurl。
-    private static func isMisbrandHost(_ origin: String) -> Bool {
-        guard let host = URLComponents(string: origin)?.host?
-            .lowercased() else { return true }
-        return host == "github.com" || host == "drive.google.com"
-            || host.hasSuffix(".github.io")
-    }
-}
-
 // Rex 入口枚举子分类（2026-12-22 溏心次元分类空）：video 入口
 // 的分类型 enumeration 选项作二级 chip，子 id 编码入口/参数/值，
 // 宿主 resolve/compose 解码注入枚举参数。纯函数单源，测试直达。
@@ -2554,108 +2380,6 @@ enum LoadResourceDeclarationCache {
     }
 }
 
-/// 磁力拦截判定单源（1.2.4 片B）：magnet: 原链与 AVDB 选集
-/// link avdb:mag:<mid>:<hash> 归一成本地磁力线路，点选直走
-/// 本地 libtorrent（MagnetPlaybackService）不走 115 离线；
-/// ed2k 与 avdb 32 位 hex（AVDB-Hamo.js 同口径：32 位是
-/// ed2k 记录）明示不支持。本类型只做字符串判定、不依赖
-/// Magnet.swift（Models 编入单测 target，Magnet 不编入），
-/// 引擎侧 MagnetLink.parse 复用本判定归一。
-enum MagnetRoute: Equatable {
-    /// 归一磁力 URI（avdb 链合成 magnet:?xt=urn:btih:<hash>，
-    /// magnet 原链原样保留 tracker）+ info hash（小写）
-    case magnet(uri: String, infoHash: String)
-    case ed2kUnsupported(hash: String?)
-    var isMagnet: Bool {
-        if case .magnet = self { return true }
-        return false
-    }
-    var normalizedLink: String? {
-        if case .magnet(let uri, _) = self { return uri }
-        return nil
-    }
-    static func classify(_ raw: String?) -> MagnetRoute? {
-        guard let raw else { return nil }
-        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        let low = s.lowercased()
-        if low.hasPrefix("ed2k://") {
-            let hash = s.split(separator: "|")
-                .first { $0.count == 32 && $0.allSatisfy(\.isHexDigit) }
-            return .ed2kUnsupported(
-                hash: hash.map { String($0).lowercased() })
-        }
-        if low.hasPrefix("avdb:mag:") {
-            // avdb:mag:<mid>:<32-40 hex>（AVDB-Hamo.js 正则同形）
-            let parts = s.split(separator: ":",
-                                omittingEmptySubsequences: false)
-            guard parts.count == 4, !parts[2].isEmpty,
-                  parts[2].allSatisfy({
-                      $0.isLetter || $0.isNumber || $0 == "_"
-                          || $0 == "-"
-                  })
-            else { return nil }
-            let hash = String(parts[3]).lowercased()
-            guard hash.allSatisfy(\.isHexDigit) else { return nil }
-            if hash.count == 40 {
-                return .magnet(
-                    uri: "magnet:?xt=urn:btih:" + hash,
-                    infoHash: hash)
-            }
-            if hash.count == 32 {
-                return .ed2kUnsupported(hash: hash)
-            }
-            return nil
-        }
-        if low.hasPrefix("magnet:?") {
-            // 只认带 btih/btmh 的真磁力，坏链不拦截走原路报错
-            for pair in s.dropFirst("magnet:?".count)
-                .split(separator: "&") {
-                let kv = pair.split(separator: "=", maxSplits: 1)
-                guard kv.count == 2, kv[0] == "xt" else { continue }
-                let v = String(kv[1]).lowercased()
-                if v.hasPrefix("urn:btih:") {
-                    let h = String(v.dropFirst(9))
-                    if h.count == 40, h.allSatisfy(\.isHexDigit) {
-                        return .magnet(uri: s, infoHash: h)
-                    }
-                    if h.count == 32,
-                       h.allSatisfy({
-                           ("a"..."z").contains($0)
-                               || ("2"..."7").contains($0)
-                       }) {
-                        return .magnet(uri: s, infoHash: h)
-                    }
-                    return nil
-                }
-                if v.hasPrefix("urn:btmh:") {
-                    let h = String(v.dropFirst(9))
-                    if h.count >= 68, h.allSatisfy(\.isHexDigit) {
-                        return .magnet(uri: s, infoHash: h)
-                    }
-                    return nil
-                }
-            }
-            return nil
-        }
-        return nil
-    }
-    /// 集/条目多字段判定：link 优先，id/videoUrl 兜底
-    /// （AVDB episodeItems id 与 link 同为 avdb:mag: 链）
-    static func classify(link: String?, id: String?,
-                         videoUrl: String?) -> MagnetRoute? {
-        classify(link) ?? classify(id) ?? classify(videoUrl)
-    }
-}
-
-extension DetailResult.Episode {
-    /// 本集磁力路由（App resolve 拦截单源：命中 magnet 直走
-    /// MagnetPlaybackService.prepare，不调模块 loadResource/
-    /// 115；命中 ed2k 明示不支持）
-    var magnetRoute: MagnetRoute? {
-        MagnetRoute.classify(link: link, id: id, videoUrl: videoUrl)
-    }
-}
-
 extension DetailResult {
     /// 有无可播集单源：sources 空或全线 episodes 空都算无源，
     /// 合成兜底与播放键共用此判据，不各算各的。
@@ -2683,46 +2407,19 @@ extension DetailResult {
         let declared = loadResourceDeclared
             ?? LoadResourceDeclarationCache.declared(detailId: id)
         // episodeItems 同认声明：未声明时只留 videoUrl 直达集，
-        // 纯 link 集取流无门不造假播放键；全滤空落下方分支。
-        // 磁力集例外（片B）：magnet:/avdb:mag: link 宿主本地
-        // libtorrent 直播、不依赖模块 loadResource/115，未声明
-        // 也保留并合成「本地磁力」线路，link 归一 magnet URI；
-        // ed2k 集保留但明示不支持，不假装可播。
+        // 纯 link 集取流无门不造假播放键；全滤空落下方分支
         let eps = (episodeItems ?? []).filter {
             declared != false
-                || $0.magnetRoute != nil
                 || !($0.videoUrl?.trimmingCharacters(
                     in: .whitespacesAndNewlines).isEmpty ?? true)
         }
         if !eps.isEmpty {
-            let routes = eps.map(\.magnetRoute)
-            let allMagnet = routes.allSatisfy { $0?.isMagnet == true }
-            let allEd2k = routes.allSatisfy {
-                if case .ed2kUnsupported? = $0 { return true }
-                return false
-            }
-            let normalized = zip(eps, routes).map { ep, route in
-                var ep = ep
-                if let uri = route?.normalizedLink { ep.link = uri }
-                if case .ed2kUnsupported? = route {
-                    let note = "ed2k 不支持本地磁力播放"
-                    ep.overview = [note, ep.overview]
-                        .compactMap { $0 }.joined(separator: " · ")
-                }
-                return ep
-            }
-            return [Source(
-                id: "default",
-                name: allMagnet ? "本地磁力"
-                    : (allEd2k ? "ed2k（不支持）" : "播放资源"),
-                episodes: normalized)]
+            return [Source(id: "default", name: "播放资源",
+                           episodes: eps)]
         }
         let playable = (childItems ?? []).filter {
             $0.isPlayableChildItem
                 && (declared != false
-                    || MagnetRoute.classify(
-                        link: $0.link, id: $0.id,
-                        videoUrl: $0.videoUrl) != nil
                     || !($0.videoUrl?.trimmingCharacters(
                         in: .whitespacesAndNewlines).isEmpty ?? true))
         }
@@ -2734,23 +2431,11 @@ extension DetailResult {
                 let childLink = LiveClassifier.firstNonEmpty(
                     [child.link,
                      child.type?.lowercased() == "url" ? child.id : nil])
-                // 磁力子条目（片B）：link 归一 magnet URI 直走
-                // 本地磁力，ed2k 明示不支持，不走模块取流/115
-                let route = MagnetRoute.classify(
-                    link: childLink, id: child.id,
-                    videoUrl: child.videoUrl)
-                let isEd2k: Bool = {
-                    if case .ed2kUnsupported? = route { return true }
-                    return false
-                }()
                 guard let ep = makeSynthesizedEpisode(
                     id: uniquedSynthesizedId(child.id, seen: &seenEpisodeIds),
-                    link: route?.normalizedLink ?? childLink,
-                    videoUrl: route == nil ? child.videoUrl : nil,
+                    link: childLink, videoUrl: child.videoUrl,
                     still: child.poster,
-                    overview: isEd2k
-                        ? "ed2k 不支持本地磁力播放"
-                        : child.summary ?? child.description,
+                    overview: child.summary ?? child.description,
                     season: child.season, episode: child.episode,
                     playerType: child.playerType, ref: child.ref)
                 else { continue }
@@ -2759,38 +2444,13 @@ extension DetailResult {
                 var source = Source(
                     id: uniquedSynthesizedId(child.id, seen: &seenSourceIds),
                     name: name, episodes: [ep])
-                source.description = route?.isMagnet == true
-                    ? "本地磁力"
-                    : child.summary ?? child.description
+                source.description = child.summary ?? child.description
                 source.playerType = child.playerType
                 source.customHeaders = child.customHeaders
-                source.url = route == nil ? child.videoUrl : nil
+                source.url = child.videoUrl
                 out.append(source)
             }
             if !out.isEmpty { return out.uniquedSourceIds() }
-        }
-        // videoUrl 本身是磁力/ed2k（片B）：不作直链交播放器
-        // （playURL 必拒），归一成本地磁力线路 link
-        if let videoUrl = LiveClassifier.firstNonEmpty([videoUrl]),
-           let route = MagnetRoute.classify(videoUrl) {
-            let isEd2k: Bool = {
-                if case .ed2kUnsupported = route { return true }
-                return false
-            }()
-            if let ep = makeSynthesizedEpisode(
-                id: id, link: route.normalizedLink ?? videoUrl,
-                videoUrl: nil, still: nil,
-                overview: isEd2k ? "ed2k 不支持本地磁力播放" : nil,
-                season: season, episode: episode,
-                playerType: playerType, ref: nil) {
-                var source = Source(
-                    id: "default",
-                    name: isEd2k ? "ed2k（不支持）" : "本地磁力",
-                    episodes: [ep])
-                source.playerType = playerType
-                source.customHeaders = customHeaders
-                return [source]
-            }
         }
         if let videoUrl = LiveClassifier.firstNonEmpty([videoUrl]),
            let ep = makeSynthesizedEpisode(
@@ -2818,37 +2478,21 @@ extension DetailResult {
             .lowercased() ?? ""
         let mediaKey = mediaType?.trimmingCharacters(in: .whitespaces)
             .lowercased() ?? ""
-        // 磁力 link-only（片B）：avdb:mag:/magnet: 详情自身
-        // link 即磁力时不认 loadResource 声明、直合成本地
-        // 磁力线路；ed2k 合成明示不支持线路
-        let linkRoute = MagnetRoute.classify(
-            link: link, id: id, videoUrl: nil)
-        let linkIsEd2k: Bool = {
-            if case .ed2kUnsupported? = linkRoute { return true }
-            return false
-        }()
-        guard declared != false || linkRoute != nil,
+        guard declared != false,
               (childItems ?? []).isEmpty
                 || ["detail", "url"].contains(typeKey)
                 || isLive == true,
               !navTypes.contains(typeKey),
               !["person", "album", "playlist", "genre"].contains(mediaKey),
-              let link = LiveClassifier.firstNonEmpty(
-                  [link, linkRoute != nil ? id : nil]),
+              let link = LiveClassifier.firstNonEmpty([link]),
               let ep = makeSynthesizedEpisode(
-                  id: id, link: linkRoute?.normalizedLink ?? link,
-                  videoUrl: nil, still: nil,
-                  overview: linkIsEd2k
-                      ? "ed2k 不支持本地磁力播放" : nil,
-                  season: season, episode: episode,
+                  id: id, link: link, videoUrl: nil, still: nil,
+                  overview: nil, season: season, episode: episode,
                   playerType: playerType, ref: nil)
         else { return [] }
-        var source = Source(
-            id: "default",
-            name: linkRoute?.isMagnet == true ? "本地磁力"
-                : (linkIsEd2k ? "ed2k（不支持）"
-                   : (isLive == true ? "直播" : "播放资源")),
-            episodes: [ep])
+        var source = Source(id: "default",
+                            name: isLive == true ? "直播" : "播放资源",
+                            episodes: [ep])
         source.playerType = playerType
         source.customHeaders = customHeaders
         return [source]
@@ -3620,51 +3264,5 @@ enum CatDetailPlay {
         let flat = s.replacingOccurrences(of: "\n", with: " ")
             .trimmingCharacters(in: .whitespaces)
         return String(flat.prefix(400))
-    }
-}
-/// TMDB 演员按名匹配单源（错配修）：旧版搜索只回 1 条就无条件
-/// 直达（模糊搜索回的同名/近名陌生人冒充）、多条把模糊候选
-/// 全列给用户猜。现口径：归一精确名（name/original/also_known_as）
-/// 唯一才直达；多位精确先用来源作品名对 known_for 消歧、仍多
-/// 位只列精确候选；零精确永不自动直达、列全部候选明示选人。
-enum PersonNameMatch {
-    struct Candidate: Equatable {
-        var id: Int
-        var names: [String]
-        var knownForTitles: [String]
-    }
-    enum Decision: Equatable {
-        case direct(Int)
-        case choose([Int])
-        case none
-    }
-    /// 归一：去空白/标点/间隔号、大小写与全半角折叠，只留字母数字
-    static func normalize(_ raw: String) -> String {
-        let folded = raw.folding(options: [.caseInsensitive, .widthInsensitive],
-                                 locale: nil)
-        return String(folded.unicodeScalars.filter {
-            CharacterSet.alphanumerics.contains($0)
-        }).lowercased()
-    }
-    static func decide(query: String, workTitle: String?,
-                       candidates: [Candidate]) -> Decision {
-        guard !candidates.isEmpty else { return .none }
-        let q = normalize(query)
-        guard !q.isEmpty else { return .choose(candidates.map { $0.id }) }
-        let exact = candidates.filter {
-            $0.names.contains { normalize($0) == q }
-        }
-        if exact.count == 1 { return .direct(exact[0].id) }
-        if exact.count > 1 {
-            if let work = workTitle.map(normalize), !work.isEmpty {
-                let inWork = exact.filter {
-                    $0.knownForTitles.contains { normalize($0) == work }
-                }
-                if inWork.count == 1 { return .direct(inWork[0].id) }
-                if inWork.count > 1 { return .choose(inWork.map { $0.id }) }
-            }
-            return .choose(exact.map { $0.id })
-        }
-        return .choose(candidates.map { $0.id })
     }
 }
