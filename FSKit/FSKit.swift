@@ -714,7 +714,7 @@ private struct FSPlayerTrialView: View {
             .frame(width: pixelSnapped(width), height: pixelSnapped(height))
             .background(Color.black)
             .clipped()
-            .frame(width: width, height: height, alignment: .topLeading)
+            .frame(width: width, height: height, alignment: .center)
             .ignoresSafeArea()
             .contentShape(Rectangle())
             .gesture(TapGesture(count: 2).onEnded {
@@ -758,7 +758,6 @@ private struct FSPlayerTrialView: View {
                 HStack(spacing: 14) {
                     Button("重试") { retry() }
                     Button("切 Aether") { switchKernel("aether") }
-                    Button("切重封装") { switchKernel("remux") }
                     Button("关闭") { close() }
                 }
                 .foregroundStyle(.white)
@@ -849,7 +848,7 @@ private struct FSPlayerTrialView: View {
                 }
             }
             .padding(18)
-            .frame(width: min(320, width - 48))
+            .frame(width: min(360, width - 32))
             .frame(maxHeight: .infinity)
             .background(.regularMaterial)
         }
@@ -923,7 +922,7 @@ private struct FSPlayerTrialView: View {
             }
         case "kernel":
             ForEach([("auto", "自动"), ("aether", "Aether"), ("fsplayer", "FSPlayer"),
-                     ("remux", "重封装"), ("avplayer", "AVPlayer")], id: \.0) { value, label in
+                     ("avplayer", "AVPlayer")], id: \.0) { value, label in
                 panelRow(label, selected: value == "fsplayer") {
                     closePanel()
                     if value != "fsplayer" { switchKernel(value) }
