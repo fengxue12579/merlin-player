@@ -19,32 +19,6 @@ jobs:
           echo "3fa1b8fb0720768b01c2e0dae3a17e788476e8c1613a1d9a54e206793b45326e  node.zip" | shasum -a 256 -c -
           mkdir -p Vendor && unzip -q node.zip "NodeMobile.xcframework/*" -d Vendor
           du -sh Vendor/NodeMobile.xcframework
-      # 1.2.4 片A Python 源运行时：BeeWare Python-Apple-support
-      # 钉 3.13-b13（Python 3.13.11）；sha256 为 2026-12-22
-      # 本地下载实算钉死，升版须重算。project.yml 以
-      # Vendor/python-support/Python.xcframework 嵌入。
-      - name: Fetch Python (BeeWare)
-        run: |
-          curl -fsSL -o python.tar.gz https://github.com/beeware/Python-Apple-support/releases/download/3.13-b13/Python-3.13-iOS-support.b13.tar.gz
-          echo "d1f95f95137a4b91dc0cbe9b99ddfc0a78918dde883c7fbe7147074a5e715274  python.tar.gz" | shasum -a 256 -c -
-          mkdir -p Vendor/python-support
-          tar -xzf python.tar.gz -C Vendor/python-support
-          test -d Vendor/python-support/Python.xcframework/ios-arm64/Python.framework
-          test -d Vendor/python-support/Python.xcframework/lib/python3.13
-          test -f Vendor/python-support/Python.xcframework/build/iOS-dylib-Info-template.plist
-          du -sh Vendor/python-support/Python.xcframework
-      - name: Build libtorrent bridge (MagnetBridge)
-        run: |
-          set +e
-          bash magnet-trial/build-libtorrent-xcframework.sh 2>&1 | tee magnet.log
-          code=${PIPESTATUS[0]}
-          if [ "$code" -ne 0 ]; then
-            grep -E -A2 "undefined symbols|Undefined symbols|referenced from:|ld: |error:|缺符号|缺导出符号" magnet.log | head -n 120 | while IFS= read -r line; do echo "::error::$line"; done
-          fi
-          set -e
-          test "$code" -eq 0
-          test -f Vendor/MagnetBridge.xcframework/ios-arm64/MagnetBridge.framework/MagnetBridge
-          du -sh Vendor/MagnetBridge.xcframework
       - name: Build remux libs
         run: |
           bash ffmpeg-build/build-ffmpeg-ios.sh
@@ -64,7 +38,7 @@ jobs:
             -derivedDataPath build build 2>&1 | tee build.log
           code=${PIPESTATUS[0]}
           if [ "$code" -ne 0 ]; then
-            grep -E -A2 "error:|fatal error|undefined symbols|referenced from:|ld: |Command .* failed|BUILD FAILED" build.log | head -n 120 | while IFS= read -r line; do echo "::error::$line"; done
+            grep -E "error:|fatal error|undefined symbols|ld: |Command .* failed|BUILD FAILED" build.log | head -n 60 | while IFS= read -r line; do echo "::error::$line"; done
           fi
           exit "$code"
       - name: Package IPA
