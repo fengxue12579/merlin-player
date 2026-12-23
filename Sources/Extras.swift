@@ -395,10 +395,13 @@ struct PlayerLockOverlay: View {
 
     private var volumeStrip: some View {
         ZStack {
+            // 小窗/竖屏矮高：胶囊顶灵动岛区，隐藏视觉只留手势
+            if UIScreen.main.bounds.height >= 480 {
             Capsule().fill(.white.opacity(0.18)).frame(width: 5, height: 120)
             Capsule().fill(.white.opacity(0.85))
                 .frame(width: 5, height: 120 * CGFloat(AVAudioSession.sharedInstance().outputVolume))
                 .frame(height: 120, alignment: .bottom)
+            }
         }
             .frame(width: 30)
             .contentShape(Rectangle())
@@ -438,6 +441,11 @@ private struct SystemVolumeBridge: UIViewRepresentable {
         let view = MPVolumeView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
         view.showsRouteButton = false
         Self.slider = view.subviews.compactMap { $0 as? UISlider }.first
+        if Self.slider == nil {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                Self.slider = view.subviews.compactMap { $0 as? UISlider }.first
+            }
+        }
         return view
     }
 

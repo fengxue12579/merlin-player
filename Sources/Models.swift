@@ -532,11 +532,10 @@ enum KernelFallbackRoute {
                                aetherFailed: Bool,
                                fsFailed: Bool,
                                remuxFailed: Bool) -> String? {
-        if !isLive && hasSeparateAudio && !remuxFailed { return "remux" }
+        if !isLive && hasSeparateAudio && !fsFailed { return "fsplayer" }
         if hdrRoutedFS && !fsFailed { return "fsplayer" }
         if !aetherFailed { return "aether" }
         if !fsFailed { return "fsplayer" }
-        if !isLive && !remuxFailed { return "remux" }
         return nil
     }
 }

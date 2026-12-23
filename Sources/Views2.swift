@@ -4049,7 +4049,6 @@ struct SettingsView: View {
                         Text("自动（推荐）").tag("auto")
                         Text("Aether").tag("aether")
                         Text("FSPlayer").tag("fsplayer")
-                        Text("重封装 RemuxKit").tag("remux")
                         Text("AVPlayer").tag("avplayer")
                     }
                     Text("默认内核作用于猫源与 Hamo 模块起始播放；Emby 首集 FSPlayer 起始，同剧已验证能播或手动选的内核在后续集优先，播放失败自动降档不变。")
@@ -4062,7 +4061,7 @@ struct SettingsView: View {
                         Text("\(Int(bufferSeconds)) 秒").foregroundStyle(.secondary)
                     }
                     Slider(value: $bufferSeconds, in: 5...120, step: 5)
-                    Text("缓冲秒数作用于 Aether（按分片时长换算段数；远程 HLS 系统路设转发缓冲）与 AVPlayer；FSPlayer 试接字节上限（未证实生效）；重封装不读此设置。")
+                    Text("缓冲秒数作用于 Aether（按分片时长换算段数；远程 HLS 系统路设转发缓冲）与 AVPlayer；FSPlayer 试接字节上限（未证实生效）。")
                         .font(.footnote).foregroundStyle(.secondary)
                     Picker("HDR 处理", selection: $hdrToSDR) {
                         Text("转 SDR").tag(true)
@@ -4075,14 +4074,6 @@ struct SettingsView: View {
                         .font(.footnote).foregroundStyle(.secondary)
                     Toggle("自动跳过片头片尾", isOn: $autoSkip)
                     Text("按剧标记后进度条显示小针。开：自动跳过；关：进入片头/片尾区间弹「跳过」按钮，点叉本集不再提示。")
-                        .font(.footnote).foregroundStyle(.secondary)
-                    Picker("重封装码率上限", selection: $remuxMaxBitrate) {
-                        Text("不限（最高画质）").tag(0.0)
-                        Text("省流 ≤4 Mbps").tag(4.0)
-                        Text("均衡 ≤10 Mbps").tag(10.0)
-                        Text("高清 ≤25 Mbps").tag(25.0)
-                    }
-                    Text("只作用于重封装选档：取不超上限的最高档，全超则取最低档。")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 }
@@ -4098,7 +4089,7 @@ struct SettingsView: View {
                     Stepper("快进/快退 \(seekSeconds) 秒", value: $seekSeconds, in: 5...60, step: 5)
                     Stepper("控制栏自动隐藏 \(controlHide) 秒", value: $controlHide, in: 2...15)
                     Toggle("自动画中画", isOn: $autoPiP)
-                    Text("自动画中画作用于 Aether / FSPlayer / AVPlayer / 重封装四内核；改动下次进播放页生效。")
+                    Text("自动画中画作用于 Aether / FSPlayer / AVPlayer 三内核；改动下次进播放页生效。")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 }
@@ -4259,13 +4250,12 @@ struct SettingsView: View {
                 if matchSection("关于 版本") {
                 Section("关于") {
                     HStack { Text("版本"); Spacer(); Text(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "").foregroundStyle(.secondary) }
-                    HStack { Text("内核"); Spacer(); Text("自动路由（Aether/FSPlayer/重封装/AVPlayer，按流形态与失败降档）").foregroundStyle(.secondary) }
+                    HStack { Text("内核"); Spacer(); Text("自动路由（Aether/FSPlayer/AVPlayer，按流形态与失败降档）").foregroundStyle(.secondary) }
                 }
                 }
                 if matchSection("鸣谢 开源") {
                 Section("鸣谢") {
                     creditRow("AetherEngine", "播放内核", "github.com/superuser404notfound/AetherEngine")
-                    creditRow("RemuxKit", "自编译重封装（拆流换 fMP4 硬解）", nil)
                     creditRow("Hamo", "JS 模块协议参考（apiVersion 3）", nil)
                     creditRow("TMDB", "影视元数据", "themoviedb.org")
                     creditRow("Emby", "媒体服务器接口", "emby.media")
@@ -5752,7 +5742,14 @@ struct DirectPlayerPage: View {
         if startKernel == "fsplayer" { return "fsplayer" }
         // 设置默认内核（P1-5）：auto=Aether 起始+预探路由，其余直达所选内核
         let userDefault = UserDefaults.standard.string(forKey: SettingsKey.defaultKernel) ?? "auto"
-        let base = userDefault == "auto" ? startKernel : userDefault
+        // 映匣方案：标准 HLS/MP4 与本地组装清单 AVPlayer 硬解优先，
+        // 起播失败走既有回退链切 FS/Aether；怪容器仍 Aether 起
+        let u = activeURL.lowercased()
+        let standard = u.contains(".m3u8") || u.contains(".mp4")
+            || u.hasPrefix("file://")
+        let autoBase = standard ? "avplayer" : startKernel
+        let base = userDefault == "auto" ? autoBase
+            : (userDefault == "remux" ? "fsplayer" : userDefault)
         // 卡顿记忆只跳坏内核且不选身份禁区：杜比禁 FS/重封装、HDR10
         // 转 SDR 时禁非 FS（身份分支在上已定案，此处为防改序的兜底）
         let avoiding: Set<String> = isDolbyContent ? ["fsplayer", "remux"]
@@ -5787,6 +5784,8 @@ struct DirectPlayerPage: View {
         // 各 setter 清 remuxFailedURL，手动重试仍可进。杜比身份禁重封装
         // （DV 被拆流丢配置）、HDR10 转 SDR 时 FS 优先于重封装，
         // 均只让本集显性手动选择
+        return false // 重封装已去掉
+        // swiftlint:disable:next unreachable_code
         return (kernel ?? effectiveStartKernel) == "remux" && remuxFailedURL != activeURL
             && (explicitManualSelection
                 || (!isDolbyContent && !hdrRoutedFS))
@@ -7508,7 +7507,7 @@ struct MerlinPlayerView: View {
                                 }
                             }
                         case "kernel":
-                            ForEach([("auto", "自动"), ("aether", "Aether"), ("fsplayer", "FSPlayer"), ("remux", "重封装"), ("avplayer", "AVPlayer")], id: \.0) { value, label in
+                            ForEach([("auto", "自动"), ("aether", "Aether"), ("fsplayer", "FSPlayer"), ("avplayer", "AVPlayer")], id: \.0) { value, label in
                                 Button {
                                     closePanel()
                                     kernel = value
@@ -7560,7 +7559,7 @@ struct MerlinPlayerView: View {
                 }
             }
             .padding(18)
-            .frame(width: UIScreen.main.bounds.width > UIScreen.main.bounds.height ? 340 : min(320, UIScreen.main.bounds.width - 48))
+            .frame(width: UIScreen.main.bounds.width > UIScreen.main.bounds.height ? 360 : min(360, UIScreen.main.bounds.width - 32))
             .frame(maxHeight: .infinity)
             .background(.regularMaterial) // 面板层统一 regular，与弹幕面板同材质
         }

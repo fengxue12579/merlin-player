@@ -1261,7 +1261,7 @@ struct ModuleHomeView: View {
             if let cats = r.categories, !cats.isEmpty {
                 categories = cats
                 selected = cats.first { $0.id == selected?.id } ?? selected
-                selectedChild = selected?.children?.first { $0.id == selectedChild?.id } ?? selectedChild
+                selectedChild = selected?.children?.first { $0.id == selectedChild?.id }
             }
         } catch {
             if gen == generation {
@@ -1707,7 +1707,10 @@ struct PosterImage: View {
             && address.hasPrefix("image://aggcov?")
         let isMdgw = module.id == "forward.mdgw"
             && address.hasPrefix("image://mdgwcov?")
-        guard isAgg || isMdgw,
+        // 91探花同 AES 钥+XOR(2019ysapp7527)，原生快路免起 JS
+        let isTh91 = module.id == "forward.tanhua91"
+            && address.hasPrefix("image://th91cov?")
+        guard isAgg || isMdgw || isTh91,
               let comps = URLComponents(string: address) else {
             return nil
         }
@@ -1724,7 +1727,10 @@ struct PosterImage: View {
         req.timeoutInterval = 15
         req.setValue("image/*,*/*;q=0.8",
                      forHTTPHeaderField: "Accept")
-        if isMdgw {
+        if isTh91 {
+            req.setValue("https://911tanhua.com/",
+                         forHTTPHeaderField: "Referer")
+        } else if isMdgw {
             req.setValue("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
                          forHTTPHeaderField: "User-Agent")
             req.setValue("https://mdgw.com/",
@@ -1813,7 +1819,7 @@ struct PosterImage: View {
         // mdgw AES→AES+XOR(2019ysapp7527)→XOR。每路验魔数。
         let dec = aesDecrypt(fetched)
         if let dec, isImage(dec) { return dec }
-        if isMdgw {
+        if isMdgw || isTh91 {
             if let dec {
                 let dx = xor100(dec, "2019ysapp7527")
                 if isImage(dx) { return dx }
@@ -3987,6 +3993,9 @@ struct PlayerPage: View {
         if liveRemuxBlocked { return false }
         if remuxFailedURL != nil && remuxFailedURL == currentURL?.absoluteString { return false }
         // 分离音轨只能重封装合流（身份例外：有声优先）；直播分离音轨不进。
+        // 重封装已去掉（2026-12-23 用户令，映匣方案）：永不进
+        return false
+        // swiftlint:disable:next unreachable_code
         if !isLiveStream && hasSeparateAudio && kernel != "avplayer" { return true }
         // 粘性/模块钉/卡顿选的重封装不抢杜比/HDR 身份路由（含
         // HDR 原样回 Aether）；显性手动尊重
@@ -4013,6 +4022,8 @@ struct PlayerPage: View {
         // live/含直播（livetv 等漏判）、type=vod/duration>0 后仍落
         // 名称判据（点播误判直播）、detail/item 自报被丢弃、线路名
         // hasPrefix 直播把「直播回放线路」误判，均在此收口。
+        // 聚合短剧全点播无直播入口：强制点播，压无 ENDLIST 探针
+        if module.id == "forward.aggdrama" { return false }
         let cur = currentURL?.absoluteString
         // 红果误判直播锁定：显式 isLive/type=vod/duration>0
         // 点播实锤压无 ENDLIST 探针；显式 true 仍直播
@@ -4586,21 +4597,15 @@ struct PlayerPage: View {
                                       onNext: manualNextAction,
                                         autoNextEnabled: !continuousPlayDeclaredFalse, isLive: isLiveStream,
                                       notice: (hasSeparateAudio && (kernel == "avplayer" || isLiveStream))
-                                          ? "分离音轨未合流（无声）· 切重封装可合流" : nil,
+                                          ? "分离音轨未合流（无声）" : nil,
                                       // 错误页手动出口与自动降档同路：分离音轨切重封装合流
                                       // （切 Aether 会被强制路由顶回重封装，是假出口），其余切 Aether；
                                       // 手动点击不走 nativeFallbackURL 一次守卫，自动降过也能再选
-                                      fallbackLabel: hasSeparateAudio
-                                          ? "切重封装合流播放" : "切 Aether 播放",
+                                      fallbackLabel: "切 Aether 播放",
                                       onErrorFallback: {
-                                          manualKernelChosen(hasSeparateAudio ? "remux" : "aether")
-                                          StallMemory.clear(line: stallLine, ifBadKernel: hasSeparateAudio ? "remux" : "aether")
-                                          if hasSeparateAudio {
-                                              remuxFailedURL = nil
-                                              kernel = "remux"
-                                          } else {
-                                              kernel = "aether"
-                                          }
+                                          manualKernelChosen("aether")
+                                          StallMemory.clear(line: stallLine, ifBadKernel: "aether")
+                                          kernel = "aether"
                                       },
                                       onCloseHost: { closeFullscreen() }, resumeAt: aetherTime,
                                       skipOutro: (isLiveStream || continuousPlayDeclaredFalse) ? 0 : Double(UserDefaults.standard.integer(forKey: "skipOutro." + detail.title)))
