@@ -624,7 +624,7 @@ struct AetherTrialView: View {
                             Task { try? await Task.sleep(nanoseconds: 600_000_000); seekHintText = nil }
                         })
                     .frame(width: geo.size.width, height: geo.size.height,
-                           alignment: .topLeading)
+                           alignment: .center)
             }
             // 弹幕层序：画面 < 弹幕 < 字幕/错误/手势提示 <
             // RexOverlay(控制+等待) < 面板；宿主锁钮更在其上
@@ -1108,7 +1108,6 @@ struct AetherTrialView: View {
                             failed = false; loadAttempt += 1
                         }
                         Button("切 FSPlayer") { switchKernel("fsplayer") }
-                        Button("切重封装") { switchKernel("remux") }
                         Button("关闭") { close() }
                     }
                     .foregroundStyle(.white)
@@ -1228,7 +1227,7 @@ struct AetherTrialView: View {
                                 }
                             }
                         case "kernel":
-                            ForEach([("auto", "自动"), ("aether", "Aether"), ("fsplayer", "FSPlayer"), ("remux", "重封装"), ("avplayer", "AVPlayer")], id: \.0) { value, label in
+                            ForEach([("auto", "自动"), ("aether", "Aether"), ("fsplayer", "FSPlayer"), ("avplayer", "AVPlayer")], id: \.0) { value, label in
                                 panelRow(label, selected: currentKernel == value) {
                                     closePanel()
                                     // 同值不上报不 stop：宿主 kernel 不变视图不重建，停引擎画面死住；
@@ -1283,7 +1282,7 @@ struct AetherTrialView: View {
                 }
             }
             .padding(18)
-            .frame(width: min(320, width - 48))
+            .frame(width: min(360, width - 32))
             .frame(maxHeight: .infinity)
             .background(.regularMaterial)
         }
@@ -1594,7 +1593,7 @@ struct AetherTrialView: View {
         closedExplicitly = true
         AetherPiPSession.shared.teardown()
         engine?.stop()
-        onKernel?("remux")
+        onKernel?("fsplayer")
     }
     // 缓冲替代路（BUG-12，上游 7.83.1 源码核实）：远程 HLS 点播被引擎 reroute 到
     // nativeRemoteHLS bypass（PlayerState.swift nativeRemoteHLS 注释 AE#154），
@@ -1811,7 +1810,7 @@ struct AetherTrialView: View {
             }
             if wantsPlayback && engine?.playbackPhase != .playing {
                 failed = true
-                failMsg = "恢复播放失败，可重试或切重封装"
+                failMsg = "恢复播放失败，可重试或切内核"
                 playing = false
             }
         }
