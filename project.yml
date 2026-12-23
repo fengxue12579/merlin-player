@@ -250,8 +250,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.merlin.player
-        MARKETING_VERSION: "1.2.5"
-        CURRENT_PROJECT_VERSION: "46"
+        MARKETING_VERSION: "1.2.6"
+        CURRENT_PROJECT_VERSION: "47"
         SWIFT_VERSION: "5.0"
         SWIFT_OBJC_BRIDGING_HEADER: Sources/BridgingHeader.h
         ENABLE_BITCODE: NO
@@ -290,8 +290,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.merlin.player.widget
-        MARKETING_VERSION: "1.2.5"
-        CURRENT_PROJECT_VERSION: "46"
+        MARKETING_VERSION: "1.2.6"
+        CURRENT_PROJECT_VERSION: "47"
         SWIFT_VERSION: "5.0"
         IPHONEOS_DEPLOYMENT_TARGET: "17.4"
         TARGETED_DEVICE_FAMILY: "1"
