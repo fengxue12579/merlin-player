@@ -394,7 +394,12 @@ struct PlayerLockOverlay: View {
     }
 
     private var volumeStrip: some View {
-        Color.clear
+        ZStack {
+            Capsule().fill(.white.opacity(0.18)).frame(width: 5, height: 120)
+            Capsule().fill(.white.opacity(0.85))
+                .frame(width: 5, height: 120 * CGFloat(AVAudioSession.sharedInstance().outputVolume))
+                .frame(height: 120, alignment: .bottom)
+        }
             .frame(width: 30)
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 8)

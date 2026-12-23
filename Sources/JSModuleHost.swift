@@ -1104,8 +1104,8 @@ final class JSRunLimiter {
     private var perModule: [String: Int] = [:]
     private var waiters: [(moduleId: String, cont: CheckedContinuation<Void, Never>)] = []
     private var poisoned: [String: Date] = [:]   // "runKey|entry" -> 解毒时刻
-    private let maxGlobal = 24
-    private let maxPerModule = 8
+    private let maxGlobal = 6
+    private let maxPerModule = 3
     private let poisonSeconds: TimeInterval = 120
 
     func poisonRemaining(moduleId: String, entry: String) -> TimeInterval? {
@@ -1993,7 +1993,10 @@ final class JSModuleHost {
                 var out: [String: Any] = ["variants": normArr]
                 for k in ["url", "name", "description", "playerType",
                           "customHeaders", "headers", "continuousPlay",
-                          "externalSubtitles"] where first[k] != nil {
+                          "externalSubtitles", "type", "streamType",
+                          "isLive", "is_live", "live", "duration",
+                          "durationSeconds", "kernel", "format"]
+                where first[k] != nil {
                     out[k] = first[k]
                 }
                 if out["url"] == nil { out["url"] = "" }
@@ -2804,7 +2807,7 @@ final class JSModuleHost {
             : ["getDetail", "getComments",
                "getCommentsWithSegmentTime"].contains(entry) ? 20 : 90
         return try await withCheckedThrowingContinuation { cont in
-            let queue: DispatchQueue = DispatchQueue(label: "js.host.\(module.id)")
+            let queue: DispatchQueue = DispatchQueue(label: "js.host.\(module.id)", qos: .utility)
             queue.async(execute: DispatchWorkItem {
                 let lock = NSLock()
                 var finished = false

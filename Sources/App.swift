@@ -5,6 +5,7 @@ import FSKit
 import UniformTypeIdentifiers
 import ImageIO
 import WebKit
+import CommonCrypto
 
 // 集号单源（退修片4二轮）：声明 episodeNumber 优先、集名解析次之，
 // 下标/集序不冒充集号。详情选集/资源匹配/播放上下文/弹幕共用，
@@ -1538,7 +1539,7 @@ struct PosterImage: View {
         if lazy {
             lazyRunning -= 1
             if !lazyWaiters.isEmpty && lazyRunning < 4 {
-                wake = lazyWaiters.removeLast().1; lazyRunning += 1
+                wake = lazyWaiters.removeFirst().1; lazyRunning += 1
             }
         } else {
             fetchRunning -= 1
@@ -1694,6 +1695,139 @@ struct PosterImage: View {
         return UIColor(red: CGFloat(r * scale), green: CGFloat(g * scale),
                        blue: CGFloat(b * scale), alpha: 1)
     }
+    // lazyImage 逐字同)由宿主 URLSession 直拉+CommonCrypto
+    // 本机还原,不再每张新起 JSContext evaluate 整模块
+    // (aggdrama 722KB)+JS http DNS预检+纯JS AES/base64
+    // 三趟 175KB 级 base64 JSON 过桥。任一步失败/形态
+    // 不符一律回落模块 lazyImage 原路,方案漂移不回归。
+    // 只认两模块 id+自家 scheme,其他模块 lazyImage 不动。
+    static func nativeLazyCover(module: JSModule,
+                                address: String) async -> Data? {
+        let isAgg = module.id == "forward.aggdrama"
+            && address.hasPrefix("image://aggcov?")
+        let isMdgw = module.id == "forward.mdgw"
+            && address.hasPrefix("image://mdgwcov?")
+        guard isAgg || isMdgw,
+              let comps = URLComponents(string: address) else {
+            return nil
+        }
+        var q: [String: String] = [:]
+        for item in comps.queryItems ?? [] {
+            if let v = item.value { q[item.name] = v }
+        }
+        guard let raw = q["u"], let url = URL(string: raw),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              url.host?.isEmpty == false else { return nil }
+        var req = URLRequest(url: url)
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        req.timeoutInterval = 15
+        req.setValue("image/*,*/*;q=0.8",
+                     forHTTPHeaderField: "Accept")
+        if isMdgw {
+            req.setValue("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+                         forHTTPHeaderField: "User-Agent")
+            req.setValue("https://mdgw.com/",
+                         forHTTPHeaderField: "Referer")
+        } else {
+            switch q["e"] {
+            case "hguo":
+                req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
+                             forHTTPHeaderField: "User-Agent")
+                req.setValue("https://huangguoai.com/",
+                             forHTTPHeaderField: "Referer")
+                req.setValue("https://huangguoai.com",
+                             forHTTPHeaderField: "Origin")
+            case "yg":
+                req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
+                             forHTTPHeaderField: "User-Agent")
+                req.setValue("https://yeguodj.com/",
+                             forHTTPHeaderField: "Referer")
+                req.setValue("https://yeguodj.com",
+                             forHTTPHeaderField: "Origin")
+            case "md":
+                req.setValue("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                             forHTTPHeaderField: "User-Agent")
+                req.setValue("https://madouai.xyz/",
+                             forHTTPHeaderField: "Referer")
+                req.setValue("https://madouai.xyz",
+                             forHTTPHeaderField: "Origin")
+            default:
+                req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
+                             forHTTPHeaderField: "User-Agent")
+            }
+        }
+        let fetched: Data
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            guard (200...299).contains(status),
+                  data.count >= 100,
+                  data.count <= 8 * 1024 * 1024 else { return nil }
+            fetched = data
+        } catch { return nil }
+        func isImage(_ d: Data) -> Bool {
+            let b = [UInt8](d.prefix(12))
+            guard b.count >= 3 else { return false }
+            if b[0] == 0xff, b[1] == 0xd8, b[2] == 0xff { return true }
+            if b.count >= 4, b[0] == 0x89, b[1] == 0x50,
+               b[2] == 0x4e, b[3] == 0x47 { return true }
+            if b.count >= 12, b[0] == 0x52, b[1] == 0x49,
+               b[2] == 0x46, b[3] == 0x46, b[8] == 0x57,
+               b[9] == 0x45, b[10] == 0x42, b[11] == 0x50 {
+                return true
+            }
+            return b[0] == 0x47 && b[1] == 0x49 && b[2] == 0x46
+        }
+        func xor100(_ d: Data, _ key: String) -> Data {
+            var out = d
+            let kb = [UInt8](key.utf8)
+            for i in 0..<min(100, out.count) {
+                out[i] ^= kb[i % kb.count]
+            }
+            return out
+        }
+        func aesDecrypt(_ d: Data) -> Data? {
+            guard d.count >= 16, d.count % 16 == 0 else { return nil }
+            let key = [UInt8]("f5d965df75336270".utf8)
+            let iv = [UInt8]("97b60394abc2fbe1".utf8)
+            var out = Data(count: d.count + 16)
+            var moved = 0
+            let status = out.withUnsafeMutableBytes { outBuf in
+                d.withUnsafeBytes { inBuf in
+                    CCCrypt(CCOperation(kCCDecrypt),
+                            CCAlgorithm(kCCAlgorithmAES),
+                            CCOptions(kCCOptionPKCS7Padding),
+                            key, key.count, iv,
+                            inBuf.baseAddress, d.count,
+                            outBuf.baseAddress, outBuf.count,
+                            &moved)
+                }
+            }
+            guard status == CCCryptorStatus(kCCSuccess),
+                  moved > 0 else { return nil }
+            return out.prefix(moved)
+        }
+        if isImage(fetched) { return fetched }
+        // 还原序与模块 lazyImage 同:agg AES→XOR(2020-zq3-888);
+        // mdgw AES→AES+XOR(2019ysapp7527)→XOR。每路验魔数。
+        let dec = aesDecrypt(fetched)
+        if let dec, isImage(dec) { return dec }
+        if isMdgw {
+            if let dec {
+                let dx = xor100(dec, "2019ysapp7527")
+                if isImage(dx) { return dx }
+            }
+            let x = xor100(fetched, "2019ysapp7527")
+            if isImage(x) { return x }
+        } else {
+            let x = xor100(fetched, "2020-zq3-888")
+            if isImage(x) { return x }
+        }
+        return nil
+    }
+    /// 缓存键归一：同图不同防盗链头顺序/相对绝对形态只存一份；
+    /// 头指纹进键防同 URL 不同头串图
     // 只读缓存取色：内存图/磁盘原图/lazyImage/data URI 四路命中才算，
     // 不为背景色单独发网络请求（海报本体加载后自然入缓存）。
     // 缓存键带模块/base 身份：不同模块同名 image://、不同站同相对路径
@@ -1988,17 +2122,22 @@ struct PosterImage: View {
                 // 在途去重+负缓存同网络路：同图多 cell 只调一次 lazyImage
                 let fetched = await Self.sharedFetch(key: lazyKey, lazy: true) {
                     struct LazyResult: Codable { var mimeType: String?; var base64: String }
-                    let lazyResult: LazyResult?
-                    do {
-                        lazyResult = try await JSModuleHost(module: module)
-                            .call("lazyImage", params: ["address": s])
-                    } catch {
-                        NSLog("[Cover] lazyImage failed module=%@ err=%@",
-                              module.id, String(describing: error))
-                        lazyResult = nil
+                    var data = await Self.nativeLazyCover(module: module, address: s)
+                    if data == nil {
+                        do {
+                            let r: LazyResult = try await JSModuleHost(module: module)
+                                .call("lazyImage", params: ["address": s, "url": s])
+                            var b64 = r.base64.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if b64.hasPrefix("data:"), let comma = b64.firstIndex(of: ",") {
+                                b64 = String(b64[b64.index(after: comma)...])
+                            }
+                            data = Data(base64Encoded: b64, options: .ignoreUnknownCharacters)
+                        } catch {
+                            NSLog("[Cover] lazyImage failed module=%@ err=%@",
+                                  module.id, String(describing: error))
+                        }
                     }
-                    guard let r = lazyResult,
-                          let data = Data(base64Encoded: r.base64) else { return nil }
+                    guard let data else { return nil }
                     // 先解码后入缓存（全量自查1）：旧版未验解码先
                     // setObject+落盘，模块返坏 base64/非图数据即
                     // 毒化内存+磁盘两层，后续恒命中坏图钉死失败
@@ -3875,10 +4014,17 @@ struct PlayerPage: View {
         // 名称判据（点播误判直播）、detail/item 自报被丢弃、线路名
         // hasPrefix 直播把「直播回放线路」误判，均在此收口。
         let cur = currentURL?.absoluteString
-        if detectedLiveURL != nil && detectedLiveURL == cur { return true }
+        // 红果误判直播锁定：显式 isLive/type=vod/duration>0
+        // 点播实锤压无 ENDLIST 探针；显式 true 仍直播
         if let v = resolved?.isLive ?? detail.isLive ?? sourceItem?.isLive {
             return v
         }
+        if LiveClassifier.typeIndicatesLive(
+            resolved?.type ?? detail.type ?? sourceItem?.type) == false {
+            return false
+        }
+        if let d = resolved?.duration, d > 0 { return false }
+        if detectedLiveURL != nil && detectedLiveURL == cur { return true }
         // ENDLIST 点播实锤压 type 形态：resolve 解码会把 m3u8+
         // duration<=0 哨兵折成 type=live，旧序 type 在纠回之前，
         // 清单实锤点播仍被合成 type 钉死直播（藏进度/选集/倍速）。

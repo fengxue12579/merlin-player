@@ -5587,7 +5587,7 @@ struct DirectPlayerPage: View {
               !EmbyClient.isSameOrigin(activeURL, EmbyClient(server: embyServer).normalizedBase)
         else { return raw }
         return raw.filter {
-            !["x-emby-token", "x-emby-authorization"].contains($0.key.lowercased())
+            !["x-emby-token", "x-emby-authorization", "authorization", "x-mediabrowser-token"].contains($0.key.lowercased())
         }
     }
     @State private var preloadedAt: Date? = nil
