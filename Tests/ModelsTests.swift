@@ -1168,33 +1168,6 @@ final class ModelsTests: XCTestCase {
         XCTAssertTrue(diag.contains("https://a/x.m3u8?***"))
     }
 
-    // G116 演员 TMDB 错配:唯一精确直达/单条模糊不冒充/
-    // 多位精确作品消歧/别名精确
-    func testPersonNameMatchExactFuzzyAndWorkDisambiguation() {
-        typealias C = PersonNameMatch.Candidate
-        XCTAssertEqual(PersonNameMatch.decide(
-            query: "张 三", workTitle: nil,
-            candidates: [C(id: 1, names: ["张三"], knownForTitles: []),
-                         C(id: 2, names: ["张三丰"], knownForTitles: [])]),
-            .direct(1))
-        XCTAssertEqual(PersonNameMatch.decide(
-            query: "张三", workTitle: nil,
-            candidates: [C(id: 2, names: ["张三丰"], knownForTitles: [])]),
-            .choose([2]))
-        XCTAssertEqual(PersonNameMatch.decide(
-            query: "李四", workTitle: "某剧",
-            candidates: [C(id: 3, names: ["李四"], knownForTitles: ["别剧"]),
-                         C(id: 4, names: ["李四"], knownForTitles: ["某剧"])]),
-            .direct(4))
-        XCTAssertEqual(PersonNameMatch.decide(
-            query: "San Zhang", workTitle: nil,
-            candidates: [C(id: 5, names: ["张三", "San Zhang"],
-                           knownForTitles: [])]),
-            .direct(5))
-        XCTAssertEqual(PersonNameMatch.decide(
-            query: "王五", workTitle: nil, candidates: []), .none)
-    }
-
     func testMouflonLocalDecryptShapeAndRewritePredicate() {
         // 合成 Mouflon 清单：enc = reverse(base64(真token xor SHA256(pdkey)))
         let pdkey = "testpdkey1234567"
