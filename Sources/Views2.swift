@@ -5745,8 +5745,8 @@ struct DirectPlayerPage: View {
         // 映匣方案：标准 HLS/MP4 与本地组装清单 AVPlayer 硬解优先，
         // 起播失败走既有回退链切 FS/Aether；怪容器仍 Aether 起
         let u = activeURL.lowercased()
-        let standard = u.contains(".m3u8") || u.contains(".mp4")
-            || u.hasPrefix("file://")
+        let standard = (u.contains(".m3u8") || u.contains(".mp4"))
+            && !u.hasPrefix("file://")
         let autoBase = standard ? "avplayer" : startKernel
         let base = userDefault == "auto" ? autoBase
             : (userDefault == "remux" ? "fsplayer" : userDefault)

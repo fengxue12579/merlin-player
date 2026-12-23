@@ -1186,8 +1186,9 @@ struct JSModule: Codable, Identifiable, Hashable {
             guard let json,
                   !json.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             else { continue }
-            guard let obj = (try? JSONSerialization.jsonObject(
-                      with: Data(json.utf8))) as? [String: Any]
+            let parsed = try? JSONSerialization.jsonObject(with: Data(json.utf8))
+            if jsonField == "configSchemaJSON", parsed as? [[String: Any]] != nil { continue }
+            guard let obj = parsed as? [String: Any]
             else {
                 parseIssues.append(ContractDiagnostic(
                     field: jsonField, issue: "落盘 JSON 解析失败或不是对象，声明已丢弃"))

@@ -674,7 +674,7 @@ final class EmbyClient {
         if let mediaSourceId, !mediaSourceId.isEmpty { body["MediaSourceId"] = mediaSourceId }
         // 聚合网关可能只认查询串不认请求体（真机：原样 DirectStreamUrl
         // 全 404、别的播放器能播）：官方网页端形态参数同时放查询串
-        var q = "/Items/\(enc(itemId))/PlaybackInfo?UserId=\(enc(server.userId))"
+        var q = "/emby/Items/\(enc(itemId))/PlaybackInfo?UserId=\(enc(server.userId))"
             + "&StartTimeTicks=0&IsPlayback=\(isPlayback)&AutoOpenLiveStream=\(isPlayback)"
             + "&MaxStreamingBitrate=120000000&EnableDirectPlay=true&EnableDirectStream=true"
             + "&EnableTranscoding=true&AllowVideoStreamCopy=true&AllowAudioStreamCopy=true"
