@@ -73,21 +73,91 @@ enum MemoryPlaylist {
             .replacingOccurrences(of: "_", with: "/")
         while b64.count % 4 != 0 { b64 += "=" }
         guard let data = Data(base64Encoded: b64),
-              String(data: data, encoding: .utf8)?.contains("#EXTM3U") == true
+              let text = String(data: data, encoding: .utf8),
+              text.contains("#EXTM3U")
         else { return raw }
-        var hash: UInt64 = 1469598103934665603
-        for b in data { hash = (hash ^ UInt64(b)) &* 1099511628211 }
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("memory-playlists", isDirectory: true)
-        let file = dir.appendingPathComponent("pl-\(String(hash, radix: 16)).m3u8")
         do {
             try FileManager.default.createDirectory(
                 at: dir, withIntermediateDirectories: true)
-            if !FileManager.default.fileExists(atPath: file.path) {
-                try data.write(to: file, options: .atomic)
-            }
         } catch { return raw }
-        return file.absoluteString
+        // 嵌套内存清单（红果 aggdrama：master 内 EXT-X-MEDIA/变体
+        // 子清单是 data: URI）：内核读 file 清单不认 data: 子址，
+        // 黑屏转圈。递归解出子清单落同目录、改写成相对文件名。
+        func writePlaylist(_ text: String, depth: Int) -> String? {
+            var out = text
+            if depth < 3 {
+                // URI="data:..." 属性形态
+                if let re = try? NSRegularExpression(
+                    pattern: #"URI="(data:[^"]+)""#) {
+                    let ns = out as NSString
+                    for m in re.matches(in: out, range: NSRange(location: 0, length: ns.length)).reversed() {
+                        let uri = ns.substring(with: m.range(at: 1))
+                        if let name = writeDataURI(uri, depth: depth + 1) {
+                            out = (out as NSString).replacingCharacters(
+                                in: m.range(at: 1), with: name)
+                        }
+                    }
+                }
+                // 裸行 data: 形态
+                out = out.components(separatedBy: "\n").map { line in
+                    let t = line.trimmingCharacters(in: .whitespaces)
+                    if t.lowercased().hasPrefix("data:"),
+                       let name = writeDataURI(t, depth: depth + 1) {
+                        return name
+                    }
+                    return line
+                }.joined(separator: "\n")
+            }
+            let bytes = Data(out.utf8)
+            var hash: UInt64 = 1469598103934665603
+            for b in bytes { hash = (hash ^ UInt64(b)) &* 1099511628211 }
+            let file = dir.appendingPathComponent("pl-\(String(hash, radix: 16)).m3u8")
+            if !FileManager.default.fileExists(atPath: file.path) {
+                do { try bytes.write(to: file, options: .atomic) }
+                catch { return nil }
+            }
+            return file.lastPathComponent
+        }
+        func writeDataURI(_ uri: String, depth: Int) -> String? {
+            guard let comma = uri.firstIndex(of: ",") else { return nil }
+            let head = uri[uri.startIndex..<comma].lowercased()
+            var b = String(uri[uri.index(after: comma)...])
+            // 尾标记 =.m3u8/=.mp4/=/index.m3u8：base64 本体在 = 前
+            // （本体自身填充 = 也在尾部，剥尾后下方补齐）
+            if let tail = b.range(of: "=/") { b = String(b[..<tail.lowerBound]) }
+            else if let tail = b.range(of: "=.", options: .backwards) {
+                b = String(b[..<tail.lowerBound])
+            }
+            b = b.replacingOccurrences(of: "-", with: "+")
+                .replacingOccurrences(of: "_", with: "/")
+            while b.count % 4 != 0 { b += "=" }
+            guard let d = Data(base64Encoded: b), !d.isEmpty else { return nil }
+            if head.contains("mpegurl") || head.contains("m3u8")
+                || head.contains("x-mpegurl") {
+                guard let t = String(data: d, encoding: .utf8),
+                      t.contains("#EXTM3U") else { return nil }
+                return writePlaylist(t, depth: depth)
+            }
+            // 分片/密钥/init 段 data:（海角爱 data:video/mp4 分片、
+            // 红果 EXT-X-KEY/MAP）：内核读 file 清单不认 data: 段址，
+            // 落同目录改相对名。扩展名按 mime，认不出用 bin。
+            let ext = head.contains("mp4") ? "mp4"
+                : head.contains("mpegts") || head.contains("mp2t") ? "ts"
+                : head.contains("aac") ? "aac" : "bin"
+            var hash: UInt64 = 1469598103934665603
+            for byte in d { hash = (hash ^ UInt64(byte)) &* 1099511628211 }
+            let file = dir.appendingPathComponent(
+                "seg-\(String(hash, radix: 16)).\(ext)")
+            if !FileManager.default.fileExists(atPath: file.path) {
+                do { try d.write(to: file, options: .atomic) }
+                catch { return nil }
+            }
+            return file.lastPathComponent
+        }
+        guard let name = writePlaylist(text, depth: 0) else { return raw }
+        return dir.appendingPathComponent(name).absoluteString
     }
 }
 

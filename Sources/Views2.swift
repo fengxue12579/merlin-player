@@ -6151,7 +6151,9 @@ struct DirectPlayerPage: View {
                     Image(systemName: "play.slash").font(.largeTitle).foregroundStyle(.orange)
                     Text("取流失败").font(.headline).foregroundStyle(.white)
                     ScrollView {
-                        Text(errorText).font(.caption.monospaced())
+                        Text(errorText.replacingOccurrences(of: "、", with: "、\u{200B}"))
+                            .font(.caption2.monospaced())
+                            .fixedSize(horizontal: false, vertical: true)
                             .foregroundStyle(.white.opacity(0.85))
                             .textSelection(.enabled)
                             .multilineTextAlignment(.leading)

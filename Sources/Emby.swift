@@ -668,8 +668,14 @@ final class EmbyClient {
                                    "IsPlayback": isPlayback,
                                    "AutoOpenLiveStream": isPlayback]
         if let mediaSourceId, !mediaSourceId.isEmpty { body["MediaSourceId"] = mediaSourceId }
-        let data = try await request("/Items/\(enc(itemId))/PlaybackInfo?UserId=\(enc(server.userId))",
-                                     method: "POST", body: body)
+        // 聚合网关可能只认查询串不认请求体（真机：原样 DirectStreamUrl
+        // 全 404、别的播放器能播）：官方网页端形态参数同时放查询串
+        var q = "/Items/\(enc(itemId))/PlaybackInfo?UserId=\(enc(server.userId))"
+            + "&StartTimeTicks=0&IsPlayback=\(isPlayback)&AutoOpenLiveStream=\(isPlayback)"
+            + "&MaxStreamingBitrate=120000000&EnableDirectPlay=true&EnableDirectStream=true"
+            + "&EnableTranscoding=true&AllowVideoStreamCopy=true&AllowAudioStreamCopy=true"
+        if let mediaSourceId, !mediaSourceId.isEmpty { q += "&MediaSourceId=\(enc(mediaSourceId))" }
+        let data = try await request(q, method: "POST", body: body)
         guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw JSError.message("Emby 取流失败：服务端回包不是预期格式")
         }
@@ -889,6 +895,23 @@ final class EmbyClient {
                     if repaired != directURL {
                         out.append(("DirectStreamUrl-repaired", repaired, 0))
                         noteCandidate(url: repaired, raw: direct)
+                    }
+                    // 原样地址缺 PlaySessionId/DeviceId/static 时补齐变体
+                    // （聚合层按会话绑流时裸原样地址 404）
+                    if Self.isSameOrigin(directURL, normalizedBase) {
+                        var c = URLComponents(string: directURL)
+                        var items = c?.queryItems ?? []
+                        let have = Set(items.map { $0.name.lowercased() })
+                        for (k, v) in [("PlaySessionId", playSession),
+                                       ("DeviceId", Self.deviceId),
+                                       ("static", "true")] where !have.contains(k.lowercased()) {
+                            items.append(URLQueryItem(name: k, value: v))
+                        }
+                        c?.queryItems = items
+                        if let full = c?.string, full != directURL, full != repaired {
+                            out.append(("DirectStreamUrl-full", full, 0))
+                            noteCandidate(url: full, raw: direct)
+                        }
                     }
                 }
                 if let openTrans = plan.openTrans {
