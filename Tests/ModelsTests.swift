@@ -561,18 +561,18 @@ final class ModelsTests: XCTestCase {
         XCTAssertEqual(KernelFallbackRoute.afterAVFailure(
             isLive: false, hasSeparateAudio: false, hdrRoutedFS: false,
             aetherFailed: true, fsFailed: false, remuxFailed: false), "fsplayer")
-        // AE/FS 都失败过试重封装
-        XCTAssertEqual(KernelFallbackRoute.afterAVFailure(
+        // AE/FS 都失败过停错误页（重封装已去）
+        XCTAssertNil(KernelFallbackRoute.afterAVFailure(
             isLive: false, hasSeparateAudio: false, hdrRoutedFS: false,
-            aetherFailed: true, fsFailed: true, remuxFailed: false), "remux")
+            aetherFailed: true, fsFailed: true, remuxFailed: false))
         // 直播不进重封装，AE/FS 都失败过才停错误页
         XCTAssertNil(KernelFallbackRoute.afterAVFailure(
             isLive: true, hasSeparateAudio: false, hdrRoutedFS: false,
             aetherFailed: true, fsFailed: true, remuxFailed: false))
-        // 分离音轨先重封装合流；HDR 转 SDR 先 FS
+        // 分离音轨先 FS（重封装已去，无合流）；HDR 转 SDR 先 FS
         XCTAssertEqual(KernelFallbackRoute.afterAVFailure(
             isLive: false, hasSeparateAudio: true, hdrRoutedFS: false,
-            aetherFailed: false, fsFailed: false, remuxFailed: false), "remux")
+            aetherFailed: false, fsFailed: false, remuxFailed: false), "fsplayer")
         XCTAssertEqual(KernelFallbackRoute.afterAVFailure(
             isLive: false, hasSeparateAudio: false, hdrRoutedFS: true,
             aetherFailed: false, fsFailed: false, remuxFailed: false), "fsplayer")
