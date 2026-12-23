@@ -649,7 +649,11 @@ final class EmbyClient {
     /// 认哪种亦未证实，维持现行单对象不冒进，待真机验）。
     private var deviceProfile: [String: Any] {
         ["Name": "MerlinPlayer", "MaxStreamingBitrate": 120_000_000,
-         "DirectPlayProfiles": [["Container": "mp4,mkv,mov,ts,m2ts,avi,wmv,flv,webm", "Type": "Video"]],
+         "MaxStaticBitrate": 120_000_000,
+         "SupportedMediaTypes": "Audio,Photo,Video",
+         "DirectPlayProfiles": [["Container": "mp4,mkv,mov,ts,m2ts,avi,wmv,flv,webm", "Type": "Video",
+                                 "VideoCodec": "h264,hevc,mpeg4,vp9,av1",
+                                 "AudioCodec": "aac,ac3,eac3,mp3,flac,opus,dts"]],
          "TranscodingProfiles": [["Container": "ts", "Type": "Video", "Protocol": "hls",
                                   "VideoCodec": "h264,hevc", "AudioCodec": "aac,ac3,eac3,mp3",
                                   "Context": "Streaming"]]]
@@ -659,7 +663,7 @@ final class EmbyClient {
     /// （意图不开会话不开流，官方形态未证）。
     private func playbackInfo(itemId: String, mediaSourceId: String? = nil,
                               isPlayback: Bool = false) async throws -> (sources: [[String: Any]], playSession: String, sessionFromServer: Bool) {
-        var body: [String: Any] = ["UserId": server.userId, "DeviceProfile": deviceProfile,
+        var body: [String: Any] = ["Id": itemId, "UserId": server.userId, "DeviceProfile": deviceProfile,
                                    "MaxStreamingBitrate": 120_000_000,
                                    "StartTimeTicks": 0,
                                    "EnableDirectPlay": true, "EnableDirectStream": true,
@@ -674,6 +678,9 @@ final class EmbyClient {
             + "&StartTimeTicks=0&IsPlayback=\(isPlayback)&AutoOpenLiveStream=\(isPlayback)"
             + "&MaxStreamingBitrate=120000000&EnableDirectPlay=true&EnableDirectStream=true"
             + "&EnableTranscoding=true&AllowVideoStreamCopy=true&AllowAudioStreamCopy=true"
+            + "&X-Emby-Client=MerlinPlayer&X-Emby-Device-Name=iPhone"
+            + "&X-Emby-Device-Id=\(enc(Self.deviceId))"
+            + "&X-Emby-Client-Version=\(enc(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.13"))&X-Emby-Language=zh-cn&reqformat=json"
         if let mediaSourceId, !mediaSourceId.isEmpty { q += "&MediaSourceId=\(enc(mediaSourceId))" }
         let data = try await request(q, method: "POST", body: body)
         guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {

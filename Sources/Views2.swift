@@ -6156,7 +6156,7 @@ struct DirectPlayerPage: View {
                             .foregroundStyle(.white.opacity(0.85))
                             .textSelection(.enabled)
                             .multilineTextAlignment(.leading)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .containerRelativeFrame(.horizontal) { w, _ in w - 64 }
                     }
                     .frame(maxHeight: 260)
                     .padding(.horizontal, 32)
