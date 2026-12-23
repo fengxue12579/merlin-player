@@ -880,7 +880,7 @@ final class EmbyClient {
                     out.append(("DirectStreamUrl", directURL, 0))
                     noteCandidate(url: directURL, raw: direct)
                     let addKey = (src["AddApiKeyToDirectStreamUrl"] as? Bool) ?? true
-                    let repaired = (Self.isSameOrigin(directURL, base) && addKey)
+                    let repaired = (Self.isSameOrigin(directURL, normalizedBase) && addKey)
                         ? Self.repairEmptyQuery(directURL, values: [
                         "MediaSourceId": msId, "PlaySessionId": playSession,
                         "DeviceId": Self.deviceId, "api_key": server.token,
