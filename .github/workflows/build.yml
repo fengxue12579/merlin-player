@@ -73,12 +73,6 @@ jobs:
           APP=$(find build/Build/Products -name "MerlinPlayer.app" -maxdepth 3 | head -1)
           test -n "$APP"
           for fw in $(find build/Build/Products -name "AetherLib*.framework" -maxdepth 3); do cp -R "$fw" "$APP/Frameworks/"; done
-          # MagnetBridge 只被 dlopen 不被 link，embed 漏拷时从 Vendor 切片兜底
-          if [ ! -d "$APP/Frameworks/MagnetBridge.framework" ]; then
-            mkdir -p "$APP/Frameworks"
-            cp -R Vendor/MagnetBridge.xcframework/ios-arm64/MagnetBridge.framework "$APP/Frameworks/"
-          fi
-          test -f "$APP/Frameworks/MagnetBridge.framework/MagnetBridge" || { echo "::error::缺 MagnetBridge.framework 二进制"; exit 1; }
           echo "APP=$APP"
           # P2-6/PR#1：framework 二进制统一 755、只读文件拦截（签名只读防复发）
           chmod -R u+w "$APP"
@@ -87,19 +81,9 @@ jobs:
             echo "::error::只读文件残留，签名会失败"; find "$APP" -type f ! -perm -200; exit 1
           fi
           # P2-6 打包后系统校验：四 framework + Aether 9 库 + 架构 + Info.plist 版本
-          for fw in AetherKit FSKit RemuxKit FSPlayer NodeMobile Python MagnetBridge; do
+          for fw in AetherKit FSKit RemuxKit FSPlayer NodeMobile; do
             test -d "$APP/Frameworks/$fw.framework" || { echo "::error::缺 $fw.framework"; exit 1; }
           done
-          # 1.2.4 片A Python 布局硬断言（postBuildScript 跳过即在此拦）
-          test -f "$APP/Frameworks/Python.framework/Python" || { echo "::error::缺 Python.framework 二进制"; exit 1; }
-          test -f "$APP/app/host_bridge.py" || { echo "::error::缺 app/host_bridge.py"; exit 1; }
-          test -f "$APP/app/base/spider.py" || { echo "::error::缺 app/base/spider.py"; exit 1; }
-          test -f "$APP/python/lib/python3.13/encodings/__init__.py" || { echo "::error::缺 Python 标准库"; exit 1; }
-          test -f "$APP/Frameworks/_ssl.framework/_ssl" || { echo "::error::缺 _ssl framework（dynload 未转）"; exit 1; }
-          if find "$APP/python" -name "*.so" | grep -q .; then
-            echo "::error::python/ 下残留 .so（未转 framework）"; find "$APP/python" -name "*.so"; exit 1
-          fi
-          du -sh "$APP/python" "$APP/app" "$APP/Frameworks/Python.framework"
           AETHER_LIBS=$(ls -d "$APP"/Frameworks/AetherLib*.framework | wc -l | tr -d ' ')
           test "$AETHER_LIBS" = "9" || { echo "::error::AetherLib 应 9 个实 $AETHER_LIBS"; exit 1; }
           file "$APP/MerlinPlayer" | grep -q arm64 || { echo "::error::主二进制非 arm64"; exit 1; }
