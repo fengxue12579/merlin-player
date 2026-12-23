@@ -100,14 +100,17 @@ public struct FSExternalSubtitle {
     return AnyView(v)
 }
 
-// 令牌单源 DesignTokens.swift（project.yml 同编入本 target），只别名引用
 private enum FSTheme {
-    static let accent = MerlinDesignTokens.accent
-    static let accentSoft = MerlinDesignTokens.accentSoft
-    static let live = MerlinDesignTokens.live
-    typealias Radius = MerlinDesignTokens.Radius
-    typealias Space = MerlinDesignTokens.Space
-    typealias Motion = MerlinDesignTokens.Motion
+    static let accent = Color(red: 0.45, green: 0.35, blue: 0.95)
+    static let accentSoft = Color(red: 0.45, green: 0.35, blue: 0.95).opacity(0.12)
+    static let live = Color(red: 1, green: 0.23, blue: 0.19)
+    enum Radius { static let m: CGFloat = 12; static let l: CGFloat = 16 }
+    enum Space { static let s: CGFloat = 8; static let m: CGFloat = 16 }
+    enum Motion {
+        static let fast = Animation.easeOut(duration: 0.16)
+        static let base = Animation.spring(response: 0.34, dampingFraction: 0.86)
+        static let drawer = Animation.easeOut(duration: 0.28)
+    }
 }
 
 
@@ -350,18 +353,6 @@ private struct FSPlayerTrialView: View {
     @State private var seekTask: Task<Void, Never>? = nil
     @State private var seekGeneration = 0
     @State private var seekPending = false
-    // Rex1.3靠齐片2 seek 落点防回退（口径同主模块
-    // PlaybackRecoveryLogic，独立 target 复刻）：dispatch 后
-    // seekPending 不立刻清，落点前轮询旧位不覆盖乐观 pos，
-    // 落点（前跳 >=目标-1.5/后跳 <=目标+1.5）或 4s 宽限耗尽
-    // 才认轮询真值。连拖方向认 seek 前轮询真位不认乐观位。
-    @State private var seekTarget: Double? = nil
-    @State private var seekFrom: Double = 0
-    @State private var seekAt: Date? = nil
-    // Rex1.3靠齐片2 提前结束重连账：同页封顶 2 次原地重连
-    // 续位，推进 >30s/手动重试清零（口径同 PlaybackRecoveryLogic）
-    @State private var reconnectAttempts = 0
-    @State private var lastReconnectPosition: Double? = nil
     // P0-3 续播等时长：prepared 后 dur 仍未知时的等待起点（超时兜底用）
     @State private var seekStartWaitSince: Date? = nil
     @State private var lastPosAdvance = Date()
@@ -497,15 +488,6 @@ private struct FSPlayerTrialView: View {
         chromeState.onSeek = { t in seek(to: t) }
         chromeState.onRate = { r in
             rate = r; holder.player?.playbackRate = r; onRateChange?(Double(r))
-            // Rex1.3靠齐片2 倍速切换不暂停：playbackRate 下发后
-            // 意图在播即重申 play（引擎切速顺手停成 paused 时
-            // playing 同步转 false、冻结看门狗被 wantsPlayback
-            // 之外的信号堵住无人救）；暂停/小窗暂停/抑制期不抢播
-            if wantsPlayback && !pipUserPaused && !watchdogSuppressed
-                && !failed && !closedExplicitly {
-                holder.player?.play()
-                playing = true
-            }
         }
         chromeState.onAspectFill = { f in
             aspectFill = f
@@ -864,12 +846,10 @@ private struct FSPlayerTrialView: View {
                     VStack(alignment: .leading, spacing: 10) {
                         panelContent(kind)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
             .padding(18)
-            .frame(width: min(320, width - 48), alignment: .leading)
-            .clipped()
+            .frame(width: min(320, width - 48))
             .frame(maxHeight: .infinity)
             .background(.regularMaterial)
         }
@@ -1108,9 +1088,6 @@ private struct FSPlayerTrialView: View {
     private func seek(to target: Double) {
         guard !effectiveLive else { return }
         let clamped = max(0, target)
-        seekFrom = holder.player?.currentPlaybackTime ?? pos
-        seekTarget = clamped
-        seekAt = Date()
         pos = clamped
         lastWatchPos = pos
         lastPosAdvance = Date()
@@ -1122,10 +1099,7 @@ private struct FSPlayerTrialView: View {
             try? await Task.sleep(nanoseconds: 250_000_000)
             guard !Task.isCancelled, gen == seekGeneration,
                   !closedExplicitly, !failed else { return }
-            // dispatch 后不清 seekPending：落点由 pollLoop latch
-            // 判定（旧版 dispatch 即清，accurate seek 落点前
-            // 轮询旧位覆盖乐观 pos，进度回退闪/连拖基线被拽回）
-            seekAt = Date()
+            seekPending = false
             holder.player?.currentPlaybackTime = clamped
             lastWatchPos = clamped
             lastPosAdvance = Date()
@@ -1137,8 +1111,6 @@ private struct FSPlayerTrialView: View {
         seekTask?.cancel()
         seekTask = nil
         seekPending = false
-        seekTarget = nil
-        seekAt = nil
     }
 
     private func close() {
@@ -1163,14 +1135,8 @@ private struct FSPlayerTrialView: View {
         onKernel(k)
     }
 
-    private func retry(manual: Bool = true) {
+    private func retry() {
         cancelPendingSeek()
-        // 手动重试=新一轮清重连账；提前结束自动重连走
-        // retry(manual: false) 保账，封顶才真封顶
-        if manual {
-            reconnectAttempts = 0
-            lastReconnectPosition = nil
-        }
         if pos > 5 { retryResumeAt = pos }
         dur = 0; pos = 0 // 旧时长残留会把重试的直播形态误纠回点播
         holder.shutdown()
@@ -1218,38 +1184,7 @@ private struct FSPlayerTrialView: View {
             // 有界退出不困死；前台正常错误照旧立刻 autoFail
             if watchdogSuppressed { return }
             autoFail("FSPlayer 播放出错，可重试或切内核")
-        } else if reason == 0 && effectiveLive {
-            // Rex1.3靠齐片2 直播结束明示换路：旧版直播 finish
-            // 直接忽略，靠冻结看门狗 8s 后才 autoFail，期间假
-            // 暂停转圈。意图在播且未抑制即 autoFail（宿主直播
-            // FLV 路换另一路/错误页），不自动下一集。
-            if wantsPlayback && !pipUserPaused && !watchdogSuppressed {
-                autoFail("FSPlayer 直播已结束或连接中断，可重试或切内核")
-            }
-        } else if reason == 0 && !effectiveLive {
-            // Rex1.3靠齐片2 MKV 提前结束自愈：不稳定网络下
-            // reason=0 提前 finish 且距片尾 >10s（总长 >20s 才
-            // 判，口径同 PlaybackRecoveryLogic.isPrematureEnd），
-            // 旧版当真播完跳下一集/停住。现原地重连续位封顶
-            // 2 次，耗尽 autoFail 换路明示，不无限重连。
-            let suppressed = watchdogSuppressed || pipUserPaused
-            if dur > 20 && pos < dur - 10 {
-                // 抑制期（PiP/后台/断网）不重连也不跳下一集：
-                // 回前台后冻结看门狗有界 autoFail，不困死小窗
-                guard wantsPlayback && !suppressed else { return }
-                if reconnectAttempts < 2 {
-                    reconnectAttempts += 1
-                    lastReconnectPosition = pos
-                    NSLog("[Recovery] FS premature end pos=%.1f dur=%.1f reconnect %d/2",
-                          pos, dur, reconnectAttempts)
-                    retryResumeAt = pos
-                    retry(manual: false)
-                } else {
-                    autoFail("FSPlayer 播放提前结束（网络不稳定），可重试或切内核")
-                }
-                return
-            }
-            // 真播完（形态兜底直播不自动下一集）
+        } else if reason == 0 && !effectiveLive {   // 播完（形态兜底直播不自动下一集）
             if autoNextEnabled, let onNext, !didEnd {
                 didEnd = true
                 onNext()
@@ -1287,10 +1222,6 @@ private struct FSPlayerTrialView: View {
             // P1-播10 近尾续播钳到 dur-10，不丢弃续播点从头播
             let target = dur > 15 ? min(resumeAt, dur - 10)
                 : min(resumeAt, max(0, dur - 1))
-            seekFrom = p.currentPlaybackTime
-            seekTarget = target
-            seekAt = Date()
-            seekPending = true
             p.currentPlaybackTime = target
             pos = target
             lastWatchPos = target
@@ -1302,10 +1233,6 @@ private struct FSPlayerTrialView: View {
                 didSeekStart = true
                 seekStartWaitSince = nil
                 if pos < resumeAt - 2 {
-                    seekFrom = p.currentPlaybackTime
-                    seekTarget = resumeAt
-                    seekAt = Date()
-                    seekPending = true
                     p.currentPlaybackTime = resumeAt
                     pos = resumeAt
                     lastWatchPos = resumeAt
@@ -1444,53 +1371,20 @@ private struct FSPlayerTrialView: View {
             try? await Task.sleep(nanoseconds: interval)
             if Task.isCancelled { return }
             tick += 1
-            guard !failed, !closedExplicitly else { continue }
+            guard let p = holder.player, !failed, !closedExplicitly else { continue }
             // P1-8 首帧等待只累计未抑制 tick；抑制期冻结计数，
-            // 解除后继续累计（不把后台/断网时间算进 30 秒宽限）。
-            // Rex1.3靠齐片2：累计不以 player 已建为门——旧版
-            // guard let p 在前，surface 未建/player 为 nil 时
-            // 计时永不累计，预加载一直缓冲不起播无限转；现
-            // player 缺席同样计时，30s 到期 autoFail 换路明示。
+            // 解除后继续累计（不把后台/断网时间算进 30 秒宽限）
             if !sawFirstFrame && !watchdogSuppressed {
                 loadWaitSeconds += Double(interval) / 1_000_000_000
                 loadElapsed = Int(loadWaitSeconds)
             }
-            if holder.player == nil {
-                if wantsPlayback && !pipUserPaused && !sawFirstFrame
-                    && loadElapsed > 30 {
-                    autoFail("FSPlayer 30 秒无首帧，可重试或切内核")
-                    return
-                }
-                continue
-            }
-            guard let p = holder.player else { continue }
             // duration 头文件注释单位 ms、playableDuration 为 s；真机形态未定版，
             // 超 10 小时秒数按 ms 归一，正常片长两种口径都落对
             var d = p.duration
             if d > 36_000 { d /= 1000 }
             if d > 0 { dur = d }
-            // seek 合并/落点窗口内 pos 是乐观目标，不被旧播放
-            // 位置覆盖回退；落点或 4s 宽限耗尽才认轮询真值
-            if !scrubbing {
-                if seekPending, let target = seekTarget, let at = seekAt {
-                    let polled = p.currentPlaybackTime
-                    let landed = target >= seekFrom
-                        ? polled >= target - 1.5
-                        : polled <= target + 1.5
-                    if landed || Date().timeIntervalSince(at) > 4 {
-                        seekPending = false
-                        seekTarget = nil
-                        seekAt = nil
-                        pos = polled
-                    }
-                } else if !seekPending {
-                    pos = p.currentPlaybackTime
-                }
-            }
-            if let last = lastReconnectPosition, pos > last + 30 {
-                reconnectAttempts = 0
-                lastReconnectPosition = nil
-            }
+            // seek 合并窗口内 pos 是乐观目标，不被旧播放位置覆盖回退
+            if !scrubbing && !seekPending { pos = p.currentPlaybackTime }
             let nowPlaying = p.isPlaying()
             // P1-播9 小窗暂停同步意图：小窗活跃且停播且已起播过，
             // 即用户在小窗暂停（缓冲停播 isPlaying 同样 false，靠
