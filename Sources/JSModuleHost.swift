@@ -1104,7 +1104,7 @@ final class JSRunLimiter {
     private var perModule: [String: Int] = [:]
     private var waiters: [(id: UUID, moduleId: String, cont: CheckedContinuation<Bool, Never>)] = []
     private var poisoned: [String: Date] = [:]   // "runKey|entry" -> 解毒时刻
-    private let maxGlobal = 6
+    private let maxGlobal = 2
     private let maxPerModule = 3
     private let poisonSeconds: TimeInterval = 120
 
@@ -2966,7 +2966,7 @@ final class JSModuleHost {
             : ["getDetail", "getComments",
                "getCommentsWithSegmentTime"].contains(entry) ? 20 : 90
         return try await withCheckedThrowingContinuation { cont in
-            let queue: DispatchQueue = DispatchQueue(label: "js.host.\(module.id)")
+            let queue: DispatchQueue = DispatchQueue(label: "js.host.\(module.id)", qos: .utility)
             queue.async(execute: DispatchWorkItem {
                 let lock = NSLock()
                 var finished = false
