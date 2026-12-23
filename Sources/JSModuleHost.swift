@@ -1102,7 +1102,7 @@ final class JSRunLimiter {
     private let lock = NSLock()
     private var running = 0
     private var perModule: [String: Int] = [:]
-    private var waiters: [(moduleId: String, cont: CheckedContinuation<Void, Never>)] = []
+    private var waiters: [(id: UUID, moduleId: String, cont: CheckedContinuation<Bool, Never>)] = []
     private var poisoned: [String: Date] = [:]   // "runKey|entry" -> 解毒时刻
     private let maxGlobal = 6
     private let maxPerModule = 3
@@ -1121,17 +1121,28 @@ final class JSRunLimiter {
         poisoned[moduleId + "|" + entry] = Date().addingTimeInterval(poisonSeconds)
         lock.unlock()
     }
-    func acquire(moduleId: String) async {
-        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+    func acquire(moduleId: String, timeout: TimeInterval = 30) async -> Bool {
+        let wid = UUID()
+        return await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
             lock.lock()
             if waiters.isEmpty && running < maxGlobal && (perModule[moduleId] ?? 0) < maxPerModule {
                 running += 1
                 perModule[moduleId, default: 0] += 1
                 lock.unlock()
-                cont.resume()
+                cont.resume(returning: true)
             } else {
-                waiters.append((moduleId, cont))
+                waiters.append((wid, moduleId, cont))
                 lock.unlock()
+                // 排队超时摘除续体快速失败（2026-12-23 首页卡死：
+                // acquire 无超时，僵尸占满后 home/lazy 无限等）
+                DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [weak self] in
+                    guard let self else { return }
+                    self.lock.lock()
+                    if let i = self.waiters.firstIndex(where: { $0.id == wid }) {
+                        let c = self.waiters.remove(at: i).cont
+                        self.lock.unlock(); c.resume(returning: false)
+                    } else { self.lock.unlock() }
+                }
             }
         }
     }
@@ -1139,7 +1150,7 @@ final class JSRunLimiter {
         lock.lock()
         running -= 1
         perModule[moduleId, default: 1] -= 1
-        var wake: [CheckedContinuation<Void, Never>] = []
+        var wake: [CheckedContinuation<Bool, Never>] = []
         var i = 0
         while i < waiters.count && running < maxGlobal {
             let w = waiters[i]
@@ -1153,7 +1164,7 @@ final class JSRunLimiter {
             }
         }
         lock.unlock()
-        wake.forEach { $0.resume() }
+        wake.forEach { $0.resume(returning: true) }
     }
 }
 
@@ -2929,7 +2940,9 @@ final class JSModuleHost {
         if poisonable, let left = JSRunLimiter.shared.poisonRemaining(moduleId: runKey, entry: entry) {
             throw JSError.message("模块上次执行超时仍未恢复，已暂停重试（约 \(Int(left.rounded())) 秒后再试）")
         }
-        await JSRunLimiter.shared.acquire(moduleId: runKey)
+        guard await JSRunLimiter.shared.acquire(moduleId: runKey) else {
+            throw JSError.message("模块执行排队超时，已快速失败防卡死")
+        }
         // 排队期间可能刚达异常阈值被暂停，拿到名额后再查
         // 一次（与毒化复查同口径），已暂停释放名额快速失败
         if pauseTracked,
@@ -2957,10 +2970,21 @@ final class JSModuleHost {
             queue.async(execute: DispatchWorkItem {
                 let lock = NSLock()
                 var finished = false
+                var released = false
                 let finish2: (Result<String, Error>, Bool) -> Void = { r, timedOut in
                     lock.lock()
-                    if finished { lock.unlock(); return }
+                    if finished {
+                        // 超时后 JS 真结束才释放名额（2026-12-23
+                        // 首页卡死主因：超时即 release，僵尸续跑
+                        // 新调用继续起线程无上限烧 CPU 饿死主线程）
+                        let doRelease = !released; released = true
+                        lock.unlock()
+                        if doRelease { JSRunLimiter.shared.release(moduleId: runKey) }
+                        return
+                    }
                     finished = true
+                    let doRelease = !timedOut
+                    if doRelease { released = true }
                     lock.unlock()
                     // 结束/超时即取消令牌：迟到桥调用与回调投递全被拦（P0-9）
                     token.cancel()
@@ -2989,7 +3013,7 @@ final class JSModuleHost {
                             }
                         }
                     }
-                    JSRunLimiter.shared.release(moduleId: runKey)
+                    if doRelease { JSRunLimiter.shared.release(moduleId: runKey) }
                     cont.resume(with: r)
                 }
                 let finish: (Result<String, Error>) -> Void = { r in finish2(r, false) }

@@ -923,7 +923,7 @@ struct TMDBHomeView: View {
     private func heroForeground(_ item: TMDBItem)
         -> (title: Color, sub: Color, gradient: Color) {
         if let tint = PosterImage.cachedTint(
-            urlString: item.backdropURL(), module: nil) {
+            urlString: item.backdropURL(), module: nil, memoryOnly: true) {
             var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
             tint.getRed(&r, green: &g, blue: &b, alpha: &a)
             let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b

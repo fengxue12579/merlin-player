@@ -2077,7 +2077,8 @@ struct PosterImage: View {
     // 旧版共用一键串色。
     static func cachedTint(urlString: String?, module: JSModule?,
                            baseURL: String? = nil,
-                           headers: [String: String]? = nil) -> UIColor? {
+                           headers: [String: String]? = nil,
+                           memoryOnly: Bool = false) -> UIColor? {
         let t = urlString?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard !t.isEmpty else { return nil }
         let key = (module?.id ?? baseURL ?? "") + "|" + t
@@ -2096,7 +2097,7 @@ struct PosterImage: View {
            let data = Data(base64Encoded: String(t[t.index(after: comma)...])) {
             ui = decodeDownsampled(data)
         }
-        if ui == nil, !t.hasPrefix("image://"), !t.hasPrefix("data:image"),
+        if ui == nil, !memoryOnly, !t.hasPrefix("image://"), !t.hasPrefix("data:image"),
            let disk = diskData(ck) { ui = decodeDownsampled(disk) }
         guard let ui, let tint = averageColor(of: ui) else { return nil }
         tintCache.setObject(tint, forKey: key as NSString)
