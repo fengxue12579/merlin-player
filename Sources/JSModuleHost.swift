@@ -2370,7 +2370,15 @@ final class JSModuleHost {
         }
         do {
             let decoded = try JSONDecoder().decode(T.self, from: data)
-            if let cacheKey, let ttl, json.utf8.count < 4_000_000 {
+            // 空结果不入缓存：黄果/野果空列表被缓存回放钉死
+            let emptyItems = json.contains("\"items\":[]")
+                || json.contains("\"items\": []")
+            if emptyItems {
+                Self.recordDiagError(moduleId: module.id,
+                    message: "\(entry) 空结果 params=\(effectiveParams)")
+            }
+            if let cacheKey, let ttl, !emptyItems,
+               json.utf8.count < 4_000_000 {
                 KVStore.shared.cacheSet(module.id, cacheKey, json, ttl: ttl)
             }
             return decoded

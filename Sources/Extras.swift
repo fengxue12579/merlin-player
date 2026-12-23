@@ -396,7 +396,7 @@ struct PlayerLockOverlay: View {
     private var volumeStrip: some View {
         ZStack {
             // 小窗/竖屏矮高：胶囊顶灵动岛区，隐藏视觉只留手势
-            if UIScreen.main.bounds.height >= 480 {
+            if UIScreen.main.bounds.height >= 480 && stripHint != nil {
             Capsule().fill(.white.opacity(0.18)).frame(width: 5, height: 120)
             Capsule().fill(.white.opacity(0.85))
                 .frame(width: 5, height: 120 * CGFloat(AVAudioSession.sharedInstance().outputVolume))
