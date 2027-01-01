@@ -1340,8 +1340,9 @@ struct AetherTrialView: View {
                 }
             }
             panelRow("截图保存到相册", selected: false) {
-                if let img = engine.captureDisplayedFrame(.decodedOnly) {
-                    UIImageWriteToSavedPhotosAlbum(img, nil, nil, nil)
+                if let frame = engine.captureDisplayedFrame(.decodedOnly),
+                   let cg = frame.cgImage {
+                    UIImageWriteToSavedPhotosAlbum(UIImage(cgImage: cg), nil, nil, nil)
                 }
             }
             if engine.isLoadingSubtitles {
@@ -1582,7 +1583,6 @@ struct AetherTrialView: View {
             loadOptions.convertsHDR10PlusToDolbyVision = !isLive
             loadOptions.audioBitstreamIgnoresDialnorm = true
             loadOptions.liveStartAudioLeadSeconds = isLive ? 1.5 : 0
-            loadOptions.automaticallyRestoresForegroundVideo = true
             loadOptions.resumeSnapBackSeconds = isLive ? 0 : 2
             try await engine.load(url: url, options: loadOptions)
             guard gen == loadGeneration, loadingURL == url else { return }
