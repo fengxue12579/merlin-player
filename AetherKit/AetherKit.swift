@@ -1550,9 +1550,13 @@ struct AetherTrialView: View {
             NSLog("[Buffer] aether live=%@ bufSec=%.0f targetDuration=%@ segments=%d",
                   isLive ? "yes" : "no", bufSec,
                   td.map { String(format: "%.1f", $0) } ?? "unknown", segments)
-            try await engine.load(url: url, options: .init(httpHeaders: headers, isLive: isLive,
-                                                            externalSubtitles: extSubs,
-                                                            forwardBufferSegments: segments))
+            var loadOptions = AetherEngine.LoadOptions(httpHeaders: headers, isLive: isLive,
+                                                       externalSubtitles: extSubs,
+                                                       forwardBufferSegments: segments)
+            // 双层杜比 Profile 7 FEL：trait 编译期开启（build.yml 补 pbxproj），
+            // 点播才走双层合成；直播/MEL/非 P7 由 AE 自动回原生路。
+            loadOptions.preferDualLayerDolbyVision = !isLive
+            try await engine.load(url: url, options: loadOptions)
             guard gen == loadGeneration, loadingURL == url else { return }
             readyURL = url
             engine.setRate(isLive ? 1 : rate)
