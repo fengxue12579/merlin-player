@@ -1550,7 +1550,7 @@ struct AetherTrialView: View {
             NSLog("[Buffer] aether live=%@ bufSec=%.0f targetDuration=%@ segments=%d",
                   isLive ? "yes" : "no", bufSec,
                   td.map { String(format: "%.1f", $0) } ?? "unknown", segments)
-            var loadOptions = AetherEngine.LoadOptions(httpHeaders: headers, isLive: isLive,
+            var loadOptions = LoadOptions(httpHeaders: headers, isLive: isLive,
                                                        externalSubtitles: extSubs,
                                                        forwardBufferSegments: segments)
             // 双层杜比 Profile 7 FEL：trait 编译期开启（build.yml 补 pbxproj），
