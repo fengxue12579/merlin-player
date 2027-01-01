@@ -4,6 +4,7 @@ import AVKit
 import Network
 import SwiftUI
 import UIKit
+import CoreImage
 
 // BUG-21 网络切换监听（AetherKit 独立 target，不能引主模块监听器，同口径实现）：
 // 断网置 networkDown 抑制回退看门狗，恢复 tick+1 触发视图退避重连/重建。
@@ -1341,8 +1342,11 @@ struct AetherTrialView: View {
             }
             panelRow("截图保存到相册", selected: false) {
                 if let frame = engine.captureDisplayedFrame(.decodedOnly),
-                   let cg = frame.cgImage {
-                    UIImageWriteToSavedPhotosAlbum(UIImage(cgImage: cg), nil, nil, nil)
+                   let pb = frame.pixelBuffer {
+                    let ci = CIImage(cvPixelBuffer: pb)
+                    if let cg = CIContext().createCGImage(ci, from: ci.extent) {
+                        UIImageWriteToSavedPhotosAlbum(UIImage(cgImage: cg), nil, nil, nil)
+                    }
                 }
             }
             if engine.isLoadingSubtitles {
