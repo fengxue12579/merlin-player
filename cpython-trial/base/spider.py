@@ -79,9 +79,14 @@ class Spider:
         return importlib.import_module(name)
 
     def html(self, content):
-        # 最小试验不带 lxml/bs4：原样回字符串。
-        # 用 self.html(x).xpath(...) 的源在此形态下不可用，须带纯 Python 解析库。
-        return content
+        # 随包带 bs4（纯 Python）：回 BeautifulSoup 对象，
+        # .select/.find_all 类源可用；xpath 需 lxml（C 扩展，
+        # 未随包）仍不可用，不假装。bs4 缺失回原文字符串。
+        try:
+            from bs4 import BeautifulSoup
+            return BeautifulSoup(content or "", "html.parser")
+        except Exception:
+            return content
 
     # ---- 网络（标准库）----
     def _request(self, url, data=None, headers=None, timeout=15):
