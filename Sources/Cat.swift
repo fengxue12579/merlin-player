@@ -9,6 +9,10 @@ struct CatSite: Codable, Identifiable, Hashable {
     var type: Int?
     var api: String?
     var id: String { key }
+    // Python 源站：key="py:<文件名>"（PySpiderSite 映射），
+    // CatClient 五动作按此分流到 PythonCatClient，不打猫源 HTTP。
+    // py 单独空间：不并入 sites() 站表，只从设置「Python 源」进。
+    var pyFileName: String? { PySpiderSite.fileName(fromKey: key) }
     // 继续观看/历史记录的 moduleId：cat|<base>|<key>|<api>|<name>
     // 旧版只存 cat|<base>|<key>|<name>，丢了 api，点进 detail 只能按
     // /spider/<key>/3 猜地址，站方 api 与此不一致/已变更即 404「站源不存在」。
@@ -22,7 +26,8 @@ struct CatSite: Codable, Identifiable, Hashable {
         guard parts.first == "cat", parts.count >= 4 else { return nil }
         let base = currentBase.isEmpty ? parts[1] : currentBase
         // 新格式第 4 段是 api（空或 / 开头）；旧记录站名含 | 时第 4 段是站名前半截，不误认
-        if parts.count == 5, parts[3].isEmpty || parts[3].hasPrefix("/") {
+        if parts.count == 5, parts[3].isEmpty || parts[3].hasPrefix("/")
+            || parts[3].hasPrefix("py://") {
             return (base, CatSite(key: parts[2], name: parts[4], type: 3,
                                   api: parts[3].isEmpty ? nil : parts[3]))
         }
@@ -346,8 +351,20 @@ final class CatClient {
     // 封面归一化：猫源 vod_pic 形态杂——相对路径、协议相对 //cdn、带 @Referer 后缀、
     // 回环代理地址（spider 按 TVBox 本地服务端口拼的 127.0.0.1:<旧端口>/proxy?…，
     // 本机 Node 在 base 端口，不改写必连不上）。入口统一归一化，列表/详情/历史存的都是可用地址。
+    /// Python 源分流：py 站回 PythonCatClient，非 py 回 nil
+    /// 走猫源 HTTP；文件已删/停用抛人话错不回退猫源猜地址。
+    private func pyClient(for site: CatSite) throws -> PythonCatClient? {
+        guard site.pyFileName != nil else { return nil }
+        guard let path = PySpiderSite.spiderPath(forKey: site.key) else {
+            throw JSError.message(
+                "Python 源「\(site.pyFileName ?? site.name)」已停用或删除，在设置「Python 源」里启用后重试")
+        }
+        return PythonCatClient(spiderPath: path)
+    }
     func normalizePic(_ raw: String?) -> String? {
         guard var t = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty else { return nil }
+        // py localProxy 本地端点原样保留，不改写到猫源端口
+        if t.contains("/pyproxy/") { return t }
         // 后缀标记取最早出现者（与 PosterImage.parse 同口径）：旧版按
         // Referer→UA→Cookie→Origin 顺序找，UA 在 Referer 前时把
         // @User-Agent=… 留在 URL 本体里，地址解析失败封面空白
@@ -385,12 +402,16 @@ final class CatClient {
         it.vod_pic = normalizePic(it.vod_pic); return it
     }
     func home(site: CatSite) async throws -> CatList {
+        if let py = try pyClient(for: site) { return try await py.home() }
         _ = try? await post(site, "init", [:])
         let data = try await post(site, "home", [:])
         return normalize(try JSONDecoder().decode(CatList.self, from: data))
     }
     func category(site: CatSite, tid: String, page: Int,
                   filters: [String: String] = [:]) async throws -> CatList {
+        if let py = try pyClient(for: site) {
+            return try await py.category(tid: tid, page: page, filters: filters)
+        }
         // FEAT-05：真传用户选的二级筛选（旧版写死空字典，站方筛选永远不生效）
         let data = try await post(site, "category",
                                   ["id": tid, "page": page, "filter": true, "filters": filters])
@@ -405,6 +426,9 @@ final class CatClient {
     private static let detailCacheLock = NSLock()
     func detail(site: CatSite, id: String,
                 recordDiagnostic: Bool = true) async throws -> CatItem? {
+        if let py = try pyClient(for: site) {
+            return try await py.detail(id: id)
+        }
         let cacheKey = base + "|" + site.key + "|" + id
         Self.detailCacheLock.lock()
         let hit = Self.detailCache[cacheKey]
@@ -556,6 +580,9 @@ final class CatClient {
         return nil
     }
     func search(site: CatSite, keyword: String, page: Int, timeout: TimeInterval = 60) async throws -> CatList {
+        if let py = try pyClient(for: site) {
+            return try await py.search(keyword: keyword, page: page)
+        }
         let data = try await post(site, "search", ["wd": keyword, "page": page], timeout: timeout)
         return normalize(try JSONDecoder().decode(CatList.self, from: data))
     }
@@ -572,6 +599,9 @@ final class CatClient {
         var duration: Double? = nil
     }
     func play(site: CatSite, flag: String, id: String) async throws -> PlayResult {
+        if let py = try pyClient(for: site) {
+            return try await py.play(flag: flag, id: id)
+        }
         let data = try await post(site, "play", ["flag": flag, "id": id])
         guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             // P1-宿1：非 JSON 不再拿集 id 当 URL 硬播；纯文本 http(s) 地址容忍，

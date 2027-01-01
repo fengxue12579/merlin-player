@@ -1080,6 +1080,9 @@ struct JSModule: Codable, Identifiable, Hashable {
     // 第一来源。可选带默认，旧 modules.json 缺键照常解码；
     // 未声明=nil，不拼 link 域名不猜站方域名
     var baseUrl: String? = nil
+    // Hamo 1.2.0 meta.supportSections：声明支持栏目首页布局
+    // （hero/sections），探针带回落盘；可选带默认旧盘兼容
+    var supportSections: Bool? = nil
 
     /// 模块图片基址（相对图解析用）：落盘 baseUrl 优先，其次
     /// 用户保存的同名参数值，最后声明默认值；全无/畸形=nil。
@@ -1292,7 +1295,17 @@ struct Category: Codable, Identifiable, Hashable {
     // 二级分类（FEAT-05）：官方协议二级靠 filters，宿主另容忍 children/subcategories
     // 分类树，模块按站方栏目给树时渲染第二行，点子分类以子 id 调 category
     var children: [Category]?
-    enum CodingKeys: String, CodingKey { case id, name, filters, filter, children, subcategories }
+    // Hamo 1.2.0：layout 控制更多页形态，banner 分类头图
+    var layout: String? = nil
+    var banner: Banner? = nil
+    struct Banner: Codable, Hashable {
+        var title: String?
+        var summary: String?
+        var backdrop: String?
+        var logo: String?
+    }
+    enum CodingKeys: String, CodingKey { case id, name, filters, filter, children, subcategories, layout, banner }
+    init(id: String, name: String) { self.id = id; self.name = name }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         name = c.flexString(.name) ?? ""
@@ -1306,6 +1319,8 @@ struct Category: Codable, Identifiable, Hashable {
         children = [((try? c.decodeIfPresent([Category].self, forKey: .children)) ?? nil),
                     ((try? c.decodeIfPresent([Category].self, forKey: .subcategories)) ?? nil)]
             .compactMap { $0 }.first { !$0.isEmpty }?.dedupedById()
+        layout = c.flexString(.layout)
+        banner = (try? c.decodeIfPresent(Banner.self, forKey: .banner)) ?? nil
     }
     // 手写 encode 只编 canonical 键：CodingKeys 含别名 case（filter/subcategories）
     // 无存储属性，合成 Encodable 编不过（监工 00:49 编译阻断）
@@ -1314,6 +1329,8 @@ struct Category: Codable, Identifiable, Hashable {
         try c.encode(id, forKey: .id); try c.encode(name, forKey: .name)
         try c.encodeIfPresent(filters, forKey: .filters)
         try c.encodeIfPresent(children, forKey: .children)
+        try c.encodeIfPresent(layout, forKey: .layout)
+        try c.encodeIfPresent(banner, forKey: .banner)
     }
     struct Filter: Codable, Identifiable, Hashable {
         var key: String
@@ -1400,6 +1417,9 @@ struct Item: Codable, Identifiable, Hashable {
         case customHeaders, headers, externalSubtitles, episodeItems, childItems
         case relatedItems, tmdbId, imdbId, airDate, runtime
         case actions, droppedFields, cast, director, directors
+        // Hamo 1.2.0 hero/栏目卡片：logo 透明标题图、trailer 直链
+        // 预告、categoryId 卡片跳分类、updatedAt 更新时间
+        case logo, trailer, categoryId, updatedAt
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -1434,6 +1454,14 @@ struct Item: Codable, Identifiable, Hashable {
         releaseDate = c.flexString(.releaseDate)
         mediaType = c.flexString(.mediaType)
         rating = c.flexDouble([.rating]).flatMap { $0 > 0 ? $0 : nil }
+        logo = PeopleCleaner.cleanAvatar(c.flexString(.logo))
+        categoryId = c.flexString(.categoryId)
+        updatedAt = c.flexString(.updatedAt)
+        // trailer 形态 {url, headers?} 或裸字符串，统一取 url
+        let trailerRef = (try? c.decodeIfPresent(TrailerRef.self,
+                                                 forKey: .trailer)) ?? nil
+        trailerURL = trailerRef?.url ?? c.flexString(.trailer)
+        trailerHeaders = trailerRef?.headers
         genreTitle = c.flexString(.genreTitle)
         genreItems = (try? c.decodeIfPresent([GenreItem].self, forKey: .genreItems)) ?? nil
         genreItems = genreItems?.dedupedById()
@@ -1609,6 +1637,14 @@ struct Item: Codable, Identifiable, Hashable {
         try c.encodeIfPresent(airDate, forKey: .airDate)
         try c.encodeIfPresent(runtime, forKey: .runtime)
         try c.encodeIfPresent(actions, forKey: .actions)
+        try c.encodeIfPresent(logo, forKey: .logo)
+        try c.encodeIfPresent(categoryId, forKey: .categoryId)
+        try c.encodeIfPresent(updatedAt, forKey: .updatedAt)
+        if let trailerURL {
+            try c.encode(TrailerRef(url: trailerURL,
+                                    headers: trailerHeaders),
+                         forKey: .trailer)
+        }
         if !droppedFields.isEmpty {
             try c.encode(droppedFields, forKey: .droppedFields)
         }
@@ -1655,6 +1691,15 @@ struct Item: Codable, Identifiable, Hashable {
     var airDate: String? = nil
     var runtime: Int? = nil
     var actions: [ItemAction]? = nil
+    var logo: String? = nil
+    var trailerURL: String? = nil
+    var trailerHeaders: [String: String]? = nil
+    var categoryId: String? = nil
+    var updatedAt: String? = nil
+    struct TrailerRef: Codable, Hashable {
+        var url: String?
+        var headers: [String: String]?
+    }
     var droppedFields: [String] = []
     var isLiveContent: Bool {
         LiveClassifier.classify(explicit: isLive, type: type, url: nil, duration: nil)
@@ -1695,11 +1740,62 @@ struct Item: Codable, Identifiable, Hashable {
     }
 }
 
+/// Hamo 1.2.0 首页栏目：id/title 必填，内联 items 优先，
+/// 缺省按 categoryId 拉分类第一页；layout 十种先落常用形态，
+/// circle/logos/album/tracks 渲染回退横滚不丢内容。
+struct HomeSection: Codable, Identifiable, Hashable {
+    var id: String
+    var title: String
+    var subtitle: String? = nil
+    var layout: String? = nil
+    var limit: Int? = nil
+    var rows: Int? = nil
+    var aspectRatio: Double? = nil
+    var categoryId: String? = nil
+    var items: [Item]? = nil
+    enum CodingKeys: String, CodingKey {
+        case id, title, subtitle, layout, limit, rows
+        case aspectRatio, categoryId, items
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        title = c.flexString(.title) ?? ""
+        id = nonEmptyId(c.flexString(.id),
+                        fallback: nonEmptyId(title, fallback: UUID().uuidString))
+        subtitle = c.flexString(.subtitle)
+        layout = c.flexString(.layout)
+        limit = c.flexString(.limit).flatMap { Int($0) }
+        rows = c.flexString(.rows).flatMap { Int($0) }
+        aspectRatio = c.flexDouble([.aspectRatio])
+        categoryId = c.flexString(.categoryId)
+        items = ((try? c.decodeIfPresent([Item].self, forKey: .items)) ?? nil)?
+            .dedupedItems()
+        if items?.isEmpty == true { items = nil }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id); try c.encode(title, forKey: .title)
+        try c.encodeIfPresent(subtitle, forKey: .subtitle)
+        try c.encodeIfPresent(layout, forKey: .layout)
+        try c.encodeIfPresent(limit, forKey: .limit)
+        try c.encodeIfPresent(rows, forKey: .rows)
+        try c.encodeIfPresent(aspectRatio, forKey: .aspectRatio)
+        try c.encodeIfPresent(categoryId, forKey: .categoryId)
+        try c.encodeIfPresent(items, forKey: .items)
+    }
+}
+
 struct HomeResult: Codable {
     var categories: [Category]
     var items: [Item]
     var filters: [Category.Filter]?
-    enum CodingKeys: String, CodingKey { case categories, items, filters }
+    // Hamo 1.2.0 首页布局：hero 轮播 + sections 栏目，
+    // 均可选；只回 hero/sections 不回 items 不落空首页
+    var hero: [Item]? = nil
+    var sections: [HomeSection]? = nil
+    enum CodingKeys: String, CodingKey {
+        case categories, items, filters, hero, sections
+    }
     init(from decoder: Decoder) throws {
         // Rex loadHome 回 [条目] 数组形态（监工 F1）：归一进 items，
         // 无分类/筛选（分区由入口声明给，不在此编造）
@@ -1707,7 +1803,7 @@ struct HomeResult: Codable {
             categories = []
             items = try decoder.singleValueContainer()
                 .decode([Item].self).dedupedItems()
-            filters = nil
+            filters = nil; hero = nil; sections = nil
             return
         }
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -1716,12 +1812,21 @@ struct HomeResult: Codable {
         filters = (try? c.decodeIfPresent([Category.Filter].self, forKey: .filters) ?? nil)?
             .dedupedById()
         if filters?.isEmpty == true { filters = nil }
+        hero = ((try? c.decodeIfPresent([Item].self, forKey: .hero)) ?? nil)?
+            .dedupedItems()
+        // 协议：hero 传空数组=隐藏轮播，保留空数组语义不归 nil
+        sections = ((try? c.decodeIfPresent([HomeSection].self,
+                                             forKey: .sections)) ?? nil)?
+            .dedupedById()
+        if sections?.isEmpty == true { sections = nil }
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(categories, forKey: .categories)
         try c.encode(items, forKey: .items)
         try c.encodeIfPresent(filters, forKey: .filters)
+        try c.encodeIfPresent(hero, forKey: .hero)
+        try c.encodeIfPresent(sections, forKey: .sections)
     }
 }
 
@@ -2450,6 +2555,108 @@ enum LoadResourceDeclarationCache {
     }
 }
 
+/// 磁力拦截判定单源（1.2.4 片B）：magnet: 原链与 AVDB 选集
+/// link avdb:mag:<mid>:<hash> 归一成本地磁力线路，点选直走
+/// 本地 libtorrent（MagnetPlaybackService）不走 115 离线；
+/// ed2k 与 avdb 32 位 hex（AVDB-Hamo.js 同口径：32 位是
+/// ed2k 记录）明示不支持。本类型只做字符串判定、不依赖
+/// Magnet.swift（Models 编入单测 target，Magnet 不编入），
+/// 引擎侧 MagnetLink.parse 复用本判定归一。
+enum MagnetRoute: Equatable {
+    /// 归一磁力 URI（avdb 链合成 magnet:?xt=urn:btih:<hash>，
+    /// magnet 原链原样保留 tracker）+ info hash（小写）
+    case magnet(uri: String, infoHash: String)
+    case ed2kUnsupported(hash: String?)
+    var isMagnet: Bool {
+        if case .magnet = self { return true }
+        return false
+    }
+    var normalizedLink: String? {
+        if case .magnet(let uri, _) = self { return uri }
+        return nil
+    }
+    static func classify(_ raw: String?) -> MagnetRoute? {
+        guard let raw else { return nil }
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let low = s.lowercased()
+        if low.hasPrefix("ed2k://") {
+            let hash = s.split(separator: "|")
+                .first { $0.count == 32 && $0.allSatisfy(\.isHexDigit) }
+            return .ed2kUnsupported(
+                hash: hash.map { String($0).lowercased() })
+        }
+        if low.hasPrefix("avdb:mag:") {
+            // avdb:mag:<mid>:<32-40 hex>（AVDB-Hamo.js 正则同形）
+            let parts = s.split(separator: ":",
+                                omittingEmptySubsequences: false)
+            guard parts.count == 4, !parts[2].isEmpty,
+                  parts[2].allSatisfy({
+                      $0.isLetter || $0.isNumber || $0 == "_"
+                          || $0 == "-"
+                  })
+            else { return nil }
+            let hash = String(parts[3]).lowercased()
+            guard hash.allSatisfy(\.isHexDigit) else { return nil }
+            if hash.count == 40 {
+                return .magnet(
+                    uri: "magnet:?xt=urn:btih:" + hash,
+                    infoHash: hash)
+            }
+            if hash.count == 32 {
+                return .ed2kUnsupported(hash: hash)
+            }
+            return nil
+        }
+        if low.hasPrefix("magnet:?") {
+            // 只认带 btih/btmh 的真磁力，坏链不拦截走原路报错
+            for pair in s.dropFirst("magnet:?".count)
+                .split(separator: "&") {
+                let kv = pair.split(separator: "=", maxSplits: 1)
+                guard kv.count == 2, kv[0] == "xt" else { continue }
+                let v = String(kv[1]).lowercased()
+                if v.hasPrefix("urn:btih:") {
+                    let h = String(v.dropFirst(9))
+                    if h.count == 40, h.allSatisfy(\.isHexDigit) {
+                        return .magnet(uri: s, infoHash: h)
+                    }
+                    if h.count == 32,
+                       h.allSatisfy({
+                           ("a"..."z").contains($0)
+                               || ("2"..."7").contains($0)
+                       }) {
+                        return .magnet(uri: s, infoHash: h)
+                    }
+                    return nil
+                }
+                if v.hasPrefix("urn:btmh:") {
+                    let h = String(v.dropFirst(9))
+                    if h.count >= 68, h.allSatisfy(\.isHexDigit) {
+                        return .magnet(uri: s, infoHash: h)
+                    }
+                    return nil
+                }
+            }
+            return nil
+        }
+        return nil
+    }
+    /// 集/条目多字段判定：link 优先，id/videoUrl 兜底
+    /// （AVDB episodeItems id 与 link 同为 avdb:mag: 链）
+    static func classify(link: String?, id: String?,
+                         videoUrl: String?) -> MagnetRoute? {
+        classify(link) ?? classify(id) ?? classify(videoUrl)
+    }
+}
+
+extension DetailResult.Episode {
+    /// 本集磁力路由（App resolve 拦截单源：命中 magnet 直走
+    /// MagnetPlaybackService.prepare，不调模块 loadResource/
+    /// 115；命中 ed2k 明示不支持）
+    var magnetRoute: MagnetRoute? {
+        MagnetRoute.classify(link: link, id: id, videoUrl: videoUrl)
+    }
+}
+
 extension DetailResult {
     /// 有无可播集单源：sources 空或全线 episodes 空都算无源，
     /// 合成兜底与播放键共用此判据，不各算各的。
@@ -2477,19 +2684,46 @@ extension DetailResult {
         let declared = loadResourceDeclared
             ?? LoadResourceDeclarationCache.declared(detailId: id)
         // episodeItems 同认声明：未声明时只留 videoUrl 直达集，
-        // 纯 link 集取流无门不造假播放键；全滤空落下方分支
+        // 纯 link 集取流无门不造假播放键；全滤空落下方分支。
+        // 磁力集例外（片B）：magnet:/avdb:mag: link 宿主本地
+        // libtorrent 直播、不依赖模块 loadResource/115，未声明
+        // 也保留并合成「本地磁力」线路，link 归一 magnet URI；
+        // ed2k 集保留但明示不支持，不假装可播。
         let eps = (episodeItems ?? []).filter {
             declared != false
+                || $0.magnetRoute != nil
                 || !($0.videoUrl?.trimmingCharacters(
                     in: .whitespacesAndNewlines).isEmpty ?? true)
         }
         if !eps.isEmpty {
-            return [Source(id: "default", name: "播放资源",
-                           episodes: eps)]
+            let routes = eps.map(\.magnetRoute)
+            let allMagnet = routes.allSatisfy { $0?.isMagnet == true }
+            let allEd2k = routes.allSatisfy {
+                if case .ed2kUnsupported? = $0 { return true }
+                return false
+            }
+            let normalized = zip(eps, routes).map { ep, route in
+                var ep = ep
+                if let uri = route?.normalizedLink { ep.link = uri }
+                if case .ed2kUnsupported? = route {
+                    let note = "ed2k 不支持本地磁力播放"
+                    ep.overview = [note, ep.overview]
+                        .compactMap { $0 }.joined(separator: " · ")
+                }
+                return ep
+            }
+            return [Source(
+                id: "default",
+                name: allMagnet ? "本地磁力"
+                    : (allEd2k ? "ed2k（不支持）" : "播放资源"),
+                episodes: normalized)]
         }
         let playable = (childItems ?? []).filter {
             $0.isPlayableChildItem
                 && (declared != false
+                    || MagnetRoute.classify(
+                        link: $0.link, id: $0.id,
+                        videoUrl: $0.videoUrl) != nil
                     || !($0.videoUrl?.trimmingCharacters(
                         in: .whitespacesAndNewlines).isEmpty ?? true))
         }
@@ -2501,11 +2735,23 @@ extension DetailResult {
                 let childLink = LiveClassifier.firstNonEmpty(
                     [child.link,
                      child.type?.lowercased() == "url" ? child.id : nil])
+                // 磁力子条目（片B）：link 归一 magnet URI 直走
+                // 本地磁力，ed2k 明示不支持，不走模块取流/115
+                let route = MagnetRoute.classify(
+                    link: childLink, id: child.id,
+                    videoUrl: child.videoUrl)
+                let isEd2k: Bool = {
+                    if case .ed2kUnsupported? = route { return true }
+                    return false
+                }()
                 guard let ep = makeSynthesizedEpisode(
                     id: uniquedSynthesizedId(child.id, seen: &seenEpisodeIds),
-                    link: childLink, videoUrl: child.videoUrl,
+                    link: route?.normalizedLink ?? childLink,
+                    videoUrl: route == nil ? child.videoUrl : nil,
                     still: child.poster,
-                    overview: child.summary ?? child.description,
+                    overview: isEd2k
+                        ? "ed2k 不支持本地磁力播放"
+                        : child.summary ?? child.description,
                     season: child.season, episode: child.episode,
                     playerType: child.playerType, ref: child.ref)
                 else { continue }
@@ -2514,13 +2760,38 @@ extension DetailResult {
                 var source = Source(
                     id: uniquedSynthesizedId(child.id, seen: &seenSourceIds),
                     name: name, episodes: [ep])
-                source.description = child.summary ?? child.description
+                source.description = route?.isMagnet == true
+                    ? "本地磁力"
+                    : child.summary ?? child.description
                 source.playerType = child.playerType
                 source.customHeaders = child.customHeaders
-                source.url = child.videoUrl
+                source.url = route == nil ? child.videoUrl : nil
                 out.append(source)
             }
             if !out.isEmpty { return out.uniquedSourceIds() }
+        }
+        // videoUrl 本身是磁力/ed2k（片B）：不作直链交播放器
+        // （playURL 必拒），归一成本地磁力线路 link
+        if let videoUrl = LiveClassifier.firstNonEmpty([videoUrl]),
+           let route = MagnetRoute.classify(videoUrl) {
+            let isEd2k: Bool = {
+                if case .ed2kUnsupported = route { return true }
+                return false
+            }()
+            if let ep = makeSynthesizedEpisode(
+                id: id, link: route.normalizedLink ?? videoUrl,
+                videoUrl: nil, still: nil,
+                overview: isEd2k ? "ed2k 不支持本地磁力播放" : nil,
+                season: season, episode: episode,
+                playerType: playerType, ref: nil) {
+                var source = Source(
+                    id: "default",
+                    name: isEd2k ? "ed2k（不支持）" : "本地磁力",
+                    episodes: [ep])
+                source.playerType = playerType
+                source.customHeaders = customHeaders
+                return [source]
+            }
         }
         if let videoUrl = LiveClassifier.firstNonEmpty([videoUrl]),
            let ep = makeSynthesizedEpisode(
@@ -2548,21 +2819,37 @@ extension DetailResult {
             .lowercased() ?? ""
         let mediaKey = mediaType?.trimmingCharacters(in: .whitespaces)
             .lowercased() ?? ""
-        guard declared != false,
+        // 磁力 link-only（片B）：avdb:mag:/magnet: 详情自身
+        // link 即磁力时不认 loadResource 声明、直合成本地
+        // 磁力线路；ed2k 合成明示不支持线路
+        let linkRoute = MagnetRoute.classify(
+            link: link, id: id, videoUrl: nil)
+        let linkIsEd2k: Bool = {
+            if case .ed2kUnsupported? = linkRoute { return true }
+            return false
+        }()
+        guard declared != false || linkRoute != nil,
               (childItems ?? []).isEmpty
                 || ["detail", "url"].contains(typeKey)
                 || isLive == true,
               !navTypes.contains(typeKey),
               !["person", "album", "playlist", "genre"].contains(mediaKey),
-              let link = LiveClassifier.firstNonEmpty([link]),
+              let link = LiveClassifier.firstNonEmpty(
+                  [link, linkRoute != nil ? id : nil]),
               let ep = makeSynthesizedEpisode(
-                  id: id, link: link, videoUrl: nil, still: nil,
-                  overview: nil, season: season, episode: episode,
+                  id: id, link: linkRoute?.normalizedLink ?? link,
+                  videoUrl: nil, still: nil,
+                  overview: linkIsEd2k
+                      ? "ed2k 不支持本地磁力播放" : nil,
+                  season: season, episode: episode,
                   playerType: playerType, ref: nil)
         else { return [] }
-        var source = Source(id: "default",
-                            name: isLive == true ? "直播" : "播放资源",
-                            episodes: [ep])
+        var source = Source(
+            id: "default",
+            name: linkRoute?.isMagnet == true ? "本地磁力"
+                : (linkIsEd2k ? "ed2k（不支持）"
+                   : (isLive == true ? "直播" : "播放资源")),
+            episodes: [ep])
         source.playerType = playerType
         source.customHeaders = customHeaders
         return [source]
