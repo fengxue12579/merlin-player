@@ -756,7 +756,9 @@ struct LibraryView: View {
                 } else {
                     GeometryReader { geo in
                         ScrollView {
-                            VStack(alignment: .leading, spacing: 16) {
+                            // Lazy：旧 VStack 全组格子一次建完，
+                            // 滚动时整表参与布局/绘制（残影咔咔）
+                            LazyVStack(alignment: .leading, spacing: 16) {
                                 if !store.availableUpdates.isEmpty { moduleUpdateBanner }
                                 if editing { editBar }
                                 if searchQuery.isEmpty {
@@ -782,6 +784,8 @@ struct LibraryView: View {
                 }
             }
             .navigationTitle("媒体库")
+            .toolbarBackground(Theme.bg, for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
             .searchable(text: $searchText, prompt: "搜索模块、猫源、Emby、网盘")
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {

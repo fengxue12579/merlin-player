@@ -81,6 +81,9 @@ struct RootView: View {
             LibraryView()
                 .safeAreaInset(edge: .bottom) { Color.clear.frame(height: 12) }
                 .tabItem { Label("媒体库", systemImage: "externaldrive.fill") }
+            HongguoHomeView()
+                .safeAreaInset(edge: .bottom) { Color.clear.frame(height: 12) }
+                .tabItem { Label("红果", systemImage: "play.rectangle.fill") }
             WatchlistView()
                 .safeAreaInset(edge: .bottom) { Color.clear.frame(height: 12) }
                 .tabItem { Label("待看", systemImage: "bookmark.fill") }
@@ -89,6 +92,10 @@ struct RootView: View {
                 .tabItem { Label("设置", systemImage: "gearshape.fill") }
         }
         .tint(Theme.accent)
+        // 滑动残影（2027-01-01 真机）：TabBar/导航栏毛玻璃在滚动
+        // 内容上实时模糊合成是咔咔残影大头，改不透明底色
+        .toolbarBackground(Theme.bg, for: .tabBar)
+        .toolbarBackground(.visible, for: .tabBar)
         // 根层黑底：Tab/导航容器缝隙与旋转间隙不露白（播放白边）
         .background(Color.black.ignoresSafeArea())
         .onAppear { FontLibraryStore.shared.registerAll() }
@@ -859,6 +866,7 @@ struct TMDBHomeView: View {
     // （旧版只取首条一张、划不动就一页，2026-12-21 真机实锤）；
     // 点进详情与分区卡同路，无 backdrop 不占位
     @State private var heroIndex = 0
+    @State private var homeScrolling = false
     private var heroItems: [TMDBItem] {
         var seen = Set<String>()
         // 空串/纯空白 backdrop 不算有图（旧版 != nil 放行，
@@ -924,7 +932,7 @@ struct TMDBHomeView: View {
                 while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds: 5_000_000_000)
                     if Task.isCancelled { break }
-                    withAnimation(Theme.Motion.hero) { heroIndex = (heroIndex + 1) % items.count }
+                    if !homeScrolling { withAnimation(Theme.Motion.hero) { heroIndex = (heroIndex + 1) % items.count } }
                 }
             }
         }
@@ -1067,8 +1075,18 @@ struct TMDBHomeView: View {
                 // 编排/Key 重读（旧版只刷 TMDB，模块分区下拉
                 // 纹丝不动是假刷新）
                 .refreshable { await refreshHome() }
+                // 滚动中暂停头图轮播：5 秒一跳的整页重绘与滑动
+                // 同帧是残影咔咔嫌疑之一
+                // iOS 17.4 无 onScrollPhaseChange（18+），用拖拽手势
+                // 同步感知滚动，松手恢复轮播
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 12)
+                        .onChanged { _ in if !homeScrolling { homeScrolling = true } }
+                        .onEnded { _ in homeScrolling = false })
             }
             .navigationTitle("Merlin 播放器")
+            .toolbarBackground(Theme.bg, for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
             .toolbar {
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     NavigationLink { RankingView() } label: { Image(systemName: "chart.bar.fill") }

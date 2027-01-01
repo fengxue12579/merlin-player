@@ -1626,7 +1626,7 @@ struct PosterImage: View {
         return fp.isEmpty ? parsed.url.absoluteString
                           : parsed.url.absoluteString + "@" + fp
     }
-    // 降采样解码（后台线程调用）：长边封顶 1280（详情头图 w1280 够用，
+    // 降采样解码（后台线程调用）：长边封顶 1024（详情头图 w1024 够用，
     // 卡片/剧照/头像更小），旧版全尺寸图主线程懒解码+GPU 缩放是滚动卡源。
     // 返回已预解码图，绘制时不再解码
     static func decodeDownsampled(_ data: Data) -> UIImage? {
@@ -1637,7 +1637,7 @@ struct PosterImage: View {
         let thumbOptions: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: 1280,
+            kCGImageSourceThumbnailMaxPixelSize: 1024,
             kCGImageSourceShouldCacheImmediately: true,
         ]
         guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOptions as CFDictionary) else {
