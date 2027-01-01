@@ -597,7 +597,9 @@ private struct FSPlayerTrialView: View {
         // aspect-fit居中）。根层钉全屏尺寸并由父层居中，geo
         // 即全屏，画面上下黑边等分。手机全屏播放页专用。
         .frame(width: UIScreen.main.bounds.width,
-               height: UIScreen.main.bounds.height)
+               height: UIScreen.main.bounds.height, alignment: .center)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+        .ignoresSafeArea()
         .onAppear {
             networkMonitor.start()
             postControlsSignal()

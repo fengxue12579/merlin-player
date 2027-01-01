@@ -828,6 +828,10 @@ struct TMDBHomeView: View {
                                     } else {
                                         Text("旧记录无来源，重新播放一次即可续播").foregroundStyle(.secondary)
                                     }
+                                } else if e.moduleId == "hongguo", let iid = e.itemId {
+                                    HongguoDetailView(summary: SeriesSummary(
+                                        id: iid, title: e.title,
+                                        coverUrl: e.poster ?? ""))
                                 } else if let mid = e.moduleId, mid.hasPrefix("emby|"), let iid = e.itemId,
                                           let server = embyStore.servers.first(where: { "emby|" + $0.id == mid }) {
                                     EmbyDetailView(server: server,

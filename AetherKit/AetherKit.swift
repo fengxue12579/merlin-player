@@ -545,7 +545,7 @@ struct AetherTrialView: View {
         chromeState.onPause = { if playing { togglePlay() } }
         chromeState.onSeek = { t in Task { await engine?.seek(to: t) } }
         chromeState.onRate = { r in
-            rate = r; engine?.setRate(r); onRateChange?(Double(r))
+            rate = r; if let e = engine, e.supportsVarispeed { e.setVarispeed(r) } else { engine?.setRate(r) }; onRateChange?(Double(r))
         }
         chromeState.onAspectFill = { f in
             aspectFill = f
@@ -714,7 +714,9 @@ struct AetherTrialView: View {
         // aspect-fit居中）。根层钉全屏尺寸并由父层居中，geo
         // 即全屏，画面上下黑边等分。手机全屏播放页专用。
         .frame(width: UIScreen.main.bounds.width,
-               height: UIScreen.main.bounds.height)
+               height: UIScreen.main.bounds.height, alignment: .center)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+        .ignoresSafeArea()
         .onAppear {
             // 补发当前面板/倍速态（同宿主弹幕面板口径）：overlay 条件
             // 重挂时 onChange 不触发，不补发边缘条/锁定钮压回面板
@@ -1331,6 +1333,17 @@ struct AetherTrialView: View {
                     engine.selectSubtitleTrack(index: track.id)
                 }
             }
+            Text("第二字幕").font(.subheadline.bold()).foregroundStyle(.white).padding(.top, 8)
+            ForEach(engine.subtitleTracks.filter { engine.canSelectSecondarySubtitleTrack(index: $0.id) }, id: \.id) { track in
+                panelRow("副·" + trackLabel(track), selected: false) {
+                    engine.selectSecondarySubtitleTrack(index: track.id)
+                }
+            }
+            panelRow("截图保存到相册", selected: false) {
+                if let img = engine.captureDisplayedFrame(.decodedOnly) {
+                    UIImageWriteToSavedPhotosAlbum(img, nil, nil, nil)
+                }
+            }
             if engine.isLoadingSubtitles {
                 Text("字幕加载中…").font(.caption).foregroundStyle(.white.opacity(0.6))
             }
@@ -1566,6 +1579,11 @@ struct AetherTrialView: View {
             // 双层杜比 Profile 7 FEL：trait 编译期开启（build.yml 补 pbxproj），
             // 点播才走双层合成；直播/MEL/非 P7 由 AE 自动回原生路。
             loadOptions.preferDualLayerDolbyVision = !isLive
+            loadOptions.convertsHDR10PlusToDolbyVision = !isLive
+            loadOptions.audioBitstreamIgnoresDialnorm = true
+            loadOptions.liveStartAudioLeadSeconds = isLive ? 1.5 : 0
+            loadOptions.automaticallyRestoresForegroundVideo = true
+            loadOptions.resumeSnapBackSeconds = isLive ? 0 : 2
             try await engine.load(url: url, options: loadOptions)
             guard gen == loadGeneration, loadingURL == url else { return }
             readyURL = url

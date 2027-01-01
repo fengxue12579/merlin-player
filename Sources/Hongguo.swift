@@ -625,6 +625,8 @@ struct HongguoDetailView: View {
                         historyId: "hongguo|\(summary.id)",
                         historyTitle: summary.title,
                         historyPoster: summary.coverUrl,
+                        historyModuleId: "hongguo",
+                        historyItemId: summary.id,
                         resolveEpisodeURL: { idx in
                             guard episodes.indices.contains(idx) else { return nil }
                             do {

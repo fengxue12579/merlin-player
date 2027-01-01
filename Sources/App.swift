@@ -2599,6 +2599,14 @@ struct PosterImage: View {
                    let tok = CredentialStore.get("emby.token.\(srv.id)"), !tok.isEmpty {
                     req.setValue(tok, forHTTPHeaderField: "X-Emby-Token")
                 }
+                // javdb 图床防盗链（AVDB 封面整屏不出）：原图直链
+                // 带 javdb Referer，代理剥壳后靠这头过
+                if req.value(forHTTPHeaderField: "Referer") == nil,
+                   let host = parsed.url.host,
+                   host.contains("jdbstatic") || host.contains("spfcas") {
+                    req.setValue("https://javdb.com/",
+                                 forHTTPHeaderField: "Referer")
+                }
                 if req.value(forHTTPHeaderField: "User-Agent") == nil {
                     req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
                                  forHTTPHeaderField: "User-Agent")
@@ -3815,6 +3823,7 @@ struct PlayerPage: View {
     @State private var widgetContinuousPlayCache: Bool?? = nil
     @State private var error: String?
     @State private var loading = false
+    @State private var magnetStage: String?
     @State private var currentURL: URL?
     @State private var currentHeaders: [String: String] = [:]
     // 自动切换：Aether 起始+预探怪流直达 FS，黑屏/失败自动切 FS；
@@ -4997,7 +5006,7 @@ struct PlayerPage: View {
                 } else {
                     // 解析不等转场：进全屏立即显阶段，>10 秒出诊断+重试（BUG-22）
                     PlayerLoadingView(title: "\(detail.title) · \(episode.name)",
-                                      stage: "解析地址…",
+                                      stage: magnetStage ?? "解析地址…",
                                       poster: detail.poster ?? sourceItem?.poster,
                                       posterModule: module,
                                       posterBaseURL: PosterURLResolver.moduleBase(
@@ -5531,8 +5540,15 @@ struct PlayerPage: View {
         if let route = ep.magnetRoute {
             switch route {
             case .magnet(let uri, _):
+                await MainActor.run { magnetStage = "磁力连接 peer 中…" }
                 let pb = try await MagnetPlaybackService.shared
-                    .prepare(link: uri)
+                    .prepare(link: uri) { p in
+                        Task { @MainActor in
+                            magnetStage = "磁力 \(p.peers) peer · "
+                                + "\(Int(p.downloadRate / 1024)) KB/s · 元数据等待中"
+                        }
+                    }
+                await MainActor.run { magnetStage = nil }
                 var r = ResolveResult(url: pb.url.absoluteString)
                 r.isLive = false
                 r.type = "vod"

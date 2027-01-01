@@ -1338,12 +1338,18 @@ public struct PySpiderImportView: View {
         .fileImporter(
             isPresented: $picking,
             // 部分文件提供方把 .py 标成纯文本，一并放行后按扩展名过滤
-            allowedContentTypes: [.pythonScript, .plainText],
+            // 真机点「打开」没反应：.pythonScript 类型在部分
+            // 文件提供方下选择器不回回调，放宽到 data/text 后
+            // 按扩展名过滤；读取异步不堵主线程
+            allowedContentTypes: [.data, .plainText, .pythonScript],
             allowsMultipleSelection: true
         ) { result in
             switch result {
             case .success(let urls):
-                let outcome = PySpiderStore.importFiles(urls)
+                status = "导入中…"
+                Task.detached(priority: .userInitiated) {
+                    let outcome = PySpiderStore.importFiles(urls)
+                    await MainActor.run {
                 var lines: [String] = []
                 if !outcome.imported.isEmpty {
                     lines.append("已导入 \(outcome.imported.count) 个："
@@ -1351,10 +1357,13 @@ public struct PySpiderImportView: View {
                 }
                 lines.append(contentsOf: outcome.notes)
                 status = lines.isEmpty ? "没有导入任何文件" : lines.joined(separator: "\n")
+                reload()
+                    }
+                }
             case .failure(let error):
                 status = "导入取消或失败：\(error.localizedDescription)"
+                reload()
             }
-            reload()
         }
     }
 
