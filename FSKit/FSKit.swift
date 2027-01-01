@@ -43,6 +43,11 @@ public struct FSExternalSubtitle {
     }
 }
 
+// 宿主根层音量桥门控：小窗活跃时桥常驻抑制灵动岛系统音量条
+@MainActor public func fsPiPActive() -> Bool {
+    FSPiPSession.holder?.player?.isPictureInPictureActive == true
+}
+
 @MainActor public func makeFSPlayerTrialView(
     url: URL, headers: [String: String],
     onClose: @escaping () -> Void = {},
@@ -587,6 +592,12 @@ private struct FSPlayerTrialView: View {
         // 四周白边）。根层 ignores+黑底，geo 即全屏尺寸。
         .background(Color.black.ignoresSafeArea())
         .ignoresSafeArea()
+        // 黑边靠上修（2027-01-01真机截图）：容器按安全区高定尺寸
+        // 顶对齐时画面贴顶、底黑边约5%（面板同高95%实锤非
+        // aspect-fit居中）。根层钉全屏尺寸并由父层居中，geo
+        // 即全屏，画面上下黑边等分。手机全屏播放页专用。
+        .frame(width: UIScreen.main.bounds.width,
+               height: UIScreen.main.bounds.height)
         .onAppear {
             networkMonitor.start()
             postControlsSignal()
@@ -848,7 +859,7 @@ private struct FSPlayerTrialView: View {
                 }
             }
             .padding(18)
-            .frame(width: min(360, width - 32))
+            .frame(width: min(280, width - 32)) // 右边面板收窄少挡画面（2027-01-01真机）
             .frame(maxHeight: .infinity)
             .background(.regularMaterial)
         }
@@ -870,11 +881,15 @@ private struct FSPlayerTrialView: View {
             }
             if !effectiveLive {
                 moreRow("跳过片头 / 片尾", icon: "forward.end") { panel = "skip" }
-                Toggle(isOn: $autoSkip) { Label("自动跳过片头片尾", systemImage: "wand.and.stars") }
-                    .foregroundStyle(.white).padding(12)
+                Toggle(isOn: $autoSkip) { Label("自动跳过片头片尾", systemImage: "wand.and.stars").lineLimit(1) }
+                                    .padding(12)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .foregroundStyle(.white)
                     .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: FSTheme.Radius.m))
-                Toggle(isOn: $preloadNext) { Label("下一集预加载", systemImage: "arrow.down.circle") }
-                    .foregroundStyle(.white).padding(12)
+                Toggle(isOn: $preloadNext) { Label("下一集预加载", systemImage: "arrow.down.circle").lineLimit(1) }
+                                    .padding(12)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .foregroundStyle(.white)
                     .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: FSTheme.Radius.m))
             }
             // 靠齐3：底栏钮关掉后功能保留在更多面板
@@ -936,8 +951,8 @@ private struct FSPlayerTrialView: View {
                 .foregroundStyle(.white)
             Button("片尾（记当前帧）") { outroOverride = max(dur - pos, 0); dismissedOutro = false; onMarkOutro?(max(dur - pos, 0)); closePanel() }
                 .foregroundStyle(.white)
-            Toggle("自动跳过（关则显示跳过按钮）", isOn: $autoSkip).foregroundStyle(.white)
-            Toggle("下一集预加载", isOn: $preloadNext).foregroundStyle(.white)
+            Toggle("自动跳过（关则显示跳过按钮）", isOn: $autoSkip).foregroundStyle(.white).frame(maxWidth: .infinity)
+            Toggle("下一集预加载", isOn: $preloadNext).foregroundStyle(.white).frame(maxWidth: .infinity)
             Text("标记后进度条显示小针；自动跳开直接跳，关则区间内弹跳过按钮。")
                 .font(.caption).foregroundStyle(.white.opacity(0.65))
             Button("重置") { introOverride = 0; outroOverride = 0; onResetSkip?(); closePanel() }
