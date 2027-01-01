@@ -516,31 +516,35 @@ struct HongguoDetailView: View {
     @State private var playError: String?
     @State private var resolveGen = 0
 
+    @ViewBuilder private var headerView: some View {
+        HStack(alignment: .top, spacing: 14) {
+            PosterImage(urlString: summary.coverUrl, module: nil)
+            .frame(width: 96, height: 136)
+            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.m))
+            VStack(alignment: .leading, spacing: 6) {
+                Text(summary.title).font(.title3.bold())
+                if summary.episodeCount > 0 {
+                    Text("共\(summary.episodeCount)集")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                if let s = series, !s.description.isEmpty {
+                    Text(s.description)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(5)
+                }
+            }
+            Spacer()
+        }
+    }
+
     var body: some View {
         ZStack {
             Theme.bg.ignoresSafeArea()
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    HStack(alignment: .top, spacing: 14) {
-                        PosterImage(urlString: summary.coverUrl, module: nil)
-                        .frame(width: 96, height: 136)
-                        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.m))
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text(summary.title).font(.title3.bold())
-                            if summary.episodeCount > 0 {
-                                Text("共\(summary.episodeCount)集")
-                                    .font(.subheadline)
-                                    .foregroundStyle(.secondary)
-                            }
-                            if let s = series, !s.description.isEmpty {
-                                Text(s.description)
-                                    .font(.footnote)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(5)
-                            }
-                        }
-                        Spacer()
-                    }
+                    headerView
                     if let errorText {
                         VStack(spacing: 10) {
                             Text(errorText).font(.subheadline)
