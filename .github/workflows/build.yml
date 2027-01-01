@@ -28,6 +28,24 @@ jobs:
         run: brew install xcodegen
       - name: Generate project
         run: xcodegen generate
+      - name: Enable AetherEngine dual-layer Dolby Vision trait
+        run: |
+          python3 - <<'PYEOF'
+          import pathlib, re, sys
+          p = pathlib.Path('MerlinPlayer.xcodeproj/project.pbxproj')
+          s = p.read_text()
+          if 'DualLayerDolbyVision' in s:
+              print('trait already present'); sys.exit(0)
+          # 只给 AetherEngine 的 XCRemoteSwiftPackageReference 加 traits，
+          # 插在 requirement 字典关闭之后、引用对象关闭之前。
+          pat = re.compile(r'(repositoryURL = "https://github\.com/superuser404notfound/AetherEngine";\s*requirement = \{.*?\};)', re.S)
+          s2, n = pat.subn(r'\1\n\t		traits = (\n\t			DualLayerDolbyVision,\n\t		);', s, count=1)
+          if n != 1:
+              print('::error::AetherEngine package reference not found, trait not applied'); sys.exit(1)
+          p.write_text(s2)
+          print('DualLayerDolbyVision trait applied')
+          PYEOF
+          grep -A2 -B8 DualLayerDolbyVision MerlinPlayer.xcodeproj/project.pbxproj
       - name: Build unsigned app
         run: |
           set +e
@@ -103,6 +121,24 @@ jobs:
         run: brew install xcodegen
       - name: Generate project
         run: xcodegen generate
+      - name: Enable AetherEngine dual-layer Dolby Vision trait
+        run: |
+          python3 - <<'PYEOF'
+          import pathlib, re, sys
+          p = pathlib.Path('MerlinPlayer.xcodeproj/project.pbxproj')
+          s = p.read_text()
+          if 'DualLayerDolbyVision' in s:
+              print('trait already present'); sys.exit(0)
+          # 只给 AetherEngine 的 XCRemoteSwiftPackageReference 加 traits，
+          # 插在 requirement 字典关闭之后、引用对象关闭之前。
+          pat = re.compile(r'(repositoryURL = "https://github\.com/superuser404notfound/AetherEngine";\s*requirement = \{.*?\};)', re.S)
+          s2, n = pat.subn(r'\1\n\t		traits = (\n\t			DualLayerDolbyVision,\n\t		);', s, count=1)
+          if n != 1:
+              print('::error::AetherEngine package reference not found, trait not applied'); sys.exit(1)
+          p.write_text(s2)
+          print('DualLayerDolbyVision trait applied')
+          PYEOF
+          grep -A2 -B8 DualLayerDolbyVision MerlinPlayer.xcodeproj/project.pbxproj
       - name: Run pure-logic unit tests
         run: |
           set +e
