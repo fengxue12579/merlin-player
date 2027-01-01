@@ -1341,11 +1341,13 @@ struct AetherTrialView: View {
                 }
             }
             panelRow("截图保存到相册", selected: false) {
-                if let frame = engine.captureDisplayedFrame(.decodedOnly),
-                   let pb = frame.pixelBuffer {
-                    let ci = CIImage(cvPixelBuffer: pb)
-                    if let cg = CIContext().createCGImage(ci, from: ci.extent) {
-                        UIImageWriteToSavedPhotosAlbum(UIImage(cgImage: cg), nil, nil, nil)
+                Task { @MainActor in
+                    if let frame = await engine.captureDisplayedFrame(.decodedOnly),
+                       let pb = frame.pixelBuffer {
+                        let ci = CIImage(cvPixelBuffer: pb)
+                        if let cg = CIContext().createCGImage(ci, from: ci.extent) {
+                            UIImageWriteToSavedPhotosAlbum(UIImage(cgImage: cg), nil, nil, nil)
+                        }
                     }
                 }
             }
