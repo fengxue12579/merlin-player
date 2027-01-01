@@ -40,7 +40,7 @@ struct JSModuleHost {
     // 元组形态与生产 JSModuleHost.meta() 14 元组逐字同步（监工 F3：
     // 旧桩 8 元组，ModuleStore 解构时测试 target 编不过；i18nJSON
     // 为片⑤集成第 13 项、baseUrl 为集成收口片①第 14 项，桩同步）
-    func meta() async throws -> (id: String, name: String, version: String, icon: String?, configSchemaJSON: String?, capabilities: [String]?, envPaths: [String]?, readme: String?, requiredVersion: String?, contentType: String?, paramsJSON: String?, actionsJSON: String?, i18nJSON: String?, baseUrl: String?) {
+    func meta() async throws -> (id: String, name: String, version: String, icon: String?, configSchemaJSON: String?, capabilities: [String]?, envPaths: [String]?, readme: String?, requiredVersion: String?, contentType: String?, paramsJSON: String?, actionsJSON: String?, i18nJSON: String?, baseUrl: String?, supportSections: Bool?) {
         throw JSError.message("测试桩：纯逻辑单测不执行 JS 模块")
     }
     // ModuleStore upsert/purge 引用（片② F4）：桩空实现，
