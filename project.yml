@@ -115,6 +115,67 @@ targets:
           cp -R "$SRC" "$DEST/FSPlayer.framework"
           test -f "$DEST/FSPlayer.framework/FSPlayer"
           echo "Embedded FSPlayer.framework from $SRC"
+      - name: Embed Python stdlib and bridge
+        script: |
+          set -e
+          APP="$TARGET_BUILD_DIR/$WRAPPER_NAME"
+          SRC="$SRCROOT/Vendor/python-support/Python.xcframework"
+          if [ ! -d "$SRC/ios-arm64/Python.framework" ]; then
+            echo "warning: Python.xcframework not fetched, skipping Python embed"
+            exit 0
+          fi
+          # 标准库：xcframework/lib 为全平台共用部分（47MB，含
+          # test 32MB 必裁），ios-arm64/lib-arm64 为 device 专属
+          # （lib-dynload/*.so + _sysconfigdata）。布局对齐
+          # PythonSpiderHost 的 PYTHONHOME=$APP/python。
+          mkdir -p "$APP/python/lib" "$APP/Frameworks"
+          rsync -a --delete \
+            --exclude 'python3.13/test/' \
+            --exclude 'python3.13/idlelib/' \
+            --exclude 'python3.13/tkinter/' \
+            --exclude 'python3.13/turtledemo/' \
+            --exclude 'python3.13/ensurepip/' \
+            --exclude '__pycache__/' \
+            "$SRC/lib/" "$APP/python/lib/"
+          rsync -a "$SRC/ios-arm64/lib-arm64/" "$APP/python/lib/"
+          # 桥随包：app/host_bridge.py + app/base/（PYTHONPATH=$APP/app）
+          mkdir -p "$APP/app/base"
+          cp "$SRCROOT/cpython-trial/host_bridge.py" "$APP/app/host_bridge.py"
+          cp "$SRCROOT/cpython-trial/base/__init__.py" "$APP/app/base/__init__.py"
+          cp "$SRCROOT/cpython-trial/base/spider.py" "$APP/app/base/spider.py"
+          # 扩展 .so 转 Framework：iOS 只加载 framework 形态的
+          # 动态库，原位置留 .fwork 占位指向 framework 二进制
+          # （CPython iOS 导入器按此寻址），.origin 回指占位。
+          DYN="$APP/python/lib/python3.13/lib-dynload"
+          # 测试扩展不进包（减体积与签名面）
+          rm -f "$DYN"/_test*.so "$DYN"/_xxtestfuzz*.so "$DYN"/_ctypes_test*.so
+          for so in "$DYN"/*.so; do
+            [ -e "$so" ] || continue
+            base=$(basename "$so")
+            mod=$(echo "$base" | cut -d. -f1)
+            fw="$APP/Frameworks/$mod.framework"
+            mkdir -p "$fw"
+            cp "$SRC/build/iOS-dylib-Info-template.plist" "$fw/Info.plist"
+            plutil -replace CFBundleExecutable -string "$mod" "$fw/Info.plist"
+            plutil -replace CFBundleIdentifier \
+              -string "$(echo "$PRODUCT_BUNDLE_IDENTIFIER.$mod" | tr '_' '-')" \
+              "$fw/Info.plist"
+            mv "$so" "$fw/$mod"
+            chmod 755 "$fw/$mod"
+            echo "Frameworks/$mod.framework/$mod" > "${so%.so}.fwork"
+            echo "python/lib/python3.13/lib-dynload/${base%.so}.fwork" > "$fw/$mod.origin"
+          done
+          # 纯 Python 包（requests/bs4 等，CI Fetch py packages
+          # 拉到 Vendor/pypackages）：拷入 app/ 供 PYTHONPATH
+          if [ -d "$SRCROOT/Vendor/pypackages" ]; then
+            rsync -a --exclude '__pycache__/' \
+              "$SRCROOT/Vendor/pypackages/" "$APP/app/"
+          fi
+          chmod -R u+w "$APP/python" "$APP/app"
+          test -f "$APP/python/lib/python3.13/encodings/__init__.py"
+          test -f "$APP/Frameworks/_ssl.framework/_ssl"
+          test -f "$APP/app/host_bridge.py"
+          echo "Embedded Python stdlib + bridge + dynload frameworks"
     dependencies:
       - target: AetherKit
         embed: true
@@ -134,6 +195,17 @@ targets:
         product: Openhongguo
       - framework: Vendor/NodeMobile.xcframework
         embed: true
+        codeSign: true
+      # py 源：BeeWare Python.framework 嵌入（dlopen 不链接，
+      # embed:true 才进包；旧试验树 embed:false 是隔离关法勿抄）
+      - framework: Vendor/python-support/Python.xcframework
+        embed: true
+        link: false
+        codeSign: true
+      # 磁力：CI 自建 libtorrent 桥，MagnetEngine dlopen
+      - framework: Vendor/MagnetBridge.xcframework
+        embed: true
+        link: false
         codeSign: true
       # 靠齐1 桌面小组件扩展：embed 进 App 的 PlugIns；主 target import
       # WidgetKit 只为 WidgetCenter.reloadAllTimelines（History.swift）。
@@ -175,8 +247,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.merlin.player
-        MARKETING_VERSION: "1.2.14"
-        CURRENT_PROJECT_VERSION: "57"
+        MARKETING_VERSION: "1.2.15"
+        CURRENT_PROJECT_VERSION: "58"
         SWIFT_VERSION: "5.0"
         SWIFT_OBJC_BRIDGING_HEADER: Sources/BridgingHeader.h
         ENABLE_BITCODE: NO
@@ -215,8 +287,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.merlin.player.widget
-        MARKETING_VERSION: "1.2.14"
-        CURRENT_PROJECT_VERSION: "57"
+        MARKETING_VERSION: "1.2.15"
+        CURRENT_PROJECT_VERSION: "58"
         SWIFT_VERSION: "5.0"
         IPHONEOS_DEPLOYMENT_TARGET: "17.4"
         TARGETED_DEVICE_FAMILY: "1"

@@ -420,7 +420,8 @@ final class ModuleStore: ObservableObject {
                         subscriptionURL: subscriptionURL,
                         requiredVersion: meta.requiredVersion, contentType: meta.contentType,
                         paramsJSON: meta.paramsJSON, actionsJSON: meta.actionsJSON,
-                        i18nJSON: meta.i18nJSON, baseUrl: meta.baseUrl)
+                        i18nJSON: meta.i18nJSON, baseUrl: meta.baseUrl,
+                        supportSections: meta.supportSections)
     }
 
     /// 手动单导入与订阅同口径版本择优：旧版/同版不覆盖现行版，明细报跳过。

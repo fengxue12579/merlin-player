@@ -71,6 +71,7 @@ struct RootView: View {
     @State private var toast: String?
     @State private var toastToken = UUID()
     @State private var toastWork: DispatchWorkItem?
+    @State private var pipActiveForVolumeBridge = false
     var body: some View {
         TabView {
             // 补-09：各 Tab 底部 safeAreaInset 避让，末行内容不贴
@@ -98,6 +99,30 @@ struct RootView: View {
         .toolbarBackground(.visible, for: .tabBar)
         // 根层黑底：Tab/导航容器缝隙与旋转间隙不露白（播放白边）
         .background(Color.black.ignoresSafeArea())
+        // 小窗灵动岛音量条（2027-01-01真机）：抑制系统HUD的
+        // MPVolumeView桥原只挂播放页，进小窗退页即撤、实体键
+        // 音量条进灵动岛。根层按小窗活跃门控常驻桥（1秒轮询
+        // 三内核PiP态），退小窗撤桥恢复正常HUD。App进后台
+        // 系统HUD无法抑制属平台边界，真机验。
+        .overlay {
+            if pipActiveForVolumeBridge {
+                SystemVolumeBridge()
+                    .frame(width: 1, height: 1)
+                    .opacity(0.01)
+                    .allowsHitTesting(false)
+            }
+        }
+        .task {
+            while !Task.isCancelled {
+                let active = aetherPiPActive() || fsPiPActive()
+                    || NativePiPSession.shared.activeCoordinator?
+                        .isPictureInPictureActive == true
+                if active != pipActiveForVolumeBridge {
+                    pipActiveForVolumeBridge = active
+                }
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+        }
         .onAppear { FontLibraryStore.shared.registerAll() }
         .overlay(alignment: .top) {
             if let toast {
@@ -4054,6 +4079,7 @@ struct SettingsView: View {
                 if matchSection("播放 倍速 内核 缓冲 旋转 进度 画质 HDR") {
                 Section("播放") {
                     NavigationLink { MagnetTrialView() } label: { Label("磁力播放（试验）", systemImage: "link") }
+                    NavigationLink { PySpiderImportView() } label: { Label("Python 源", systemImage: "terminal") }
                     Picker("默认播放倍速", selection: $defaultRate) {
                         ForEach([0.5, 0.75, 1.0, 1.25, 1.5, 2.0], id: \.self) { r in
                             Text(r == 1.0 ? "1×" : String(format: "%g×", r)).tag(r)
@@ -5751,6 +5777,14 @@ struct DirectPlayerPage: View {
         // HDR 原样由预探 autoFS 搭车 FS 直出（allowDirect=原样），
         // Aether 失败回退落 AV 原样路，均不经此起始分支
         if isHDR10Content { return "aether" }
+        // 本地内存清单（红果加密集 CENC 微段+SAMPLE-AES 落地 file 清单）：
+        // 真机 FS 能播、AE 播不了（2027-01-01 用户报），起始钉 FS；
+        // 本集显性手动切 AE 不经此函数，仍可手动试。AE 内部拒哪项
+        // 未证（钥匙/相对 seg/微段三选一），不猜根因。
+        if activeURL.lowercased().hasPrefix("file://")
+            && activeURL.contains("memory-playlists") {
+            return "fsplayer"
+        }
         // 自动粘性 AV/重封装不压默认 Aether（同 App 路）；手动尊重
         if let sticky = KernelStickiness.preferred(line: stickinessLine),
            sticky.manual || (sticky.kernel != "avplayer" && sticky.kernel != "remux") {
@@ -7463,11 +7497,15 @@ struct MerlinPlayerView: View {
                             }
                             if !isLive {
                                 moreRow("跳过片头 / 片尾", icon: "forward.end") { panel = "skip" }
-                                Toggle(isOn: $autoSkip) { Label("自动跳过片头片尾", systemImage: "wand.and.stars") }
-                                    .foregroundStyle(.white).padding(12)
+                                Toggle(isOn: $autoSkip) { Label("自动跳过片头片尾", systemImage: "wand.and.stars").lineLimit(1) }
+                                    .padding(12)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .foregroundStyle(.white)
                                     .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: Theme.Radius.m))
-                                Toggle(isOn: $preloadNext) { Label("下一集预加载", systemImage: "arrow.down.circle") }
-                                    .foregroundStyle(.white).padding(12)
+                                Toggle(isOn: $preloadNext) { Label("下一集预加载", systemImage: "arrow.down.circle").lineLimit(1) }
+                                    .padding(12)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .foregroundStyle(.white)
                                     .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: Theme.Radius.m))
                             }
                             if variantLabels.count > 1 && onSelectVariant != nil {
@@ -7556,9 +7594,9 @@ struct MerlinPlayerView: View {
                                 UserDefaults.standard.set(remain, forKey: "skipOutro." + showKey)
                                 closePanel()
                             }.foregroundStyle(.white)
-                            Toggle("自动跳过（关则显示跳过按钮）", isOn: $autoSkip).foregroundStyle(.white)
+                            Toggle("自动跳过（关则显示跳过按钮）", isOn: $autoSkip).foregroundStyle(.white).frame(maxWidth: .infinity)
                             if !isLive {
-                                Toggle("下一集预加载", isOn: $preloadNext).foregroundStyle(.white)
+                                Toggle("下一集预加载", isOn: $preloadNext).foregroundStyle(.white).frame(maxWidth: .infinity)
                             }
                             Text("标记后进度条显示小针；自动跳开直接跳，关则区间内弹跳过按钮。")
                                 .font(.caption).foregroundStyle(.white.opacity(0.65))
@@ -7577,7 +7615,7 @@ struct MerlinPlayerView: View {
                 }
             }
             .padding(18)
-            .frame(width: UIScreen.main.bounds.width > UIScreen.main.bounds.height ? 360 : min(360, UIScreen.main.bounds.width - 32))
+            .frame(width: UIScreen.main.bounds.width > UIScreen.main.bounds.height ? 280 : min(300, UIScreen.main.bounds.width - 32))
             .frame(maxHeight: .infinity)
             .background(.regularMaterial) // 面板层统一 regular，与弹幕面板同材质
         }
@@ -9718,20 +9756,40 @@ struct ModuleHomeSectionView: View {
         do {
             // force 拉传 forceRefresh:true 绕声明式结果缓存，
             // 不拿缓存回包冒充刷新
-            let r: HomeResult = try await JSModuleHost(module: module).call("home", params: ["extra": [:]], forceRefresh: force)
+            // Hamo 1.2.0 scene：首页分区传 home 请求栏目布局；
+            // 分区只取 items，hero/sections 落 HomeCache 供
+            // 模块页复用，items 空时以首栏内联条目兜底分区
+            let r: HomeResult = try await JSModuleHost(module: module).call(
+                "home",
+                params: ["extra": [:],
+                         "scene": (module.supportSections == true
+                             || (module.supportSections == nil
+                                 && module.code.contains("supportSections")))
+                             ? "home" : "library"],
+                forceRefresh: force)
             // 代次对账：拉取期间配置保存/refresh 失效过，
             // 本回包是旧配置数据——不落缓存、不记
             // fetchedAt/lastForceDoneAt、不应用条目，
             // 报 stale 由 wrapper force 重拉新配置
             guard (Self.freshnessEpoch[module.id] ?? 0)
                     == epochAtFetch else { return true }
-            HomeCache.save(module, r)
+            // 不拿未补齐栏目（categoryId-only items=nil）的
+            // 原始回包盖掉模块页已补齐的缓存（监工② F2）
+            let sectionsUnfilled = (r.sections ?? []).contains {
+                ($0.items ?? []).isEmpty && !($0.categoryId ?? "").isEmpty
+            }
+            if !sectionsUnfilled { HomeCache.save(module, r) }
             Self.fetchedAt[key] = Date()
             if force { Self.lastForceDoneAt[key] = Date() }
             loadFailed = false
             // 空结果也替换：刷新后分区变空须真变空（整段不占位），
             // 旧版空结果保留旧条目是假刷新；重复 id 去重保首条
             items = r.items.dedupedItems()
+            if items.isEmpty {
+                items = (r.sections?.first { !($0.items ?? []).isEmpty }?
+                    .items ?? []).dedupedItems()
+            }
+            if items.isEmpty { items = (r.hero ?? []).dedupedItems() }
         } catch {
             // 旧代次失败不记账：配置已变，报 stale 以新
             // 配置重拉，不拿旧失败标 loadFailed/进诊断

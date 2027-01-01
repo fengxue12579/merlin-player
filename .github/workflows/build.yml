@@ -19,6 +19,42 @@ jobs:
           echo "3fa1b8fb0720768b01c2e0dae3a17e788476e8c1613a1d9a54e206793b45326e  node.zip" | shasum -a 256 -c -
           mkdir -p Vendor && unzip -q node.zip "NodeMobile.xcframework/*" -d Vendor
           du -sh Vendor/NodeMobile.xcframework
+      - name: Fetch Python (BeeWare)
+        run: |
+          curl -fsSL -o python.tar.gz https://github.com/beeware/Python-Apple-support/releases/download/3.13-b13/Python-3.13-iOS-support.b13.tar.gz
+          echo "d1f95f95137a4b91dc0cbe9b99ddfc0a78918dde883c7fbe7147074a5e715274  python.tar.gz" | shasum -a 256 -c -
+          mkdir -p Vendor/python-support
+          tar -xzf python.tar.gz -C Vendor/python-support
+          test -d Vendor/python-support/Python.xcframework/ios-arm64/Python.framework
+          test -d Vendor/python-support/Python.xcframework/lib/python3.13
+          test -f Vendor/python-support/Python.xcframework/build/iOS-dylib-Info-template.plist
+          du -sh Vendor/python-support/Python.xcframework
+      - name: Fetch py packages (pure python)
+        run: |
+          # requests/bs4 纯 Python 栈随包进 app/（lxml/
+          # pycryptodome 是 C 扩展未随包，xpath/Crypto 类源
+          # 明示不可用不假装）。版本钉死，升版须复测。
+          python3 -m pip install --quiet --no-binary charset-normalizer --target Vendor/pypackages \
+            "requests==2.32.3" "urllib3==2.2.3" "certifi==2024.8.30" \
+            "charset-normalizer==3.3.2" "idna==3.10" \
+            "beautifulsoup4==4.12.3" "soupsieve==2.6" "cssselect==1.2.0"
+          rm -rf Vendor/pypackages/*.dist-info Vendor/pypackages/bin
+          find Vendor/pypackages -name "*.so" -delete
+          test -d Vendor/pypackages/requests
+          test -d Vendor/pypackages/bs4
+          du -sh Vendor/pypackages
+      - name: Build libtorrent bridge (MagnetBridge)
+        run: |
+          set +e
+          bash magnet-trial/build-libtorrent-xcframework.sh 2>&1 | tee magnet.log
+          code=${PIPESTATUS[0]}
+          if [ "$code" -ne 0 ]; then
+            grep -E -A2 "undefined symbols|Undefined symbols|referenced from:|ld: |error:" magnet.log | head -n 120 | while IFS= read -r line; do echo "::error::$line"; done
+          fi
+          set -e
+          test "$code" -eq 0
+          test -f Vendor/MagnetBridge.xcframework/ios-arm64/MagnetBridge.framework/MagnetBridge
+          du -sh Vendor/MagnetBridge.xcframework
       - name: Build remux libs
         run: |
           bash ffmpeg-build/build-ffmpeg-ios.sh
@@ -73,9 +109,19 @@ jobs:
             echo "::error::只读文件残留，签名会失败"; find "$APP" -type f ! -perm -200; exit 1
           fi
           # P2-6 打包后系统校验：四 framework + Aether 9 库 + 架构 + Info.plist 版本
-          for fw in AetherKit FSKit RemuxKit FSPlayer NodeMobile; do
+          for fw in AetherKit FSKit RemuxKit FSPlayer NodeMobile Python MagnetBridge _ssl; do
             test -d "$APP/Frameworks/$fw.framework" || { echo "::error::缺 $fw.framework"; exit 1; }
           done
+          # py/磁力打包硬断言：桥/标准库/纯包在包、无残留 .so，
+          # 防静默出无 py/无磁力包
+          test -f "$APP/app/host_bridge.py" || { echo "::error::缺 host_bridge.py"; exit 1; }
+          test -f "$APP/app/base/spider.py" || { echo "::error::缺 base/spider.py"; exit 1; }
+          test -d "$APP/app/requests" || { echo "::error::缺 requests 纯包"; exit 1; }
+          test -d "$APP/app/bs4" || { echo "::error::缺 bs4 纯包"; exit 1; }
+          test -f "$APP/python/lib/python3.13/encodings/__init__.py" || { echo "::error::缺 Python 标准库"; exit 1; }
+          if find "$APP/python" "$APP/app" -name "*.so" | grep -q .; then
+            echo "::error::残留 .so 未转 framework/纯包带编译件"; find "$APP/python" "$APP/app" -name "*.so"; exit 1
+          fi
           AETHER_LIBS=$(ls -d "$APP"/Frameworks/AetherLib*.framework | wc -l | tr -d ' ')
           test "$AETHER_LIBS" = "9" || { echo "::error::AetherLib 应 9 个实 $AETHER_LIBS"; exit 1; }
           file "$APP/MerlinPlayer" | grep -q arm64 || { echo "::error::主二进制非 arm64"; exit 1; }

@@ -427,12 +427,29 @@ struct PlayerLockOverlay: View {
 /// 系统音量写入桥：iOS 无公开 API 直接设系统音量，标准做法是
 /// MPVolumeView 内的 UISlider 写值（同时抑制系统音量 HUD）。
 /// 桥视图 1x1 近透明挂在覆盖层内，slider 弱引用存静态槽。
-private struct SystemVolumeBridge: UIViewRepresentable {
-    private static weak var slider: UISlider?
+struct SystemVolumeBridge: UIViewRepresentable {
+    // 多桥并存（播放页桥+根层小窗桥）按实例登记栈：后挂载
+    // 优先，卸载交还上一实例（监工① FAIL-3：静态单槽被根桥
+    // 覆盖后退小窗变 nil，播放页音量写值 no-op）
+    private static var sliders: [WeakSlider] = []
+    private final class WeakSlider {
+        weak var slider: UISlider?
+        init(_ s: UISlider?) { slider = s }
+    }
+    private static func register(_ s: UISlider?) {
+        guard let s else { return }
+        sliders.removeAll { $0.slider == nil || $0.slider === s }
+        sliders.append(WeakSlider(s))
+    }
+    private static func unregister(_ view: MPVolumeView) {
+        let mine = view.subviews.compactMap { $0 as? UISlider }.first
+        sliders.removeAll { $0.slider == nil || $0.slider === mine }
+    }
 
     @discardableResult
     static func setVolume(_ value: Float) -> Bool {
-        guard let slider else { return false }
+        sliders.removeAll { $0.slider == nil }
+        guard let slider = sliders.last?.slider else { return false }
         slider.value = value
         return true
     }
@@ -440,19 +457,20 @@ private struct SystemVolumeBridge: UIViewRepresentable {
     func makeUIView(context: Context) -> MPVolumeView {
         let view = MPVolumeView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
         view.showsRouteButton = false
-        Self.slider = view.subviews.compactMap { $0 as? UISlider }.first
-        if Self.slider == nil {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                Self.slider = view.subviews.compactMap { $0 as? UISlider }.first
-            }
+        Self.register(view.subviews.compactMap { $0 as? UISlider }.first)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+            Self.register(view.subviews.compactMap { $0 as? UISlider }.first)
         }
         return view
     }
 
     func updateUIView(_ uiView: MPVolumeView, context: Context) {
-        if Self.slider == nil {
-            Self.slider = uiView.subviews.compactMap { $0 as? UISlider }.first
-        }
+        Self.register(uiView.subviews.compactMap { $0 as? UISlider }.first)
+    }
+
+    static func dismantleUIView(_ uiView: MPVolumeView,
+                                coordinator: ()) {
+        unregister(uiView)
     }
 }
 

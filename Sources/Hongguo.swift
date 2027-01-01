@@ -198,6 +198,11 @@ struct HongguoHomeView: View {
     @State private var keyword = ""
     @State private var searching = false
     @State private var generation = 0
+    @State private var mode = "discover" // discover/filter/rank
+    @State private var filterRows: [FilterRow] = []
+    @State private var selections: [String: [String]] = [:]
+    @State private var rankItems: [RankItem] = []
+    @State private var rankById: [String: Int] = [:]
 
     var body: some View {
         NavigationStack {
@@ -205,6 +210,35 @@ struct HongguoHomeView: View {
                 Theme.bg.ignoresSafeArea()
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
+                        Picker("", selection: $mode) {
+                            Text("推荐").tag("discover")
+                            Text("筛选").tag("filter")
+                            Text("热播榜").tag("rank")
+                        }.pickerStyle(.segmented)
+                        .onChange(of: mode) { _, m in Task { await loadMode(m) } }
+                        if mode == "filter" {
+                            ForEach(filterRows, id: \.key) { row in
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 8) {
+                                        Text(row.name).font(.caption.bold())
+                                        ForEach(row.options, id: \.value) { opt in
+                                            Button(opt.name) {
+                                                // 再点已选=取消该行筛选；空值=全部
+                                                if selections[row.key]?.first == opt.value
+                                                    || opt.value.isEmpty {
+                                                    selections[row.key] = nil
+                                                } else {
+                                                    selections[row.key] = [opt.value]
+                                                }
+                                                Task { await loadFilter() }
+                                            }
+                                            .buttonStyle(.bordered)
+                                            .tint(selections[row.key]?.first == opt.value ? Theme.accent : .secondary)
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         HStack(spacing: 10) {
                             TextField("搜红果短剧", text: $keyword)
                                 .textInputAutocapitalization(.never)
@@ -213,7 +247,7 @@ struct HongguoHomeView: View {
                                 .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.Radius.m))
                                 .onSubmit { Task { await search() } }
                             if searching {
-                                Button("取消") { Task { await loadFirst() } }
+                                Button("取消") { Task { await reloadCurrent() } }
                             }
                         }
                         if let errorText {
@@ -222,7 +256,7 @@ struct HongguoHomeView: View {
                                     .foregroundStyle(.secondary)
                                     .multilineTextAlignment(.center)
                                 Button("重试") {
-                                    Task { searching ? await search() : await loadFirst() }
+                                    Task { searching ? await search() : await reloadCurrent() }
                                 }
                                 .buttonStyle(.borderedProminent)
                             }
@@ -241,11 +275,14 @@ struct HongguoHomeView: View {
                                     NavigationLink {
                                         HongguoDetailView(summary: item)
                                     } label: {
-                                        HongguoCard(item: item)
+                                        HongguoCard(item: item,
+                                                    rank: mode == "rank" && !searching
+                                                        ? rankById[item.id] : nil)
                                     }
                                     .buttonStyle(.plain)
                                     .onAppear {
-                                        if item.id == rows.last?.id, hasMore, !loading {
+                                        if item.id == rows.last?.id, hasMore, !loading,
+                                           !nextCursor.isEmpty {
                                             Task { await loadMore() }
                                         }
                                     }
@@ -260,13 +297,96 @@ struct HongguoHomeView: View {
                     }
                     .padding(16)
                 }
-                .refreshable { searching ? await search() : await loadFirst() }
+                .refreshable { searching ? await search() : await reloadCurrent() }
             }
             .navigationTitle("红果短剧")
             .task { if rows.isEmpty { await loadFirst() } }
         }
     }
 
+    private func reloadCurrent() async {
+        searching = false
+        keyword = ""
+        await loadMode(mode)
+    }
+
+    private func deduped(_ items: [SeriesSummary]) -> [SeriesSummary] {
+        var seen = Set<String>()
+        return items.filter { !$0.id.isEmpty && seen.insert($0.id).inserted }
+    }
+
+    private func loadMode(_ m: String) async {
+        searching = false
+        if m == "filter" {
+            if filterRows.isEmpty {
+                do {
+                    filterRows = try await HongguoService.client().shortFilterPanel()
+                } catch {
+                    errorText = HostErrorText.human(
+                        error.localizedDescription, action: "红果筛选")
+                    rows = []
+                    return
+                }
+            }
+            await loadFilter()
+        } else if m == "rank" {
+            generation += 1
+            let gen = generation
+            loading = true
+            errorText = nil
+            do {
+                let r = try await HongguoService.client().shortRank()
+                guard gen == generation else { return }
+                applyRank(r, append: false)
+            } catch {
+                guard gen == generation else { return }
+                rows = []
+                errorText = HostErrorText.human(
+                    error.localizedDescription, action: "红果热播榜")
+            }
+            loading = false
+        } else { await loadFirst() }
+    }
+
+    private func applyRank(_ r: ShortRanking, append: Bool) {
+        let mapped = r.items.map {
+            SeriesSummary(id: $0.seriesId, title: $0.title,
+                          coverUrl: $0.coverUrl,
+                          episodeCount: $0.episodeCount)
+        }
+        if append {
+            rankItems += r.items
+            rows = deduped(rows + mapped)
+        } else {
+            rankItems = r.items
+            rows = deduped(mapped)
+            rankById = [:]
+        }
+        for item in r.items where !item.seriesId.isEmpty {
+            rankById[item.seriesId] = item.position
+        }
+        nextCursor = r.cursor
+        hasMore = r.hasMore
+        if rows.isEmpty { errorText = "热播榜暂时没数据" }
+    }
+
+    private func loadFilter() async {
+        generation += 1; let gen = generation
+        searching = false; loading = true; errorText = nil
+        do {
+            let page = try await HongguoService.client().shortFilter(
+                ShortFilterQuery(selections: selections.isEmpty ? nil : selections))
+            guard gen == generation else { return }
+            rows = deduped(page.items)
+            nextCursor = page.cursor; hasMore = page.hasMore
+            if rows.isEmpty { errorText = "这个筛选下没剧，换个条件" }
+        } catch {
+            guard gen == generation else { return }
+            rows = []
+            errorText = HostErrorText.human(error.localizedDescription, action: "红果筛选")
+        }
+        loading = false
+    }
     private func loadFirst() async {
         generation += 1
         let gen = generation
@@ -277,7 +397,7 @@ struct HongguoHomeView: View {
         do {
             let page = try await HongguoService.client().discover()
             guard gen == generation else { return }
-            rows = page.items
+            rows = deduped(page.items)
             nextCursor = page.cursor
             hasMore = page.hasMore
         } catch {
@@ -298,7 +418,7 @@ struct HongguoHomeView: View {
         do {
             let page = try await HongguoService.client().search(kw)
             guard gen == generation else { return }
-            rows = page.items
+            rows = deduped(page.items)
             nextCursor = page.cursor
             hasMore = page.hasMore
             if rows.isEmpty { errorText = "没搜到「\(kw)」" }
@@ -310,25 +430,44 @@ struct HongguoHomeView: View {
     }
 
     private func loadMore() async {
-        guard hasMore, !nextCursor.isEmpty else { return }
+        guard hasMore, !nextCursor.isEmpty, !loading else { return }
         let gen = generation
+        let cursor = nextCursor
         loading = true
         do {
-            let page: Page<SeriesSummary>
             if searching {
-                page = try await HongguoService.client().search(
-                    keyword, options: SearchOptions(cursor: nextCursor))
+                let page = try await HongguoService.client().search(
+                    keyword, options: SearchOptions(cursor: cursor))
+                guard gen == generation else { return }
+                rows = deduped(rows + page.items)
+                nextCursor = page.cursor; hasMore = page.hasMore
+            } else if mode == "filter" {
+                let page = try await HongguoService.client().shortFilter(
+                    ShortFilterQuery(
+                        selections: selections.isEmpty ? nil : selections,
+                        cursor: cursor))
+                guard gen == generation else { return }
+                rows = deduped(rows + page.items)
+                nextCursor = page.cursor; hasMore = page.hasMore
+            } else if mode == "rank" {
+                let r = try await HongguoService.client().shortRank(
+                    ShortRankQuery(cursor: cursor))
+                guard gen == generation else { return }
+                applyRank(r, append: true)
             } else {
-                page = try await HongguoService.client().discover(
-                    DiscoverOptions(cursor: nextCursor))
+                let page = try await HongguoService.client().discover(
+                    DiscoverOptions(cursor: cursor))
+                guard gen == generation else { return }
+                rows = deduped(rows + page.items)
+                nextCursor = page.cursor; hasMore = page.hasMore
             }
-            guard gen == generation else { return }
-            let known = Set(rows.map { $0.id })
-            rows += page.items.filter { !known.contains($0.id) }
-            nextCursor = page.cursor
-            hasMore = page.hasMore
         } catch {
-            errorText = "翻页失败，下拉刷新重试"
+            guard gen == generation else { return }
+            // 翻页失败不清空已加载列表，只提示
+            errorText = rows.isEmpty ? "翻页失败，下拉刷新重试" : nil
+            if !rows.isEmpty {
+                RexActionRunner.toast("红果翻页失败，下拉刷新重试")
+            }
         }
         loading = false
     }
@@ -336,23 +475,23 @@ struct HongguoHomeView: View {
 
 private struct HongguoCard: View {
     let item: SeriesSummary
+    var rank: Int? = nil
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            AsyncImage(url: URL(string: item.coverUrl)) { phase in
-                switch phase {
-                case .success(let image):
-                    image.resizable().scaledToFill()
-                default:
-                    ZStack {
-                        Theme.card
-                        Image(systemName: "play.rectangle.fill")
-                            .foregroundStyle(.secondary)
-                    }
-                }
-            }
+            PosterImage(urlString: item.coverUrl, module: nil)
             .frame(height: 148)
             .frame(maxWidth: .infinity)
             .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.m))
+            .overlay(alignment: .topLeading) {
+                if let rank, rank > 0 {
+                    Text("#\(rank)")
+                        .font(.caption.bold())
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 7).padding(.vertical, 3)
+                        .background(Theme.accent, in: Capsule())
+                        .padding(6)
+                }
+            }
             Text(item.title)
                 .font(.subheadline.bold())
                 .lineLimit(2)
@@ -383,14 +522,7 @@ struct HongguoDetailView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     HStack(alignment: .top, spacing: 14) {
-                        AsyncImage(url: URL(string: summary.coverUrl)) { phase in
-                            switch phase {
-                            case .success(let image):
-                                image.resizable().scaledToFill()
-                            default:
-                                Theme.card
-                            }
-                        }
+                        PosterImage(urlString: summary.coverUrl, module: nil)
                         .frame(width: 96, height: 136)
                         .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.m))
                         VStack(alignment: .leading, spacing: 6) {

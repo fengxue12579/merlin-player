@@ -2514,7 +2514,7 @@ final class JSModuleHost {
         }
         return found.isEmpty ? nil : Array(found.prefix(128))
     }
-    func meta() async throws -> (id: String, name: String, version: String, icon: String?, configSchemaJSON: String?, capabilities: [String]?, envPaths: [String]?, readme: String?, requiredVersion: String?, contentType: String?, paramsJSON: String?, actionsJSON: String?, i18nJSON: String?, baseUrl: String?) {
+    func meta() async throws -> (id: String, name: String, version: String, icon: String?, configSchemaJSON: String?, capabilities: [String]?, envPaths: [String]?, readme: String?, requiredVersion: String?, contentType: String?, paramsJSON: String?, actionsJSON: String?, i18nJSON: String?, baseUrl: String?, supportSections: Bool?) {
         // meta 探针只读声明不 persist（落盘归导入成功后 commit，
         // 监工 F4）：探针被跳过/拒绝时不污染现行模块契约。
         let metaResolved = ResolvedEntry(raw: "__meta",
@@ -2775,7 +2775,16 @@ final class JSModuleHost {
         // ModuleStore 落 JSModule.baseUrl，相对图解析第一来源
         let baseUrl = (obj["baseUrl"] as? String)
             .flatMap { $0.isEmpty ? nil : $0 }
-        return (id, name, (obj["version"] as? String) ?? "1.0.0", obj["icon"] as? String, schemaJSON, caps, envPaths, obj["readme"] as? String, contract.requiredVersion, contract.contentType, paramsJSON, actionsJSON, i18nJSON, baseUrl)
+        // Hamo 1.2.0 meta.supportSections：非布尔原样不认，
+        // 只认 true/false，缺失=nil（默认不支持栏目布局）
+        // 只认真布尔：NSNumber 的 1/0 不认（objCType c/B 才是 bool）
+        let supportSections: Bool? = {
+            guard let n = obj["supportSections"] as? NSNumber,
+                  ["c", "B"].contains(String(cString: n.objCType))
+            else { return nil }
+            return n.boolValue
+        }()
+        return (id, name, (obj["version"] as? String) ?? "1.0.0", obj["icon"] as? String, schemaJSON, caps, envPaths, obj["readme"] as? String, contract.requiredVersion, contract.contentType, paramsJSON, actionsJSON, i18nJSON, baseUrl, supportSections)
     }
 
     // MARK: - 核心执行
@@ -3452,7 +3461,9 @@ final class JSModuleHost {
         // baseUrl 优先、imageBaseUrl 兜底，pick 认双形态
         // （WidgetMetadata/hawk/hmeta）；非字符串原样带回
         // Swift 抛错，不静默当未声明
-        baseUrl: field(pick('baseUrl') ?? pick('imageBaseUrl'))
+        baseUrl: field(pick('baseUrl') ?? pick('imageBaseUrl')),
+        // Hamo 1.2.0：meta.supportSections 声明带回落盘
+        supportSections: field(hmeta.supportSections)
       });
     })()
     """#

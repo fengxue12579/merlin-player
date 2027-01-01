@@ -879,6 +879,10 @@ struct ModuleHomeView: View {
         return topFilters
     }
     @State private var items: [Item] = []
+    // Hamo 1.2.0 首页布局：hero 轮播 + sections 栏目（homeMode 时渲染）
+    @State private var heroItems: [Item] = []
+    @State private var homeSections: [HomeSection] = []
+    @State private var heroIndex = 0
     @State private var page = 1
     @State private var filters: [String: String] = [:]
     // 筛选默认折叠（片C）：只留折叠条一行，点开才展全部筛选行
@@ -911,6 +915,14 @@ struct ModuleHomeView: View {
     @Namespace private var chipNS
 
     private var host: JSModuleHost { JSModuleHost(module: module) }
+    // 存量模块 supportSections 未落盘（旧 modules.json=nil、
+    // 启动不重探）：代码含声明字样即按栏目布局请求，免重导
+    // 才生效（监工② F1）；新导入走探针落盘真值优先
+    private var supportsSections: Bool {
+        module.supportSections == true
+            || (module.supportSections == nil
+                && module.code.contains("supportSections"))
+    }
 
     var body: some View {
         ZStack {
@@ -1029,11 +1041,11 @@ struct ModuleHomeView: View {
                     .padding(.horizontal, 16).padding(.vertical, 8)
                     .background(Theme.card)
                 }
-                if loading && items.isEmpty {
+                if loading && items.isEmpty && heroItems.isEmpty && homeSections.isEmpty {
                     HomeSkeletonView(onRetry: { Task { await retryCurrent() } },
                                      showChipPlaceholder: categories.isEmpty && effectiveFilters.isEmpty,
                                      resetKey: generation)
-                } else if let error, items.isEmpty {
+                } else if let error, items.isEmpty, heroItems.isEmpty, homeSections.isEmpty {
                     Spacer()
                     VStack(spacing: 12) {
                         Image(systemName: "exclamationmark.triangle").font(.largeTitle).foregroundStyle(.orange)
@@ -1042,7 +1054,8 @@ struct ModuleHomeView: View {
                         Button("重试") { Task { await retryCurrent() } }
                     }
                     Spacer()
-                } else if items.isEmpty && !switching {
+                } else if items.isEmpty && heroItems.isEmpty
+                            && homeSections.isEmpty && !switching {
                     // 成功回包但为空（分类无内容/搜索无结果/首页无推荐无分类）：
                     // 旧版落空网格整页空白；认上下文给出口
                     if searching {
@@ -1062,6 +1075,11 @@ struct ModuleHomeView: View {
                     ScrollViewReader { proxy in
                     ScrollView {
                         Color.clear.frame(height: 1).id("top")
+                        if homeMode && !searching {
+                            hamoHeroCarousel
+                            hamoSectionsList
+                        }
+                        hamoCategoryBanner
                         if !items.isEmpty {
                             HStack(alignment: .firstTextBaseline, spacing: 8) {
                                 Text(itemsOwnerTitle)
@@ -1160,6 +1178,275 @@ struct ModuleHomeView: View {
         }
     }
 
+    // MARK: - Hamo 1.2.0 首页布局渲染（hero 轮播 + sections 栏目）
+    @ViewBuilder private var hamoHeroCarousel: some View {
+        if !heroItems.isEmpty {
+            VStack(spacing: 8) {
+                TabView(selection: $heroIndex) {
+                    ForEach(Array(heroItems.enumerated()),
+                            id: \.element.id) { idx, item in
+                        NavigationLink {
+                            ModuleItemDestination(module: module, item: item)
+                        } label: {
+                            ZStack(alignment: .bottomLeading) {
+                                Color.clear.frame(height: 220)
+                                    .overlay {
+                                        PosterImage(
+                                            urlString: item.backdrop ?? item.poster,
+                                            module: module,
+                                            baseURL: module.imageBaseURL,
+                                            headers: item.customHeaders)
+                                    }
+                                    .clipped()
+                                LinearGradient(
+                                    stops: [.init(color: .clear, location: 0.35),
+                                            .init(color: .black.opacity(0.75), location: 1)],
+                                    startPoint: .top, endPoint: .bottom)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    if let logo = item.logo, !logo.isEmpty {
+                                        PosterImage(urlString: logo,
+                                                    module: module,
+                                                    baseURL: module.imageBaseURL,
+                                                    transparentPlaceholder: true)
+                                            .frame(height: 44)
+                                            .frame(maxWidth: 220, alignment: .leading)
+                                    } else {
+                                        Text(item.title).font(.title3.bold())
+                                            .foregroundStyle(.white).lineLimit(2)
+                                    }
+                                    HStack(spacing: 8) {
+                                        if let v = item.rating, v > 0 {
+                                            Text(String(format: "★ %.1f", v))
+                                        }
+                                        if let g = item.genres, !g.isEmpty {
+                                            Text(g.prefix(3).joined(separator: " · "))
+                                                .lineLimit(1)
+                                        }
+                                        if let st = item.status, !st.isEmpty {
+                                            Text(st).lineLimit(1)
+                                        }
+                                    }
+                                    .font(.caption)
+                                    .foregroundStyle(.white.opacity(0.85))
+                                }.padding(16)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.xl))
+                            .clipped()
+                        }
+                        .buttonStyle(.plain)
+                        .tag(idx)
+                    }
+                }
+                .tabViewStyle(.page(indexDisplayMode: .never))
+                .frame(height: 220)
+                .clipped()
+                if heroItems.count > 1 {
+                    HStack(spacing: 6) {
+                        ForEach(heroItems.indices, id: \.self) { i in
+                            Capsule()
+                                .fill(i == heroIndex ? Theme.accent
+                                      : Color.secondary.opacity(0.35))
+                                .frame(width: i == heroIndex ? 16 : 6, height: 6)
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 16).padding(.top, 12)
+            .onChange(of: heroItems.count) { n in
+                if heroIndex >= n { heroIndex = max(0, n - 1) }
+            }
+            .task(id: heroItems.count) {
+                // 5 秒自动轮播（与 TMDB 首页 hero 同口径）
+                guard heroItems.count > 1 else { return }
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 5_000_000_000)
+                    withAnimation(Theme.Motion.base) {
+                        heroIndex = (heroIndex + 1) % heroItems.count
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var hamoCategoryBanner: some View {
+                    if !homeMode, let banner = effectiveCategory?.banner,
+                       let bg = banner.backdrop, !bg.isEmpty {
+                        ZStack(alignment: .bottomLeading) {
+                            Color.clear.frame(height: 160)
+                                .overlay {
+                                    PosterImage(urlString: bg,
+                                                module: module,
+                                                baseURL: module.imageBaseURL)
+                                }.clipped()
+                            VStack(alignment: .leading, spacing: 4) {
+                                if let logo = banner.logo, !logo.isEmpty {
+                                    PosterImage(urlString: logo,
+                                                module: module,
+                                                baseURL: module.imageBaseURL,
+                                                transparentPlaceholder: true)
+                                        .frame(height: 40)
+                                        .frame(maxWidth: 200,
+                                               alignment: .leading)
+                                } else if let t = banner.title, !t.isEmpty {
+                                    Text(t).font(.title3.bold())
+                                        .foregroundStyle(.white)
+                                }
+                                if let sum = banner.summary, !sum.isEmpty {
+                                    Text(sum).font(.caption)
+                                        .foregroundStyle(.white.opacity(0.85))
+                                        .lineLimit(2)
+                                }
+                            }.padding(16)
+                        }
+                        .clipShape(RoundedRectangle(
+                            cornerRadius: Theme.Radius.xl))
+                        .padding(.horizontal, 16).padding(.top, 12)
+                    }
+    }
+
+    @ViewBuilder private var hamoSectionsList: some View {
+        ForEach(homeSections) { section in
+            // limit 语义：显式值即整栏上限（0=不显），缺省不截
+            // 断只防失控渲染封顶 60（监工② F3）
+            let secItems = Array((section.items ?? [])
+                .prefix(section.limit.map { max(0, min($0, 60)) } ?? 60))
+            if !secItems.isEmpty {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(section.title).font(.title3.bold())
+                            if let sub = section.subtitle, !sub.isEmpty {
+                                Text(sub).font(.caption)
+                                    .foregroundStyle(.secondary).lineLimit(1)
+                            }
+                        }
+                        Spacer()
+                        if let cid = section.categoryId, !cid.isEmpty {
+                            Button("更多") {
+                                openHamoCategory(id: cid, title: section.title)
+                            }
+                            .font(.subheadline.bold())
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    if section.layout == "ranking" {
+                        VStack(alignment: .leading, spacing: 8) {
+                            ForEach(Array(secItems.enumerated()),
+                                    id: \.element.id) { idx, item in
+                                hamoSectionRow(item: item, rank: idx + 1)
+                            }
+                        }
+                    } else if section.layout == "chips"
+                                || (section.id == "genres"
+                                    && (secItems.first?.categoryId?
+                                        .hasPrefix("genre:") == true)) {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(secItems) { item in
+                                    Button(item.title) {
+                                        if let cid = item.categoryId, !cid.isEmpty {
+                                            openHamoCategory(id: cid,
+                                                             title: item.title)
+                                        }
+                                    }
+                                    .font(.subheadline)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 7)
+                                    .background(Theme.accentSoft, in: Capsule())
+                                    .foregroundStyle(.primary)
+                                }
+                            }.padding(.horizontal, 16)
+                        }
+                    } else {
+                        // poster/landscape/grid/featured/list/circle/
+                        // logos/album/tracks 统一横滚卡（rows 钳 1~6
+                        // 分行），不丢内容；landscape/featured 宽卡
+                        let wide = ["landscape", "featured", "list"]
+                            .contains(section.layout ?? "")
+                        let rowCount = min(6, max(1, section.rows
+                            ?? (section.layout == "grid" ? 2
+                                : section.layout == "tracks" ? 3 : 1)))
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            LazyHGrid(
+                                rows: Array(repeating: GridItem(.flexible(),
+                                                                 spacing: 12),
+                                            count: rowCount),
+                                spacing: 12) {
+                                ForEach(secItems) { item in
+                                    hamoSectionCard(item: item, wide: wide)
+                                }
+                            }
+                            .padding(.horizontal, 16)
+                        }
+                    }
+                }
+                .padding(.top, 16)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func hamoSectionCard(item: Item, wide: Bool) -> some View {
+        // 卡片带 categoryId：点击以该 ID 调 category（协议），
+        // 不进详情；否则普通详情路
+        if let cid = item.categoryId, !cid.isEmpty {
+            Button {
+                openHamoCategory(id: cid, title: item.title)
+            } label: {
+                ItemCard(item: item, module: module,
+                         baseURL: module.imageBaseURL)
+                    .frame(width: wide ? 200 : 104)
+            }
+            .buttonStyle(PressableButtonStyle())
+        } else {
+            NavigationLink {
+                ModuleItemDestination(module: module, item: item)
+            } label: {
+                ItemCard(item: item, module: module,
+                         baseURL: module.imageBaseURL)
+                    .frame(width: wide ? 200 : 104)
+            }
+            .buttonStyle(PressableButtonStyle())
+        }
+    }
+
+    @ViewBuilder
+    private func hamoSectionRow(item: Item, rank: Int) -> some View {
+        NavigationLink {
+            ModuleItemDestination(module: module, item: item)
+        } label: {
+            HStack(spacing: 12) {
+                Text("\(rank)").font(.title3.bold())
+                    .foregroundStyle(rank <= 3 ? Theme.accent : .secondary)
+                    .frame(width: 28)
+                Color.clear.frame(width: 44, height: 62)
+                    .overlay {
+                        PosterImage(urlString: item.poster, module: module,
+                                    baseURL: module.imageBaseURL,
+                                    headers: item.customHeaders)
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.s))
+                Text(item.title).font(.subheadline.weight(.medium))
+                    .lineLimit(2)
+                Spacer()
+            }.padding(.horizontal, 16)
+        }.buttonStyle(.plain)
+    }
+
+    private func openHamoCategory(id: String, title: String) {
+        // 栏目/卡片 categoryId 可指向 categories 未列出的分类：
+        // 合成 Category 走既有 loadCategory（chip 行无此项时
+        // 选中态为空，内容与标题照常）
+        selected = categories.first { $0.id == id }
+            ?? Category(id: id, name: title)
+        selectedChild = nil
+        filters = [:]
+        filterExpanded = false
+        switching = true; pendingScrollTop = true
+        Task { await loadCategory(reset: true) }
+    }
+
     // 只让选中高亮滑动进动画事务:switching/子分类行/筛选行/回顶
     // 跟着 withAnimation 一起变是过渡残影与整块弹跳源(L-007),
     // select 动画、after 同帧无动画落地
@@ -1203,15 +1490,73 @@ struct ModuleHomeView: View {
         if items.isEmpty, !forceRefresh, let cached = HomeCache.load(module) {
             categories = cached.categories
             if let f = cached.filters, !f.isEmpty { topFilters = f }
+            heroItems = cached.hero
+                ?? (supportsSections ? Array(cached.items.prefix(5)) : [])
+            homeSections = cached.sections ?? []
             items = dedupe(cached.items)
             selected = cached.categories.first
         }
         do {
-            let r: HomeResult = try await host.call("home", params: ["extra": [:]], forceRefresh: forceRefresh)
+            // Hamo 1.2.0 scene：声明 supportSections 的模块传
+            // home 请求栏目布局（hero/sections），其余传 library
+            // 回兼容格式；缓存键含 params 两场景自动分开
+            let scene = supportsSections ? "home" : "library"
+            var r: HomeResult = try await host.call(
+                "home", params: ["extra": [:], "scene": scene],
+                forceRefresh: forceRefresh)
+            // 栏目无内联 items 时按 categoryId 拉分类第一页
+            // （协议口径），上限 12 栏防首页请求风暴；单栏失败
+            // 只空该栏不拖垮整页
+            if var secs = r.sections {
+                // 并行取数+categoryId 去重+代次守卫（监工② F2：
+                // 串行 12 栏阻塞整页、重复 id 重复打、切页不取消）
+                let need = Array(Set(secs.compactMap { sec -> String? in
+                    guard (sec.items ?? []).isEmpty,
+                          let cid = sec.categoryId, !cid.isEmpty
+                    else { return nil }
+                    return cid
+                })).prefix(24)
+                if !need.isEmpty {
+                    let host = self.host
+                    let fetched = await withTaskGroup(
+                        of: (String, [Item]).self) { group in
+                        for cid in need {
+                            group.addTask {
+                                let lr: ListResult? = try? await host.call(
+                                    "category",
+                                    params: ["categoryId": cid, "page": "1",
+                                             "filters": [String: String](),
+                                             "extra": [:]])
+                                return (cid, lr?.items ?? [])
+                            }
+                        }
+                        var out: [String: [Item]] = [:]
+                        for await (cid, list) in group {
+                            out[cid] = list
+                        }
+                        return out
+                    }
+                    guard gen == generation else { return }
+                    for i in secs.indices
+                    where (secs[i].items ?? []).isEmpty {
+                        if let cid = secs[i].categoryId,
+                           let list = fetched[cid], !list.isEmpty {
+                            secs[i].items = dedupe(list)
+                        }
+                    }
+                }
+                r.sections = secs
+            }
             guard gen == generation else { return }
             HomeCache.save(module, r)
             categories = r.categories
             if let f = r.filters, !f.isEmpty { topFilters = f }
+            // hero 缺省用 items 前几条？协议：主页优先 hero，
+            // 缺省用 items，空数组隐藏。只在声明栏目布局时
+            // 缺省回退，普通模块不凭空加轮播
+            heroItems = r.hero ?? (supportsSections
+                                   ? Array(r.items.prefix(5)) : [])
+            homeSections = r.sections ?? []
             items = dedupe(r.items)
             page = 1
             // 每次刷新按 id 重绑选中分类：旧对象 filters/children 过时会导致筛选行消失
@@ -1222,7 +1567,8 @@ struct ModuleHomeView: View {
             // 无分类的模块 home 即全部，协议无分页入口，hasMore=false 明说边界
             hasMore = !items.isEmpty && selected != nil
             itemsOwnerTitle = "推荐"
-            if items.isEmpty, selected != nil {
+            if items.isEmpty, heroItems.isEmpty,
+               homeSections.isEmpty, selected != nil {
                 // home 只给分类不给条目：落首分类第一页，分页由 loadCategory 接管
                 loading = false
                 await loadCategory(reset: true)
@@ -5162,6 +5508,25 @@ struct PlayerPage: View {
         return (direct.trimmingCharacters(in: .whitespacesAndNewlines), hint)
     }
     private func fetchResolve(for ep: DetailResult.Episode) async throws -> ResolveResult {
+        // AVDB 点磁力：磁力集直走本地 libtorrent，不调模块
+        // loadResource（不走 115）；ed2k 明示不支持。
+        if let route = ep.magnetRoute {
+            switch route {
+            case .magnet(let uri, _):
+                let pb = try await MagnetPlaybackService.shared
+                    .prepare(link: uri)
+                var r = ResolveResult(url: pb.url.absoluteString)
+                r.isLive = false
+                r.type = "vod"
+                NSLog("[Magnet] local play file=%@ url=%@",
+                      pb.file.fileName, pb.url.absoluteString)
+                return r
+            case .ed2kUnsupported:
+                throw NSError(domain: "MerlinMagnet", code: 1,
+                    userInfo: [NSLocalizedDescriptionKey:
+                        "ed2k 链接不支持，请选磁力线路"])
+            }
+        }
         var params: [String: Any] = [
             "itemId": detail.id, "sourceId": source.id, "episodeId": ep.id,
             "mediaTitle": detail.title, "episodeName": ep.name, "extra": [:]]
