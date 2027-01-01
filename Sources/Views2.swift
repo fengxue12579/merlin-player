@@ -5568,6 +5568,7 @@ struct DirectPlayerPage: View {
     var danmakuURL: String? = nil
     var externalSubtitles: [AetherExternalSubtitle] = []
     var isLiveInput = false // 入口显式直播（猫源按 URL 形态传）
+    var preferPortrait = false // 红果竖屏短剧进页即竖屏
     var startKernel: String = "aether"
     var progressKey: String = ""
     // 历史记录身份（猫源/Emby 传入）：记录的 progressKey 与保存 key 同为 progressKey|集序，切集同步更新
@@ -6067,7 +6068,7 @@ struct DirectPlayerPage: View {
             PlayerPanelSignal.post(source: "danmaku", open: open)
         }
         // 方向宿主层：挂直连页外层，切集/切内核只换内层视图不触发方向退出
-        .playerOrientation(isLive: isLive)
+        .playerOrientation(isLive: isLive || preferPortrait)
         .statusBarHidden(true) // 直连/猫源/Emby 同模块路藏状态栏（录屏浅灰条）
         .navigationTitle(activeTitle)
         .navigationBarTitleDisplayMode(.inline)
