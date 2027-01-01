@@ -21,6 +21,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <algorithm>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -67,7 +68,19 @@ void *mb_session_create(const char *download_root) {
     pack.set_str(lt::settings_pack::user_agent, "MerlinPlayer/1.2.4");
     pack.set_int(lt::settings_pack::active_downloads, 1);
     pack.set_int(lt::settings_pack::active_seeds, 1);
-    pack.set_int(lt::settings_pack::connections_limit, 200);
+    pack.set_int(lt::settings_pack::connections_limit, 400);
+    // 找 peer 提速（真机报没速度）：DHT 引导节点补全、
+    // uTP 开、连接尝试加密优先不拒明文、peer 连接超时缩短
+    pack.set_str(lt::settings_pack::dht_bootstrap_nodes,
+                 "router.bittorrent.com:6881,router.utorrent.com:6881,"
+                 "dht.transmissionbt.com:6881,dht.libtorrent.org:25401");
+    pack.set_bool(lt::settings_pack::enable_outgoing_utp, true);
+    pack.set_bool(lt::settings_pack::enable_incoming_utp, true);
+    pack.set_bool(lt::settings_pack::enable_outgoing_tcp, true);
+    pack.set_bool(lt::settings_pack::enable_incoming_tcp, true);
+    pack.set_int(lt::settings_pack::peer_connect_timeout, 8);
+    pack.set_int(lt::settings_pack::connection_speed, 50);
+    pack.set_int(lt::settings_pack::max_peerlist_size, 4000);
     // 移动端上传限速保下行（0=不限，留小口保 peer 互惠）
     pack.set_int(lt::settings_pack::upload_rate_limit, 512 * 1024);
     pack.set_int(lt::settings_pack::alert_mask,
@@ -96,6 +109,27 @@ int mb_add_magnet(void *session, const char *uri,
         return -1;
     }
     params.save_path = save_dir;
+    // 注入公共 tracker：很多磁力不带 tr，只靠 DHT 在国内
+    // 出口找 peer 极慢（真机报没速度）
+    static const char *kTrackers[] = {
+        "udp://tracker.opentrackr.org:1337/announce",
+        "udp://open.stealth.si:80/announce",
+        "udp://tracker.torrent.eu.org:451/announce",
+        "udp://tracker.bittor.pw:1337/announce",
+        "udp://public.popcorn-tracker.org:6969/announce",
+        "udp://tracker.dler.org:6969/announce",
+        "udp://exodus.desync.com:6969/announce",
+        "udp://open.demonii.com:1337/announce",
+        "https://tracker.tamersunion.org:443/announce",
+        "http://tracker.openbittorrent.com:80/announce",
+    };
+    for (auto *t : kTrackers) {
+        if (std::find(params.trackers.begin(), params.trackers.end(),
+                      t) == params.trackers.end()) {
+            params.trackers.emplace_back(t);
+            params.tracker_tiers.push_back(0);
+        }
+    }
     // 不开 sequential_download：顺序播放靠 set_piece_deadline
     lt::torrent_handle handle = b->session->add_torrent(params, ec);
     if (ec || !handle.is_valid()) {

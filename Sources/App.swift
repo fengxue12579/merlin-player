@@ -2330,6 +2330,24 @@ struct PosterImage: View {
         let t = urlString?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return t.isEmpty ? nil : t
     }
+    // 图片代理剥壳兜底（AVDB 真机整屏等待重试）：模块封面走
+    // img-proxy/?url=<原图> 或 poster?u=<原图>，代理挂了封面
+    // 全灭；失败后自动切回原始直链再试
+    private var effectiveFallbacks: [String] {
+        var out = fallbackURLStrings
+        if let n = normalized {
+            for marker in ["img-proxy/?url=", "poster?u=", "proxy?url="] {
+                if let r = n.range(of: marker) {
+                    let raw = String(n[r.upperBound...])
+                    if let decoded = raw.removingPercentEncoding,
+                       decoded.hasPrefix("http"), !out.contains(decoded) {
+                        out.append(decoded)
+                    }
+                }
+            }
+        }
+        return out
+    }
     // 图与 URL 绑定存放：cell 复用换 URL 时旧图不串显（只靠 task 里清 nil 会先闪一帧旧图）
     @State private var decodedImage: (url: String, image: UIImage)?
     @State private var failedURL: String?
@@ -2347,7 +2365,7 @@ struct PosterImage: View {
         // 整屏同步重试），后 2 次等负缓存周期再拉，耗尽才落兜底。
         guard !retryPending else { return } // 同图重复失败回调不叠重试任务
         // 有备图时主图失败 2 次即切备图显图，不拖分钟级空白等耗尽
-        if retryGen >= 1, fallbackURLStrings.contains(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty && $0 != normalized }) {
+        if retryGen >= 1, effectiveFallbacks.contains(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty && $0 != normalized }) {
             retryPending = false; failedURL = identity; return
         }
         guard retryGen < 4 else { retryPending = false; failedURL = identity; return }
@@ -2383,13 +2401,13 @@ struct PosterImage: View {
     var body: some View {
         Group {
         if unusable {
-            if let idx = fallbackURLStrings.firstIndex(where: {
+            if let idx = effectiveFallbacks.firstIndex(where: {
                 let t = $0.trimmingCharacters(in: .whitespacesAndNewlines)
                 return !t.isEmpty && t != normalized
             }) {
-                PosterImage(urlString: fallbackURLStrings[idx], module: module, baseURL: baseURL,
+                PosterImage(urlString: effectiveFallbacks[idx], module: module, baseURL: baseURL,
                             headers: headers,
-                            fallbackURLStrings: Array(fallbackURLStrings.dropFirst(idx + 1)),
+                            fallbackURLStrings: Array(effectiveFallbacks.dropFirst(idx + 1)),
                             fallbackEpisode: fallbackEpisode,
                             primaryReason: primaryReason ?? currentReason,
                             transparentPlaceholder: transparentPlaceholder,

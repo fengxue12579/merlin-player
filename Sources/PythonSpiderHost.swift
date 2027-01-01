@@ -1277,23 +1277,30 @@ public struct PySpiderImportView: View {
                 }
                 ForEach(spiders) { spider in
                     HStack(spacing: 12) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(spider.fileName).lineLimit(1)
-                            Text(detailLine(spider))
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        // 消费入口：启用源直达猫源列表页（分类/搜索/
-                        // 详情/取流全链），不依赖猫源地址已配置。
+                        // 整块名称区可点进源（真机报「打开」点不动：
+                        // List 行内 borderless 小按钮与 Toggle/测试
+                        // 抢点击，改 NavigationLink 包名称区）
                         if spider.enabled {
                             NavigationLink {
                                 CatSiteView(base: "",
                                             site: PySpiderSite.site(for: spider))
                             } label: {
-                                Text("打开").font(.footnote)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(spider.fileName).lineLimit(1)
+                                    Text(detailLine(spider))
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .contentShape(Rectangle())
                             }
-                            .buttonStyle(.borderless)
+                        } else {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(spider.fileName).lineLimit(1)
+                                Text(detailLine(spider))
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
                         }
+                        Spacer()
                         Button(testing == spider.fileName ? "测试中…" : "测试") {
                             test(spider)
                         }
