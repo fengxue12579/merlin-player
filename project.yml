@@ -6,10 +6,13 @@ options:
 packages:
   AetherEngine:
     url: https://github.com/superuser404notfound/AetherEngine
-    exactVersion: 7.83.1
+    exactVersion: 7.86.0
   FSPlayer:
     url: https://github.com/debugly/fsplayer-spm
     exactVersion: 1.1.5
+  Openhongguo:
+    url: https://github.com/beilunyang/openhongguo.git
+    exactVersion: 0.4.2
 targets:
   AetherKit:
     type: framework
@@ -127,6 +130,8 @@ targets:
       # App 只 link product，framework slice 由上方 postBuildScript 拷入。
       - package: FSPlayer
         product: FSPlayer
+      - package: Openhongguo
+        product: Openhongguo
       - framework: Vendor/NodeMobile.xcframework
         embed: true
         codeSign: true
