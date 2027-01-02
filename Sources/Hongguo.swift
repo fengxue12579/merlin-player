@@ -539,6 +539,28 @@ struct HongguoDetailView: View {
         }
     }
 
+    @ViewBuilder private var episodesView: some View {
+        Text("选集").font(.headline)
+        LazyVGrid(
+            columns: [GridItem(.adaptive(minimum: 64), spacing: 10)],
+            spacing: 10
+        ) {
+            ForEach(Array(episodes.enumerated()), id: \.element.id) { idx, ep in
+                Button {
+                    beginPlay(index: idx)
+                } label: {
+                    Text("\(ep.number)")
+                        .font(.subheadline.bold())
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                        .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.Radius.m))
+                        .foregroundStyle(ep.playable ? .primary : .secondary)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
     var body: some View {
         ZStack {
             Theme.bg.ignoresSafeArea()
@@ -559,25 +581,7 @@ struct HongguoDetailView: View {
                             .frame(maxWidth: .infinity)
                             .padding(.top, 40)
                     } else {
-                        Text("选集").font(.headline)
-                        LazyVGrid(
-                            columns: [GridItem(.adaptive(minimum: 64), spacing: 10)],
-                            spacing: 10
-                        ) {
-                            ForEach(Array(episodes.enumerated()), id: \.element.id) { idx, ep in
-                                Button {
-                                    beginPlay(index: idx)
-                                } label: {
-                                    Text("\(ep.number)")
-                                        .font(.subheadline.bold())
-                                        .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 12)
-                                        .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.Radius.m))
-                                        .foregroundStyle(ep.playable ? .primary : .secondary)
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
+                        episodesView
                     }
                 }
                 .padding(16)
