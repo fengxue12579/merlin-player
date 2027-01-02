@@ -3,6 +3,7 @@ import Darwin
 import Network
 import SwiftUI
 import UniformTypeIdentifiers
+import UIKit
 // AetherExternalSubtitle 真定义在 AetherKit(主 App 依赖);
 // 本文件同时编入 MerlinPlayerTests,该 target 不依赖
 // AetherKit、由 Tests/SupportStubs.swift 桩定义同名类型,
@@ -1335,34 +1336,22 @@ public struct PySpiderImportView: View {
         .navigationTitle("Python 源")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear { reload() }
-        .fileImporter(
-            isPresented: $picking,
-            // 部分文件提供方把 .py 标成纯文本，一并放行后按扩展名过滤
-            // 真机点「打开」没反应：.pythonScript 类型在部分
-            // 文件提供方下选择器不回回调，放宽到 data/text 后
-            // 按扩展名过滤；读取异步不堵主线程
-            allowedContentTypes: [.data, .plainText, .pythonScript],
-            allowsMultipleSelection: true
-        ) { result in
-            switch result {
-            case .success(let urls):
+        .sheet(isPresented: $picking) {
+            PyDocumentPicker { urls in
                 status = "导入中…"
                 Task.detached(priority: .userInitiated) {
                     let outcome = PySpiderStore.importFiles(urls)
                     await MainActor.run {
-                var lines: [String] = []
-                if !outcome.imported.isEmpty {
-                    lines.append("已导入 \(outcome.imported.count) 个："
-                                 + outcome.imported.joined(separator: "、"))
-                }
-                lines.append(contentsOf: outcome.notes)
-                status = lines.isEmpty ? "没有导入任何文件" : lines.joined(separator: "\n")
-                reload()
+                        var lines: [String] = []
+                        if !outcome.imported.isEmpty {
+                            lines.append("已导入 \(outcome.imported.count) 个："
+                                         + outcome.imported.joined(separator: "、"))
+                        }
+                        lines.append(contentsOf: outcome.notes)
+                        status = lines.isEmpty ? "没有导入任何文件" : lines.joined(separator: "\n")
+                        reload()
                     }
                 }
-            case .failure(let error):
-                status = "导入取消或失败：\(error.localizedDescription)"
-                reload()
             }
         }
     }
@@ -1400,5 +1389,27 @@ public struct PySpiderImportView: View {
                 testing = nil
             }
         }
+    }
+}
+
+// SwiftUI fileImporter 真机点「打开」无回调（58-60 三版），
+// 改 UIKit 文档选择器 asCopy：系统先把文件拷进 App 沙盒再回调。
+struct PyDocumentPicker: UIViewControllerRepresentable {
+    var onPick: ([URL]) -> Void
+    func makeCoordinator() -> Coordinator { Coordinator(onPick: onPick) }
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(
+            forOpeningContentTypes: [.data], asCopy: true)
+        picker.allowsMultipleSelection = true
+        picker.delegate = context.coordinator
+        return picker
+    }
+    func updateUIViewController(_ vc: UIDocumentPickerViewController,
+                                context: Context) {}
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let onPick: ([URL]) -> Void
+        init(onPick: @escaping ([URL]) -> Void) { self.onPick = onPick }
+        func documentPicker(_ controller: UIDocumentPickerViewController,
+                            didPickDocumentsAt urls: [URL]) { onPick(urls) }
     }
 }
