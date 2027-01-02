@@ -4085,6 +4085,7 @@ struct SettingsView: View {
                 Section("播放") {
                     NavigationLink { MagnetTrialView() } label: { Label("磁力播放（试验）", systemImage: "link") }
                     NavigationLink { PySpiderImportView() } label: { Label("Python 源", systemImage: "terminal") }
+                    NavigationLink { AEStatusView() } label: { Label("AetherEngine 状态", systemImage: "gauge.with.dots.needle.33percent") }
                     Picker("默认播放倍速", selection: $defaultRate) {
                         ForEach([0.5, 0.75, 1.0, 1.25, 1.5, 2.0], id: \.self) { r in
                             Text(r == 1.0 ? "1×" : String(format: "%g×", r)).tag(r)
@@ -9940,5 +9941,31 @@ struct HomeLayoutView: View {
                 hidden.formUnion(HomeBlockCatalog.defaultHidden(modules: modules))
             }
         }
+    }
+}
+
+struct AEStatusView: View {
+    private func row(_ name: String, _ value: String) -> some View {
+        HStack { Text(name); Spacer(); Text(value).foregroundStyle(.secondary) }
+    }
+    var body: some View {
+        Form {
+            Section("版本") { row("AetherEngine", "8.0.0") }
+            Section("已接线（默认开，无开关）") {
+                row("HDR10+ 转杜比视界", "点播开 / 直播关")
+                row("杜比音量 dialnorm", "忽略（音量不被压低）")
+                row("直播预缓冲", "音频领先 1.5 秒")
+                row("续播对齐", "回退 2 秒")
+                row("变速", "支持时走 varispeed")
+                row("第二字幕", "字幕面板内选")
+                row("截图存相册", "字幕面板内点")
+            }
+            Section {
+                Text("后台项只在 Aether 内核播对应流时生效：HDR10+ 片源才转杜比，直播才预缓冲。变速、第二字幕、截图可直接在播放页验。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+        }
+        .navigationTitle("AetherEngine 状态")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
