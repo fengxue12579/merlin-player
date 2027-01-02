@@ -629,13 +629,13 @@ struct HongguoDetailView: View {
                         startEpisode: p.index,
                         variantLabels: p.labels, variantURLs: p.urls,
                         startVariant: p.urls.firstIndex { $0 == p.url } ?? 0,
+                        preferPortrait: true,
                         progressKey: "hongguo|\(summary.id)",
                         historyId: "hongguo|\(summary.id)",
                         historyTitle: summary.title,
                         historyPoster: summary.coverUrl,
                         historyModuleId: "hongguo",
                         historyItemId: summary.id,
-                        preferPortrait: true,
                         resolveEpisodeURL: { idx in
                             guard episodes.indices.contains(idx) else { return nil }
                             do {
