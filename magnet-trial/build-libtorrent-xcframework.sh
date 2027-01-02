@@ -9,8 +9,8 @@
 # Swift 侧 dlopen 加载，project.yml 按 NodeMobile 同形态
 # embed（父级加，见片B报告）。macos-15 runner 实跑为准，
 # 沙箱无 macOS 工具链未实编，首次 CI 日志定版。
-# 边界：首版不接 OpenSSL（HTTPS tracker 不可用，DHT/UDP
-# tracker 照常）；接 openssl-apple 为后续片。
+# 61 接 OpenSSL 3.0.18（krzyzanowskim 预编译 xcframework）：
+# 无加密时很多 peer 拒明文，真机 peer 几个、元数据下不完。
 # GnuTLS/LibGcrypt 同样禁 find：runner 上 brew 装有其
 # macOS 版时 CMake 会误检出并定义 TORRENT_USE_GNUTLS，
 # 静态库带 gnutls_* 未定义符号，dynamiclib 链接必挂
@@ -45,12 +45,28 @@ if [ ! -d "$BOOST_DIR/boost" ]; then
 fi
 test -f "$WORK/libtorrent/include/libtorrent/session.hpp"
 test -d "$BOOST_DIR/boost/asio"
+if [ ! -d "$WORK/openssl/OpenSSL.xcframework" ]; then
+  mkdir -p "$WORK/openssl"
+  curl -sL -o "$WORK/openssl.zip" \
+    "https://github.com/krzyzanowskim/OpenSSL/releases/download/3.0.1800/OpenSSL.xcframework.zip"
+  unzip -q -o "$WORK/openssl.zip" -d "$WORK/openssl"
+fi
+test -f "$WORK/openssl/OpenSSL.xcframework/ios-arm64/OpenSSL.framework/OpenSSL"
 
 build_slice() {
   local sdk="$1" arch="$2" name="$3"
   local build="$WORK/build-$name"
   local sysroot
   sysroot="$(xcrun --sdk "$sdk" --show-sdk-path)"
+  local ssl_slice="ios-arm64"
+  [ "$sdk" = "iphonesimulator" ] && ssl_slice="ios-arm64_x86_64-simulator"
+  local ssl_fw="$WORK/openssl/OpenSSL.xcframework/$ssl_slice/OpenSSL.framework"
+  test -f "$ssl_fw/OpenSSL"
+  local ssl_stage="$WORK/openssl-stage-$name"
+  rm -rf "$ssl_stage"; mkdir -p "$ssl_stage/include" "$ssl_stage/lib"
+  ln -s "$ssl_fw/Headers" "$ssl_stage/include/openssl"
+  ln -s "$ssl_fw/OpenSSL" "$ssl_stage/lib/libssl.a"
+  ln -s "$ssl_fw/OpenSSL" "$ssl_stage/lib/libcrypto.a"
   cmake -S "$WORK/libtorrent" -B "$build" \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_SYSTEM_NAME=iOS \
@@ -65,7 +81,11 @@ build_slice() {
     -Dbuild_tools=OFF \
     -Dpython-bindings=OFF \
     -Ddeprecated-functions=OFF \
-    -DCMAKE_DISABLE_FIND_PACKAGE_OpenSSL=TRUE \
+    -DOPENSSL_ROOT_DIR="$ssl_stage" \
+    -DOPENSSL_INCLUDE_DIR="$ssl_stage/include" \
+    -DOPENSSL_CRYPTO_LIBRARY="$ssl_stage/lib/libcrypto.a" \
+    -DOPENSSL_SSL_LIBRARY="$ssl_stage/lib/libssl.a" \
+    -Dencryption=ON \
     -DCMAKE_DISABLE_FIND_PACKAGE_GnuTLS=TRUE \
     -DCMAKE_DISABLE_FIND_PACKAGE_LibGcrypt=TRUE \
     -DBoost_INCLUDE_DIR="$BOOST_DIR" \
@@ -87,7 +107,7 @@ build_slice() {
     -DBOOST_ASIO_NO_DEPRECATED \
     -arch "$arch" -isysroot "$sysroot" "$min_flag" \
     -I"$ROOT/magnet-trial/bridge" \
-    -I"$WORK/libtorrent/include" -I"$BOOST_DIR" \
+    -I"$WORK/libtorrent/include" -I"$BOOST_DIR" -I"$ssl_stage/include" \
     -c "$ROOT/magnet-trial/bridge/MagnetBridge.mm" \
     -o "$WORK/MagnetBridge-$name.o"
   mkdir -p "$WORK/slice-$name"
@@ -148,7 +168,7 @@ PLIST
     -framework Foundation -framework CoreFoundation \
     -framework SystemConfiguration \
     -framework Security -framework CFNetwork \
-    -liconv -lz -lresolv \
+    "$ssl_fw/OpenSSL" -liconv -lz -lresolv \
     -o "$fw/MagnetBridge"
   chmod 755 "$fw/MagnetBridge"
   test -f "$fw/MagnetBridge"
